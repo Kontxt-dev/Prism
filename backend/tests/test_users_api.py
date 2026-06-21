@@ -3,6 +3,8 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient
 
+from tests.conftest import auth_headers, register_user_with_api_key
+
 
 @pytest.mark.asyncio
 async def test_register_user_returns_201(client: AsyncClient):
@@ -55,11 +57,9 @@ async def test_register_user_rejects_invalid_email(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_get_user_returns_profile(client: AsyncClient):
-    email = f"get-{uuid4()}@example.com"
-    created = await client.post("/api/v1/users/register", json={"email": email})
-    user_id = created.json()["id"]
+    user_id, api_key, email = await register_user_with_api_key(client)
 
-    response = await client.get(f"/api/v1/users/{user_id}")
+    response = await client.get(f"/api/v1/users/{user_id}", headers=auth_headers(api_key))
 
     assert response.status_code == 200
     assert response.json()["email"] == email
@@ -67,7 +67,9 @@ async def test_get_user_returns_profile(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_get_user_returns_404_for_unknown_id(client: AsyncClient):
-    response = await client.get(f"/api/v1/users/{uuid4()}")
+    _, api_key, _ = await register_user_with_api_key(client)
+
+    response = await client.get(f"/api/v1/users/{uuid4()}", headers=auth_headers(api_key))
 
     assert response.status_code == 404
     body = response.json()
@@ -138,12 +140,12 @@ async def test_issue_api_key_returns_404_for_unknown_user(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_get_user_does_not_expose_api_key_fields(client: AsyncClient):
-    email = f"private-{uuid4()}@example.com"
-    created = await client.post("/api/v1/users/register", json={"email": email})
-    user_id = created.json()["id"]
-    await client.post(f"/api/v1/users/{user_id}/api-key")
+    user_id, api_key, _ = await register_user_with_api_key(
+        client,
+        email=f"private-{uuid4()}@example.com",
+    )
 
-    response = await client.get(f"/api/v1/users/{user_id}")
+    response = await client.get(f"/api/v1/users/{user_id}", headers=auth_headers(api_key))
 
     assert response.status_code == 200
     body = response.json()
