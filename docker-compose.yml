@@ -46,7 +46,7 @@ services:
       QDRANT_URL: http://qdrant:6333
     volumes:
       - ./backend/app:/app/app
-      - ${WORKSPACE_MOUNT:-./workspace}:/workspace:ro
+      - ${WORKSPACE_HOST_PATH:-./workspace}:/workspace:ro
     depends_on:
       postgres:
         condition: service_healthy
