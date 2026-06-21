@@ -13,6 +13,7 @@ from app.db.models.user import User
 from app.db.session import get_db_session
 from app.repositories.user_preference_repository import UserPreferenceRepository
 from app.repositories.user_repository import UserRepository
+from app.services.onboarding_service import OnboardingService
 from app.services.rate_limit_service import RateLimitService, get_rate_limit_policy, get_rate_limit_service
 from app.services.session_service import SessionService, get_session_service
 from app.services.user_preference_service import UserPreferenceService
@@ -86,6 +87,12 @@ def get_user_preference_service(
     preference_repository: UserPreferenceRepository = Depends(get_user_preference_repository),
 ) -> UserPreferenceService:
     return UserPreferenceService(preference_repository)
+
+
+def get_onboarding_service(
+    preference_service: UserPreferenceService = Depends(get_user_preference_service),
+) -> OnboardingService:
+    return OnboardingService(preference_service)
 
 
 async def get_current_user(

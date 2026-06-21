@@ -7,6 +7,7 @@ from app.api.dependencies import (
     enforce_auth_write_rate_limit,
     enforce_register_rate_limit,
     get_current_user,
+    get_onboarding_service,
     get_session_service,
     get_user_preference_service,
     get_user_service,
@@ -15,6 +16,7 @@ from app.core.access import require_same_user
 from app.core.exceptions import NotFoundError, UnauthorizedError
 from app.core.security import decode_access_token
 from app.db.models.user import User
+from app.schemas.onboarding import OnboardingAnswersRequest, OnboardingApplyResponse
 from app.schemas.user import (
     ApiKeyIssueResponse,
     AuthResponse,
@@ -30,6 +32,7 @@ from app.schemas.user_preference import (
     UserPreferenceUpdateRequest,
     build_user_preference_response,
 )
+from app.services.onboarding_service import OnboardingService
 from app.services.session_service import AuthTokens, SessionService
 from app.services.user_preference_service import UserPreferenceService
 from app.services.user_service import UserService
@@ -173,6 +176,16 @@ async def update_current_user_preferences(
 ) -> UserPreferenceResponse:
     preference = await preference_service.update(current_user.id, body)
     return build_user_preference_response(preference)
+
+
+@users_router.post("/me/onboarding", response_model=OnboardingApplyResponse)
+async def apply_onboarding_answers(
+    body: OnboardingAnswersRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    onboarding_service: OnboardingService = Depends(get_onboarding_service),
+) -> OnboardingApplyResponse:
+    return await onboarding_service.apply_answers(current_user.id, body)
 
 
 @users_router.get("/{user_id}", response_model=UserResponse)

@@ -94,3 +94,28 @@ class BridgeEventType(StrEnum):
     GIT_COMMIT = "git_commit"
     PROMPT_FEEDBACK = "prompt_feedback"
     SELECTION_SHARED = "selection_shared"
+
+
+class OnboardingTaskType(StrEnum):
+    FIX = "fix"
+    FEATURE = "feature"
+    IMPROVE = "improve"
+    GREENFIELD = "greenfield"
+
+
+class ExistingCodeContext(StrEnum):
+    CURSOR = "cursor"
+    ELSEWHERE = "elsewhere"
+    NONE = "none"
+
+
+class CarefulnessLevel(StrEnum):
+    MINIMAL = "minimal"
+    NORMAL = "normal"
+    REFACTOR_OK = "refactor_ok"
+
+
+class ProjectConnectionChoice(StrEnum):
+    SKIP = "skip"
+    BRIDGE = "bridge"
+    MANUAL = "manual"
