@@ -8,6 +8,7 @@ from app.api.dependencies import (
     enforce_register_rate_limit,
     get_current_user,
     get_session_service,
+    get_user_preference_service,
     get_user_service,
 )
 from app.core.access import require_same_user
@@ -24,7 +25,13 @@ from app.schemas.user import (
     UserRegisterRequest,
     UserResponse,
 )
+from app.schemas.user_preference import (
+    UserPreferenceResponse,
+    UserPreferenceUpdateRequest,
+    build_user_preference_response,
+)
 from app.services.session_service import AuthTokens, SessionService
+from app.services.user_preference_service import UserPreferenceService
 from app.services.user_service import UserService
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -141,6 +148,27 @@ async def get_current_user_profile(
     current_user: User = Depends(get_current_user),
 ) -> UserResponse:
     return UserResponse.model_validate(current_user)
+
+
+@users_router.get("/me/preferences", response_model=UserPreferenceResponse)
+async def get_current_user_preferences(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    preference_service: UserPreferenceService = Depends(get_user_preference_service),
+) -> UserPreferenceResponse:
+    preference = await preference_service.get_or_create(current_user.id)
+    return build_user_preference_response(preference)
+
+
+@users_router.patch("/me/preferences", response_model=UserPreferenceResponse)
+async def update_current_user_preferences(
+    body: UserPreferenceUpdateRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    preference_service: UserPreferenceService = Depends(get_user_preference_service),
+) -> UserPreferenceResponse:
+    preference = await preference_service.update(current_user.id, body)
+    return build_user_preference_response(preference)
 
 
 @users_router.get("/{user_id}", response_model=UserResponse)

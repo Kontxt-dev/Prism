@@ -11,9 +11,11 @@ from app.core.logging import bind_context
 from app.core.security import API_KEY_PREFIX, decode_access_token
 from app.db.models.user import User
 from app.db.session import get_db_session
+from app.repositories.user_preference_repository import UserPreferenceRepository
 from app.repositories.user_repository import UserRepository
 from app.services.rate_limit_service import RateLimitService, get_rate_limit_policy, get_rate_limit_service
 from app.services.session_service import SessionService, get_session_service
+from app.services.user_preference_service import UserPreferenceService
 from app.services.user_service import UserService
 
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -72,6 +74,18 @@ def get_user_service(
     user_repository: UserRepository = Depends(get_user_repository),
 ) -> UserService:
     return UserService(user_repository)
+
+
+def get_user_preference_repository(
+    session: AsyncSession = Depends(get_db),
+) -> UserPreferenceRepository:
+    return UserPreferenceRepository(session)
+
+
+def get_user_preference_service(
+    preference_repository: UserPreferenceRepository = Depends(get_user_preference_repository),
+) -> UserPreferenceService:
+    return UserPreferenceService(preference_repository)
 
 
 async def get_current_user(
