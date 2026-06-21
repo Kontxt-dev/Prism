@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `043c33c` — F03.5 get run and nodes query APIs
+**Last updated:** 2026-06-21 · **Latest commit:** `574c870` — F03.6 list runs for task API
 
 ---
 
@@ -51,11 +51,12 @@ When you commit a feature, bug fix, or meaningful refactor:
 | Get task status | ✅ Done | Poll task status and typed `parsed_intent` by id |
 | Create prompt run | ✅ Done | Start a run for a task with scope policy + preference snapshot |
 | Get run & nodes | ✅ Done | Poll run status/graph and list node prompts + execution status |
+| List runs for task | ✅ Done | GET all runs for a task (newest first) for retry/history UI |
 | Task pipeline (export) | ⬜ Partial | Run query works; export endpoint not yet |
 | Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 158 backend tests passing (as of `043c33c`).
+**Tests:** 164 backend tests passing (as of `574c870`).
 
 ---
 
@@ -325,6 +326,7 @@ Chronological record of shipped work (newest last within each phase).
 | `8b19faa` | **F03.3** — `GET /api/v1/tasks/{id}` task status + typed ParsedIntent |
 | `96f4978` | **F03.4** — `POST /api/v1/tasks/{id}/runs` create prompt run with scope policy |
 | `043c33c` | **F03.5** — `GET /api/v1/runs/{id}`, `GET /api/v1/runs/{id}/nodes` run status + node queries |
+| `574c870` | **F03.6** — `GET /api/v1/tasks/{id}/runs` list run history for a task |
 
 ---
 
@@ -910,6 +912,29 @@ GET /api/v1/runs/{id}/nodes
 
 - F04 orchestrator populates nodes automatically (F08)
 - F12 export bundles run + nodes
+
+---
+
+### F03.6 — List runs for task
+
+**Commit:** `574c870`
+
+#### What we built
+
+- `GET /api/v1/tasks/{task_id}/runs` — list all prompt runs for a task, newest first
+- `PromptRunService.list_runs_for_task()` — verifies task ownership, returns `list[PromptRunResponse]`
+- Empty list when task has no runs; 404 for foreign or unknown task
+
+#### User impact
+
+- UI can show run history and retry without storing run ids client-side.
+- Works with JWT or API key auth.
+
+#### Key endpoint
+
+| Method | Path | Response |
+|--------|------|----------|
+| GET | `/api/v1/tasks/{id}/runs` | `200` list[PromptRunResponse] |
 
 ---
 

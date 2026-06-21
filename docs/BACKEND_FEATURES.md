@@ -2,7 +2,7 @@
 
 > **Purpose:** Track all production backend capabilities. No scaffold-only or “verify it works” items — every row is a real feature the product needs.  
 > **Scope:** Backend only (`backend/`). Frontend and Bridge have separate trackers.  
-> **Total:** 20 features × 5 sub-features = **100 trackable items**  
+> **Total:** 20 features · **102 trackable sub-features** (F01 and F02 extended beyond original 5×20 plan)  
 > **How to build:** Follow [CODING_STANDARDS.md](./CODING_STANDARDS.md) for file layout, SOLID, logging, and migrations.
 
 ---
@@ -20,7 +20,28 @@
 |------|---------|
 | `[ ]` | Not started |
 | `[~]` | In progress (optional — replace with `[ ]` or `[x]`) |
-| `[x]` | Done in production path |
+| `[~]` | Partially shipped — schema/service exists; not wired into full user flow |
+
+---
+
+## Reconciliation ledger (shipped vs this tracker)
+
+Use this when building F04+ so you **reuse existing code** instead of re-implementing.
+
+| Shipped (commit range) | Original plan ID | Notes for upcoming work |
+|------------------------|------------------|-------------------------|
+| JWT login, refresh, logout, Redis sessions | **F01.6** (added) | Browser auth path; API keys remain for automation |
+| Preference governance: learned/manual split, presets, audit, project overrides, policy preview, run snapshots, onboarding skip | **F02.6** (added) | F06/F07 must use `effective_preference` merge, not raw `user_preferences` row |
+| `ParsedIntent` schema + `clarification_merger` | F05.1, F03.2 | F05 LLM parser writes intent; F03.2 merges answers only |
+| `ScopePolicy`, `ChangeBudget`, `onboarding_mapper`, `scope_defaults` | F06.1–F06.3, F06.5 | Scope already built at run create via `ContextAssembler`; F06 engine may refine per intent |
+| `RunContext`, Layer 3 load, `bootstrap_run_context` | F07.1 (partial), F02.4, F03.4 | Do **not** duplicate bootstrap in F04 — extend with L1/L2/L5 |
+| `approval_mode` on runs + default from prefs | F11.1 (partial) | F11 gate reads existing column |
+| `FeedbackRepository`, `PreferenceLearningService` | F15.4–F15.5 (partial) | Wire HTTP + post-feedback hook; respect `auto_learn_preferences` + rate limit from F02.6 |
+| `projects` table, ownership checks, `project_preferences` CRUD | F17.4 (partial), F02.6 | Connect/list/reindex still missing; tasks already validate `project_id` |
+| `PromptNode` ORM + GET nodes API | F08.5 (partial), F03.5 | F08 inserts rows; UI polls F03.5 today |
+| `pipeline.resume_requested` log on clarify complete | F04.4 hook | F04 orchestrator must consume (poll, queue, or event bus) |
+
+**Architectural gap:** `ARCHITECTURE.md` shows `POST /tasks` → run pipeline. Current code creates a task in `created` status with **no auto-start**; run bootstrap happens on `POST /tasks/{id}/runs`. F04 must resolve this entry point (see F04.6).
 
 ---
 
@@ -49,12 +70,13 @@ Phase D — Execute Mode & learning
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
 | F01.1 | `[x]` **User registration & persistence** — `users` table, create user with email, UUID primary key | Users exist in Postgres |
-| F01.2 | `[ ]` **API key generation & bcrypt hashing** — issue key once, store `api_key_hash` only | Secure credential model |
-| F01.3 | `[ ]` **Auth dependency middleware** — validate `Authorization: Bearer <key>` on protected routes, attach `user_id` to request | All business routes secured |
-| F01.4 | `[ ]` **User-scoped resource isolation** — tasks, projects, runs filtered by authenticated user | No cross-user data leak |
-| F01.5 | `[ ]` **Rate limiting per API key** — slowapi or Redis counter on task/create and LLM-heavy routes | Abuse & cost protection |
+| F01.2 | `[x]` **API key generation & bcrypt hashing** — issue key once, store `api_key_hash` only | Secure credential model |
+| F01.3 | `[x]` **Auth dependency middleware** — validate `Authorization: Bearer <key>` on protected routes, attach `user_id` to request | All business routes secured |
+| F01.4 | `[x]` **User-scoped resource isolation** — tasks, projects, runs filtered by authenticated user | No cross-user data leak |
+| F01.5 | `[x]` **Rate limiting per API key** — Redis sliding-window on register, auth read/write, task create | Abuse & cost protection |
+| F01.6 | `[x]` **JWT login & Redis session management** — password login, access/refresh tokens, logout, session info (`/auth/login`, `/auth/refresh`, `/auth/logout`, `/auth/session`) | Browser session auth alongside API keys |
 
-**Depends on:** Postgres  
+**Depends on:** Postgres, Redis  
 **Blocks:** F02, F03, F17
 
 ---
@@ -65,14 +87,22 @@ Phase D — Execute Mode & learning
 
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F02.1 | `[ ]` **Preferences schema & CRUD** — `user_preferences` table + GET/PATCH `/api/v1/users/me/preferences` | Stored output_style, expertise_level, preferred_model, domain_tags, constraints |
-| F02.2 | `[ ]` **Default policy on first login** — auto-create preferences: `companion` mode, minimal change budget, step approval | Safe defaults without user config |
-| F02.3 | `[ ]` **Onboarding answers → preference mapping** — map task type / existing code / carefulness to `ScopePolicy` inputs | Wizard choices affect backend behavior |
-| F02.4 | `[ ]` **Preference injection into pipeline** — preferences loaded in Context Assembler Layer 3 on every run | Optimizer & Scope Guard see user prefs |
-| F02.5 | `[ ]` **Preference learning from feedback** — update domain_tags, constraints, output_style when patterns detected in F15 | System adapts per user over time |
+| F02.1 | `[x]` **Preferences schema & CRUD** — `user_preferences` table + GET/PATCH `/api/v1/users/me/preferences` | Stored output_style, expertise_level, preferred_model, domain_tags, constraints |
+| F02.2 | `[x]` **Default policy on first login** — auto-create preferences: `companion` mode, minimal change budget, step approval | Safe defaults without user config |
+| F02.3 | `[x]` **Onboarding answers → preference mapping** — `POST /users/me/onboarding` maps task type / existing code / carefulness to `ScopePolicy` inputs | Wizard choices affect backend behavior |
+| F02.4 | `[x]` **Preference injection into pipeline** — preferences loaded in Context Assembler Layer 3 on every run bootstrap | Optimizer & Scope Guard see user prefs |
+| F02.5 | `[x]` **Preference learning from feedback** — `PreferenceLearningService` updates learned fields when patterns detected (service + tests; HTTP hook in F15.5) | System adapts per user over time |
+| F02.6 | `[x]` **Preference governance & effective policy** — learned vs manual split, `auto_learn_preferences`, presets, audit log, project overrides (`/projects/{id}/preferences`), policy preview, run preference snapshots, onboarding skip | Trust, reproducibility, per-project budgets |
+
+**Wire-up notes for downstream features**
+
+- **F06 / F07 / F10:** Always merge via `build_effective_preference_state()` — never read raw preference columns without project override logic.
+- **F04 / F03.4:** Run bootstrap already persists `scope_policy_json` + `user_preferences_json` snapshot — orchestrator should read snapshot for replay, not re-derive mid-run.
+- **F15.5:** Call `PreferenceLearningService.learn_from_feedback()`; write audit entries; honor opt-out and 60s rate limit.
+- **F17:** Project preference overrides exist before full project connect — UI can set overrides once F17.1 ships.
 
 **Depends on:** F01  
-**Blocks:** F06, F07, F10
+**Blocks:** F06, F07, F10, F15
 
 ---
 
@@ -87,6 +117,13 @@ Phase D — Execute Mode & learning
 | F03.3 | `[x]` **Task status & intent retrieval** — `GET /api/v1/tasks/{id}` returns status + `ParsedIntent` JSON | Frontend polls task state |
 | F03.4 | `[x]` **Prompt run records** — create `prompt_runs` linked to task, store `graph_json`, `scope_policy_json`, `approval_mode` | Durable run history |
 | F03.5 | `[x]` **Run & node queries** — `GET /api/v1/runs/{id}`, `GET /api/v1/runs/{id}/nodes` with full node prompts and status | UI renders plan and results |
+| F03.6 | `[x]` **List runs for task** — `GET /api/v1/tasks/{id}/runs` returns run history for a task (`PromptRunRepository.list_for_task` exists) | UI run picker / retry without guessing run ids |
+
+**Wire-up notes**
+
+- **F04:** Clarify completion logs `pipeline.resume_requested` — orchestrator must resume tasks in `parsing` status.
+- **F04 / ARCHITECTURE:** Today pipeline starts on `POST /tasks/{id}/runs`, not `POST /tasks` — align in F04.6.
+- **F08:** After graph build, nodes are readable via F03.5; no separate node GET needed until F11.4 edit.
 
 **Depends on:** F01, F04 (for full flow)  
 **Blocks:** F11, F12
@@ -101,9 +138,19 @@ Phase D — Execute Mode & learning
 |----|-------------|----------|
 | F04.1 | `[ ]` **Pipeline state machine** — statuses: `created → parsing → clarifying → scoping → planning → optimizing → awaiting_approval → executing → completed / failed` | Predictable lifecycle |
 | F04.2 | `[ ]` **Stage sequencing service** — invoke F05→F06→F07→F08→F09→F10 in order with error boundaries | Single orchestration entry |
-| F04.3 | `[ ]` **RunContext bootstrap** — create `run_id`, `session_id`, wire user + project + env on pipeline start | Shared context for all engines |
-| F04.4 | `[ ]` **Clarification gate** — stop pipeline when `missing_info` non-empty; resume on F03.2 | No silent guesses |
+| F04.3 | `[ ]` **RunContext bootstrap** — wire user + project + env on pipeline start; **extend** existing `ContextAssembler.bootstrap_run_context` (F03.4) with L1/L2/L5 — do not duplicate scope/snapshot logic | Shared context for all engines |
+| F04.4 | `[ ]` **Clarification gate** — stop when `missing_info` non-empty; resume on F03.2 — consume `pipeline.resume_requested` / task → `parsing` transition | No silent guesses |
 | F04.5 | `[ ]` **Approval & execution handoff** — after F11 approval, route to F12 (copy) or F13 (execute) based on `ScopePolicy.output_format` | Correct output path |
+| F04.6 | `[ ]` **Pipeline entry-point alignment** — resolve architecture vs implementation: auto-start on `POST /tasks` **or** keep explicit `POST /tasks/{id}/runs` as MVP trigger; document chosen path; ensure task status transitions match | Single clear start contract |
+
+**Reuse checklist (already built)**
+
+| Component | Location |
+|-----------|----------|
+| Clarification merge | `engines/clarification_merger.py` |
+| Run + scope bootstrap | `services/context_assembler.py`, `services/prompt_run_service.py` |
+| ParsedIntent contract | `schemas/intent.py` |
+| Resume signal | `task_service.clarify_task` → log `pipeline.resume_requested` |
 
 **Depends on:** F03, F05–F11  
 **Blocks:** End-to-end product flow
@@ -116,11 +163,16 @@ Phase D — Execute Mode & learning
 
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F05.1 | `[ ]` **ParsedIntent Pydantic schema** — goal, complexity, domain, task_type, missing_info, sub_goals, suggested_model, requires_codebase | Contract for downstream engines |
+| F05.1 | `[x]` **ParsedIntent Pydantic schema** — goal, complexity, domain, task_type, missing_info, sub_goals, suggested_model, requires_codebase, clarifications | Contract for downstream engines (`schemas/intent.py`) |
 | F05.2 | `[ ]` **LiteLLM structured extraction** — system prompt + JSON/schema mode, parse into `ParsedIntent` | Real intent parsing |
 | F05.3 | `[ ]` **Session context in parse** — include Layer 2 recent turns so “make it shorter” resolves | Multi-turn understanding |
 | F05.4 | `[ ]` **Complexity & task_type classification** — drive graph size and Scope Guard mode selection | Right-sized plans |
-| F05.5 | `[ ]` **Persist intent on task** — save `intent_json` on `tasks`, set task status | Auditable parsed intent |
+| F05.5 | `[~]` **Persist intent on task** — save `intent_json` on `tasks`, set task status — **schema + manual test seeding exist**; F05 engine must write on parse; F03.2 only merges clarifications | Auditable parsed intent |
+
+**Wire-up notes**
+
+- F04 sets task to `clarifying` when F05.2 returns non-empty `missing_info`.
+- Do not re-define `ParsedIntent` — extend `schemas/intent.py` only if new fields are required.
 
 **Depends on:** F14, F07 (session)  
 **Blocks:** F06, F08
@@ -133,11 +185,16 @@ Phase D — Execute Mode & learning
 
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F06.1 | `[ ]` **ScopePolicy & ChangeBudget models** — mode, max_files, max_new_files, refactor_level, architecture_changes, max_prompts, output_format | Typed safety contract |
-| F06.2 | `[ ]` **Mode selection rules** — companion / indexed / greenfield from task_type + project connection + onboarding | Automatic mode pick |
-| F06.3 | `[ ]` **Change budget defaults** — new user + existing code → max 3 files, no refactor, architecture locked | Token & refactor protection |
-| F06.4 | `[ ]` **User override support** — accept explicit “allow broader changes” from preferences or task metadata | Power users not blocked |
-| F06.5 | `[ ]` **Persist scope on run** — store `scope_policy_json` on `prompt_runs` for audit and export | Reproducible constraints |
+| F06.1 | `[x]` **ScopePolicy & ChangeBudget models** — mode, max_files, max_new_files, refactor_level, architecture_changes, max_prompts, output_format | Typed safety contract |
+| F06.2 | `[x]` **Mode selection rules** — companion / indexed / greenfield from onboarding + preferences (`onboarding_mapper`, `preference_scope_builder`) | Automatic mode pick |
+| F06.3 | `[x]` **Change budget defaults** — new user + existing code → max 3 files, no refactor, architecture locked (`scope_defaults`) | Token & refactor protection |
+| F06.4 | `[~]` **User override support** — global PATCH preferences + **project overrides (F02.6)** exist; task-level override metadata not yet wired | Power users not blocked |
+| F06.5 | `[x]` **Persist scope on run** — `scope_policy_json` on `prompt_runs` at bootstrap (F03.4 / Context Assembler) | Reproducible constraints |
+
+**Wire-up notes**
+
+- F06 runtime engine may **refine** scope from `ParsedIntent` (complexity, requires_codebase) — start from effective prefs + onboarding baseline, not from scratch.
+- F12 export should read `scope_policy` from GET run (F03.5), not recompute.
 
 **Depends on:** F02, F05, F17  
 **Blocks:** F08, F10, F12
@@ -150,11 +207,17 @@ Phase D — Execute Mode & learning
 
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F07.1 | `[ ]` **RunContext model** — identity, intra-run, session, prefs, memory, env, project, scope | Single context object |
+| F07.1 | `[~]` **RunContext model** — identity, prefs, scope in `schemas/context.py`; **missing** intra-run, session, memory, env, project profile fields | Single context object (partial) |
 | F07.2 | `[ ]` **Layer 1 intra-run state** — Redis `run:{id}:state` for `node_outputs`, updated as nodes complete | DAG nodes see upstream output |
-| F07.3 | `[ ]` **Layer 2 session store** — Redis `session:{id}`, 30 min TTL, append turns on task create/complete | Short-term conversation memory |
+| F07.3 | `[ ]` **Layer 2 session store** — Redis `session:{id}`, 30 min TTL, append turns on task create/complete — `session_id` accepted on run create (F03.4) but store not implemented | Short-term conversation memory |
 | F07.4 | `[ ]` **Layer 5 environment assembly** — fresh `available_models`, `current_datetime`, `available_mcp_tools`, workspace name | Per-request env context |
 | F07.5 | `[ ]` **Codebase slice attachment** — attach `ProjectProfile` + `relevant_files` from F19 when `requires_codebase` or project connected | Indexer feeds pipeline |
+
+**Wire-up notes**
+
+- Layer 3 + scope bootstrap **done** in `ContextAssembler` (F02.4/F03.4) — F07 work is extend, not replace.
+- When `task.project_id` set, pass through to `_resolve_project_preference` (already wired).
+- For replay/debug, prefer frozen `user_preferences_json` on run row over live prefs.
 
 **Depends on:** F02, F16, F17, F19  
 **Blocks:** F08, F09, F10
@@ -171,7 +234,12 @@ Phase D — Execute Mode & learning
 | F08.2 | `[ ]` **Mode-specific graph templates** — companion: inspect→implement→verify; indexed: parallel file nodes; greenfield: full stack | Correct graph shape per mode |
 | F08.3 | `[ ]` **Sub-goal → node decomposition** — map `ParsedIntent.sub_goals` to nodes with dependency edges | Task breakdown |
 | F08.4 | `[ ]` **Target file binding** — assign `target_files` from F19 retriever to implement nodes | File-scoped prompts |
-| F08.5 | `[ ]` **Persist graph & prompt_nodes rows** — save `graph_json` on run, insert `prompt_nodes` with exec_order | Durable executable plan |
+| F08.5 | `[~]` **Persist graph & prompt_nodes rows** — `graph_json` optional on run create (F03.4); `prompt_nodes` table + GET API (F03.5) exist — F08 must insert rows with exec_order | Durable executable plan |
+
+**Wire-up notes**
+
+- Map `ParsedIntent.sub_goals` (F05) → nodes; respect `ScopePolicy.max_prompts` from run snapshot.
+- After insert, UI polls F03.5 — no new list endpoint required.
 
 **Depends on:** F05, F06, F07, F19  
 **Blocks:** F09, F10, F13
@@ -218,7 +286,7 @@ Phase D — Execute Mode & learning
 
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F11.1 | `[ ]` **Approval modes** — `auto`, `step`, `full`; stored on `prompt_runs.approval_mode` | User-chosen control level |
+| F11.1 | `[~]` **Approval modes** — `auto`, `step`, `full` stored on `prompt_runs.approval_mode`; default from user prefs on run create (F03.4) | User-chosen control level |
 | F11.2 | `[ ]` **Step pause logic** — halt pipeline before each node in `step` mode; `full` pauses once before all | Gated progression |
 | F11.3 | `[ ]` **Approve endpoint** — `POST /api/v1/runs/{id}/approve` with node_id or full-plan flag | Resume pipeline |
 | F11.4 | `[ ]` **Inline prompt edit** — `PATCH /api/v1/runs/{id}/nodes/{nid}` updates `optimized_prompt` before approve | User corrections |
@@ -237,7 +305,7 @@ Phase D — Execute Mode & learning
 |----|-------------|----------|
 | F12.1 | `[ ]` **Output mode routing** — if `cursor_scoped` → copy path; if `full_execution` → F13 | Correct delivery channel |
 | F12.2 | `[ ]` **Cursor bundle builder** — ordered prompts with headers: Goal, Inspect, Constraints, Steps | Paste-ready format |
-| F12.3 | `[ ]` **Export endpoint** — `GET /api/v1/runs/{id}/export` returns JSON + plain text bundle | Frontend copy button |
+| F12.3 | `[ ]` **Export endpoint** — `GET /api/v1/runs/{id}/export` returns JSON + plain text bundle — compose from F03.5 run + nodes + `scope_policy` | Frontend copy button |
 | F12.4 | `[ ]` **Node-type ordering** — inspect → implement → verify sequence in export | Correct user workflow |
 | F12.5 | `[ ]` **Scope policy appendix** — attach change budget summary to export so user sees limits | Transparency |
 
@@ -289,8 +357,13 @@ Phase D — Execute Mode & learning
 | F15.1 | `[ ]` **Store result_text on prompt_nodes** — persist LLM output per node after execution | Durable results |
 | F15.2 | `[ ]` **LLM-as-judge quality score** — 0.0–1.0 score via cheap model comparing output to intent | Automated quality signal |
 | F15.3 | `[ ]` **Run completion aggregation** — roll up node statuses, set `prompt_runs.status = completed` | Finished run state |
-| F15.4 | `[ ]` **Feedback endpoint** — `POST /api/v1/feedback` with rating, edit, was_accepted | User signal collection |
-| F15.5 | `[ ]` **Post-feedback hooks** — invoke F16 memory write + F02 preference update on feedback | Closes learning loop |
+| F15.4 | `[~]` **Feedback endpoint** — `POST /api/v1/feedback` — `FeedbackRepository` + schema exist; route not shipped | User signal collection |
+| F15.5 | `[~]` **Post-feedback hooks** — `PreferenceLearningService` implemented (F02.5); wire from F15.4 with F02.6 gates + audit log | Closes learning loop |
+
+**Wire-up notes**
+
+- On feedback: call learning service → if applied, audit entry with source `learning`.
+- Do not update manual preference fields from learning — learned_* only.
 
 **Depends on:** F13, F14  
 **Blocks:** F16
@@ -321,10 +394,16 @@ Phase D — Execute Mode & learning
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
 | F17.1 | `[ ]` **Connect project endpoint** — `POST /api/v1/projects` with name + root_path, validate path exists/mounted | Manual folder connect |
-| F17.2 | `[ ]` **Project profile storage** — `projects` row with source (`manual` \| `bridge`), index_status | Registry of connected repos |
-| F17.3 | `[ ]` **List & get project** — `GET /api/v1/projects/{id}` returns stack_json, index_status, last_synced_at | UI project status |
-| F17.4 | `[ ]` **User-project ownership** — projects scoped to authenticated user | Isolation |
+| F17.2 | `[ ]` **Project profile storage** — `projects` row with source (`manual` \| `bridge`), index_status — **table exists**; connect flow not wired | Registry of connected repos |
+| F17.3 | `[ ]` **List & get project** — `GET /api/v1/projects`, `GET /api/v1/projects/{id}` returns stack_json, index_status, last_synced_at | UI project status |
+| F17.4 | `[~]` **User-project ownership** — `ProjectRepository.get_by_id_for_user` used by F03.1 task create; full CRUD not exposed | Isolation |
 | F17.5 | `[ ]` **Reindex trigger** — `POST /api/v1/projects/{id}/reindex` enqueues F18 index job | Force refresh |
+| F17.6 | `[x]` **Project preference overrides** — GET/PATCH/DELETE `/projects/{id}/preferences` (shipped with F02.6; requires valid project id) | Per-repo policy without changing global profile |
+
+**Wire-up notes**
+
+- F03.1 already accepts `project_id` — once F17.1 ships, tasks auto-inherit project context for F07/F19.
+- `project_files` / `project_events` tables exist — F18/F20 populate them.
 
 **Depends on:** F01  
 **Blocks:** F18, F06 indexed mode, F07
@@ -386,27 +465,29 @@ Phase D — Execute Mode & learning
 
 | Feature | Name | Done | Sub-features |
 |---------|------|------|--------------|
-| F01 | Authentication & API Security | 1/5 | ⬜⬜⬜⬜⬜ |
-| F02 | User Preferences & Onboarding Policy | 0/5 | ⬜⬜⬜⬜⬜ |
-| F03 | Task & Run Management API | 0/5 | ⬜⬜⬜⬜⬜ |
-| F04 | Pipeline Orchestrator | 0/5 | ⬜⬜⬜⬜⬜ |
-| F05 | Intent Parser Engine | 0/5 | ⬜⬜⬜⬜⬜ |
-| F06 | Scope Guard Engine | 0/5 | ⬜⬜⬜⬜⬜ |
-| F07 | Context Assembler | 0/5 | ⬜⬜⬜⬜⬜ |
-| F08 | Graph Builder Engine | 0/5 | ⬜⬜⬜⬜⬜ |
+| F01 | Authentication & API Security | 6/6 | ✅ complete |
+| F02 | User Preferences & Onboarding Policy | 6/6 | ✅ complete |
+| F03 | Task & Run Management API | 6/6 | ✅ complete |
+| F04 | Pipeline Orchestrator | 0/6 | ⬜⬜⬜⬜⬜⬜ |
+| F05 | Intent Parser Engine | 1/5 | ✅⬜⬜⬜~ |
+| F06 | Scope Guard Engine | 4/5 | ✅✅✅~✅ |
+| F07 | Context Assembler | 0/5 | ~⬜⬜⬜⬜ |
+| F08 | Graph Builder Engine | 0/5 | ⬜⬜⬜⬜~ |
 | F09 | Context Selector | 0/5 | ⬜⬜⬜⬜⬜ |
 | F10 | Prompt Optimizer | 0/5 | ⬜⬜⬜⬜⬜ |
-| F11 | Approval Gate | 0/5 | ⬜⬜⬜⬜⬜ |
+| F11 | Approval Gate | 0/5 | ~⬜⬜⬜⬜ |
 | F12 | Output Router & Cursor Export | 0/5 | ⬜⬜⬜⬜⬜ |
 | F13 | Execution Engine | 0/5 | ⬜⬜⬜⬜⬜ |
 | F14 | LLM Gateway | 0/5 | ⬜⬜⬜⬜⬜ |
-| F15 | Result Processor & Quality Judge | 0/5 | ⬜⬜⬜⬜⬜ |
+| F15 | Result Processor & Quality Judge | 0/5 | ⬜⬜⬜~ ~ |
 | F16 | Memory Engine | 0/5 | ⬜⬜⬜⬜⬜ |
-| F17 | Project Registry & Connection | 0/5 | ⬜⬜⬜⬜⬜ |
+| F17 | Project Registry & Connection | 1/6 | ⬜⬜⬜~⬜✅ |
 | F18 | Codebase Indexer | 0/5 | ⬜⬜⬜⬜⬜ |
 | F19 | Relevant File Retriever | 0/5 | ⬜⬜⬜⬜⬜ |
 | F20 | Bridge Sync & Event Ingestion | 0/5 | ⬜⬜⬜⬜⬜ |
-| **TOTAL** | | **1/100** | |
+| **TOTAL** | | **24/102** | |
+
+**Legend:** ✅ = `[x]` done · ~ = `[~]` partial · ⬜ = not started
 
 ---
 
@@ -416,15 +497,21 @@ Use these to ship incrementally without fake features.
 
 ### MVP 1 — Copy Mode without codebase (ship first)
 
-Complete: **F01, F02, F03, F04, F05, F06, F07 (layers 1–3,5 only), F08, F09, F10, F11, F12, F14**
+Complete: **F01, F02, F03 (+ F03.6), F04, F05, F06 (finish F06.4), F07 (layers 1–3,5 only), F08, F09, F10, F11, F12, F14**
 
 User can: submit task → get scoped Cursor prompts → approve/edit → copy export.
 
+**Already done toward MVP 1:** F01, F02, F03.1–F03.5, F05.1, much of F06, Layer 3 context, partial F11.1.
+
+**Next critical path:** F14 (LLM) → F04 (orchestrator + entry-point decision F04.6) → F05.2 → F08 → F10 → F11 → F12.
+
 ### MVP 2 — Codebase-aware Copy Mode
 
-Add: **F17, F18 (fast scan only), F19, F07.5**
+Add: **F17 (finish F17.1–F17.5; F17.6 done), F18 (fast scan only), F19, F07.5**
 
 User can: connect folder → prompts target real files.
+
+**Note:** Project preference overrides (F17.6) already work if project rows exist — connect API is the blocker.
 
 ### MVP 3 — Execute Mode + learning
 
@@ -458,6 +545,22 @@ User can: auto-sync workspace from Cursor without manual folder pick.
 | F16 | §8.11 Memory Engine |
 | F17–F20 | §10 Codebase Awareness |
 | F03 | §16 API Reference |
+| F02.6 | §9 Context (Layer 3), preference governance |
+| Reconciliation ledger | This file — use before starting F04+ |
+
+---
+
+## Pre-build wiring checklist (F04 onward)
+
+Before marking a sub-feature done, confirm:
+
+- [ ] Uses **effective preferences** (F02.6), not raw DB columns
+- [ ] Reads **run snapshot** (`scope_policy_json`, `user_preferences_json`) when replaying a run
+- [ ] Does **not** duplicate `ContextAssembler.bootstrap_run_context`
+- [ ] Respects **task status** contract (`clarifying` / `parsing` / …) and F03.2 resume signal
+- [ ] **Prompt nodes** written with `exec_order`; UI uses F03.5 GET
+- [ ] **Learning** only via F15 → F02.5 with opt-out + audit
+- [ ] **Project context** flows through `task.project_id` → assembler → F19 when indexed
 
 ---
 
@@ -476,4 +579,4 @@ Database migrations are **part of** the feature that owns the table (e.g. F01 ow
 
 ---
 
-*Update checkboxes in this file as you ship. When a sub-feature is done, change `[ ]` to `[x]` and refresh the progress summary table.*
+*Update checkboxes in this file as you ship. When a sub-feature is done, change `[ ]` to `[x]` (or `[~]` if partially wired) and refresh the progress summary table.*
