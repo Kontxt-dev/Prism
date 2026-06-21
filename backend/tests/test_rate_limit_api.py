@@ -9,7 +9,7 @@ from app.api.dependencies import get_db
 from app.config import settings
 from app.main import create_app
 from app.services.rate_limit_service import refresh_rate_limit_policies
-from tests.conftest import auth_headers, register_user_with_api_key
+from tests.conftest import auth_headers, register_payload, register_user_with_api_key
 
 
 @pytest.fixture
@@ -18,7 +18,7 @@ async def rate_limited_client(db_session: AsyncSession, monkeypatch) -> AsyncGen
     monkeypatch.setattr(settings, "rate_limit_register_window_sec", 3600)
     monkeypatch.setattr(settings, "rate_limit_auth_read_max", 3)
     monkeypatch.setattr(settings, "rate_limit_auth_read_window_sec", 60)
-    monkeypatch.setattr(settings, "rate_limit_auth_write_max", 1)
+    monkeypatch.setattr(settings, "rate_limit_auth_write_max", 10)
     monkeypatch.setattr(settings, "rate_limit_auth_write_window_sec", 3600)
     refresh_rate_limit_policies()
 
@@ -39,16 +39,16 @@ async def rate_limited_client(db_session: AsyncSession, monkeypatch) -> AsyncGen
 @pytest.mark.asyncio
 async def test_register_returns_429_after_limit_exceeded(rate_limited_client: AsyncClient):
     first = await rate_limited_client.post(
-        "/api/v1/users/register",
-        json={"email": f"rl-1-{uuid4()}@example.com"},
+        "/api/v1/auth/register",
+        json=register_payload(f"rl-1-{uuid4()}@example.com"),
     )
     second = await rate_limited_client.post(
-        "/api/v1/users/register",
-        json={"email": f"rl-2-{uuid4()}@example.com"},
+        "/api/v1/auth/register",
+        json=register_payload(f"rl-2-{uuid4()}@example.com"),
     )
     third = await rate_limited_client.post(
-        "/api/v1/users/register",
-        json={"email": f"rl-3-{uuid4()}@example.com"},
+        "/api/v1/auth/register",
+        json=register_payload(f"rl-3-{uuid4()}@example.com"),
     )
 
     assert first.status_code == 201

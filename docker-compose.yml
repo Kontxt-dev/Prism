@@ -81,7 +81,7 @@ services:
         pytest tests/ -v
         --cov=app.services.user_service
         --cov=app.repositories.user_repository
-        --cov=app.api.routes.users
+        --cov=app.api.routes.auth
         --cov=app.schemas.user
         --cov-report=term-missing
 
@@ -97,7 +97,12 @@ services:
       NEXT_PUBLIC_API_URL: http://localhost:8000
     volumes:
       - ./frontend/app:/app/app
+      - ./frontend/components:/app/components
+      - ./frontend/config:/app/config
       - ./frontend/lib:/app/lib
+      - ./frontend/public:/app/public
+      - ./frontend/tailwind.config.ts:/app/tailwind.config.ts
+      - ./frontend/postcss.config.js:/app/postcss.config.js
     depends_on:
       - backend
 

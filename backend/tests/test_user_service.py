@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.core.exceptions import ConflictError, NotFoundError
+from app.core.exceptions import ConflictError, NotFoundError, UnauthorizedError
 from app.db.models.user import User
 from app.services.user_service import UserService
 
@@ -19,33 +19,76 @@ def user_service(user_repository: AsyncMock) -> UserService:
 
 
 @pytest.mark.asyncio
-async def test_register_creates_user(user_service: UserService, user_repository: AsyncMock):
+async def test_register_account_creates_user(user_service: UserService, user_repository: AsyncMock):
     user_repository.get_by_email.return_value = None
-    created = User(email="dev@example.com", is_active=True)
+    created = User(email="dev@example.com", is_active=True, full_name="Dev User")
     created.id = uuid4()
-    created.api_key_prefix = "prism_sk_ab"
-    user_repository.create.return_value = created
-    user_repository.get_by_id.return_value = created
-    user_repository.set_api_key.return_value = created
+    user_repository.create_account.return_value = created
 
-    user, api_key = await user_service.register("  Dev@Example.com  ")
+    user = await user_service.register_account(
+        email="  Dev@Example.com  ",
+        password="securepass123",
+        full_name="Dev User",
+        company=None,
+        job_title=None,
+        terms_version="2025-06-21",
+    )
 
     user_repository.get_by_email.assert_awaited_once_with("dev@example.com")
-    user_repository.create.assert_awaited_once_with("dev@example.com")
+    user_repository.create_account.assert_awaited_once()
     assert user.email == "dev@example.com"
-    assert api_key.startswith("prism_sk_")
 
 
 @pytest.mark.asyncio
-async def test_register_rejects_duplicate_email(
+async def test_register_account_rejects_duplicate_email(
     user_service: UserService, user_repository: AsyncMock
 ):
     user_repository.get_by_email.return_value = User(email="dev@example.com", is_active=True)
 
     with pytest.raises(ConflictError, match="already exists"):
-        await user_service.register("dev@example.com")
+        await user_service.register_account(
+            email="dev@example.com",
+            password="securepass123",
+            full_name="Dev User",
+            company=None,
+            job_title=None,
+            terms_version="2025-06-21",
+        )
 
-    user_repository.create.assert_not_awaited()
+    user_repository.create_account.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_login_returns_user(user_service: UserService, user_repository: AsyncMock):
+    from app.core.security import hash_password
+
+    user = User(
+        email="dev@example.com",
+        is_active=True,
+        password_hash=hash_password("securepass123"),
+    )
+    user.id = uuid4()
+    user_repository.get_by_email.return_value = user
+
+    result_user = await user_service.login(email="dev@example.com", password="securepass123")
+
+    assert result_user is user
+
+
+@pytest.mark.asyncio
+async def test_login_rejects_invalid_password(user_service: UserService, user_repository: AsyncMock):
+    from app.core.security import hash_password
+
+    user = User(
+        email="dev@example.com",
+        is_active=True,
+        password_hash=hash_password("securepass123"),
+    )
+    user.id = uuid4()
+    user_repository.get_by_email.return_value = user
+
+    with pytest.raises(UnauthorizedError, match="Invalid email or password"):
+        await user_service.login(email="dev@example.com", password="wrong-password")
 
 
 @pytest.mark.asyncio

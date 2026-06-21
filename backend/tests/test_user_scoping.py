@@ -2,10 +2,22 @@ from uuid import uuid4
 
 import pytest
 
+from app.core.security import hash_password
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.prompt_run_repository import PromptRunRepository
 from app.repositories.task_repository import TaskRepository
 from app.repositories.user_repository import UserRepository
+
+
+async def _create_user(repo: UserRepository, email: str):
+    return await repo.create_account(
+        email=email,
+        password_hash=hash_password("securepass123"),
+        full_name="Test User",
+        company=None,
+        job_title=None,
+        terms_version="2025-06-21",
+    )
 
 
 @pytest.mark.asyncio
@@ -13,8 +25,8 @@ async def test_task_repository_scopes_get_by_id_for_user(db_session):
     users = UserRepository(db_session)
     tasks = TaskRepository(db_session)
 
-    owner = await users.create(f"owner-{uuid4()}@example.com")
-    other = await users.create(f"other-{uuid4()}@example.com")
+    owner = await _create_user(users, f"owner-{uuid4()}@example.com")
+    other = await _create_user(users, f"other-{uuid4()}@example.com")
     task = await tasks.create(user_id=owner.id, raw_input="Add auth middleware")
 
     found = await tasks.get_by_id_for_user(task.id, owner.id)
@@ -30,8 +42,8 @@ async def test_task_repository_lists_only_owned_tasks(db_session):
     users = UserRepository(db_session)
     tasks = TaskRepository(db_session)
 
-    owner = await users.create(f"owner-{uuid4()}@example.com")
-    other = await users.create(f"other-{uuid4()}@example.com")
+    owner = await _create_user(users, f"owner-{uuid4()}@example.com")
+    other = await _create_user(users, f"other-{uuid4()}@example.com")
     await tasks.create(user_id=owner.id, raw_input="Task A")
     await tasks.create(user_id=other.id, raw_input="Task B")
 
@@ -49,8 +61,8 @@ async def test_project_repository_scopes_by_user(db_session):
     users = UserRepository(db_session)
     projects = ProjectRepository(db_session)
 
-    owner = await users.create(f"owner-{uuid4()}@example.com")
-    other = await users.create(f"other-{uuid4()}@example.com")
+    owner = await _create_user(users, f"owner-{uuid4()}@example.com")
+    other = await _create_user(users, f"other-{uuid4()}@example.com")
     project = await projects.create(
         user_id=owner.id,
         name="Prism",
@@ -67,8 +79,8 @@ async def test_prompt_run_repository_scopes_by_user(db_session):
     tasks = TaskRepository(db_session)
     runs = PromptRunRepository(db_session)
 
-    owner = await users.create(f"owner-{uuid4()}@example.com")
-    other = await users.create(f"other-{uuid4()}@example.com")
+    owner = await _create_user(users, f"owner-{uuid4()}@example.com")
+    other = await _create_user(users, f"other-{uuid4()}@example.com")
     task = await tasks.create(user_id=owner.id, raw_input="Run pipeline")
     run = await runs.create(user_id=owner.id, task_id=task.id)
 

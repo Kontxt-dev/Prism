@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.api.dependencies import get_db
@@ -12,21 +12,48 @@ from app.config import settings
 from app.main import create_app
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", settings.database_url)
+TERMS_VERSION = settings.terms_version
 
 
-def auth_headers(api_key: str) -> dict[str, str]:
-    return {"Authorization": f"Bearer {api_key}"}
+def auth_headers(access_token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {access_token}"}
+
+
+def register_payload(email: str | None = None) -> dict:
+    return {
+        "email": email or f"user-{uuid4()}@example.com",
+        "password": "securepass123",
+        "full_name": "Test User",
+        "company": "Acme Inc",
+        "job_title": "Engineer",
+        "terms_accepted": True,
+        "terms_version": TERMS_VERSION,
+    }
+
+
+async def register_user(
+    client: AsyncClient,
+    email: str | None = None,
+) -> tuple[str, str, str, str]:
+    payload = register_payload(email)
+    created = await client.post("/api/v1/auth/register", json=payload)
+    assert created.status_code == 201
+    body = created.json()
+    return body["user"]["id"], body["access_token"], body["refresh_token"], payload["email"]
 
 
 async def register_user_with_api_key(
     client: AsyncClient,
     email: str | None = None,
 ) -> tuple[str, str, str]:
-    email = email or f"user-{uuid4()}@example.com"
-    created = await client.post("/api/v1/users/register", json={"email": email})
-    assert created.status_code == 201
-    body = created.json()
-    return body["id"], body["api_key"], email
+    user_id, token, _, registered_email = await register_user(client, email)
+    issued = await client.post(
+        f"/api/v1/users/{user_id}/api-key",
+        headers=auth_headers(token),
+    )
+    assert issued.status_code == 201
+    api_key = issued.json()["api_key"]
+    return user_id, api_key, registered_email
 
 
 @pytest.fixture
