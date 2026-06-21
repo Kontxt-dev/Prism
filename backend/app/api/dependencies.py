@@ -15,6 +15,7 @@ from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.preference_audit_repository import PreferenceAuditRepository
 from app.repositories.project_preference_repository import ProjectPreferenceRepository
 from app.repositories.project_repository import ProjectRepository
+from app.repositories.prompt_node_repository import PromptNodeRepository
 from app.repositories.prompt_run_repository import PromptRunRepository
 from app.repositories.task_repository import TaskRepository
 from app.repositories.user_preference_repository import UserPreferenceRepository
@@ -128,6 +129,10 @@ def get_prompt_run_repository(session: AsyncSession = Depends(get_db)) -> Prompt
     return PromptRunRepository(session)
 
 
+def get_prompt_node_repository(session: AsyncSession = Depends(get_db)) -> PromptNodeRepository:
+    return PromptNodeRepository(session)
+
+
 def get_context_assembler(
     preference_service: UserPreferenceService = Depends(get_user_preference_service),
     project_repository: ProjectRepository = Depends(get_project_repository),
@@ -178,12 +183,14 @@ def get_task_service(
 def get_prompt_run_service(
     task_repository: TaskRepository = Depends(get_task_repository),
     prompt_run_repository: PromptRunRepository = Depends(get_prompt_run_repository),
+    prompt_node_repository: PromptNodeRepository = Depends(get_prompt_node_repository),
     context_assembler: ContextAssembler = Depends(get_context_assembler),
     preference_service: UserPreferenceService = Depends(get_user_preference_service),
 ) -> PromptRunService:
     return PromptRunService(
         task_repository,
         prompt_run_repository,
+        prompt_node_repository,
         context_assembler,
         preference_service,
     )
