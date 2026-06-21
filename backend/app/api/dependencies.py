@@ -24,6 +24,7 @@ from app.services.onboarding_service import OnboardingService
 from app.services.preference_learning_service import PreferenceLearningService
 from app.services.preference_policy_service import PreferencePolicyService
 from app.services.project_preference_service import ProjectPreferenceService
+from app.services.prompt_run_service import PromptRunService
 from app.services.rate_limit_service import RateLimitService, get_rate_limit_policy, get_rate_limit_service
 from app.services.session_service import SessionService, get_session_service
 from app.services.task_service import TaskService
@@ -172,6 +173,20 @@ def get_task_service(
     project_repository: ProjectRepository = Depends(get_project_repository),
 ) -> TaskService:
     return TaskService(task_repository, project_repository)
+
+
+def get_prompt_run_service(
+    task_repository: TaskRepository = Depends(get_task_repository),
+    prompt_run_repository: PromptRunRepository = Depends(get_prompt_run_repository),
+    context_assembler: ContextAssembler = Depends(get_context_assembler),
+    preference_service: UserPreferenceService = Depends(get_user_preference_service),
+) -> PromptRunService:
+    return PromptRunService(
+        task_repository,
+        prompt_run_repository,
+        context_assembler,
+        preference_service,
+    )
 
 
 def get_feedback_repository(session: AsyncSession = Depends(get_db)) -> FeedbackRepository:

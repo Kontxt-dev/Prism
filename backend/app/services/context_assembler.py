@@ -101,6 +101,7 @@ class ContextAssembler:
             run = await self._runs.get_by_id_for_user(run_id, user_id)
             if run is not None:
                 run.scope_policy_json = scope_policy_json
+                await self._runs.session.flush()
 
         bind_context(user_id=str(user_id), run_id=str(run_id))
         logger.info(

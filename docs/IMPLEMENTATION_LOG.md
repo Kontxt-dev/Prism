@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `8b19faa` — F03.3 get task API
+**Last updated:** 2026-06-21 · **Latest commit:** `ffd1b3c` — F03.4 create prompt run API
 
 ---
 
@@ -49,11 +49,12 @@ When you commit a feature, bug fix, or meaningful refactor:
 | Create task | ✅ Done | POST a raw request (`raw_input`) to start a task; optionally link a project |
 | Clarify task | ✅ Done | Answer missing-info questions on a paused task; pipeline resume signal when done |
 | Get task status | ✅ Done | Poll task status and typed `parsed_intent` by id |
-| Task pipeline (runs → export) | ⬜ Not yet | Prompt runs and full orchestrator not yet |
+| Create prompt run | ✅ Done | Start a run for a task with scope policy + preference snapshot |
+| Task pipeline (runs query → export) | ⬜ Partial | Create run works; GET run/nodes not yet |
 | Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 140 backend tests passing (as of `8b19faa`).
+**Tests:** 149 backend tests passing (as of `ffd1b3c`).
 
 ---
 
@@ -245,6 +246,14 @@ Your manual preferences
 
 ---
 
+### Prompt run
+
+**What it means:** One execution attempt for a task — stores the scope policy, approval mode, execution graph, and preference snapshot used for that attempt. A task can have multiple runs (retries, revisions).
+
+**User perspective:** You submit a task once, then each time Prism plans and executes prompts for it, that's a "run" you can track and approve.
+
+---
+
 ### Clarification (missing info)
 
 **What it means:** When the parser isn’t sure about something, it pauses the task in `clarifying` status and stores questions in `missing_info`. You answer via `POST /tasks/{id}/clarify`; answers merge into `clarifications` and drop off the pending list.
@@ -313,6 +322,7 @@ Chronological record of shipped work (newest last within each phase).
 | `9cc9ef0` | **F03.1** — `POST /api/v1/tasks` create task with `raw_input`, optional `project_id` |
 | `51fc54b` | **F03.2** — `POST /api/v1/tasks/{id}/clarify` merge answers into intent, resume pipeline |
 | `8b19faa` | **F03.3** — `GET /api/v1/tasks/{id}` task status + typed ParsedIntent |
+| `ffd1b3c` | **F03.4** — `POST /api/v1/tasks/{id}/runs` create prompt run with scope policy |
 
 ---
 
@@ -668,7 +678,7 @@ Pipeline stages (parsing, scoping, etc.) are **not** started yet — that’s F0
 
 #### Not wired yet
 
-- F03.4 prompt runs, F04 orchestrator
+- F03.5 GET run/nodes, F04 orchestrator
 - Frontend “new task” UI
 
 ---
@@ -779,8 +789,65 @@ GET /api/v1/tasks/{id}
 
 #### Not wired yet
 
-- F03.4 prompt runs, F04 orchestrator
+- F03.5 GET run/nodes, F04 orchestrator
 - Frontend task status UI
+
+---
+
+### F03.4 — Create prompt run
+
+**Commit:** `ffd1b3c`
+
+#### What we built
+
+- `POST /api/v1/tasks/{task_id}/runs` — create a durable `prompt_runs` row linked to a task
+- Bootstraps run context via `ContextAssembler` — persists `scope_policy_json` + `user_preferences_json` snapshot
+- `approval_mode` defaults from user preferences; optional override in request body
+- Optional `graph_json` in request (for pre-built graphs / testing until F08)
+- Optional `session_id` for multi-turn context (F05.3)
+- **`PromptRunService`**, **`PromptRunResponse`** with typed `scope_policy`
+- Bug fix: `ContextAssembler` now flushes `scope_policy_json` to DB
+
+**New files:** `schemas/prompt_run.py`, `services/prompt_run_service.py`, `tests/test_prompt_runs_api.py`
+
+#### Why
+
+Tasks are the user request; runs are each planning/execution attempt. Storing scope policy and approval mode on the run makes exports and audits reproducible — you can see exactly what limits applied.
+
+#### How (simple)
+
+1. Verify task belongs to user.
+2. Create `prompt_runs` row (`status: pending`).
+3. Bootstrap context from user + project preferences → write scope policy + preference snapshot on run.
+4. Return run id, status, typed scope policy.
+
+#### User impact
+
+- After creating a task, call `/runs` to start a tracked execution attempt.
+- Each run remembers your change budget and approval settings at creation time.
+- Multiple runs per task supported (e.g. retry after editing).
+
+#### App behaviour
+
+```text
+POST /api/v1/tasks/{id}/runs
+  → auth + write rate limit
+  → INSERT prompt_runs
+  → ContextAssembler bootstrap (scope + prefs snapshot)
+  → 201 PromptRunResponse
+```
+
+#### Key endpoint
+
+| Method | Path | Body | Response |
+|--------|------|------|----------|
+| POST | `/api/v1/tasks/{id}/runs` | `{ "approval_mode?", "session_id?", "graph_json?" }` | `201` PromptRunResponse |
+
+#### Not wired yet
+
+- F03.5 GET run / GET nodes
+- F04 orchestrator auto-creates runs
+- F08 graph builder populates `graph_json` automatically
 
 ---
 
@@ -812,18 +879,18 @@ You can create an account and land in the app in a browser.
 Build order from the feature tracker:
 
 ```text
-F03.4–F03.5 (prompt runs) → F04 (orchestrator) → F05 (intent parser) → …
+F03.5 (GET run/nodes) → F04 (orchestrator) → F05 (intent parser) → …
 ```
 
 **Immediate gaps:**
 
 | Gap | Feature | Effect today |
 |-----|---------|--------------|
-| No prompt runs API | F03.4 | Can't fetch run graph/history yet |
-| No orchestrator | F04 | Resume signal logged but pipeline does not run |
-| No intent parser | F05 | Nothing auto-sets `clarifying` + `missing_info` yet (tests seed manually) |
+| No GET run API | F03.5 | Can create runs but can't fetch run details yet |
+| No orchestrator | F04 | Runs created manually; pipeline doesn't auto-advance |
+| No intent parser | F05 | Nothing auto-sets `clarifying` + `missing_info` yet |
 | No feedback API | F15 | Learning service never triggered by user actions |
-| No task UI | Frontend | Create/clarify/poll APIs only |
+| No task/run UI | Frontend | APIs only |
 
 ---
 
