@@ -15,3 +15,10 @@ class UserResponse(BaseModel):
     email: str
     is_active: bool
     created_at: datetime
+
+
+class ApiKeyIssueResponse(BaseModel):
+    user_id: UUID
+    api_key: str = Field(..., description="Plaintext key — shown once at issuance only")
+    api_key_prefix: str
+    message: str = "Store this key securely. It will not be shown again."

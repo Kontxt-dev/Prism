@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +16,27 @@ class UserRepository(BaseRepository[User]):
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def get_by_api_key_prefix(self, prefix: str) -> User | None:
+        stmt = select(User).where(User.api_key_prefix == prefix)
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
     async def create(self, email: str) -> User:
         user = User(email=email, is_active=True)
         return await self.add(user)
+
+    async def set_api_key(
+        self,
+        user_id: UUID,
+        *,
+        api_key_hash: str,
+        api_key_prefix: str,
+    ) -> User:
+        user = await self.get_by_id(user_id)
+        if user is None:
+            msg = f"User not found: {user_id}"
+            raise ValueError(msg)
+        user.api_key_hash = api_key_hash
+        user.api_key_prefix = api_key_prefix
+        await self._session.flush()
+        return user
