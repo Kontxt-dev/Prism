@@ -11,10 +11,12 @@ from app.core.logging import bind_context
 from app.core.security import API_KEY_PREFIX, decode_access_token
 from app.db.models.user import User
 from app.db.session import get_db_session
+from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.user_preference_repository import UserPreferenceRepository
 from app.repositories.user_repository import UserRepository
-from app.services.onboarding_service import OnboardingService
 from app.services.context_assembler import ContextAssembler
+from app.services.onboarding_service import OnboardingService
+from app.services.preference_learning_service import PreferenceLearningService
 from app.services.rate_limit_service import RateLimitService, get_rate_limit_policy, get_rate_limit_service
 from app.services.session_service import SessionService, get_session_service
 from app.services.user_preference_service import UserPreferenceService
@@ -100,6 +102,17 @@ def get_context_assembler(
     preference_service: UserPreferenceService = Depends(get_user_preference_service),
 ) -> ContextAssembler:
     return ContextAssembler(preference_service)
+
+
+def get_feedback_repository(session: AsyncSession = Depends(get_db)) -> FeedbackRepository:
+    return FeedbackRepository(session)
+
+
+def get_preference_learning_service(
+    preference_service: UserPreferenceService = Depends(get_user_preference_service),
+    feedback_repository: FeedbackRepository = Depends(get_feedback_repository),
+) -> PreferenceLearningService:
+    return PreferenceLearningService(preference_service, feedback_repository)
 
 
 async def get_current_user(
