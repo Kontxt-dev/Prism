@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `9cc9ef0` — F03.1 create task API
+**Last updated:** 2026-06-21 · **Latest commit:** `db037cf` — F03.1 create task API (+ log hash fix)
 
 ---
 
