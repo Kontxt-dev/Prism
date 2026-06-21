@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -21,8 +22,26 @@ class UserRepository(BaseRepository[User]):
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def create(self, email: str) -> User:
-        user = User(email=email, is_active=True)
+    async def create_account(
+        self,
+        *,
+        email: str,
+        password_hash: str,
+        full_name: str,
+        company: str | None,
+        job_title: str | None,
+        terms_version: str,
+    ) -> User:
+        user = User(
+            email=email,
+            password_hash=password_hash,
+            full_name=full_name,
+            company=company,
+            job_title=job_title,
+            terms_accepted_at=datetime.now(UTC),
+            terms_version=terms_version,
+            is_active=True,
+        )
         return await self.add(user)
 
     async def set_api_key(
