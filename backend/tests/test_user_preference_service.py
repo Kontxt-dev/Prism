@@ -5,8 +5,9 @@ import pytest
 
 from app.core.enums import ApprovalMode, ExpertiseLevel, OutputStyle, RefactorLevel, ScopeMode
 from app.db.models.user import UserPreference
+from app.core.scope_defaults import DEFAULT_CHANGE_BUDGET
 from app.schemas.user_preference import ChangeBudget, UserPreferenceUpdateRequest
-from app.services.user_preference_service import DEFAULT_CHANGE_BUDGET, UserPreferenceService
+from app.services.user_preference_service import UserPreferenceService
 
 
 @pytest.fixture

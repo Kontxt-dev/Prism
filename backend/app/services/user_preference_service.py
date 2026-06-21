@@ -1,20 +1,13 @@
 from uuid import UUID
 
-from app.core.enums import ApprovalMode, ExpertiseLevel, OutputStyle, RefactorLevel, ScopeMode
+from app.core.enums import ApprovalMode, ExpertiseLevel, OutputStyle, ScopeMode
 from app.core.logging import bind_context, get_logger
+from app.core.scope_defaults import DEFAULT_CHANGE_BUDGET
 from app.db.models.user import UserPreference
 from app.repositories.user_preference_repository import UserPreferenceRepository
-from app.schemas.user_preference import ChangeBudget, UserPreferenceUpdateRequest
+from app.schemas.user_preference import UserPreferenceUpdateRequest
 
 logger = get_logger(__name__)
-
-DEFAULT_CHANGE_BUDGET = ChangeBudget(
-    max_files_to_edit=3,
-    max_new_files=0,
-    refactor_level=RefactorLevel.NONE,
-    must_follow_existing=True,
-    architecture_changes=False,
-)
 
 
 class UserPreferenceService:

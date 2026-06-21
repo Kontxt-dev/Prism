@@ -6,12 +6,12 @@ from app.core.enums import (
     ExistingCodeContext,
     ExpertiseLevel,
     OnboardingTaskType,
-    OutputFormat,
     OutputStyle,
     ProjectConnectionChoice,
     RefactorLevel,
     ScopeMode,
 )
+from app.core.scope_defaults import MODE_MAX_PROMPTS, output_format_for_mode
 from app.schemas.onboarding import OnboardingAnswersRequest
 from app.schemas.scope_policy import ScopePolicy
 from app.schemas.user_preference import ChangeBudget, UserPreferenceUpdateRequest
@@ -45,12 +45,6 @@ _CAREFULNESS_BUDGETS: dict[CarefulnessLevel, ChangeBudget] = {
         must_follow_existing=False,
         architecture_changes=True,
     ),
-}
-
-_MODE_MAX_PROMPTS: dict[ScopeMode, int] = {
-    ScopeMode.COMPANION: 3,
-    ScopeMode.INDEXED: 5,
-    ScopeMode.GREENFIELD: 8,
 }
 
 _TASK_OUTPUT_STYLE: dict[OnboardingTaskType, OutputStyle] = {
@@ -114,18 +108,13 @@ def map_onboarding_answers(answers: OnboardingAnswersRequest) -> OnboardingPrefe
         _CAREFULNESS_BUDGETS[answers.carefulness],
         answers.task_type,
     )
-    output_format = (
-        OutputFormat.FULL_EXECUTION
-        if mode == ScopeMode.GREENFIELD
-        else OutputFormat.CURSOR_SCOPED
-    )
 
     scope_policy = ScopePolicy(
         mode=mode,
         change_budget=change_budget,
         architecture_changes=change_budget.architecture_changes,
-        max_prompts=_MODE_MAX_PROMPTS[mode],
-        output_format=output_format,
+        max_prompts=MODE_MAX_PROMPTS[mode],
+        output_format=output_format_for_mode(mode),
     )
 
     preferences = UserPreferenceUpdateRequest(
