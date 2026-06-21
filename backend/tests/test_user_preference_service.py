@@ -20,6 +20,21 @@ def preference_service(preference_repository: AsyncMock) -> UserPreferenceServic
 
 
 @pytest.mark.asyncio
+async def test_ensure_default_policy_delegates_to_get_or_create(
+    preference_service: UserPreferenceService,
+    preference_repository: AsyncMock,
+):
+    user_id = uuid4()
+    existing = UserPreference(user_id=user_id, output_style=OutputStyle.CONCISE)
+    preference_repository.get_by_user_id.return_value = existing
+
+    result = await preference_service.ensure_default_policy(user_id)
+
+    assert result is existing
+    preference_repository.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_get_or_create_returns_existing(
     preference_service: UserPreferenceService,
     preference_repository: AsyncMock,

@@ -21,6 +21,10 @@ class UserPreferenceService:
     def __init__(self, preference_repository: UserPreferenceRepository) -> None:
         self._preferences = preference_repository
 
+    async def ensure_default_policy(self, user_id: UUID) -> UserPreference:
+        """Create conservative onboarding defaults on register or first login."""
+        return await self.get_or_create(user_id)
+
     async def get_or_create(self, user_id: UUID) -> UserPreference:
         existing = await self._preferences.get_by_user_id(user_id)
         if existing is not None:
