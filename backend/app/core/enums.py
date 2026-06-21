@@ -103,6 +103,13 @@ class OnboardingTaskType(StrEnum):
     GREENFIELD = "greenfield"
 
 
+class IntentDomain(StrEnum):
+    CODE = "code"
+    WRITING = "writing"
+    RESEARCH = "research"
+    ANALYSIS = "analysis"
+
+
 class ExistingCodeContext(StrEnum):
     CURSOR = "cursor"
     ELSEWHERE = "elsewhere"

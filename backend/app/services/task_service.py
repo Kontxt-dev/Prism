@@ -1,11 +1,13 @@
 from uuid import UUID
 
 from app.core.enums import TaskStatus
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, ValidationError
 from app.core.logging import bind_context, get_logger
+from app.engines.clarification_merger import merge_clarification_answers
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.task_repository import TaskRepository
-from app.schemas.task import TaskCreateRequest, TaskResponse
+from app.schemas.intent import ParsedIntent
+from app.schemas.task import TaskClarifyRequest, TaskCreateRequest, TaskResponse
 
 logger = get_logger(__name__)
 
@@ -40,5 +42,56 @@ class TaskService:
             status=TaskStatus.CREATED.value,
         )
 
+        await self._tasks.session.refresh(task)
+        return TaskResponse.model_validate(task)
+
+    async def clarify_task(
+        self,
+        user_id: UUID,
+        task_id: UUID,
+        body: TaskClarifyRequest,
+    ) -> TaskResponse:
+        task = await self._tasks.get_by_id_for_user(task_id, user_id)
+        if task is None:
+            raise NotFoundError("Task", str(task_id))
+
+        if TaskStatus(task.status) != TaskStatus.CLARIFYING:
+            raise ValidationError("Task is not awaiting clarification")
+
+        if task.intent_json is None:
+            raise ValidationError("Task has no parsed intent to clarify")
+
+        intent = ParsedIntent.model_validate(task.intent_json)
+        if not intent.missing_info:
+            raise ValidationError("Task has no pending clarification questions")
+
+        updated_intent = merge_clarification_answers(intent, body.answers)
+        task.intent_json = updated_intent.model_dump(mode="json")
+
+        if updated_intent.missing_info:
+            task.status = TaskStatus.CLARIFYING
+            resume_pipeline = False
+        else:
+            task.status = TaskStatus.PARSING
+            resume_pipeline = True
+
+        bind_context(user_id=str(user_id), task_id=str(task.id))
+        logger.info(
+            "task.clarified",
+            user_id=str(user_id),
+            task_id=str(task.id),
+            answers_provided=len(body.answers),
+            remaining_questions=len(updated_intent.missing_info),
+            resume_pipeline=resume_pipeline,
+        )
+
+        if resume_pipeline:
+            logger.info(
+                "pipeline.resume_requested",
+                user_id=str(user_id),
+                task_id=str(task.id),
+            )
+
+        await self._tasks.session.flush()
         await self._tasks.session.refresh(task)
         return TaskResponse.model_validate(task)

@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `db037cf` — F03.1 create task API (+ log hash fix)
+**Last updated:** 2026-06-21 · **Latest commit:** `c5a7335` — F03.2 clarify task API
 
 ---
 
@@ -47,11 +47,12 @@ When you commit a feature, bug fix, or meaningful refactor:
 | Onboarding wizard (API) | ✅ Done | POST answers → backend sets your default “how careful should AI be?” policy |
 | Preference governance | ✅ Done | Presets, project overrides, audit log, policy preview, learning controls |
 | Create task | ✅ Done | POST a raw request (`raw_input`) to start a task; optionally link a project |
-| Task pipeline (parse → plan → export) | ⬜ Not yet | Clarify, poll status, get runs and Cursor prompts |
+| Clarify task | ✅ Done | Answer missing-info questions on a paused task; pipeline resume signal when done |
+| Task pipeline (parse → plan → export) | ⬜ Partial | Clarify works; GET status, runs, and full orchestrator not yet |
 | Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 122 backend tests passing (as of `9cc9ef0`).
+**Tests:** 133 backend tests passing (as of `c5a7335`).
 
 ---
 
@@ -235,6 +236,22 @@ Your manual preferences
 
 ---
 
+### Parsed intent
+
+**What it means:** The structured breakdown of your request after the Intent Parser runs — goal, complexity, task type, sub-goals, and any **missing info** questions the system needs answered before continuing.
+
+**User perspective:** You said “add login.” Parsed intent might record goal “Add OAuth login,” complexity 3, and ask “Which auth provider?”
+
+---
+
+### Clarification (missing info)
+
+**What it means:** When the parser isn’t sure about something, it pauses the task in `clarifying` status and stores questions in `missing_info`. You answer via `POST /tasks/{id}/clarify`; answers merge into `clarifications` and drop off the pending list.
+
+**User perspective:** Prism asks “Which auth provider?” — you reply “Auth0” — it remembers that and continues when all questions are answered.
+
+---
+
 ### Onboarding completion
 
 **What it means:** `onboarding_completed_at` timestamp + `onboarding_skipped` flag. Tracks whether you finished the wizard or hit “skip.”
@@ -293,6 +310,7 @@ Chronological record of shipped work (newest last within each phase).
 | Commit | Summary |
 |--------|---------|
 | `9cc9ef0` | **F03.1** — `POST /api/v1/tasks` create task with `raw_input`, optional `project_id` |
+| `c5a7335` | **F03.2** — `POST /api/v1/tasks/{id}/clarify` merge answers into intent, resume pipeline |
 
 ---
 
@@ -648,8 +666,67 @@ Pipeline stages (parsing, scoping, etc.) are **not** started yet — that’s F0
 
 #### Not wired yet
 
-- F03.2 clarify, F03.3 GET task, F03.4 prompt runs, F04 orchestrator
+- F03.3 GET task, F03.4 prompt runs, F04 orchestrator
 - Frontend “new task” UI
+
+---
+
+### F03.2 — Clarify missing info
+
+**Commit:** `c5a7335`
+
+#### What we built
+
+- `POST /api/v1/tasks/{task_id}/clarify` — submit answers to pending clarification questions
+- Request body: `{ "answers": { "<question>": "<answer>", ... } }`
+- **`ParsedIntent` schema** (`schemas/intent.py`) — goal, complexity, domain, task_type, missing_info, sub_goals, clarifications
+- **`clarification_merger` engine** — validates questions, merges answers, clears resolved items from `missing_info`
+- Task must be in `clarifying` status with `intent_json` present
+- Partial answers allowed — task stays `clarifying` until all questions answered
+- When `missing_info` is empty → status becomes `parsing` and logs `pipeline.resume_requested` (F04 hook)
+
+**New files:** `schemas/intent.py`, `engines/clarification_merger.py`, `tests/test_clarification_merger.py`, `tests/test_tasks_clarify_api.py`
+
+#### Why
+
+The Intent Parser deliberately stops when it lacks facts (auth provider, environment, etc.). Users must be able to answer without re-submitting the whole task. Merging into `intent_json.clarifications` preserves audit trail for downstream engines.
+
+#### How (simple)
+
+1. Pipeline (F05/F04) sets task to `clarifying` with questions in `intent_json.missing_info`.
+2. User POSTs answers keyed by exact question text.
+3. Backend validates each key matches a pending question and answer is non-empty.
+4. Answered questions move to `clarifications`; removed from `missing_info`.
+5. If questions remain → stay `clarifying`. If none → `parsing` + resume signal for orchestrator.
+
+#### User impact
+
+- Answer one question at a time or batch several.
+- Wrong question text → clear error (must match exactly what Prism asked).
+- When all questions answered, task is ready for the pipeline to continue.
+
+#### App behaviour
+
+```text
+POST /api/v1/tasks/{id}/clarify
+  → auth + write rate limit
+  → load task (must be clarifying + have intent_json)
+  → merge answers into intent_json
+  → status: clarifying | parsing
+  → 200 TaskResponse
+```
+
+#### Key endpoint
+
+| Method | Path | Body | Response |
+|--------|------|------|----------|
+| POST | `/api/v1/tasks/{id}/clarify` | `{ "answers": { "Which auth provider?": "Auth0" } }` | `200` TaskResponse |
+
+#### Not wired yet
+
+- F04 orchestrator does not yet consume `pipeline.resume_requested`
+- F05 Intent Parser does not yet populate `missing_info` automatically
+- Frontend clarification UI
 
 ---
 
@@ -681,18 +758,18 @@ You can create an account and land in the app in a browser.
 Build order from the feature tracker:
 
 ```text
-F03.2–F03.5 (task clarify, status, runs) → F04 (orchestrator) → F05 (intent parser) → …
+F03.3–F03.5 (GET task, runs) → F04 (orchestrator) → F05 (intent parser) → …
 ```
 
 **Immediate gaps:**
 
 | Gap | Feature | Effect today |
 |-----|---------|--------------|
-| No GET task | F03.3 | Can create a task but can’t poll its status yet |
-| No orchestrator | F04 | Task stays at `created` — pipeline never starts |
+| No GET task | F03.3 | Can create/clarify but can’t poll task status via GET yet |
+| No orchestrator | F04 | Resume signal logged but pipeline does not run |
+| No intent parser | F05 | Nothing auto-sets `clarifying` + `missing_info` yet (tests seed manually) |
 | No feedback API | F15 | Learning service never triggered by user actions |
-| No settings UI | Frontend | Preference APIs are API-only |
-| No task UI | Frontend | Create task is API-only |
+| No task/clarify UI | Frontend | APIs only |
 
 ---
 
