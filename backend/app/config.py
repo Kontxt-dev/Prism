@@ -20,7 +20,10 @@ class Settings(BaseSettings):
     frontend_url: str = "http://localhost:3000"
 
     jwt_secret: str = "change-me"
+    jwt_access_expire_minutes: int = 60
+    session_refresh_expire_days: int = 30
     api_key_salt: str = "change-me"
+    terms_version: str = "2025-06-21"
 
     db_pool_size: int = 10
     db_max_overflow: int = 20
