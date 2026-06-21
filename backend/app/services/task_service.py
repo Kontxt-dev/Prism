@@ -7,7 +7,7 @@ from app.engines.clarification_merger import merge_clarification_answers
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.task_repository import TaskRepository
 from app.schemas.intent import ParsedIntent
-from app.schemas.task import TaskClarifyRequest, TaskCreateRequest, TaskResponse
+from app.schemas.task import TaskClarifyRequest, TaskCreateRequest, TaskDetailResponse, TaskResponse, build_task_detail_response
 
 logger = get_logger(__name__)
 
@@ -44,6 +44,22 @@ class TaskService:
 
         await self._tasks.session.refresh(task)
         return TaskResponse.model_validate(task)
+
+    async def get_task(self, user_id: UUID, task_id: UUID) -> TaskDetailResponse:
+        task = await self._tasks.get_by_id_for_user(task_id, user_id)
+        if task is None:
+            raise NotFoundError("Task", str(task_id))
+
+        bind_context(user_id=str(user_id), task_id=str(task.id))
+        logger.info(
+            "task.retrieved",
+            user_id=str(user_id),
+            task_id=str(task.id),
+            status=task.status,
+            has_parsed_intent=task.intent_json is not None,
+        )
+
+        return build_task_detail_response(task)
 
     async def clarify_task(
         self,

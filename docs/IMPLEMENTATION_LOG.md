@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `40cb5be` — F03.2 clarify task API
+**Last updated:** 2026-06-21 · **Latest commit:** `f34ce03` — F03.3 get task API
 
 ---
 
@@ -48,11 +48,12 @@ When you commit a feature, bug fix, or meaningful refactor:
 | Preference governance | ✅ Done | Presets, project overrides, audit log, policy preview, learning controls |
 | Create task | ✅ Done | POST a raw request (`raw_input`) to start a task; optionally link a project |
 | Clarify task | ✅ Done | Answer missing-info questions on a paused task; pipeline resume signal when done |
-| Task pipeline (parse → plan → export) | ⬜ Partial | Clarify works; GET status, runs, and full orchestrator not yet |
+| Get task status | ✅ Done | Poll task status and typed `parsed_intent` by id |
+| Task pipeline (runs → export) | ⬜ Not yet | Prompt runs and full orchestrator not yet |
 | Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 133 backend tests passing (as of `51fc54b`).
+**Tests:** 140 backend tests passing (as of `f34ce03`).
 
 ---
 
@@ -311,6 +312,7 @@ Chronological record of shipped work (newest last within each phase).
 |--------|---------|
 | `9cc9ef0` | **F03.1** — `POST /api/v1/tasks` create task with `raw_input`, optional `project_id` |
 | `51fc54b` | **F03.2** — `POST /api/v1/tasks/{id}/clarify` merge answers into intent, resume pipeline |
+| `f34ce03` | **F03.3** — `GET /api/v1/tasks/{id}` task status + typed ParsedIntent |
 
 ---
 
@@ -666,7 +668,7 @@ Pipeline stages (parsing, scoping, etc.) are **not** started yet — that’s F0
 
 #### Not wired yet
 
-- F03.3 GET task, F03.4 prompt runs, F04 orchestrator
+- F03.4 prompt runs, F04 orchestrator
 - Frontend “new task” UI
 
 ---
@@ -730,6 +732,58 @@ POST /api/v1/tasks/{id}/clarify
 
 ---
 
+### F03.3 — Get task status & intent
+
+**Commit:** `f34ce03`
+
+#### What we built
+
+- `GET /api/v1/tasks/{task_id}` — poll task status and parsed intent
+- **`TaskDetailResponse`** — typed response with `parsed_intent: ParsedIntent | None` (not raw JSON blob)
+- User-scoped lookup — 404 if task missing or belongs to another user
+- Auth read rate limit + JWT/API key support
+
+**New tests:** `tests/test_tasks_get_api.py` (7 tests)
+
+#### Why
+
+The frontend needs to poll while the pipeline runs: “Is it still clarifying? Did parsing finish? What questions remain?” Typed `ParsedIntent` makes polling responses self-documenting for the UI.
+
+#### How (simple)
+
+1. Authenticated GET with task id.
+2. Load task scoped to user.
+3. If `intent_json` exists → validate as `ParsedIntent`; else `parsed_intent: null`.
+4. Return status, raw_input, timestamps, error_message.
+
+#### User impact
+
+- Poll one endpoint to see current pipeline stage (`status`) and structured intent.
+- After clarifying, GET shows updated `clarifications` and cleared `missing_info`.
+- New tasks without parsing yet return `parsed_intent: null`.
+
+#### App behaviour
+
+```text
+GET /api/v1/tasks/{id}
+  → auth + read rate limit
+  → load task for user
+  → 200 TaskDetailResponse
+```
+
+#### Key endpoint
+
+| Method | Path | Response |
+|--------|------|----------|
+| GET | `/api/v1/tasks/{id}` | `200` TaskDetailResponse |
+
+#### Not wired yet
+
+- F03.4 prompt runs, F04 orchestrator
+- Frontend task status UI
+
+---
+
 ### Frontend — signup, login, dashboard
 
 **Commits:** `0fe2793`, landing page work
@@ -758,18 +812,18 @@ You can create an account and land in the app in a browser.
 Build order from the feature tracker:
 
 ```text
-F03.3–F03.5 (GET task, runs) → F04 (orchestrator) → F05 (intent parser) → …
+F03.4–F03.5 (prompt runs) → F04 (orchestrator) → F05 (intent parser) → …
 ```
 
 **Immediate gaps:**
 
 | Gap | Feature | Effect today |
 |-----|---------|--------------|
-| No GET task | F03.3 | Can create/clarify but can’t poll task status via GET yet |
+| No prompt runs API | F03.4 | Can't fetch run graph/history yet |
 | No orchestrator | F04 | Resume signal logged but pipeline does not run |
 | No intent parser | F05 | Nothing auto-sets `clarifying` + `missing_info` yet (tests seed manually) |
 | No feedback API | F15 | Learning service never triggered by user actions |
-| No task/clarify UI | Frontend | APIs only |
+| No task UI | Frontend | Create/clarify/poll APIs only |
 
 ---
 
