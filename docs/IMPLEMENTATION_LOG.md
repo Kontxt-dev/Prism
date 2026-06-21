@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `00ab65e` — F03.1 create task API
+**Last updated:** 2026-06-21 · **Latest commit:** `9cc9ef0` — F03.1 create task API
 
 ---
 
@@ -51,7 +51,7 @@ When you commit a feature, bug fix, or meaningful refactor:
 | Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 122 backend tests passing (as of `00ab65e`).
+**Tests:** 122 backend tests passing (as of `9cc9ef0`).
 
 ---
 
@@ -292,7 +292,7 @@ Chronological record of shipped work (newest last within each phase).
 
 | Commit | Summary |
 |--------|---------|
-| `00ab65e` | **F03.1** — `POST /api/v1/tasks` create task with `raw_input`, optional `project_id` |
+| `9cc9ef0` | **F03.1** — `POST /api/v1/tasks` create task with `raw_input`, optional `project_id` |
 
 ---
 
@@ -597,7 +597,7 @@ Snapshot → prompt_runs.user_preferences_json
 
 ### F03.1 — Create task
 
-**Commit:** `00ab65e`
+**Commit:** `9cc9ef0`
 
 #### What we built
 
