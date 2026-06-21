@@ -13,7 +13,7 @@ class UserService:
     def __init__(self, user_repository: UserRepository) -> None:
         self._users = user_repository
 
-    async def register(self, email: str) -> User:
+    async def register(self, email: str) -> tuple[User, str]:
         normalized = email.strip().lower()
 
         existing = await self._users.get_by_email(normalized)
@@ -25,10 +25,16 @@ class UserService:
         bind_context(user_id=str(user.id))
         logger.info("user.created", email=user.email)
 
-        return user
+        return await self.issue_api_key(str(user.id))
 
     async def get_by_id(self, user_id: str) -> User | None:
         return await self._users.get_by_id(UUID(user_id))
+
+    async def get_by_id_for_user(self, user_id: str, owner_id: UUID) -> User | None:
+        user = await self._users.get_by_id(UUID(user_id))
+        if user is None or user.id != owner_id:
+            return None
+        return user
 
     async def issue_api_key(self, user_id: str) -> tuple[User, str]:
         user = await self._users.get_by_id(UUID(user_id))

@@ -1,13 +1,20 @@
-from typing import Generic, TypeVar
+from typing import Generic, Protocol, TypeVar
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import Base
-from app.db.mixins import UUIDPrimaryKeyMixin
 
 ModelT = TypeVar("ModelT", bound=Base)
+
+
+class UserOwned(Protocol):
+    id: UUID
+    user_id: UUID
+
+
+UserOwnedModelT = TypeVar("UserOwnedModelT", bound=UserOwned)
 
 
 class BaseRepository(Generic[ModelT]):
@@ -33,5 +40,31 @@ class BaseRepository(Generic[ModelT]):
 
     async def list_all(self, *, limit: int = 100, offset: int = 0) -> list[ModelT]:
         stmt = select(self._model).limit(limit).offset(offset)
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+
+class UserScopedRepository(BaseRepository[UserOwnedModelT]):
+    async def get_by_id_for_user(self, entity_id: UUID, user_id: UUID) -> UserOwnedModelT | None:
+        stmt = select(self._model).where(
+            self._model.id == entity_id,
+            self._model.user_id == user_id,
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def list_for_user(
+        self,
+        user_id: UUID,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[UserOwnedModelT]:
+        stmt = (
+            select(self._model)
+            .where(self._model.user_id == user_id)
+            .limit(limit)
+            .offset(offset)
+        )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
