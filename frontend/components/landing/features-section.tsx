@@ -1,0 +1,40 @@
+"use client";
+
+import { motion } from "framer-motion";
+import { features } from "@/config/site";
+import { Container } from "@/components/ui/container";
+import { GlassCard } from "@/components/ui/glass-card";
+import { SectionHeading } from "@/components/ui/section-heading";
+import { fadeUp, staggerContainer } from "@/lib/motion";
+
+export function FeaturesSection() {
+  return (
+    <section id="features" className="relative py-24 lg:py-32">
+      <div className="section-glow" />
+      <Container className="relative">
+        <SectionHeading
+          eyebrow="Capabilities"
+          title="Everything between your stack and your AI tools"
+          description="Not a chatbot. Not tied to one editor. A planning layer that makes every AI assistant safer and sharper."
+        />
+
+        <motion.div
+          variants={staggerContainer}
+          initial="hidden"
+          whileInView="visible"
+          viewport={{ once: true, margin: "-60px" }}
+          className="mt-16 grid gap-4 sm:grid-cols-2 lg:grid-cols-3"
+        >
+          {features.map((feature) => (
+            <motion.div key={feature.title} variants={fadeUp}>
+              <GlassCard accent={feature.accent} className="h-full">
+                <h3 className="font-display text-lg font-semibold text-white">{feature.title}</h3>
+                <p className="mt-2.5 text-sm leading-relaxed text-white/45">{feature.description}</p>
+              </GlassCard>
+            </motion.div>
+          ))}
+        </motion.div>
+      </Container>
+    </section>
+  );
+}
