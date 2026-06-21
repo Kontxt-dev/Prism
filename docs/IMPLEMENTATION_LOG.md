@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `ffd1b3c` — F03.4 create prompt run API
+**Last updated:** 2026-06-21 · **Latest commit:** `96f4978` — F03.4 create prompt run API
 
 ---
 
@@ -54,7 +54,7 @@ When you commit a feature, bug fix, or meaningful refactor:
 | Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 149 backend tests passing (as of `ffd1b3c`).
+**Tests:** 149 backend tests passing (as of `96f4978`).
 
 ---
 
@@ -322,7 +322,7 @@ Chronological record of shipped work (newest last within each phase).
 | `9cc9ef0` | **F03.1** — `POST /api/v1/tasks` create task with `raw_input`, optional `project_id` |
 | `51fc54b` | **F03.2** — `POST /api/v1/tasks/{id}/clarify` merge answers into intent, resume pipeline |
 | `8b19faa` | **F03.3** — `GET /api/v1/tasks/{id}` task status + typed ParsedIntent |
-| `ffd1b3c` | **F03.4** — `POST /api/v1/tasks/{id}/runs` create prompt run with scope policy |
+| `96f4978` | **F03.4** — `POST /api/v1/tasks/{id}/runs` create prompt run with scope policy |
 
 ---
 
@@ -796,7 +796,7 @@ GET /api/v1/tasks/{id}
 
 ### F03.4 — Create prompt run
 
-**Commit:** `ffd1b3c`
+**Commit:** `96f4978`
 
 #### What we built
 
