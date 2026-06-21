@@ -82,7 +82,7 @@ Phase D — Execute Mode & learning
 
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F03.1 | `[ ]` **Create task** — `POST /api/v1/tasks` with `raw_input`, optional `project_id`, persists `tasks` row | Entry point for user requests |
+| F03.1 | `[x]` **Create task** — `POST /api/v1/tasks` with `raw_input`, optional `project_id`, persists `tasks` row | Entry point for user requests |
 | F03.2 | `[ ]` **Clarify missing info** — `POST /api/v1/tasks/{id}/clarify` merges answers, resumes pipeline | Handles Intent Parser pause |
 | F03.3 | `[ ]` **Task status & intent retrieval** — `GET /api/v1/tasks/{id}` returns status + `ParsedIntent` JSON | Frontend polls task state |
 | F03.4 | `[ ]` **Prompt run records** — create `prompt_runs` linked to task, store `graph_json`, `scope_policy_json`, `approval_mode` | Durable run history |

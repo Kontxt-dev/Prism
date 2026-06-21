@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `680a133` — F02 preference governance
+**Last updated:** 2026-06-21 · **Latest commit:** `00ab65e` — F03.1 create task API
 
 ---
 
@@ -46,11 +46,12 @@ When you commit a feature, bug fix, or meaningful refactor:
 | User preferences | ✅ Done | GET/PATCH your style, constraints, and scope settings |
 | Onboarding wizard (API) | ✅ Done | POST answers → backend sets your default “how careful should AI be?” policy |
 | Preference governance | ✅ Done | Presets, project overrides, audit log, policy preview, learning controls |
-| Task / prompt pipeline | ⬜ Not yet | Create tasks, run the 10-stage pipeline, get Cursor prompts |
+| Create task | ✅ Done | POST a raw request (`raw_input`) to start a task; optionally link a project |
+| Task pipeline (parse → plan → export) | ⬜ Not yet | Clarify, poll status, get runs and Cursor prompts |
 | Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 113 backend tests passing (as of `680a133`).
+**Tests:** 122 backend tests passing (as of `00ab65e`).
 
 ---
 
@@ -226,6 +227,14 @@ Your manual preferences
 
 ---
 
+### Task
+
+**What it means:** A single user request — your original idea in plain English (`raw_input`) — stored permanently with a unique id. Everything else (parsing, planning, runs) hangs off the task.
+
+**User perspective:** “Add OAuth login” is one task. You submit it once; Prism tracks it through parsing, planning, and export.
+
+---
+
 ### Onboarding completion
 
 **What it means:** `onboarding_completed_at` timestamp + `onboarding_skipped` flag. Tracks whether you finished the wizard or hit “skip.”
@@ -278,6 +287,12 @@ Chronological record of shipped work (newest last within each phase).
 | `4505a3b` | **F02.4** — Preferences injected into run context (Layer 3) |
 | `80f7295` | **F02.5** — Learn preferences from feedback patterns |
 | `680a133` | **F02.6** — Governance: learned/manual split, presets, audit, project overrides, snapshots |
+
+### F03 — Task & run management
+
+| Commit | Summary |
+|--------|---------|
+| `00ab65e` | **F03.1** — `POST /api/v1/tasks` create task with `raw_input`, optional `project_id` |
 
 ---
 
@@ -580,6 +595,64 @@ Snapshot → prompt_runs.user_preferences_json
 
 ---
 
+### F03.1 — Create task
+
+**Commit:** `00ab65e`
+
+#### What we built
+
+- `POST /api/v1/tasks` — authenticated entry point for user requests
+- Request body: `raw_input` (required, 1–32,000 chars), optional `project_id`
+- Persists a row in the `tasks` table with status `created`
+- Validates that `project_id` belongs to the logged-in user (404 if not)
+- Rate-limited via existing `task_create` policy (20 requests / 60 seconds per user)
+- Works with JWT and API key auth
+
+**New files:** `schemas/task.py`, `services/task_service.py`, `api/routes/tasks.py`, `tests/test_tasks_api.py`
+
+#### Why
+
+Every Prism workflow starts with “here’s what I want to do.” Before parsing intent or building prompts, we need a durable task record that ties the request to a user (and optionally a project).
+
+#### How (simple)
+
+1. User sends `POST /tasks` with their idea in plain English.
+2. Backend checks auth and rate limit.
+3. If `project_id` is set, verify the user owns that project.
+4. Insert task row: `status = created`, `intent_json = null` (filled later by F05).
+5. Return the task id and metadata — frontend can poll or continue the flow.
+
+#### User impact
+
+- You can submit “Add refresh token support” (or any request) and get back a task id immediately.
+- Linking a project tells Prism which codebase context applies (when indexing exists).
+- Empty input is rejected; someone else’s project id is rejected.
+
+#### App behaviour
+
+```text
+POST /api/v1/tasks
+  → auth + rate limit
+  → optional project ownership check
+  → INSERT tasks (status: created)
+  → 201 TaskResponse
+```
+
+Pipeline stages (parsing, scoping, etc.) are **not** started yet — that’s F04/F05.
+
+#### Key endpoint
+
+| Method | Path | Body | Response |
+|--------|------|------|----------|
+| POST | `/api/v1/tasks` | `{ "raw_input": "...", "project_id": "uuid?" }` | `201` TaskResponse |
+
+#### Not wired yet
+
+- F03.2 clarify, F03.3 GET task, F03.4 prompt runs, F04 orchestrator
+- Frontend “new task” UI
+
+---
+
 ### Frontend — signup, login, dashboard
 
 **Commits:** `0fe2793`, landing page work
@@ -608,17 +681,18 @@ You can create an account and land in the app in a browser.
 Build order from the feature tracker:
 
 ```text
-F17 (user profile API polish) → F03 (tasks API) → F04 (orchestrator) → …
+F03.2–F03.5 (task clarify, status, runs) → F04 (orchestrator) → F05 (intent parser) → …
 ```
 
 **Immediate gaps:**
 
 | Gap | Feature | Effect today |
 |-----|---------|--------------|
-| No task API | F03 | Can’t start a prompt run from the UI |
-| No orchestrator | F04 | Context assembler never called in production flow |
+| No GET task | F03.3 | Can create a task but can’t poll its status yet |
+| No orchestrator | F04 | Task stays at `created` — pipeline never starts |
 | No feedback API | F15 | Learning service never triggered by user actions |
-| No settings UI | Frontend | All preference APIs are API-only |
+| No settings UI | Frontend | Preference APIs are API-only |
+| No task UI | Frontend | Create task is API-only |
 
 ---
 

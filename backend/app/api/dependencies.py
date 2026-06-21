@@ -16,6 +16,7 @@ from app.repositories.preference_audit_repository import PreferenceAuditReposito
 from app.repositories.project_preference_repository import ProjectPreferenceRepository
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.prompt_run_repository import PromptRunRepository
+from app.repositories.task_repository import TaskRepository
 from app.repositories.user_preference_repository import UserPreferenceRepository
 from app.repositories.user_repository import UserRepository
 from app.services.context_assembler import ContextAssembler
@@ -25,6 +26,7 @@ from app.services.preference_policy_service import PreferencePolicyService
 from app.services.project_preference_service import ProjectPreferenceService
 from app.services.rate_limit_service import RateLimitService, get_rate_limit_policy, get_rate_limit_service
 from app.services.session_service import SessionService, get_session_service
+from app.services.task_service import TaskService
 from app.services.user_preference_service import UserPreferenceService
 from app.services.user_service import UserService
 
@@ -159,6 +161,17 @@ def get_project_preference_service(
     preference_service: UserPreferenceService = Depends(get_user_preference_service),
 ) -> ProjectPreferenceService:
     return ProjectPreferenceService(project_repository, project_preference_repository, preference_service)
+
+
+def get_task_repository(session: AsyncSession = Depends(get_db)) -> TaskRepository:
+    return TaskRepository(session)
+
+
+def get_task_service(
+    task_repository: TaskRepository = Depends(get_task_repository),
+    project_repository: ProjectRepository = Depends(get_project_repository),
+) -> TaskService:
+    return TaskService(task_repository, project_repository)
 
 
 def get_feedback_repository(session: AsyncSession = Depends(get_db)) -> FeedbackRepository:
