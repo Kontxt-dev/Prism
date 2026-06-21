@@ -42,6 +42,7 @@ docker compose up --build
 ## Docs
 
 - [System Architecture](docs/ARCHITECTURE.md)
+- [Implementation Log](docs/IMPLEMENTATION_LOG.md) — **what’s built, why, and how it affects you** (updated on every commit)
 - [Backend Feature Tracker](docs/BACKEND_FEATURES.md) — 20 features, 100 sub-items
 - [Coding Standards](docs/CODING_STANDARDS.md) — SOLID, logging, DB, patterns
 

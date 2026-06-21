@@ -1,0 +1,642 @@
+# Prism — Implementation Log
+
+> **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
+
+**Last updated:** 2026-06-21 · **Latest commit:** `680a133` — F02 preference governance
+
+---
+
+## How to read this document
+
+| Section | What it is |
+|---------|------------|
+| [Quick status](#quick-status) | One-screen summary of what works today |
+| [Glossary](#glossary-plain-english) | Every Prism-specific term explained simply |
+| [Implementation timeline](#implementation-timeline) | Chronological log tied to git commits |
+| [Feature deep-dives](#feature-deep-dives) | Detailed “what / why / how / user impact” per area |
+| [What’s next](#whats-next) | Not built yet — so you know the boundaries |
+
+**Audience:** You don’t need to read code to understand what Prism can do after reading this.
+
+---
+
+## How to maintain this file
+
+When you commit a feature, bug fix, or meaningful refactor:
+
+1. Add a row to the [Implementation timeline](#implementation-timeline) with the commit hash and one-line summary.
+2. Add or update a section under [Feature deep-dives](#feature-deep-dives) with:
+   - **What** was built
+   - **Why** (problem it solves)
+   - **How** (high-level, no jargon)
+   - **User impact** (what someone using the app will notice)
+   - **App behaviour** (what the backend actually does differently)
+3. If you introduce a new term, add it to the [Glossary](#glossary-plain-english).
+4. Update **Last updated** and **Latest commit** at the top.
+5. If something was removed or changed, strike through or mark **Updated** with the new behaviour — don’t delete history; add a note.
+
+---
+
+## Quick status
+
+| Area | Status | You can… |
+|------|--------|----------|
+| Sign up / log in | ✅ Done | Create account, log in, stay signed in with refresh tokens |
+| API keys | ✅ Done | Issue a long-lived API key for scripts/automation |
+| User preferences | ✅ Done | GET/PATCH your style, constraints, and scope settings |
+| Onboarding wizard (API) | ✅ Done | POST answers → backend sets your default “how careful should AI be?” policy |
+| Preference governance | ✅ Done | Presets, project overrides, audit log, policy preview, learning controls |
+| Task / prompt pipeline | ⬜ Not yet | Create tasks, run the 10-stage pipeline, get Cursor prompts |
+| Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
+| Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
+
+**Tests:** 113 backend tests passing (as of `680a133`).
+
+---
+
+## Glossary (plain English)
+
+These are Prism-specific words you’ll see in code, API responses, and this doc.
+
+### Change budget
+
+**What it means:** A set of limits on how much the AI is allowed to change in your codebase in one run.
+
+Think of it like a spending limit on edits:
+
+| Field | Plain meaning |
+|-------|---------------|
+| `max_files_to_edit` | “Touch at most this many existing files.” |
+| `max_new_files` | “Create at most this many new files.” |
+| `refactor_level` | `none` = no restructuring, `light` = small cleanups OK, `full` = bigger refactors allowed |
+| `must_follow_existing` | “Match the patterns already in the repo.” |
+| `architecture_changes` | “Are big structural changes (new layers, moving modules) allowed?” |
+
+**Why it exists:** Without a budget, AI tools often rewrite half the project for a one-line bug fix. The budget keeps changes small and predictable.
+
+**User perspective:** After onboarding as a “fix a bug” person, your budget is tight (e.g. 2 files max). After choosing “greenfield new app,” it’s much looser.
+
+---
+
+### Scope mode
+
+**What it means:** How aggressively Prism uses your codebase when planning prompts.
+
+| Mode | Plain meaning |
+|------|---------------|
+| `companion` | Light touch — small, safe changes; good for quick fixes |
+| `indexed` | Uses your indexed project files to target the right places |
+| `greenfield` | Building from scratch — full execution style, larger changes OK |
+
+**User perspective:** This is the difference between “help me patch auth” vs “help me build a new service from zero.”
+
+---
+
+### Scope policy
+
+**What it means:** The full rule set for a run: scope mode + change budget + how many prompt steps (`max_prompts`) + output format (Cursor-scoped vs full execution).
+
+**User perspective:** You don’t set this manually every time — onboarding and preferences fill it in. `GET /users/me/policy-preview` shows what the backend *would* use before you start a task.
+
+---
+
+### Output style
+
+**What it means:** How verbose AI responses should be.
+
+| Value | Plain meaning |
+|-------|---------------|
+| `concise` | Short, to the point |
+| `balanced` | Default middle ground |
+| `detailed` | More explanation |
+| `step-by-step` | Walk through steps explicitly |
+
+**User perspective:** If you often say “too long,” learning can nudge this toward `concise`.
+
+---
+
+### Expertise level
+
+**What it means:** How much hand-holding the prompts assume.
+
+| Value | Plain meaning |
+|-------|---------------|
+| `beginner` | More explanation, simpler terms |
+| `intermediate` | Default |
+| `senior` | Less basics, more density |
+
+---
+
+### Approval mode
+
+**What it means:** How much human confirmation is required before executing prompt steps.
+
+| Value | Plain meaning |
+|-------|---------------|
+| `auto` | Run without stopping |
+| `step` | Pause before each major step (default) |
+| `full` | Review everything before anything runs |
+
+---
+
+### Domain tags
+
+**What it means:** Short labels like `python`, `react`, `testing` that tell the optimizer what stack/context you care about.
+
+**Manual vs learned:** You can set tags yourself. The system can also **learn** tags from your feedback (e.g. you keep mentioning FastAPI → tag `python` gets learned).
+
+---
+
+### Constraints
+
+**What it means:** Free-text rules you want every prompt to respect, e.g. “Always add type hints” or “Prefer minimal diffs.”
+
+**Manual vs learned:** Same split as domain tags — your explicit rules vs patterns inferred from thumbs-down feedback.
+
+---
+
+### Layer 3 (context layer)
+
+**What it means:** In Prism’s pipeline, user preferences are loaded as **Layer 3** of the run context — permanent user policy that every engine sees (optimizer, scope guard, etc.).
+
+**User perspective:** You set preferences once; every future task inherits them unless a project override says otherwise.
+
+---
+
+### Effective preferences
+
+**What it means:** The *actual* settings used for a run after merging:
+
+```
+Your manual preferences
++ learned preferences (if any)
++ project-specific overrides (if any)
+= effective preferences
+```
+
+**User perspective:** Project settings win for things they specify; everything else comes from your global profile.
+
+---
+
+### Preference preset
+
+**What it means:** A named bundle of settings you can apply in one click (via API today).
+
+| Preset | Intended use |
+|--------|----------------|
+| `minimal-fix` | Smallest possible change — bug fixes |
+| `feature-work` | Balanced — add a feature to existing code |
+| `greenfield-build` | New project — larger budget, full approval |
+
+---
+
+### Preference audit log
+
+**What it means:** A history of who/what changed your preferences — manual edits, onboarding, presets, learning, project overrides, resets.
+
+**User perspective:** “Why did my style switch to concise?” → check `GET /users/me/preferences/audit`.
+
+---
+
+### Auto-learn preferences
+
+**What it means:** Opt-in switch (`auto_learn_preferences`). When **off** (default), feedback does not change your profile. When **on**, repeated patterns in ratings/edits can update **learned** fields only.
+
+**User perspective:** You stay in control — learning never runs unless you enable it.
+
+---
+
+### Learning rate limit
+
+**What it means:** At most one learning update per 60 seconds per user, so a burst of feedback doesn’t thrash your settings.
+
+---
+
+### Run snapshot (`user_preferences_json`)
+
+**What it means:** When a prompt run starts, the backend saves a frozen copy of effective preferences on that run row. Later you can see exactly what policy was active for that run — even if you changed settings since.
+
+**User perspective:** Debugging “why did that run behave differently?” — the snapshot is the answer.
+
+---
+
+### Change budget version
+
+**What it means:** A schema version number on stored budgets. If we add new budget fields in the future, old rows get merged with safe defaults instead of breaking.
+
+---
+
+### Onboarding completion
+
+**What it means:** `onboarding_completed_at` timestamp + `onboarding_skipped` flag. Tracks whether you finished the wizard or hit “skip.”
+
+---
+
+## Implementation timeline
+
+Chronological record of shipped work (newest last within each phase).
+
+### Foundation
+
+| Commit | Date | Summary |
+|--------|------|---------|
+| `5c7cfb8` | — | Repo init, README, gitignore |
+| `7172803` | — | Full system architecture spec |
+| `e12cab7` | — | Backend feature tracker (100 items) |
+| `75f8c24` | — | Docker Compose stack (Postgres, Redis, Qdrant, backend, frontend) |
+| `763914c` | — | FastAPI backend scaffold |
+| `2f34e65` | — | Next.js frontend scaffold |
+| `e8b7607` | — | Database models + initial migration |
+| `a8f70bd` | — | Logging, error handling, app wiring |
+
+### F01 — Authentication & security
+
+| Commit | Summary |
+|--------|---------|
+| `d0756b8` | User registration with email persistence |
+| `953ae8d` | API key generation (bcrypt hashed, shown once) |
+| `48cd178` | Bearer auth middleware on protected routes |
+| `b7bbb4f` | User-scoped resources — users only see their own data |
+| `87cc188` | Redis sliding-window rate limiting |
+| `3f8e444`–`709e015` | Password login, JWT access tokens, Redis sessions, refresh/logout |
+| `b5ba117` | Auth + session test coverage |
+
+### Frontend — auth & marketing
+
+| Commit | Summary |
+|--------|---------|
+| `28e41cf`–`99b0ee0` | Tailwind, design system, landing page |
+| `0fe2793` | Signup, login, session refresh, dashboard shell |
+
+### F02 — User preferences & onboarding
+
+| Commit | Summary |
+|--------|---------|
+| `f6977e4` | **F02.1** — Preferences GET/PATCH API |
+| `58b83ad` | **F02.2** — Auto-create safe defaults on register/login |
+| `2d20b7b` | **F02.3** — Onboarding answers → scope policy mapping |
+| `4505a3b` | **F02.4** — Preferences injected into run context (Layer 3) |
+| `80f7295` | **F02.5** — Learn preferences from feedback patterns |
+| `680a133` | **F02.6** — Governance: learned/manual split, presets, audit, project overrides, snapshots |
+
+---
+
+## Feature deep-dives
+
+---
+
+### F01 — Authentication & API security
+
+**Commits:** `d0756b8` through `87cc188`, plus session work `3f8e444`–`709e015`
+
+#### What we built
+
+- Users table with UUID ids and email
+- Register and login with password (bcrypt)
+- Short-lived **access tokens** (JWT) + **refresh tokens** stored in Redis
+- Logout and session invalidation
+- Optional **API keys** (`prism_sk_…`) for automation — hashed at rest, never stored plain
+- Middleware that rejects unauthenticated requests on protected routes
+- **Rate limits** on register, auth reads, auth writes (Redis sliding window)
+- Every query scoped to the logged-in user — no cross-user access
+
+#### Why
+
+Prism handles prompts about *your* codebase and *your* preferences. We need identity first, and we need to prevent abuse (rate limits) and credential leaks (hashed keys, no plaintext passwords).
+
+#### How (simple)
+
+1. You register → password hashed → user row created.
+2. Login → Redis session created → JWT returned.
+3. Every API call sends `Authorization: Bearer <token>`.
+4. Backend validates token/session, attaches `user_id`, filters all data by that id.
+
+#### User impact
+
+- You can sign up, log in, stay logged in, and log out safely.
+- Your tasks, projects, and preferences will only ever belong to you.
+- Too many failed attempts or spam registrations get throttled.
+
+#### App behaviour
+
+- Unauthenticated calls to `/users/me/*` → `401 Unauthorized`
+- Inactive accounts → `403 Forbidden`
+- API key and JWT both work as Bearer tokens
+
+#### Key endpoints
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/api/v1/auth/register` | Create account |
+| POST | `/api/v1/auth/login` | Get tokens |
+| POST | `/api/v1/auth/refresh` | Rotate tokens |
+| POST | `/api/v1/auth/logout` | End session |
+| GET | `/api/v1/auth/session` | Session metadata |
+| POST | `/api/v1/users/{id}/api-key` | Issue API key |
+
+#### Not wired yet
+
+- Task creation, pipeline runs (need F03+)
+
+---
+
+### F02.1 — Preferences CRUD
+
+**Commit:** `f6977e4`
+
+#### What we built
+
+- `user_preferences` table (one row per user)
+- `GET /api/v1/users/me/preferences` — read (auto-creates defaults if missing)
+- `PATCH /api/v1/users/me/preferences` — partial update
+
+Stored fields include: output style, expertise level, preferred model, domain tags, constraints, default scope mode, default approval mode, change budget.
+
+#### Why
+
+Different developers want different AI behaviour. This is the persistent “how I like to work” profile.
+
+#### User impact
+
+- First visit: sensible defaults, no empty forms.
+- You can tune style and constraints anytime via API (UI coming later).
+
+#### App behaviour
+
+Every future pipeline run will read these settings (via Layer 3 — see F02.4).
+
+---
+
+### F02.2 — Default policy on auth
+
+**Commit:** `58b83ad`
+
+#### What we built
+
+On **register** and **login**, if no preference row exists, create one with safe defaults:
+
+- Scope mode: `companion` ( cautious )
+- Change budget: small (3 files max, no new files, no architecture changes)
+- Approval: `step`
+- Output style: `balanced`
+
+#### Why
+
+New users shouldn’t get “rewrite the repo” behaviour before they choose anything. Safe defaults prevent damage on day one.
+
+#### User impact
+
+You can use Prism immediately after signup without configuring anything.
+
+#### App behaviour
+
+Legacy users who registered before preferences existed get a row on next login — settings are not reset if they already have a row.
+
+---
+
+### F02.3 — Onboarding → scope policy
+
+**Commit:** `2d20b7b`
+
+#### What we built
+
+- `POST /api/v1/users/me/onboarding` with wizard answers:
+  - Task type (fix / feature / improve / greenfield)
+  - Existing code (cursor / elsewhere / none)
+  - Carefulness (minimal / normal / refactor OK)
+  - Project connection (skip / bridge / manual)
+- **Onboarding mapper** converts answers → preferences + scope policy
+
+Example: “fix + cursor + minimal care” → companion mode, concise style, tight budget (2 files).
+
+#### Why
+
+Users think in goals (“I want to fix a bug”), not in `max_files_to_edit`. The wizard translates intent into backend rules.
+
+#### User impact
+
+One onboarding flow sets how aggressive Prism will be for months of usage.
+
+#### App behaviour
+
+Preferences row updated; scope policy returned in response for frontend to show summary.
+
+---
+
+### F02.4 — Preference injection (Layer 3)
+
+**Commit:** `4505a3b`
+
+#### What we built
+
+- **Context Assembler** loads user preferences into **RunContext** on every run bootstrap
+- **Scope policy** built from preferences (mode, budget, max prompts, output format)
+- Optimizer hints and scope-guard constraints derived from preferences
+
+#### Why
+
+Preferences are useless if the pipeline ignores them. Layer 3 ensures every engine sees the same user policy.
+
+#### User impact
+
+When the full pipeline exists, your “concise + minimal fix” profile will actually produce smaller prompts and tighter scope — not just sit in the database.
+
+#### App behaviour
+
+```text
+bootstrap_run_context(user_id, run_id, …)
+  → load preferences
+  → build RunContext { user_preferences, scope_policy }
+  → (optional) save snapshot on run row
+```
+
+#### Not wired yet
+
+- No public `POST /tasks` yet — assembler is tested and DI-ready, waiting for F03/F04 orchestrator to call it
+
+---
+
+### F02.5 — Preference learning from feedback
+
+**Commit:** `80f7295`
+
+#### What we built
+
+- **PreferenceLearningService** analyzes feedback signals (rating, edit text, history)
+- Detects patterns: domain keywords, recurring constraints (“type hints” ×3), style nudges from low ratings
+- Updates preferences when patterns are strong enough
+
+#### Why
+
+If you repeatedly say “too verbose” or “add type hints,” the system should adapt instead of making you repeat yourself.
+
+#### User impact
+
+Over time, prompts align with your taste — *when learning is enabled* (see F02.6).
+
+#### App behaviour
+
+Rule-based (not LLM) pattern detection — predictable and testable.
+
+#### Not wired yet
+
+- No feedback API route yet (F15) — service exists and is tested; nothing calls it from HTTP until feedback flow ships
+
+---
+
+### F02.6 — Preference governance
+
+**Commit:** `680a133` · **Migration:** `20250621_0004`
+
+#### What we built
+
+**Data model**
+
+| Addition | Purpose |
+|----------|---------|
+| `learned_domain_tags`, `learned_constraints` | Separate AI-inferred settings from your manual ones |
+| `auto_learn_preferences` | Opt-in learning (default **off**) |
+| `onboarding_completed_at`, `onboarding_skipped` | Track wizard completion |
+| `active_preset` | Remember which preset you applied |
+| `change_budget_version` | Safe migration of budget schema |
+| `last_learning_at` | Rate-limit learning updates |
+| `project_preferences` table | Per-project overrides |
+| `preference_audit_log` table | Change history |
+| `prompt_runs.user_preferences_json` | Frozen snapshot per run |
+
+**Services**
+
+- **Effective preference merge** — manual + learned + project → one truth for each run
+- **Presets** — minimal-fix, feature-work, greenfield-build
+- **Policy preview** — read-only view of effective settings before a task
+- **Audit logging** — every change records source (manual, onboarding, learning, preset, reset, project)
+
+**API routes**
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/users/me/policy-preview?project_id=` | See effective policy |
+| POST | `/users/me/onboarding/skip` | Skip wizard |
+| PATCH | `/users/me/preferences/learning-settings` | Toggle auto-learn |
+| POST | `/users/me/preferences/reset-learned` | Clear learned fields only |
+| POST | `/users/me/preferences/reset-defaults` | Restore safe global defaults |
+| GET | `/users/me/preferences/presets` | List presets |
+| POST | `/users/me/preferences/presets/{id}` | Apply preset |
+| GET | `/users/me/preferences/audit` | Change history |
+| GET/PATCH/DELETE | `/projects/{id}/preferences` | Project overrides |
+
+Preferences CRUD moved from `auth.py` to dedicated `preferences.py` router.
+
+#### Why (thinking behind it)
+
+1. **Manual vs learned split** — Users must trust the system. Learned junk shouldn’t overwrite explicit choices; you can reset learned without losing manual rules.
+2. **Opt-in learning** — Privacy and control; no silent profile changes.
+3. **Project overrides** — A monolith repo and a greenfield side project need different budgets; one global profile isn’t enough.
+4. **Audit log** — Debuggability and trust (“what changed my settings?”).
+5. **Run snapshots** — Reproducibility: compare runs even after you changed preferences.
+6. **Presets** — Fast paths for common workflows without understanding every budget field.
+7. **Policy preview** — Frontend can show “here’s what will happen” before starting a task.
+
+#### How (architecture)
+
+```text
+UserPreference (manual + learned fields)
+        ↓
+ProjectPreference? (optional overrides for one project)
+        ↓
+EffectivePreferenceState
+        ↓
+RunContext Layer 3 + ScopePolicy
+        ↓
+Snapshot → prompt_runs.user_preferences_json
+```
+
+#### User impact
+
+| Action | What you get |
+|--------|--------------|
+| Enable auto-learn | Feedback gradually shapes learned tags/constraints |
+| Apply “minimal-fix” preset | Tight budget + concise style in one step |
+| Set project preferences | That project’s runs use stricter/looser rules without changing global profile |
+| Reset learned | Undo AI-inferred rules; keep your manual settings |
+| View audit | See every change with source label |
+| Preview policy | Confirm effective settings before running (especially with project id) |
+
+#### App behaviour
+
+- Learning skipped if `auto_learn_preferences = false` → returns `skipped_reason: auto_learn_disabled`
+- Learning skipped if last update &lt; 60s ago → `rate_limited`
+- Learning writes **learned_* fields** and may adjust output_style; manual tags/constraints untouched
+- Onboarding POST now sets `onboarding_completed_at`; skip endpoint sets `onboarding_skipped = true`
+- Context assembler persists snapshot when `persist_snapshot=true` and run row exists
+
+#### Tests added
+
+- `test_preference_governance.py` — full API coverage
+- `test_effective_preference.py` — merge logic
+- Updated learning, context assembler, scope builder tests
+
+**Total:** 113 tests passing.
+
+---
+
+### Frontend — signup, login, dashboard
+
+**Commits:** `0fe2793`, landing page work
+
+#### What we built
+
+- Marketing landing page
+- Signup and login forms
+- Token refresh handling
+- Basic dashboard shell after login
+
+#### User impact
+
+You can create an account and land in the app in a browser.
+
+#### Not wired yet
+
+- Onboarding UI → `POST /users/me/onboarding`
+- Settings UI → preferences, presets, learning toggle, audit
+- Task creation UI
+
+---
+
+## What’s next
+
+Build order from the feature tracker:
+
+```text
+F17 (user profile API polish) → F03 (tasks API) → F04 (orchestrator) → …
+```
+
+**Immediate gaps:**
+
+| Gap | Feature | Effect today |
+|-----|---------|--------------|
+| No task API | F03 | Can’t start a prompt run from the UI |
+| No orchestrator | F04 | Context assembler never called in production flow |
+| No feedback API | F15 | Learning service never triggered by user actions |
+| No settings UI | Frontend | All preference APIs are API-only |
+
+---
+
+## Appendix — File map (F02 governance)
+
+Quick pointer for developers:
+
+| Area | Location |
+|------|----------|
+| Migration | `backend/alembic/versions/20250621_0004_preference_governance.py` |
+| Effective merge | `backend/app/engines/effective_preference.py` |
+| Presets | `backend/app/core/preference_presets.py` |
+| Preferences API | `backend/app/api/routes/preferences.py` |
+| Project prefs API | `backend/app/api/routes/projects.py` |
+| Context bootstrap | `backend/app/services/context_assembler.py` |
+| Learning | `backend/app/services/preference_learning_service.py` |
+| Change budget schema | `backend/app/schemas/change_budget.py` |
+
+---
+
+*This document is the human-facing record of Prism development. Update it whenever you ship.*
