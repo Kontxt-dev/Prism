@@ -73,3 +73,80 @@ async def test_get_user_returns_404_for_unknown_id(client: AsyncClient):
     body = response.json()
     assert body["error"] == "not_found"
     assert "correlation_id" in body
+
+
+@pytest.mark.asyncio
+async def test_issue_api_key_returns_201(client: AsyncClient):
+    email = f"apikey-{uuid4()}@example.com"
+    created = await client.post("/api/v1/users/register", json={"email": email})
+    user_id = created.json()["id"]
+
+    response = await client.post(f"/api/v1/users/{user_id}/api-key")
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["user_id"] == user_id
+    assert body["api_key"].startswith("prism_sk_")
+    assert body["api_key_prefix"] == body["api_key"][:12]
+    assert "message" in body
+
+
+@pytest.mark.asyncio
+async def test_issue_api_key_stores_hash_not_plaintext(client: AsyncClient, db_session):
+    from uuid import UUID
+
+    from sqlalchemy import select
+
+    from app.db.models.user import User
+
+    email = f"stored-{uuid4()}@example.com"
+    created = await client.post("/api/v1/users/register", json={"email": email})
+    user_id = created.json()["id"]
+
+    response = await client.post(f"/api/v1/users/{user_id}/api-key")
+    api_key = response.json()["api_key"]
+
+    result = await db_session.execute(select(User).where(User.id == UUID(user_id)))
+    user = result.scalar_one()
+
+    assert user.api_key_hash is not None
+    assert user.api_key_hash != api_key
+    assert user.api_key_prefix == api_key[:12]
+
+
+@pytest.mark.asyncio
+async def test_issue_api_key_rejects_duplicate_issue(client: AsyncClient):
+    email = f"dup-key-{uuid4()}@example.com"
+    created = await client.post("/api/v1/users/register", json={"email": email})
+    user_id = created.json()["id"]
+    first = await client.post(f"/api/v1/users/{user_id}/api-key")
+    assert first.status_code == 201
+
+    second = await client.post(f"/api/v1/users/{user_id}/api-key")
+
+    assert second.status_code == 409
+    assert second.json()["error"] == "conflict"
+
+
+@pytest.mark.asyncio
+async def test_issue_api_key_returns_404_for_unknown_user(client: AsyncClient):
+    response = await client.post(f"/api/v1/users/{uuid4()}/api-key")
+
+    assert response.status_code == 404
+    assert response.json()["error"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_get_user_does_not_expose_api_key_fields(client: AsyncClient):
+    email = f"private-{uuid4()}@example.com"
+    created = await client.post("/api/v1/users/register", json={"email": email})
+    user_id = created.json()["id"]
+    await client.post(f"/api/v1/users/{user_id}/api-key")
+
+    response = await client.get(f"/api/v1/users/{user_id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "api_key" not in body
+    assert "api_key_hash" not in body
+    assert "api_key_prefix" not in body
