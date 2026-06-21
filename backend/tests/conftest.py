@@ -25,11 +25,8 @@ async def register_user_with_api_key(
     email = email or f"user-{uuid4()}@example.com"
     created = await client.post("/api/v1/users/register", json={"email": email})
     assert created.status_code == 201
-    user_id = created.json()["id"]
-    issued = await client.post(f"/api/v1/users/{user_id}/api-key")
-    assert issued.status_code == 201
-    api_key = issued.json()["api_key"]
-    return user_id, api_key, email
+    body = created.json()
+    return body["id"], body["api_key"], email
 
 
 @pytest.fixture

@@ -82,12 +82,15 @@ async def test_get_user_returns_403_for_inactive_account(client: AsyncClient, db
 
 
 @pytest.mark.asyncio
-async def test_register_and_issue_api_key_remain_public(client: AsyncClient):
-    email = f"public-{uuid4()}@example.com"
+async def test_register_returns_api_key_for_immediate_auth(client: AsyncClient):
+    email = f"bootstrap-{uuid4()}@example.com"
 
-    register = await client.post("/api/v1/users/register", json={"email": email})
-    assert register.status_code == 201
-    user_id = register.json()["id"]
+    response = await client.post("/api/v1/users/register", json={"email": email})
 
-    issue = await client.post(f"/api/v1/users/{user_id}/api-key")
-    assert issue.status_code == 201
+    assert response.status_code == 201
+    body = response.json()
+    assert body["api_key"].startswith("prism_sk_")
+
+    me = await client.get("/api/v1/users/me", headers=auth_headers(body["api_key"]))
+    assert me.status_code == 200
+    assert me.json()["email"] == email
