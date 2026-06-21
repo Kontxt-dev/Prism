@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `c5a7335` — F03.2 clarify task API
+**Last updated:** 2026-06-21 · **Latest commit:** `51fc54b` — F03.2 clarify task API
 
 ---
 
@@ -52,7 +52,7 @@ When you commit a feature, bug fix, or meaningful refactor:
 | Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 133 backend tests passing (as of `c5a7335`).
+**Tests:** 133 backend tests passing (as of `51fc54b`).
 
 ---
 
@@ -310,7 +310,7 @@ Chronological record of shipped work (newest last within each phase).
 | Commit | Summary |
 |--------|---------|
 | `9cc9ef0` | **F03.1** — `POST /api/v1/tasks` create task with `raw_input`, optional `project_id` |
-| `c5a7335` | **F03.2** — `POST /api/v1/tasks/{id}/clarify` merge answers into intent, resume pipeline |
+| `51fc54b` | **F03.2** — `POST /api/v1/tasks/{id}/clarify` merge answers into intent, resume pipeline |
 
 ---
 
@@ -673,7 +673,7 @@ Pipeline stages (parsing, scoping, etc.) are **not** started yet — that’s F0
 
 ### F03.2 — Clarify missing info
 
-**Commit:** `c5a7335`
+**Commit:** `51fc54b`
 
 #### What we built
 
