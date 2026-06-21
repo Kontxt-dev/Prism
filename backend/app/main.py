@@ -11,6 +11,8 @@ from app.config import settings
 from app.core.exceptions import DomainError
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_db, init_db
+from app.infrastructure.redis_client import close_redis, init_redis
+from app.services.rate_limit_service import init_rate_limit_service, refresh_rate_limit_policies
 
 logger = get_logger(__name__)
 
@@ -24,14 +26,23 @@ async def test_lifespan(app: FastAPI):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_logging()
+    await init_redis()
     await init_db()
     logger.info("app.started", version=settings.app_version, debug=settings.debug)
     yield
     await close_db()
+    await close_redis()
     logger.info("app.stopped")
 
 
-def create_app(*, testing: bool = False) -> FastAPI:
+def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None) -> FastAPI:
+    enabled = settings.rate_limit_enabled if rate_limit_enabled is None else rate_limit_enabled
+    if testing and rate_limit_enabled is None:
+        enabled = False
+
+    refresh_rate_limit_policies()
+    init_rate_limit_service(testing=testing, enabled=enabled)
+
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,

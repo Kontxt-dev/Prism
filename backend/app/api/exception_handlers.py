@@ -25,6 +25,10 @@ async def domain_error_handler(_request: Request, exc: DomainError) -> JSONRespo
         message=exc.message,
         status_code=status,
     )
+    headers: dict[str, str] = {}
+    retry_after = getattr(exc, "retry_after", None)
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
     return JSONResponse(
         status_code=status,
         content={
@@ -32,6 +36,7 @@ async def domain_error_handler(_request: Request, exc: DomainError) -> JSONRespo
             "message": exc.message,
             "correlation_id": get_correlation_id(),
         },
+        headers=headers,
     )
 
 

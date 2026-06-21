@@ -9,9 +9,45 @@ from app.core.logging import bind_context
 from app.db.models.user import User
 from app.db.session import get_db_session
 from app.repositories.user_repository import UserRepository
+from app.services.rate_limit_service import RateLimitService, get_rate_limit_policy, get_rate_limit_service
 from app.services.user_service import UserService
 
 _bearer_scheme = HTTPBearer(auto_error=False)
+
+
+async def enforce_register_rate_limit(
+    request: Request,
+    rate_limiter: RateLimitService = Depends(get_rate_limit_service),
+) -> None:
+    await rate_limiter.enforce(request, get_rate_limit_policy("register"))
+
+
+async def enforce_auth_read_rate_limit(
+    request: Request,
+    rate_limiter: RateLimitService = Depends(get_rate_limit_service),
+) -> None:
+    await rate_limiter.enforce(request, get_rate_limit_policy("auth_read"))
+
+
+async def enforce_auth_write_rate_limit(
+    request: Request,
+    rate_limiter: RateLimitService = Depends(get_rate_limit_service),
+) -> None:
+    await rate_limiter.enforce(request, get_rate_limit_policy("auth_write"))
+
+
+async def enforce_task_create_rate_limit(
+    request: Request,
+    rate_limiter: RateLimitService = Depends(get_rate_limit_service),
+) -> None:
+    await rate_limiter.enforce(request, get_rate_limit_policy("task_create"))
+
+
+async def enforce_llm_rate_limit(
+    request: Request,
+    rate_limiter: RateLimitService = Depends(get_rate_limit_service),
+) -> None:
+    await rate_limiter.enforce(request, get_rate_limit_policy("llm_heavy"))
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

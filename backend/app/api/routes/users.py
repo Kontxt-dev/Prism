@@ -2,7 +2,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
 
-from app.api.dependencies import get_current_user, get_user_service
+from app.api.dependencies import (
+    enforce_auth_read_rate_limit,
+    enforce_auth_write_rate_limit,
+    enforce_register_rate_limit,
+    get_current_user,
+    get_user_service,
+)
 from app.core.access import require_same_user
 from app.core.exceptions import NotFoundError
 from app.db.models.user import User
@@ -19,6 +25,7 @@ router = APIRouter(prefix="/users", tags=["users"])
 )
 async def register_user(
     body: UserRegisterRequest,
+    _rate_limit: None = Depends(enforce_register_rate_limit),
     user_service: UserService = Depends(get_user_service),
 ) -> UserRegisterResponse:
     user, api_key = await user_service.register(body.email)
@@ -39,6 +46,7 @@ async def register_user(
 )
 async def issue_api_key(
     user_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
     current_user: User = Depends(get_current_user),
     user_service: UserService = Depends(get_user_service),
 ) -> ApiKeyIssueResponse:
@@ -53,6 +61,7 @@ async def issue_api_key(
 
 @router.get("/me", response_model=UserResponse)
 async def get_current_user_profile(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
     current_user: User = Depends(get_current_user),
 ) -> UserResponse:
     return UserResponse.model_validate(current_user)
@@ -61,6 +70,7 @@ async def get_current_user_profile(
 @router.get("/{user_id}", response_model=UserResponse)
 async def get_user(
     user_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
     current_user: User = Depends(get_current_user),
     user_service: UserService = Depends(get_user_service),
 ) -> UserResponse:

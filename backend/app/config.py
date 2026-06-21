@@ -26,5 +26,17 @@ class Settings(BaseSettings):
     db_max_overflow: int = 20
     db_echo: bool = False
 
+    rate_limit_enabled: bool = True
+    rate_limit_register_max: int = 10
+    rate_limit_register_window_sec: int = 3600
+    rate_limit_auth_read_max: int = 120
+    rate_limit_auth_read_window_sec: int = 60
+    rate_limit_auth_write_max: int = 30
+    rate_limit_auth_write_window_sec: int = 60
+    rate_limit_task_create_max: int = 20
+    rate_limit_task_create_window_sec: int = 60
+    rate_limit_llm_max: int = 10
+    rate_limit_llm_window_sec: int = 60
+
 
 settings = Settings()

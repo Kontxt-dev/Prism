@@ -33,5 +33,11 @@ class ValidationError(DomainError):
 
 
 class RateLimitError(DomainError):
-    def __init__(self, message: str = "Rate limit exceeded") -> None:
+    def __init__(
+        self,
+        message: str = "Rate limit exceeded",
+        *,
+        retry_after: int | None = None,
+    ) -> None:
         super().__init__(message, code="rate_limit_exceeded")
+        self.retry_after = retry_after
