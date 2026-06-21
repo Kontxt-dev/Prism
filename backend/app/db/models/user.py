@@ -18,8 +18,8 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "users"
 
     email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False, index=True)
-    api_key_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    api_key_prefix: Mapped[str] = mapped_column(String(12), nullable=False, index=True)
+    api_key_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    api_key_prefix: Mapped[str | None] = mapped_column(String(12), nullable=True, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
 
     preferences: Mapped["UserPreference | None"] = relationship(

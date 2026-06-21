@@ -48,7 +48,7 @@ Phase D — Execute Mode & learning
 
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F01.1 | `[ ]` **User registration & persistence** — `users` table, create user with email, UUID primary key | Users exist in Postgres |
+| F01.1 | `[x]` **User registration & persistence** — `users` table, create user with email, UUID primary key | Users exist in Postgres |
 | F01.2 | `[ ]` **API key generation & bcrypt hashing** — issue key once, store `api_key_hash` only | Secure credential model |
 | F01.3 | `[ ]` **Auth dependency middleware** — validate `Authorization: Bearer <key>` on protected routes, attach `user_id` to request | All business routes secured |
 | F01.4 | `[ ]` **User-scoped resource isolation** — tasks, projects, runs filtered by authenticated user | No cross-user data leak |
@@ -386,7 +386,7 @@ Phase D — Execute Mode & learning
 
 | Feature | Name | Done | Sub-features |
 |---------|------|------|--------------|
-| F01 | Authentication & API Security | 0/5 | ⬜⬜⬜⬜⬜ |
+| F01 | Authentication & API Security | 1/5 | ⬜⬜⬜⬜⬜ |
 | F02 | User Preferences & Onboarding Policy | 0/5 | ⬜⬜⬜⬜⬜ |
 | F03 | Task & Run Management API | 0/5 | ⬜⬜⬜⬜⬜ |
 | F04 | Pipeline Orchestrator | 0/5 | ⬜⬜⬜⬜⬜ |
@@ -406,7 +406,7 @@ Phase D — Execute Mode & learning
 | F18 | Codebase Indexer | 0/5 | ⬜⬜⬜⬜⬜ |
 | F19 | Relevant File Retriever | 0/5 | ⬜⬜⬜⬜⬜ |
 | F20 | Bridge Sync & Event Ingestion | 0/5 | ⬜⬜⬜⬜⬜ |
-| **TOTAL** | | **0/100** | |
+| **TOTAL** | | **1/100** | |
 
 ---
 
