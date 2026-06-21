@@ -43,6 +43,7 @@ docker compose up --build
 
 - [System Architecture](docs/ARCHITECTURE.md)
 - [Backend Feature Tracker](docs/BACKEND_FEATURES.md) — 20 features, 100 sub-items
+- [Coding Standards](docs/CODING_STANDARDS.md) — SOLID, logging, DB, patterns
 
 ## Stack
 

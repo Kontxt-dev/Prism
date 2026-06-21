@@ -2,7 +2,8 @@
 
 > **Purpose:** Track all production backend capabilities. No scaffold-only or “verify it works” items — every row is a real feature the product needs.  
 > **Scope:** Backend only (`backend/`). Frontend and Bridge have separate trackers.  
-> **Total:** 20 features × 5 sub-features = **100 trackable items**
+> **Total:** 20 features × 5 sub-features = **100 trackable items**  
+> **How to build:** Follow [CODING_STANDARDS.md](./CODING_STANDARDS.md) for file layout, SOLID, logging, and migrations.
 
 ---
 
