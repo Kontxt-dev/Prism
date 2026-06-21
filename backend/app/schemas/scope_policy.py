@@ -1,7 +1,7 @@
 from pydantic import BaseModel, Field
 
 from app.core.enums import OutputFormat, ScopeMode
-from app.schemas.user_preference import ChangeBudget
+from app.schemas.change_budget import ChangeBudget
 
 
 class ScopePolicy(BaseModel):

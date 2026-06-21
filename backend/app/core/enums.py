@@ -119,3 +119,20 @@ class ProjectConnectionChoice(StrEnum):
     SKIP = "skip"
     BRIDGE = "bridge"
     MANUAL = "manual"
+
+
+class PreferenceChangeSource(StrEnum):
+    MANUAL = "manual"
+    ONBOARDING = "onboarding"
+    LEARNING = "learning"
+    PRESET = "preset"
+    RESET_LEARNED = "reset_learned"
+    RESET_DEFAULTS = "reset_defaults"
+    PROJECT_OVERRIDE = "project_override"
+    ONBOARDING_SKIP = "onboarding_skip"
+
+
+class PreferencePresetId(StrEnum):
+    MINIMAL_FIX = "minimal-fix"
+    FEATURE_WORK = "feature-work"
+    GREENFIELD_BUILD = "greenfield-build"

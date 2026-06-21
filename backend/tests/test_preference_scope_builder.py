@@ -29,6 +29,7 @@ def _preference(**overrides) -> UserPreference:
         "default_mode": ScopeMode.COMPANION,
         "default_approval_mode": ApprovalMode.STEP,
         "change_budget_json": DEFAULT_CHANGE_BUDGET.model_dump(mode="json"),
+        "change_budget_version": 1,
     }
     defaults.update(overrides)
     return UserPreference(**defaults)

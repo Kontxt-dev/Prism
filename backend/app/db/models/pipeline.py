@@ -45,6 +45,7 @@ class PromptRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     graph_json: Mapped[dict | None] = mapped_column(JSONB)
     scope_policy_json: Mapped[dict | None] = mapped_column(JSONB)
+    user_preferences_json: Mapped[dict | None] = mapped_column(JSONB)
     approval_mode: Mapped[str] = mapped_column(
         String(16),
         nullable=False,

@@ -6,7 +6,8 @@ import pytest
 from app.core.enums import ApprovalMode, ExpertiseLevel, OutputStyle, RefactorLevel, ScopeMode
 from app.db.models.user import UserPreference
 from app.core.scope_defaults import DEFAULT_CHANGE_BUDGET
-from app.schemas.user_preference import ChangeBudget, UserPreferenceUpdateRequest
+from app.schemas.change_budget import ChangeBudget
+from app.schemas.user_preference import UserPreferenceUpdateRequest
 from app.services.user_preference_service import UserPreferenceService
 
 
@@ -16,8 +17,13 @@ def preference_repository() -> AsyncMock:
 
 
 @pytest.fixture
-def preference_service(preference_repository: AsyncMock) -> UserPreferenceService:
-    return UserPreferenceService(preference_repository)
+def audit_repository() -> AsyncMock:
+    return AsyncMock()
+
+
+@pytest.fixture
+def preference_service(preference_repository: AsyncMock, audit_repository: AsyncMock) -> UserPreferenceService:
+    return UserPreferenceService(preference_repository, audit_repository)
 
 
 @pytest.mark.asyncio

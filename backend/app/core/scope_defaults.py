@@ -1,5 +1,7 @@
 from app.core.enums import OutputFormat, RefactorLevel, ScopeMode
-from app.schemas.user_preference import ChangeBudget
+from app.schemas.change_budget import ChangeBudget
+
+CHANGE_BUDGET_VERSION = 1
 
 DEFAULT_CHANGE_BUDGET = ChangeBudget(
     max_files_to_edit=3,

@@ -27,11 +27,6 @@ from app.schemas.user import (
     UserRegisterRequest,
     UserResponse,
 )
-from app.schemas.user_preference import (
-    UserPreferenceResponse,
-    UserPreferenceUpdateRequest,
-    build_user_preference_response,
-)
 from app.services.onboarding_service import OnboardingService
 from app.services.session_service import AuthTokens, SessionService
 from app.services.user_preference_service import UserPreferenceService
@@ -155,27 +150,6 @@ async def get_current_user_profile(
     current_user: User = Depends(get_current_user),
 ) -> UserResponse:
     return UserResponse.model_validate(current_user)
-
-
-@users_router.get("/me/preferences", response_model=UserPreferenceResponse)
-async def get_current_user_preferences(
-    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
-    current_user: User = Depends(get_current_user),
-    preference_service: UserPreferenceService = Depends(get_user_preference_service),
-) -> UserPreferenceResponse:
-    preference = await preference_service.get_or_create(current_user.id)
-    return build_user_preference_response(preference)
-
-
-@users_router.patch("/me/preferences", response_model=UserPreferenceResponse)
-async def update_current_user_preferences(
-    body: UserPreferenceUpdateRequest,
-    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
-    current_user: User = Depends(get_current_user),
-    preference_service: UserPreferenceService = Depends(get_user_preference_service),
-) -> UserPreferenceResponse:
-    preference = await preference_service.update(current_user.id, body)
-    return build_user_preference_response(preference)
 
 
 @users_router.post("/me/onboarding", response_model=OnboardingApplyResponse)

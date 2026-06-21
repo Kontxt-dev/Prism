@@ -11,6 +11,7 @@ from app.db.base import Base
 from app.db.mixins import CreatedAtMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.db.models.project_preference import ProjectPreference
     from app.db.models.task import Task
     from app.db.models.user import User
 
@@ -52,6 +53,11 @@ class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
     tasks: Mapped[list["Task"]] = relationship(back_populates="project")
+    preferences: Mapped["ProjectPreference | None"] = relationship(
+        back_populates="project",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
 
     __table_args__ = (
         UniqueConstraint("user_id", "root_path", name="uq_projects_user_id_root_path"),

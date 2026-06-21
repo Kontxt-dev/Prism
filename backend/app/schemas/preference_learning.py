@@ -8,3 +8,4 @@ class PreferenceLearningResult(BaseModel):
     output_style: OutputStyle | None = None
     domain_tags_added: list[str] = []
     constraints_added: list[str] = []
+    skipped_reason: str | None = None

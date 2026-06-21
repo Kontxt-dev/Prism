@@ -12,11 +12,17 @@ from app.core.security import API_KEY_PREFIX, decode_access_token
 from app.db.models.user import User
 from app.db.session import get_db_session
 from app.repositories.feedback_repository import FeedbackRepository
+from app.repositories.preference_audit_repository import PreferenceAuditRepository
+from app.repositories.project_preference_repository import ProjectPreferenceRepository
+from app.repositories.project_repository import ProjectRepository
+from app.repositories.prompt_run_repository import PromptRunRepository
 from app.repositories.user_preference_repository import UserPreferenceRepository
 from app.repositories.user_repository import UserRepository
 from app.services.context_assembler import ContextAssembler
 from app.services.onboarding_service import OnboardingService
 from app.services.preference_learning_service import PreferenceLearningService
+from app.services.preference_policy_service import PreferencePolicyService
+from app.services.project_preference_service import ProjectPreferenceService
 from app.services.rate_limit_service import RateLimitService, get_rate_limit_policy, get_rate_limit_service
 from app.services.session_service import SessionService, get_session_service
 from app.services.user_preference_service import UserPreferenceService
@@ -86,10 +92,17 @@ def get_user_preference_repository(
     return UserPreferenceRepository(session)
 
 
+def get_preference_audit_repository(
+    session: AsyncSession = Depends(get_db),
+) -> PreferenceAuditRepository:
+    return PreferenceAuditRepository(session)
+
+
 def get_user_preference_service(
     preference_repository: UserPreferenceRepository = Depends(get_user_preference_repository),
+    audit_repository: PreferenceAuditRepository = Depends(get_preference_audit_repository),
 ) -> UserPreferenceService:
-    return UserPreferenceService(preference_repository)
+    return UserPreferenceService(preference_repository, audit_repository)
 
 
 def get_onboarding_service(
@@ -98,10 +111,54 @@ def get_onboarding_service(
     return OnboardingService(preference_service)
 
 
+def get_project_repository(session: AsyncSession = Depends(get_db)) -> ProjectRepository:
+    return ProjectRepository(session)
+
+
+def get_project_preference_repository(
+    session: AsyncSession = Depends(get_db),
+) -> ProjectPreferenceRepository:
+    return ProjectPreferenceRepository(session)
+
+
+def get_prompt_run_repository(session: AsyncSession = Depends(get_db)) -> PromptRunRepository:
+    return PromptRunRepository(session)
+
+
 def get_context_assembler(
     preference_service: UserPreferenceService = Depends(get_user_preference_service),
+    project_repository: ProjectRepository = Depends(get_project_repository),
+    project_preference_repository: ProjectPreferenceRepository = Depends(get_project_preference_repository),
+    prompt_run_repository: PromptRunRepository = Depends(get_prompt_run_repository),
 ) -> ContextAssembler:
-    return ContextAssembler(preference_service)
+    return ContextAssembler(
+        preference_service,
+        project_repository,
+        project_preference_repository,
+        prompt_run_repository,
+    )
+
+
+def get_preference_policy_service(
+    preference_service: UserPreferenceService = Depends(get_user_preference_service),
+    project_repository: ProjectRepository = Depends(get_project_repository),
+    project_preference_repository: ProjectPreferenceRepository = Depends(get_project_preference_repository),
+    audit_repository: PreferenceAuditRepository = Depends(get_preference_audit_repository),
+) -> PreferencePolicyService:
+    return PreferencePolicyService(
+        preference_service,
+        project_repository,
+        project_preference_repository,
+        audit_repository,
+    )
+
+
+def get_project_preference_service(
+    project_repository: ProjectRepository = Depends(get_project_repository),
+    project_preference_repository: ProjectPreferenceRepository = Depends(get_project_preference_repository),
+    preference_service: UserPreferenceService = Depends(get_user_preference_service),
+) -> ProjectPreferenceService:
+    return ProjectPreferenceService(project_repository, project_preference_repository, preference_service)
 
 
 def get_feedback_repository(session: AsyncSession = Depends(get_db)) -> FeedbackRepository:

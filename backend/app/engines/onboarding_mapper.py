@@ -14,7 +14,8 @@ from app.core.enums import (
 from app.core.scope_defaults import MODE_MAX_PROMPTS, output_format_for_mode
 from app.schemas.onboarding import OnboardingAnswersRequest
 from app.schemas.scope_policy import ScopePolicy
-from app.schemas.user_preference import ChangeBudget, UserPreferenceUpdateRequest
+from app.schemas.change_budget import ChangeBudget
+from app.schemas.user_preference import UserPreferenceUpdateRequest
 
 
 @dataclass(frozen=True)

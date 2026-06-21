@@ -1,5 +1,6 @@
 from uuid import UUID
 
+from app.core.enums import PreferenceChangeSource
 from app.core.logging import bind_context, get_logger
 from app.engines.onboarding_mapper import OnboardingPreferenceMapping, map_onboarding_answers
 from app.schemas.onboarding import OnboardingAnswersRequest, OnboardingApplyResponse
@@ -22,7 +23,12 @@ class OnboardingService:
         answers: OnboardingAnswersRequest,
     ) -> OnboardingApplyResponse:
         mapping = self.map_answers(answers)
-        preference = await self._preferences.update(user_id, mapping.preferences)
+        preference = await self._preferences.update(
+            user_id,
+            mapping.preferences,
+            source=PreferenceChangeSource.ONBOARDING,
+        )
+        preference = await self._preferences.mark_onboarding_complete(user_id, skipped=False)
 
         bind_context(user_id=str(user_id))
         logger.info(
@@ -39,3 +45,8 @@ class OnboardingService:
             preferences=build_user_preference_response(preference),
             scope_policy=mapping.scope_policy,
         )
+
+    async def skip_onboarding(self, user_id: UUID) -> None:
+        await self._preferences.mark_onboarding_complete(user_id, skipped=True)
+        bind_context(user_id=str(user_id))
+        logger.info("onboarding.skipped", user_id=str(user_id))
