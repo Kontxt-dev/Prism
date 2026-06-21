@@ -81,6 +81,23 @@ class PromptRunService:
 
         return build_prompt_run_response(run)
 
+    async def list_runs_for_task(self, user_id: UUID, task_id: UUID) -> list[PromptRunResponse]:
+        task = await self._tasks.get_by_id_for_user(task_id, user_id)
+        if task is None:
+            raise NotFoundError("Task", str(task_id))
+
+        runs = await self._runs.list_for_task(task_id, user_id)
+
+        bind_context(user_id=str(user_id), task_id=str(task_id))
+        logger.info(
+            "prompt_run.listed_for_task",
+            user_id=str(user_id),
+            task_id=str(task_id),
+            run_count=len(runs),
+        )
+
+        return [build_prompt_run_response(run) for run in runs]
+
     async def get_run(self, user_id: UUID, run_id: UUID) -> PromptRunResponse:
         run = await self._runs.get_by_id_for_user(run_id, user_id)
         if run is None:

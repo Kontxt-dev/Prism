@@ -39,6 +39,16 @@ async def get_task(
     return await task_service.get_task(current_user.id, task_id)
 
 
+@router.get("/{task_id}/runs", response_model=list[PromptRunResponse])
+async def list_prompt_runs_for_task(
+    task_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    prompt_run_service: PromptRunService = Depends(get_prompt_run_service),
+) -> list[PromptRunResponse]:
+    return await prompt_run_service.list_runs_for_task(current_user.id, task_id)
+
+
 @router.post("/{task_id}/runs", response_model=PromptRunResponse, status_code=status.HTTP_201_CREATED)
 async def create_prompt_run(
     task_id: UUID,
