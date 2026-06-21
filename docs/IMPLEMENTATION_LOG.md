@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `96f4978` — F03.4 create prompt run API
+**Last updated:** 2026-06-21 · **Latest commit:** `043c33c` — F03.5 get run and nodes query APIs
 
 ---
 
@@ -50,11 +50,12 @@ When you commit a feature, bug fix, or meaningful refactor:
 | Clarify task | ✅ Done | Answer missing-info questions on a paused task; pipeline resume signal when done |
 | Get task status | ✅ Done | Poll task status and typed `parsed_intent` by id |
 | Create prompt run | ✅ Done | Start a run for a task with scope policy + preference snapshot |
-| Task pipeline (runs query → export) | ⬜ Partial | Create run works; GET run/nodes not yet |
+| Get run & nodes | ✅ Done | Poll run status/graph and list node prompts + execution status |
+| Task pipeline (export) | ⬜ Partial | Run query works; export endpoint not yet |
 | Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 149 backend tests passing (as of `96f4978`).
+**Tests:** 158 backend tests passing (as of `043c33c`).
 
 ---
 
@@ -323,6 +324,7 @@ Chronological record of shipped work (newest last within each phase).
 | `51fc54b` | **F03.2** — `POST /api/v1/tasks/{id}/clarify` merge answers into intent, resume pipeline |
 | `8b19faa` | **F03.3** — `GET /api/v1/tasks/{id}` task status + typed ParsedIntent |
 | `96f4978` | **F03.4** — `POST /api/v1/tasks/{id}/runs` create prompt run with scope policy |
+| `043c33c` | **F03.5** — `GET /api/v1/runs/{id}`, `GET /api/v1/runs/{id}/nodes` run status + node queries |
 
 ---
 
@@ -678,7 +680,7 @@ Pipeline stages (parsing, scoping, etc.) are **not** started yet — that’s F0
 
 #### Not wired yet
 
-- F03.5 GET run/nodes, F04 orchestrator
+- F04 orchestrator
 - Frontend “new task” UI
 
 ---
@@ -789,7 +791,7 @@ GET /api/v1/tasks/{id}
 
 #### Not wired yet
 
-- F03.5 GET run/nodes, F04 orchestrator
+- F04 orchestrator auto-creates runs
 - Frontend task status UI
 
 ---
@@ -845,9 +847,69 @@ POST /api/v1/tasks/{id}/runs
 
 #### Not wired yet
 
-- F03.5 GET run / GET nodes
 - F04 orchestrator auto-creates runs
 - F08 graph builder populates `graph_json` automatically
+
+---
+
+### F03.5 — Get run & list nodes
+
+**Commit:** `043c33c`
+
+#### What we built
+
+- `GET /api/v1/runs/{run_id}` — fetch run status, scope policy, and `graph_json`
+- `GET /api/v1/runs/{run_id}/nodes` — list all nodes with full prompts, target files, model, results, and status
+- **`PromptNodeRepository`** — list nodes for a run ordered by `exec_order`
+- **`PromptNodeResponse`** schema + `build_prompt_node_response()` mapper
+- **`PromptRunService.get_run()`** and **`list_run_nodes()`** — user-scoped via run ownership
+- New **`runs`** router registered at `/api/v1/runs`
+
+**New files:** `repositories/prompt_node_repository.py`, `api/routes/runs.py`, `tests/test_runs_get_api.py`
+
+#### Why
+
+The frontend needs to poll run progress and render the plan (graph + nodes) without re-fetching the whole task. Node listing exposes optimized prompts and execution results for approval UI (F11) and export (F12).
+
+#### How (simple)
+
+1. Verify run belongs to authenticated user.
+2. For GET run → return `PromptRunResponse` (same shape as create).
+3. For GET nodes → load all `prompt_nodes` for that run, ordered by execution order.
+4. Foreign or unknown run id → 404.
+
+#### User impact
+
+- After creating a run, poll `/runs/{id}` to see status and graph as the pipeline fills them in.
+- Call `/runs/{id}/nodes` to see each step’s prompts, target files, and completion state.
+- Works with JWT or API key auth.
+
+#### App behaviour
+
+```text
+GET /api/v1/runs/{id}
+  → auth + read rate limit
+  → load prompt_runs WHERE id AND user_id
+  → 200 PromptRunResponse
+
+GET /api/v1/runs/{id}/nodes
+  → auth + read rate limit
+  → verify run ownership
+  → SELECT prompt_nodes ORDER BY exec_order
+  → 200 list[PromptNodeResponse]
+```
+
+#### Key endpoints
+
+| Method | Path | Response |
+|--------|------|----------|
+| GET | `/api/v1/runs/{id}` | `200` PromptRunResponse |
+| GET | `/api/v1/runs/{id}/nodes` | `200` list[PromptNodeResponse] |
+
+#### Not wired yet
+
+- F04 orchestrator populates nodes automatically (F08)
+- F12 export bundles run + nodes
 
 ---
 
@@ -879,16 +941,16 @@ You can create an account and land in the app in a browser.
 Build order from the feature tracker:
 
 ```text
-F03.5 (GET run/nodes) → F04 (orchestrator) → F05 (intent parser) → …
+F04 (orchestrator) → F05 (intent parser) → …
 ```
 
 **Immediate gaps:**
 
 | Gap | Feature | Effect today |
 |-----|---------|--------------|
-| No GET run API | F03.5 | Can create runs but can't fetch run details yet |
 | No orchestrator | F04 | Runs created manually; pipeline doesn't auto-advance |
 | No intent parser | F05 | Nothing auto-sets `clarifying` + `missing_info` yet |
+| No graph builder | F08 | `graph_json` and nodes must be seeded manually until F08 |
 | No feedback API | F15 | Learning service never triggered by user actions |
 | No task/run UI | Frontend | APIs only |
 
