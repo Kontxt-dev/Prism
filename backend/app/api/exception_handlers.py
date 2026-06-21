@@ -1,0 +1,47 @@
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+from app.core.exceptions import DomainError
+from app.core.logging import get_correlation_id, get_logger
+
+logger = get_logger(__name__)
+
+_STATUS_MAP: dict[str, int] = {
+    "not_found": 404,
+    "unauthorized": 401,
+    "forbidden": 403,
+    "conflict": 409,
+    "validation_error": 422,
+    "rate_limit_exceeded": 429,
+    "domain_error": 400,
+}
+
+
+async def domain_error_handler(_request: Request, exc: DomainError) -> JSONResponse:
+    status = _STATUS_MAP.get(exc.code, 400)
+    logger.warning(
+        "http.domain_error",
+        error_code=exc.code,
+        message=exc.message,
+        status_code=status,
+    )
+    return JSONResponse(
+        status_code=status,
+        content={
+            "error": exc.code,
+            "message": exc.message,
+            "correlation_id": get_correlation_id(),
+        },
+    )
+
+
+async def unhandled_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    logger.error("http.unhandled_error", exc_info=exc)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": "internal_error",
+            "message": "An unexpected error occurred",
+            "correlation_id": get_correlation_id(),
+        },
+    )
