@@ -16,6 +16,12 @@ logger = get_logger(__name__)
 
 
 @asynccontextmanager
+async def test_lifespan(app: FastAPI):
+    configure_logging()
+    yield
+
+
+@asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_logging()
     await init_db()
@@ -25,12 +31,12 @@ async def lifespan(app: FastAPI):
     logger.info("app.stopped")
 
 
-def create_app() -> FastAPI:
+def create_app(*, testing: bool = False) -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
         description="Prompt orchestration API — plans, scopes, and optimizes prompts.",
-        lifespan=lifespan,
+        lifespan=test_lifespan if testing else lifespan,
     )
 
     app.add_middleware(RequestLoggingMiddleware)
