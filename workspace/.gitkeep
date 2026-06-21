@@ -1,0 +1,2 @@
+# Placeholder for user project mounts (read-only in Docker)
+# Connect repos via POST /api/v1/projects (F17)
