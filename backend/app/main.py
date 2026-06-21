@@ -13,6 +13,7 @@ from app.core.logging import configure_logging, get_logger
 from app.db.session import close_db, init_db
 from app.infrastructure.redis_client import close_redis, init_redis
 from app.services.rate_limit_service import init_rate_limit_service, refresh_rate_limit_policies
+from app.services.session_service import init_session_service
 
 logger = get_logger(__name__)
 
@@ -42,6 +43,7 @@ def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None)
 
     refresh_rate_limit_policies()
     init_rate_limit_service(testing=testing, enabled=enabled)
+    init_session_service(testing=testing)
 
     app = FastAPI(
         title=settings.app_name,
