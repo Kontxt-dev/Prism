@@ -4,10 +4,12 @@ from app.db.models.project import Project, ProjectEvent, ProjectFile
 from app.db.models.project_preference import ProjectPreference
 from app.db.models.task import Task
 from app.db.models.user import User, UserPreference
+from app.db.models.user_connection import UserConnection
 
 __all__ = [
     "User",
     "UserPreference",
+    "UserConnection",
     "Project",
     "ProjectFile",
     "ProjectEvent",

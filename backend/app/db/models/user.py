@@ -13,6 +13,7 @@ from app.db.mixins import TimestampMixin, UUIDPrimaryKeyMixin
 if TYPE_CHECKING:
     from app.db.models.project import Project
     from app.db.models.task import Task
+    from app.db.models.user_connection import UserConnection
 
 
 class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -36,6 +37,10 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     projects: Mapped[list["Project"]] = relationship(back_populates="user")
     tasks: Mapped[list["Task"]] = relationship(back_populates="user")
+    connections: Mapped[list["UserConnection"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
 
 class UserPreference(TimestampMixin, Base):

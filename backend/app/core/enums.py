@@ -143,3 +143,21 @@ class PreferencePresetId(StrEnum):
     MINIMAL_FIX = "minimal-fix"
     FEATURE_WORK = "feature-work"
     GREENFIELD_BUILD = "greenfield-build"
+
+
+class ConnectionStatus(StrEnum):
+    DISCONNECTED = "disconnected"
+    PENDING = "pending"
+    CONNECTED = "connected"
+    ERROR = "error"
+
+
+class ConnectorCategory(StrEnum):
+    AI_ASSISTANT = "ai_assistant"
+    DEV_TOOL = "dev_tool"
+    OBSERVABILITY = "observability"
+
+
+class ConnectorAvailability(StrEnum):
+    AVAILABLE = "available"
+    COMING_SOON = "coming_soon"
