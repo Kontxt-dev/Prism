@@ -1,18 +1,17 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { CheckCircle2, Download, Loader2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { CheckCircle2, Copy, Loader2, RefreshCw, Terminal, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { BRIDGE_DOWNLOAD_URL } from "@/config/connectors";
 import { getConnection } from "@/lib/api/connections";
 import { formatApiError } from "@/lib/api-client";
-import type { ConnectStartResponse } from "@/lib/types/backend";
+import type { PairStartResponse } from "@/lib/types/backend";
 
-type Step = "intro" | "download" | "waiting" | "connected";
+type Step = "code" | "waiting" | "connected";
 
 interface ConnectCursorModalProps {
   open: boolean;
-  pairing: ConnectStartResponse | null;
+  pairing: PairStartResponse | null;
   onClose: () => void;
   onConnected: () => void;
 }
@@ -23,18 +22,34 @@ export function ConnectCursorModal({
   onClose,
   onConnected,
 }: ConnectCursorModalProps) {
-  const [step, setStep] = useState<Step>("intro");
+  const [step, setStep] = useState<Step>("code");
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState(0);
 
+  // Reset on open
   useEffect(() => {
-    if (open) {
-      setStep("intro");
+    if (open && pairing) {
+      setStep("code");
       setError(null);
+      setCopied(false);
+      setSecondsLeft(pairing.expires_in_seconds);
     }
-  }, [open, pairing?.device_token]);
+  }, [open, pairing]);
 
+  // Countdown
   useEffect(() => {
-    if (!open || step !== "waiting" || !pairing) return;
+    if (!open || !pairing) return;
+    const id = setInterval(() => {
+      setSecondsLeft((s) => Math.max(0, s - 1));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [open, pairing]);
+
+  // Poll for connection when waiting
+  useEffect(() => {
+    if (!open || step !== "waiting") return;
 
     let cancelled = false;
     const poll = async () => {
@@ -46,23 +61,34 @@ export function ConnectCursorModal({
           onConnected();
         }
       } catch (err) {
-        if (!cancelled) {
-          setError(formatApiError(err, "Could not check connection status"));
-        }
+        if (!cancelled) setError(formatApiError(err, "Could not check connection status"));
       }
     };
 
     void poll();
-    const interval = window.setInterval(() => void poll(), 2500);
+    const id = window.setInterval(() => void poll(), 2500);
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
+      window.clearInterval(id);
     };
-  }, [open, step, pairing, onConnected]);
+  }, [open, step, onConnected]);
 
   if (!open || !pairing) return null;
 
-  const bridgeUrl = pairing.bridge_url || `${BRIDGE_DOWNLOAD_URL}?token=${pairing.device_token}`;
+  const code = pairing.pairing_code; // e.g. "ABCD-1234"
+  const mins = Math.floor(secondsLeft / 60);
+  const secs = secondsLeft % 60;
+  const expired = secondsLeft === 0;
+
+  const copyCode = async () => {
+    await navigator.clipboard.writeText(code);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  // CLI install snippets
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+  const loginCmd = `prism-bridge login ${code} --api-url ${apiUrl}`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -89,71 +115,99 @@ export function ConnectCursorModal({
           {step === "connected" ? "Cursor is connected" : "Link Prism to Cursor"}
         </h2>
 
-        {step === "intro" && (
-          <div className="mt-6 space-y-4 text-sm text-white/55">
-            <p>
-              Prism Bridge runs on your machine, writes Cursor&apos;s MCP config, and keeps your
-              workspace in sync with the cloud context hub.
+        {/* ── Step: show code ───────────────────────────────────────────── */}
+        {step === "code" && (
+          <div className="mt-6 space-y-5">
+            <p className="text-sm text-white/55">
+              Run the Prism Bridge CLI and enter this code. Bridge will write your Cursor MCP
+              config automatically.
             </p>
-            <ol className="space-y-2 pl-4">
-              <li>1. Download and open Prism Bridge</li>
-              <li>2. Bridge pairs with your account automatically</li>
-              <li>3. Restart Cursor once if prompted</li>
-            </ol>
-            <Button
-              onClick={() => setStep("download")}
-              className="mt-4 bg-white text-void hover:bg-white/90"
-            >
-              Continue
-            </Button>
-          </div>
-        )}
 
-        {step === "download" && (
-          <div className="mt-6 space-y-4 text-sm text-white/55">
-            <p>Download Bridge, then open it — it will use your pairing token automatically.</p>
-            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-4">
-              <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">
-                Pairing token
-              </p>
-              <p className="mt-2 break-all font-mono text-xs text-white/70">
-                {pairing.device_token}
-              </p>
+            {/* Pairing code display */}
+            <div className="flex items-center justify-between rounded-xl border border-prism-cyan/30 bg-prism-cyan/[0.06] px-5 py-4">
+              <span className="font-mono text-3xl font-bold tracking-[0.25em] text-white">
+                {code}
+              </span>
+              <button
+                type="button"
+                onClick={() => void copyCode()}
+                className="ml-4 rounded-lg p-2 text-white/40 hover:bg-white/[0.06] hover:text-white/70"
+                title="Copy code"
+              >
+                {copied ? (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-300" />
+                ) : (
+                  <Copy className="h-4 w-4" />
+                )}
+              </button>
             </div>
-            <div className="flex flex-wrap gap-3">
-              <a href={bridgeUrl} target="_blank" rel="noreferrer">
-                <Button className="bg-white text-void hover:bg-white/90">
-                  <Download className="mr-2 h-4 w-4" />
-                  Download Bridge
-                </Button>
-              </a>
+
+            {/* Expiry */}
+            {expired ? (
+              <p className="text-sm text-red-300/80">Code expired — close and try again.</p>
+            ) : (
+              <p className="text-xs text-white/35">
+                Expires in {mins}:{secs.toString().padStart(2, "0")}
+              </p>
+            )}
+
+            {/* CLI snippet */}
+            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-4">
+              <p className="mb-2 flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-white/30">
+                <Terminal className="h-3 w-3" />
+                Terminal
+              </p>
+              <pre className="overflow-x-auto font-mono text-xs text-white/60">
+                {loginCmd}
+              </pre>
+            </div>
+
+            <div className="flex items-center gap-3 pt-1">
               <Button
                 onClick={() => setStep("waiting")}
-                className="glass text-white/70 hover:text-white"
+                disabled={expired}
+                className="bg-white text-void hover:bg-white/90"
               >
-                I opened Bridge
+                I ran the command
               </Button>
+            <Button
+              onClick={onClose}
+              className="text-white/40 hover:text-white/60"
+            >
+              Cancel
+            </Button>
             </div>
           </div>
         )}
 
+        {/* ── Step: waiting ─────────────────────────────────────────────── */}
         {step === "waiting" && (
-          <div className="mt-6 flex flex-col items-center py-6 text-center">
+          <div className="mt-8 flex flex-col items-center py-6 text-center">
             <Loader2 className="h-8 w-8 animate-spin text-prism-cyan/80" />
-            <p className="mt-4 text-sm text-white/55">
-              Waiting for Bridge to connect…
-            </p>
+            <p className="mt-4 text-sm text-white/55">Waiting for Bridge to connect…</p>
             <p className="mt-2 font-mono text-xs text-white/35">
-              Keep Bridge open on this machine
+              Keep the terminal open on this machine
             </p>
+            <button
+              type="button"
+              onClick={() => setStep("code")}
+              className="mt-6 flex items-center gap-1.5 text-xs text-white/30 hover:text-white/50"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Back to code
+            </button>
           </div>
         )}
 
+        {/* ── Step: connected ───────────────────────────────────────────── */}
         {step === "connected" && (
-          <div className="mt-6 flex flex-col items-center py-6 text-center">
+          <div className="mt-8 flex flex-col items-center py-6 text-center">
             <CheckCircle2 className="h-10 w-10 text-emerald-300/90" />
             <p className="mt-4 text-sm text-white/60">
               Cursor can now pull context from Prism via MCP.
+            </p>
+            <p className="mt-1 text-xs text-white/30">
+              Restart Cursor once if tools don't appear immediately.
             </p>
             <Button onClick={onClose} className="mt-6 bg-white text-void hover:bg-white/90">
               Done

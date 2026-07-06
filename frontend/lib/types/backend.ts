@@ -115,6 +115,69 @@ export interface ConnectStartResponse {
   mcp_config_hint: Record<string, string>;
 }
 
+// ── Pairing flow ─────────────────────────────────────────────────────────────
+
+export interface PairStartResponse {
+  pairing_code: string;        // e.g. "ABCD-1234"
+  expires_in_seconds: number;  // 900
+  connector_slug: string;
+}
+
+// ── Project registry ─────────────────────────────────────────────────────────
+
+export type IndexStatus = "pending" | "indexing" | "ready" | "failed";
+export type ProjectSource = "manual" | "bridge";
+
+export interface Project {
+  id: string;
+  name: string;
+  root_path: string;
+  source: ProjectSource;
+  index_status: IndexStatus;
+  index_error: string | null;
+  file_count: number;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectList {
+  projects: Project[];
+  count: number;
+}
+
+export interface ProjectConnectRequest {
+  name: string;
+  root_path: string;
+}
+
+export interface ReindexResponse {
+  project_id: string;
+  index_status: IndexStatus;
+  message: string;
+}
+
+export interface ProjectFile {
+  id: string;
+  path: string;
+  language: string | null;
+  summary: string | null;
+  symbol_count: number | null;
+  last_indexed_at: string | null;
+}
+
+export interface RelevantFilesRequest {
+  task: string;
+  limit?: number;
+}
+
+export interface ScoredFile {
+  path: string;
+  language: string | null;
+  summary: string | null;
+  score: number;
+}
+
 export interface ParsedIntent {
   goal: string;
   complexity: number;

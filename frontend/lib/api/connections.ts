@@ -3,6 +3,7 @@ import type {
   ConnectStartResponse,
   ConnectionDetail,
   ConnectionList,
+  PairStartResponse,
 } from "@/lib/types/backend";
 
 export async function listConnections(): Promise<ConnectionList> {
@@ -15,6 +16,13 @@ export async function getConnection(connectorSlug: string): Promise<ConnectionDe
 
 export async function startConnection(connectorSlug: string): Promise<ConnectStartResponse> {
   return authJson<ConnectStartResponse>(`/api/v1/connections/${connectorSlug}/connect`, {
+    method: "POST",
+  });
+}
+
+/** Prod pairing flow — returns an 8-char code to show the user */
+export async function startPairing(connectorSlug: string): Promise<PairStartResponse> {
+  return authJson<PairStartResponse>(`/api/v1/connections/${connectorSlug}/pair`, {
     method: "POST",
   });
 }

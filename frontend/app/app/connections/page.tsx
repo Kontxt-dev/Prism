@@ -10,17 +10,17 @@ import { CONNECTOR_ACCENT, CONNECTOR_CATEGORY_LABELS } from "@/config/connectors
 import {
   disconnectConnection,
   listConnections,
-  startConnection,
+  startPairing,
 } from "@/lib/api/connections";
 import { formatApiError } from "@/lib/api-client";
-import type { ConnectStartResponse, ConnectorCategory, ConnectorWithState } from "@/lib/types/backend";
+import type { ConnectorCategory, ConnectorWithState, PairStartResponse } from "@/lib/types/backend";
 
 export default function ConnectionsPage() {
   const { data, loading, error, reload } = useAsyncData(() => listConnections());
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
-  const [pairing, setPairing] = useState<ConnectStartResponse | null>(null);
+  const [pairing, setPairing] = useState<PairStartResponse | null>(null);
 
   const grouped = useMemo(() => {
     if (!data) return new Map<ConnectorCategory, ConnectorWithState[]>();
@@ -38,12 +38,11 @@ export default function ConnectionsPage() {
     setBusySlug(slug);
     setMessage(null);
     try {
-      const started = await startConnection(slug);
+      const started = await startPairing(slug);
       setPairing(started);
       setModalOpen(true);
-      reload();
     } catch (err) {
-      setMessage(formatApiError(err, "Could not start connection"));
+      setMessage(formatApiError(err, "Could not start pairing"));
     } finally {
       setBusySlug(null);
     }
