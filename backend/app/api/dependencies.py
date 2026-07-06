@@ -11,6 +11,7 @@ from app.core.logging import bind_context
 from app.core.security import API_KEY_PREFIX, decode_access_token
 from app.db.models.user import User
 from app.db.session import get_db_session
+from app.repositories.connection_repository import ConnectionRepository
 from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.preference_audit_repository import PreferenceAuditRepository
 from app.repositories.project_preference_repository import ProjectPreferenceRepository
@@ -20,6 +21,7 @@ from app.repositories.prompt_run_repository import PromptRunRepository
 from app.repositories.task_repository import TaskRepository
 from app.repositories.user_preference_repository import UserPreferenceRepository
 from app.repositories.user_repository import UserRepository
+from app.services.connection_service import ConnectionService
 from app.services.context_assembler import ContextAssembler
 from app.services.onboarding_service import OnboardingService
 from app.services.preference_learning_service import PreferenceLearningService
@@ -78,6 +80,16 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         except Exception:
             await session.rollback()
             raise
+
+
+def get_connection_repository(session: AsyncSession = Depends(get_db)) -> ConnectionRepository:
+    return ConnectionRepository(session)
+
+
+def get_connection_service(
+    connection_repository: ConnectionRepository = Depends(get_connection_repository),
+) -> ConnectionService:
+    return ConnectionService(connection_repository)
 
 
 def get_user_repository(session: AsyncSession = Depends(get_db)) -> UserRepository:
