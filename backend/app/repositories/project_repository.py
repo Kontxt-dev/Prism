@@ -1,8 +1,10 @@
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
-from app.db.models.project import Project
+from app.db.models.project import Project, ProjectEvent, ProjectFile
 from app.repositories.base import UserScopedRepository
 
 
@@ -16,6 +18,131 @@ class ProjectRepository(UserScopedRepository[Project]):
         user_id: UUID,
         name: str,
         root_path: str,
+        source: str = "manual",
     ) -> Project:
-        project = Project(user_id=user_id, name=name, root_path=root_path)
+        project = Project(user_id=user_id, name=name, root_path=root_path, source=source)
         return await self.add(project)
+
+    async def get_by_path_for_user(self, user_id: UUID, root_path: str) -> Project | None:
+        stmt = select(Project).where(
+            Project.user_id == user_id,
+            Project.root_path == root_path,
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_with_files(self, project_id: UUID, user_id: UUID) -> Project | None:
+        stmt = (
+            select(Project)
+            .options(selectinload(Project.files))
+            .where(Project.id == project_id, Project.user_id == user_id)
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+
+class ProjectFileRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def upsert(
+        self,
+        *,
+        project_id: UUID,
+        path: str,
+        language: str | None,
+        content_hash: str | None,
+        summary: str | None = None,
+        symbol_count: int | None = None,
+    ) -> ProjectFile:
+        from datetime import UTC, datetime
+
+        stmt = select(ProjectFile).where(
+            ProjectFile.project_id == project_id,
+            ProjectFile.path == path,
+        )
+        result = await self._session.execute(stmt)
+        file = result.scalar_one_or_none()
+
+        if file is None:
+            file = ProjectFile(
+                project_id=project_id,
+                path=path,
+                language=language,
+                content_hash=content_hash,
+                summary=summary,
+                symbol_count=symbol_count,
+                last_indexed_at=datetime.now(UTC),
+            )
+            self._session.add(file)
+        else:
+            file.language = language
+            file.content_hash = content_hash
+            if summary is not None:
+                file.summary = summary
+            if symbol_count is not None:
+                file.symbol_count = symbol_count
+            file.last_indexed_at = datetime.now(UTC)
+
+        await self._session.flush()
+        return file
+
+    async def list_for_project(
+        self,
+        project_id: UUID,
+        *,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> list[ProjectFile]:
+        stmt = (
+            select(ProjectFile)
+            .where(ProjectFile.project_id == project_id)
+            .limit(limit)
+            .offset(offset)
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def delete_for_project(self, project_id: UUID) -> None:
+        from sqlalchemy import delete
+        stmt = delete(ProjectFile).where(ProjectFile.project_id == project_id)
+        await self._session.execute(stmt)
+        await self._session.flush()
+
+
+class ProjectEventRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create(
+        self,
+        *,
+        project_id: UUID,
+        event_type: str,
+        payload: dict | None = None,
+    ) -> ProjectEvent:
+        event = ProjectEvent(
+            project_id=project_id,
+            event_type=event_type,
+            payload_json=payload or {},
+        )
+        self._session.add(event)
+        await self._session.flush()
+        return event
+
+    async def list_for_project(
+        self,
+        project_id: UUID,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ProjectEvent]:
+        stmt = (
+            select(ProjectEvent)
+            .where(ProjectEvent.project_id == project_id)
+            .order_by(ProjectEvent.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())

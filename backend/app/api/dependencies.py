@@ -13,6 +13,7 @@ from app.db.models.user import User
 from app.db.session import get_db_session
 from app.repositories.connection_repository import ConnectionRepository
 from app.repositories.feedback_repository import FeedbackRepository
+from app.repositories.pairing_repository import PairingRepository
 from app.repositories.preference_audit_repository import PreferenceAuditRepository
 from app.repositories.project_preference_repository import ProjectPreferenceRepository
 from app.repositories.project_repository import ProjectRepository
@@ -86,10 +87,15 @@ def get_connection_repository(session: AsyncSession = Depends(get_db)) -> Connec
     return ConnectionRepository(session)
 
 
+def get_pairing_repository(session: AsyncSession = Depends(get_db)) -> PairingRepository:
+    return PairingRepository(session)
+
+
 def get_connection_service(
     connection_repository: ConnectionRepository = Depends(get_connection_repository),
+    pairing_repository: PairingRepository = Depends(get_pairing_repository),
 ) -> ConnectionService:
-    return ConnectionService(connection_repository)
+    return ConnectionService(connection_repository, pairing_repository)
 
 
 def get_user_repository(session: AsyncSession = Depends(get_db)) -> UserRepository:

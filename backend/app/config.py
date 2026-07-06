@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     judge_model: str = "gpt-4o-mini"
     summarizer_model: str = "gpt-4o-mini"
     frontend_url: str = "http://localhost:3000"
-    bridge_download_url: str = "https://prism.app/bridge/download"
+    api_base_url: str = "http://localhost:8000"
     mcp_server_url: str = "http://localhost:8000/mcp"
 
     jwt_secret: str = "change-me"

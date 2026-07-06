@@ -1,3 +1,4 @@
+from app.db.models.pairing import PairingCode
 from app.db.models.pipeline import Feedback, PromptNode, PromptRun
 from app.db.models.preference_audit import PreferenceAuditLog
 from app.db.models.project import Project, ProjectEvent, ProjectFile
@@ -10,6 +11,7 @@ __all__ = [
     "User",
     "UserPreference",
     "UserConnection",
+    "PairingCode",
     "Project",
     "ProjectFile",
     "ProjectEvent",

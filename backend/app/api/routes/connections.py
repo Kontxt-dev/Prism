@@ -14,11 +14,16 @@ from app.schemas.connection import (
     ConnectionDetailResponse,
     ConnectionListResponse,
     ConnectionState,
+    PairExchangeRequest,
+    PairExchangeResponse,
+    PairStartResponse,
 )
 from app.services.connection_service import ConnectionService
 
 router = APIRouter(prefix="/connections", tags=["connections"])
 
+
+# ── Connector list / detail ─────────────────────────────────────────────────
 
 @router.get("", response_model=ConnectionListResponse)
 async def list_connections(
@@ -39,6 +44,30 @@ async def get_connection(
     return await connection_service.get_connection(current_user.id, connector_slug)
 
 
+# ── Pairing flow (prod: device-flow code) ───────────────────────────────────
+
+@router.post("/{connector_slug}/pair", response_model=PairStartResponse, status_code=status.HTTP_200_OK)
+async def start_pair(
+    connector_slug: str,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    connection_service: ConnectionService = Depends(get_connection_service),
+) -> PairStartResponse:
+    """UI calls this. Returns short 8-char code to show the user."""
+    return await connection_service.start_pair(current_user.id, connector_slug)
+
+
+@router.post("/pair/exchange", response_model=PairExchangeResponse)
+async def exchange_pair(
+    body: PairExchangeRequest,
+    connection_service: ConnectionService = Depends(get_connection_service),
+) -> PairExchangeResponse:
+    """Bridge calls this (no auth) to exchange the code for device token + MCP config."""
+    return await connection_service.exchange_pair(body)
+
+
+# ── Legacy start_connect ────────────────────────────────────────────────────
+
 @router.post("/{connector_slug}/connect", response_model=ConnectStartResponse)
 async def start_connection(
     connector_slug: str,
@@ -46,6 +75,7 @@ async def start_connection(
     current_user: User = Depends(get_current_user),
     connection_service: ConnectionService = Depends(get_connection_service),
 ) -> ConnectStartResponse:
+    """Legacy: creates device token directly. Prefer /pair for new clients."""
     return await connection_service.start_connect(current_user.id, connector_slug)
 
 
@@ -58,6 +88,8 @@ async def disconnect_connection(
 ) -> ConnectionDetailResponse:
     return await connection_service.disconnect(current_user.id, connector_slug)
 
+
+# ── Bridge register / heartbeat (called by Bridge CLI) ──────────────────────
 
 @router.post("/bridge/register", response_model=ConnectionDetailResponse)
 async def register_bridge(
@@ -73,3 +105,12 @@ async def bridge_heartbeat(
     connection_service: ConnectionService = Depends(get_connection_service),
 ) -> ConnectionState:
     return await connection_service.heartbeat_bridge(body.device_token)
+
+
+@router.get("/bridge/status", response_model=dict)
+async def bridge_status(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    connection_service: ConnectionService = Depends(get_connection_service),
+) -> dict:
+    return await connection_service.get_bridge_status(current_user.id)

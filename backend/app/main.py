@@ -6,11 +6,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.exception_handlers import domain_error_handler, unhandled_error_handler
 from app.api.middleware.correlation import CorrelationIdMiddleware
 from app.api.middleware.logging import RequestLoggingMiddleware
-from app.api.router import api_router
+from app.api.router import api_router, mcp_standalone
 from app.config import settings
 from app.core.exceptions import DomainError
 from app.core.logging import configure_logging, get_logger
-from app.db.session import close_db, init_db
+from app.db.session import async_session_factory, close_db, init_db
+from app.indexer.service import init_indexer
 from app.infrastructure.redis_client import close_redis, init_redis
 from app.services.rate_limit_service import init_rate_limit_service, refresh_rate_limit_policies
 from app.services.session_service import init_session_service
@@ -29,6 +30,7 @@ async def lifespan(app: FastAPI):
     configure_logging()
     await init_redis()
     await init_db()
+    init_indexer(async_session_factory)
     logger.info("app.started", version=settings.app_version, debug=settings.debug)
     yield
     await close_db()
@@ -66,6 +68,7 @@ def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None)
     app.add_exception_handler(Exception, unhandled_error_handler)
 
     app.include_router(api_router)
+    app.include_router(mcp_standalone)
     return app
 
 
