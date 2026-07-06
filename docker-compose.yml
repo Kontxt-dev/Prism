@@ -85,27 +85,6 @@ services:
         --cov=app.schemas.user
         --cov-report=term-missing
 
-  frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    ports:
-      - "3000:3000"
-    env_file:
-      - .env
-    environment:
-      NEXT_PUBLIC_API_URL: http://localhost:8000
-    volumes:
-      - ./frontend/app:/app/app
-      - ./frontend/components:/app/components
-      - ./frontend/config:/app/config
-      - ./frontend/lib:/app/lib
-      - ./frontend/public:/app/public
-      - ./frontend/tailwind.config.ts:/app/tailwind.config.ts
-      - ./frontend/postcss.config.js:/app/postcss.config.js
-    depends_on:
-      - backend
-
 volumes:
   postgres_data:
   qdrant_data:

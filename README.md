@@ -31,13 +31,20 @@ Prism/
 # 1. Copy environment template
 cp .env.example .env
 
-# 2. Start the stack
+# 2. Start backend services (Postgres, Redis, Qdrant, API)
 docker compose up --build
 
-# 3. Open
+# 3. Start the frontend locally (separate terminal)
+cd frontend
+npm install
+npm run dev
+
+# 4. Open
 #    API docs  → http://localhost:8000/docs
 #    Frontend  → http://localhost:3000
 ```
+
+The frontend runs outside Docker for faster hot reload. It talks to the API at `http://localhost:8000` (set `NEXT_PUBLIC_API_URL` in `.env` if you need a different URL).
 
 ## Docs
 
