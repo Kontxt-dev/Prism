@@ -1,5 +1,6 @@
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.task import Task
@@ -19,3 +20,18 @@ class TaskRepository(UserScopedRepository[Task]):
     ) -> Task:
         task = Task(user_id=user_id, raw_input=raw_input, project_id=project_id)
         return await self.add(task)
+
+    async def list_recent_for_user(
+        self,
+        user_id: UUID,
+        *,
+        limit: int = 20,
+    ) -> list[Task]:
+        stmt = (
+            select(Task)
+            .where(Task.user_id == user_id)
+            .order_by(Task.created_at.desc())
+            .limit(limit)
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())

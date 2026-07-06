@@ -21,6 +21,10 @@ class TaskService:
         self._tasks = task_repository
         self._projects = project_repository
 
+    async def list_tasks(self, user_id: UUID, *, limit: int = 20) -> list[TaskResponse]:
+        tasks = await self._tasks.list_recent_for_user(user_id, limit=limit)
+        return [TaskResponse.model_validate(task) for task in tasks]
+
     async def create_task(self, user_id: UUID, body: TaskCreateRequest) -> TaskResponse:
         if body.project_id is not None:
             project = await self._projects.get_by_id_for_user(body.project_id, user_id)

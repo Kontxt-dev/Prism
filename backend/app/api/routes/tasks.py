@@ -19,6 +19,16 @@ from app.services.task_service import TaskService
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 
+@router.get("", response_model=list[TaskResponse])
+async def list_tasks(
+    limit: int = 20,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    task_service: TaskService = Depends(get_task_service),
+) -> list[TaskResponse]:
+    return await task_service.list_tasks(current_user.id, limit=min(limit, 100))
+
+
 @router.post("", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 async def create_task(
     body: TaskCreateRequest,
