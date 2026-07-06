@@ -1,0 +1,190 @@
+export interface ChangeBudget {
+  max_files_to_edit: number;
+  max_new_files: number;
+  refactor_level: "none" | "light" | "full";
+  must_follow_existing: boolean;
+  architecture_changes: boolean;
+}
+
+export interface ScopePolicy {
+  mode: "companion" | "indexed" | "greenfield";
+  change_budget: ChangeBudget;
+  architecture_changes: boolean;
+  max_prompts: number;
+  output_format: "cursor_scoped" | "full_execution";
+}
+
+export interface UserPreferences {
+  user_id: string;
+  output_style: string;
+  expertise_level: string;
+  preferred_model: string | null;
+  domain_tags: string[];
+  learned_domain_tags: string[];
+  constraints: string | null;
+  learned_constraints: string | null;
+  default_mode: string;
+  default_approval_mode: string;
+  change_budget: ChangeBudget | null;
+  auto_learn_preferences: boolean;
+  change_budget_version: number;
+  onboarding_completed_at: string | null;
+  onboarding_skipped: boolean;
+  active_preset: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PolicyPreview {
+  preferences: UserPreferences;
+  scope_policy: ScopePolicy;
+  onboarding_completed: boolean;
+  onboarding_skipped: boolean;
+  active_preset: string | null;
+  has_project_override: boolean;
+}
+
+export interface PreferencePreset {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface PreferenceAuditEntry {
+  id: string;
+  source: string;
+  changed_fields: Record<string, unknown>;
+  project_id: string | null;
+  created_at: string;
+}
+
+export interface OnboardingPayload {
+  task_type: "fix" | "feature" | "improve" | "greenfield";
+  existing_code: "cursor" | "elsewhere" | "none";
+  carefulness: "minimal" | "normal" | "refactor_ok";
+  project_connection: "skip" | "bridge" | "manual";
+}
+
+export interface OnboardingResult {
+  preferences: UserPreferences;
+  scope_policy: ScopePolicy;
+}
+
+export type ConnectionStatus = "disconnected" | "pending" | "connected" | "error";
+export type ConnectorCategory = "ai_assistant" | "dev_tool" | "observability";
+export type ConnectorAvailability = "available" | "coming_soon";
+
+export interface ConnectorInfo {
+  slug: string;
+  name: string;
+  description: string;
+  category: ConnectorCategory;
+  availability: ConnectorAvailability;
+  requires_bridge: boolean;
+}
+
+export interface ConnectionState {
+  connector_slug: string;
+  status: ConnectionStatus;
+  device_name: string | null;
+  last_seen_at: string | null;
+  connected_at: string | null;
+  error_message: string | null;
+}
+
+export interface ConnectorWithState {
+  connector: ConnectorInfo;
+  connection: ConnectionState | null;
+}
+
+export interface ConnectionList {
+  connectors: ConnectorWithState[];
+  connected_count: number;
+}
+
+export interface ConnectionDetail {
+  connector: ConnectorInfo;
+  connection: ConnectionState | null;
+}
+
+export interface ConnectStartResponse {
+  connector_slug: string;
+  status: ConnectionStatus;
+  device_token: string;
+  bridge_url: string;
+  mcp_config_hint: Record<string, string>;
+}
+
+export interface ParsedIntent {
+  goal: string;
+  complexity: number;
+  domain: string;
+  task_type: string;
+  missing_info: string[];
+  sub_goals: string[];
+  suggested_model: string | null;
+  requires_codebase: boolean;
+  clarifications: Record<string, string>;
+}
+
+export interface Task {
+  id: string;
+  user_id: string;
+  project_id: string | null;
+  session_id: string | null;
+  raw_input: string;
+  status: string;
+  intent_json: Record<string, unknown> | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskDetail {
+  id: string;
+  user_id: string;
+  project_id: string | null;
+  session_id: string | null;
+  raw_input: string;
+  status: string;
+  parsed_intent: ParsedIntent | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PromptRun {
+  id: string;
+  task_id: string;
+  user_id: string;
+  status: string;
+  approval_mode: string;
+  scope_policy: ScopePolicy | null;
+  graph_json: Record<string, unknown> | null;
+  error_message: string | null;
+  approved_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PromptNode {
+  id: string;
+  run_id: string;
+  node_key: string;
+  name: string | null;
+  node_type: string | null;
+  original_prompt: string | null;
+  optimized_prompt: string | null;
+  target_files: string[];
+  model: string | null;
+  result_text: string | null;
+  quality_score: number | null;
+  tokens_used: number | null;
+  latency_ms: number | null;
+  status: string;
+  exec_order: number | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
