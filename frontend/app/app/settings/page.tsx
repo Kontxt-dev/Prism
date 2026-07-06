@@ -1,0 +1,55 @@
+"use client";
+
+import { useRouter } from "next/navigation";
+import { PageHeader } from "@/components/app/app-shell";
+import { useAuth } from "@/components/providers/auth-provider";
+import { Button } from "@/components/ui/button";
+import { Container } from "@/components/ui/container";
+
+export default function SettingsPage() {
+  const router = useRouter();
+  const { user, logout } = useAuth();
+
+  const handleSignOut = () => {
+    void logout().finally(() => router.push("/"));
+  };
+
+  return (
+    <Container className="py-10 sm:py-12">
+      <PageHeader
+        eyebrow="Settings"
+        title="Account"
+        description="Manage your Prism account. Connector and workspace settings live on the Connections page."
+      />
+
+      <div className="mt-10 glass-strong max-w-xl rounded-2xl p-6 sm:p-8">
+        <dl className="space-y-5 text-sm">
+          <div>
+            <dt className="font-mono text-[10px] uppercase tracking-wider text-white/35">Name</dt>
+            <dd className="mt-1 text-white/80">{user?.full_name ?? "—"}</dd>
+          </div>
+          <div>
+            <dt className="font-mono text-[10px] uppercase tracking-wider text-white/35">Email</dt>
+            <dd className="mt-1 text-white/80">{user?.email}</dd>
+          </div>
+          <div>
+            <dt className="font-mono text-[10px] uppercase tracking-wider text-white/35">Company</dt>
+            <dd className="mt-1 text-white/80">{user?.company ?? "—"}</dd>
+          </div>
+        </dl>
+
+        <div className="mt-8 flex flex-wrap gap-3">
+          <Button
+            onClick={() => router.push("/app/connections")}
+            className="bg-white text-void hover:bg-white/90"
+          >
+            Manage connections
+          </Button>
+          <Button onClick={handleSignOut} className="glass text-white/70 hover:text-white">
+            Sign out
+          </Button>
+        </div>
+      </div>
+    </Container>
+  );
+}
