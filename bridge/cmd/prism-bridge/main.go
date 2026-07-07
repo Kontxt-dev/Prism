@@ -16,6 +16,8 @@ import (
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
 	"github.com/prism-app/prism-bridge/internal/daemon"
+	"github.com/prism-app/prism-bridge/internal/hooks"
+	"github.com/prism-app/prism-bridge/internal/launchd"
 	"github.com/prism-app/prism-bridge/internal/localserver"
 	"github.com/prism-app/prism-bridge/internal/mcp"
 	"github.com/prism-app/prism-bridge/internal/pair"
@@ -37,6 +39,8 @@ func main() {
 		loginCmd(),
 		startCmd(),
 		installCmd(),
+		installHooksCmd(),
+		installServiceCmd(),
 		statusCmd(),
 		logoutCmd(),
 	)
@@ -95,6 +99,13 @@ func openCmd() *cobra.Command {
 
 			if err := daemon.EnsureRunning(); err != nil {
 				log.Printf("warn: could not start daemon: %v", err)
+			}
+
+			// Auto-install hooks so workspace events flow immediately
+			if hookErr := hooks.Install(localserver.DefaultPort); hookErr != nil {
+				log.Printf("warn: hook install failed: %v", hookErr)
+			} else {
+				fmt.Println("✓ Cursor hooks installed (workspace sync enabled)")
 			}
 
 			fmt.Printf("✓ Connected as %s\n", result.DeviceName)
@@ -268,6 +279,8 @@ func statusCmd() *cobra.Command {
 			fmt.Printf("API          : %s\n", cfg.APIBase())
 			mcpPath, _ := mcp.GlobalConfigPath()
 			fmt.Printf("Cursor MCP   : %s\n", mcpPath)
+			fmt.Printf("Hooks        : %s\n", onOff(hooks.IsInstalled()))
+			fmt.Printf("Auto-start   : %s\n", onOff(launchd.IsInstalled()))
 			return nil
 		},
 	}
@@ -283,6 +296,42 @@ func logoutCmd() *cobra.Command {
 			_ = cfg.Save()
 			_ = mcp.RemoveGlobal()
 			fmt.Println("Disconnected.")
+			return nil
+		},
+	}
+}
+
+// ── install-hooks (write ~/.cursor/hooks.json) ───────────────────────────────
+
+func installHooksCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "install-hooks",
+		Short: "Install Cursor user hooks so Prism gets notified when you open a workspace",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := hooks.Install(localserver.DefaultPort); err != nil {
+				return fmt.Errorf("install hooks: %w", err)
+			}
+			fmt.Println("✓ Cursor hooks installed.")
+			fmt.Println("  Prism will be notified automatically when you open a Cursor project.")
+			return nil
+		},
+	}
+}
+
+// ── install-service (macOS launchd / Linux systemd) ─────────────────────────
+
+func installServiceCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "install-service",
+		Short: "Install Prism Bridge as a background service (auto-starts on login)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			exe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			if err := launchd.Install(exe); err != nil {
+				return fmt.Errorf("install service: %w", err)
+			}
 			return nil
 		},
 	}

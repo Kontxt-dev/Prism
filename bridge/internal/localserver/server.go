@@ -17,11 +17,17 @@ import (
 
 const DefaultPort = 3737
 
+// NotifyHandler is called when a Cursor hook calls /v1/notify.
+// workspace is the host-side absolute project root; event is e.g. "workspace_opened".
+// filePath is the relative path of the changed file (empty for workspace events).
+type NotifyHandler func(workspace, event, filePath string)
+
 // Server handles local pairing requests from the browser.
 type Server struct {
 	port           int
 	allowedOrigins []string
 	onPaired       func()
+	onNotify       NotifyHandler
 }
 
 // New creates a local pair server.
@@ -32,11 +38,18 @@ func New(port int, allowedOrigins []string, onPaired func()) *Server {
 	return &Server{port: port, allowedOrigins: allowedOrigins, onPaired: onPaired}
 }
 
+// WithNotifyHandler registers a handler called when Cursor hooks POST /v1/notify.
+func (s *Server) WithNotifyHandler(h NotifyHandler) *Server {
+	s.onNotify = h
+	return s
+}
+
 // ListenAndServe blocks until ctx is cancelled.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/pair", s.handlePair)
+	mux.HandleFunc("/v1/notify", s.handleNotify)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
 	srv := &http.Server{
@@ -111,6 +124,42 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		"device_name": result.DeviceName,
 		"mcp_path":    result.MCPPath,
 	})
+}
+
+// handleNotify is called by Cursor hooks (sessionStart / afterFileSave).
+// Body: {"workspace": "/abs/path/to/project", "event": "workspace_opened"}
+func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
+	// Allow local-only; no CORS needed (called by shell script, not browser)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
+		return
+	}
+
+	var body struct {
+		Workspace string `json:"workspace"`
+		Event     string `json:"event"`
+		Path      string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+
+	if body.Event == "" {
+		body.Event = "workspace_opened"
+	}
+
+	log.Printf("notify: event=%s workspace=%s path=%s", body.Event, body.Workspace, body.Path)
+
+	if s.onNotify != nil && body.Workspace != "" {
+		s.onNotify(body.Workspace, body.Event, body.Path)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) setCORS(w http.ResponseWriter, r *http.Request) {
