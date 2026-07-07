@@ -3,9 +3,14 @@
 import { useEffect, useRef, useState } from "react";
 import { formatApiError } from "@/lib/api-client";
 
+interface UseAsyncDataOptions {
+  /** If set, re-fetches every `poll` milliseconds. */
+  poll?: number;
+}
+
 export function useAsyncData<T>(
   loader: () => Promise<T>,
-  deps: unknown[] = [],
+  optionsOrDeps: UseAsyncDataOptions | unknown[] = [],
 ): {
   data: T | null;
   loading: boolean;
@@ -13,6 +18,10 @@ export function useAsyncData<T>(
   error: string | null;
   reload: () => void;
 } {
+  // Support legacy call: useAsyncData(loader, [deps])
+  const options: UseAsyncDataOptions = Array.isArray(optionsOrDeps) ? {} : optionsOrDeps;
+  const deps: unknown[] = Array.isArray(optionsOrDeps) ? optionsOrDeps : [];
+
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(true);
   const [reloading, setReloading] = useState(false);
@@ -52,6 +61,13 @@ export function useAsyncData<T>(
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tick, ...deps]);
+
+  // Polling
+  useEffect(() => {
+    if (!options.poll) return;
+    const id = setInterval(() => setTick((t) => t + 1), options.poll);
+    return () => clearInterval(id);
+  }, [options.poll]);
 
   return {
     data,

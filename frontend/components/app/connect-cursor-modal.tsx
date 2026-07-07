@@ -292,9 +292,14 @@ export function ConnectCursorModal({
           <div className="mt-8 flex flex-col items-center py-6 text-center">
             <CheckCircle2 className="h-10 w-10 text-emerald-300/90" />
             <p className="mt-4 text-sm text-white/60">
-              Cursor can now use Prism via MCP.
+              Cursor is connected to Prism.
             </p>
-            <p className="mt-1 text-xs text-white/30">
+            <ul className="mt-3 space-y-1 text-xs text-white/35 text-left">
+              <li>✓ MCP tools active in Cursor</li>
+              <li>✓ Workspace sync enabled (opens auto-index)</li>
+              <li>✓ File changes tracked in real-time</li>
+            </ul>
+            <p className="mt-3 text-xs text-white/25">
               Restart Cursor once if Prism tools do not appear under MCP.
             </p>
             <Button onClick={onClose} className="mt-6 bg-white text-void hover:bg-white/90">
