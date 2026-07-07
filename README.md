@@ -18,21 +18,27 @@
 ```text
 Prism/
 ├── backend/          FastAPI application
+│   ├── .env          Backend secrets & config (not committed)
+│   └── .env.example
 ├── frontend/         Next.js web UI
-├── bridge/           Cursor workspace sync (host-only, Phase 3)
+│   ├── .env.local    Frontend config (not committed)
+│   └── .env.example
+├── bridge/           Cursor workspace sync (host-only)
 ├── docs/             Architecture & feature tracker
 ├── docker-compose.yml
-└── .env.example
+└── scripts/compose.sh   Docker helper (loads backend/.env)
 ```
 
 ## Quick start
 
 ```bash
-# 1. Copy environment template
-cp .env.example .env
+# 1. Copy environment templates
+cp backend/.env.example backend/.env
+cp frontend/.env.example frontend/.env.local
+# Edit backend/.env — set GOOGLE_API_KEY, WORKSPACE_HOST_PATH, JWT_SECRET, etc.
 
 # 2. Start backend services (Postgres, Redis, Qdrant, API)
-docker compose up --build
+./scripts/compose.sh up --build
 
 # 3. Start the frontend locally (separate terminal)
 cd frontend
@@ -44,7 +50,16 @@ npm run dev
 #    Frontend  → http://localhost:3000
 ```
 
-The frontend runs outside Docker for faster hot reload. It talks to the API at `http://localhost:8000` (set `NEXT_PUBLIC_API_URL` in `.env` if you need a different URL).
+The frontend runs outside Docker for faster hot reload. It reads `NEXT_PUBLIC_API_URL` from `frontend/.env.local` (default `http://localhost:8000`).
+
+### Environment files
+
+| File | Purpose |
+|------|---------|
+| `backend/.env` | API, database, Redis, Qdrant, LLM keys, JWT, workspace path |
+| `frontend/.env.local` | `NEXT_PUBLIC_API_URL` — where the browser calls the API |
+
+For **ngrok / remote testing**, set `API_BASE_URL` and `FRONTEND_URL` in `backend/.env`, and `NEXT_PUBLIC_API_URL` in `frontend/.env.local` to your public URLs.
 
 ### Connect Cursor (one-click)
 
