@@ -31,6 +31,11 @@ async def lifespan(app: FastAPI):
     await init_redis()
     await init_db()
     init_indexer(async_session_factory)
+
+    # Initialize Qdrant collection (non-fatal if Qdrant is down)
+    from app.indexer.init_qdrant import ensure_collection
+    await ensure_collection()
+
     logger.info("app.started", version=settings.app_version, debug=settings.debug)
     yield
     await close_db()

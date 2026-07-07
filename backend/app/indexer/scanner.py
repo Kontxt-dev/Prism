@@ -1,4 +1,4 @@
-"""Fast directory scanner — no tree-sitter, no LLM.
+"""Fast directory scanner — respects .gitignore via pathspec.
 
 Walk the root_path, collect files, detect language, compute content hash.
 Runs in a background thread via asyncio.to_thread so it doesn't block the
@@ -12,15 +12,14 @@ import os
 import pathlib
 from dataclasses import dataclass
 
-# Directories to skip
+# Fallback dirs to skip when no .gitignore is present
 _IGNORE_DIRS = {
     ".git", ".hg", ".svn", "__pycache__", ".pytest_cache", ".mypy_cache",
-    "node_modules", ".venv", "venv", "env", ".env", "dist", "build",
+    "node_modules", ".venv", "venv", "env", "dist", "build",
     ".next", ".nuxt", ".output", "coverage", ".nyc_output", "htmlcov",
     "target", "bin", "obj", ".idea", ".vscode", ".DS_Store",
 }
 
-# Extensions → language
 _EXT_LANG: dict[str, str] = {
     ".py": "python", ".pyi": "python",
     ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
@@ -47,14 +46,35 @@ _EXT_LANG: dict[str, str] = {
     ".dockerfile": "dockerfile",
 }
 
-MAX_FILE_SIZE = 512 * 1024  # 512 KB — skip very large files
+MAX_FILE_SIZE = 512 * 1024  # 512 KB
 
 
 @dataclass
 class ScannedFile:
-    path: str           # relative to root_path
+    path: str
     language: str | None
     content_hash: str
+
+
+def _load_gitignore_spec(root: pathlib.Path):
+    """Load .gitignore patterns from the project root."""
+    try:
+        import pathspec
+    except ImportError:
+        return None
+
+    patterns: list[str] = []
+    gitignore = root / ".gitignore"
+    if gitignore.exists():
+        patterns.extend(
+            line.strip()
+            for line in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if line.strip() and not line.startswith("#")
+        )
+
+    if not patterns:
+        return None
+    return pathspec.PathSpec.from_lines("gitwildmatch", patterns)
 
 
 def _sha256_file(abs_path: str) -> str:
@@ -71,13 +91,35 @@ def scan_directory(root_path: str) -> list[ScannedFile]:
     if not root.exists() or not root.is_dir():
         return []
 
+    gitignore_spec = _load_gitignore_spec(root)
     results: list[ScannedFile] = []
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        # Prune ignored dirs in-place
-        dirnames[:] = [d for d in dirnames if d not in _IGNORE_DIRS and not d.startswith(".")]
+        rel_dir = os.path.relpath(dirpath, root_path)
+        if rel_dir == ".":
+            rel_dir = ""
+
+        # Prune ignored dirs
+        pruned = []
+        for d in dirnames:
+            if d in _IGNORE_DIRS:
+                continue
+            if d.startswith(".") and d not in (".github",):
+                continue
+            if gitignore_spec:
+                check_path = f"{rel_dir}/{d}" if rel_dir else d
+                if gitignore_spec.match_file(check_path):
+                    continue
+            pruned.append(d)
+        dirnames[:] = pruned
 
         for filename in filenames:
+            rel_path = os.path.join(rel_dir, filename) if rel_dir else filename
+            rel_path = rel_path.replace("\\", "/")
+
+            if gitignore_spec and gitignore_spec.match_file(rel_path):
+                continue
+
             abs_path = os.path.join(dirpath, filename)
 
             try:
@@ -91,7 +133,6 @@ def scan_directory(root_path: str) -> list[ScannedFile]:
             ext = pathlib.Path(filename).suffix.lower()
             language = _EXT_LANG.get(ext)
 
-            # Skip non-text binary files that aren't in our known list
             if language is None:
                 mime, _ = mimetypes.guess_type(filename)
                 if mime and not mime.startswith("text/"):
@@ -102,7 +143,6 @@ def scan_directory(root_path: str) -> list[ScannedFile]:
             except (OSError, PermissionError):
                 continue
 
-            rel_path = os.path.relpath(abs_path, root_path)
             results.append(ScannedFile(path=rel_path, language=language, content_hash=content_hash))
 
     return results
