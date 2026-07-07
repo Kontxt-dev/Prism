@@ -1,10 +1,12 @@
 from fastapi import APIRouter, Depends, status
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import (
     enforce_auth_read_rate_limit,
     enforce_auth_write_rate_limit,
     get_connection_service,
     get_current_user,
+    get_db,
 )
 from app.db.models.user import User
 from app.schemas.connection import (
@@ -18,6 +20,7 @@ from app.schemas.connection import (
     PairExchangeResponse,
     PairStartResponse,
 )
+from app.schemas.project import ActiveWorkspaceResponse
 from app.services.connection_service import ConnectionService
 
 router = APIRouter(prefix="/connections", tags=["connections"])
@@ -114,3 +117,46 @@ async def bridge_status(
     connection_service: ConnectionService = Depends(get_connection_service),
 ) -> dict:
     return await connection_service.get_bridge_status(current_user.id)
+
+
+@router.get("/cursor/workspace", response_model=ActiveWorkspaceResponse)
+async def get_active_workspace(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ActiveWorkspaceResponse:
+    """Return the workspace currently active in Cursor for the authenticated user."""
+    from sqlalchemy import select
+
+    from app.db.models.project import Project
+    from app.db.models.user_connection import UserConnection
+
+    # Find the cursor connection with an active project
+    stmt = select(UserConnection).where(
+        UserConnection.user_id == current_user.id,
+        UserConnection.connector_slug == "cursor",
+    )
+    result = await db.execute(stmt)
+    conn = result.scalar_one_or_none()
+
+    if conn is None or conn.active_project_id is None:
+        return ActiveWorkspaceResponse(connected=conn is not None)
+
+    proj_stmt = select(Project).where(Project.id == conn.active_project_id)
+    proj_result = await db.execute(proj_stmt)
+    project = proj_result.scalar_one_or_none()
+
+    if project is None:
+        return ActiveWorkspaceResponse(connected=True)
+
+    return ActiveWorkspaceResponse(
+        project_id=project.id,
+        project_name=project.name,
+        root_path=project.root_path,
+        host_root_path=project.host_root_path,
+        index_status=project.index_status,
+        file_count=project.file_count,
+        deep_scan_progress=project.deep_scan_progress,
+        last_synced_at=project.last_synced_at,
+        connected=True,
+    )
