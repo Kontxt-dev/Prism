@@ -78,7 +78,7 @@ class BridgeEventHandler:
         host_root = event.project_root
         container_root = path_mapper.to_container(host_root)
 
-        project_name = event.payload.get("name") or host_root.split("/")[-1] or "Untitled"
+        project_name = event.payload.get("name") or _basename(host_root) or "Untitled"
 
         # Try by container path first, then host path (handles first-time setup)
         existing = await self._projects.get_by_path_for_user(user_id, container_root)
@@ -274,3 +274,10 @@ class BridgeEventHandler:
                 path=rel_path,
                 error=str(e),
             )
+
+
+def _basename(path: str) -> str:
+    if not path:
+        return ""
+    normalized = path.replace("\\", "/").rstrip("/")
+    return normalized.rsplit("/", 1)[-1] if normalized else ""
