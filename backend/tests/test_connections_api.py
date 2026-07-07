@@ -45,6 +45,18 @@ async def test_start_cursor_pair_returns_connect_urls(client: AsyncClient):
 
 
 @pytest.mark.asyncio
+async def test_bridge_manage_bat_endpoint(client: AsyncClient):
+    response = await client.get(
+        "/api/v1/connections/bridge/manage.bat",
+        params={"api": "http://localhost:8000"},
+    )
+    assert response.status_code == 200
+    assert "Prism Bridge Manager" in response.text
+    assert "prism-bridge.exe" in response.text
+    assert "disconnect" in response.text.lower() or "manage" in response.text.lower()
+
+
+@pytest.mark.asyncio
 async def test_pair_exchange_returns_device_token(client: AsyncClient):
     _, token, _, _ = await register_user(client)
 

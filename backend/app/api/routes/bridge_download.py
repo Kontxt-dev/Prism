@@ -127,6 +127,7 @@ echo ""
 echo "✓ Prism Bridge is connected."
 echo "  Restart Cursor once if Prism tools do not appear under MCP."
 echo ""
+"$PRISM_BIN" manage &
 read -r -p "Press Enter to close..."
 """
 
@@ -176,9 +177,47 @@ rmdir /s /q "%TMP_DIR%" 2>nul
 
 echo.
 echo  Prism Bridge is connected.
-echo  Restart Cursor once if Prism tools do not appear under MCP.
+echo  Opening Bridge Manager — use Disconnect there when you want to stop.
 echo.
-pause
+
+for %%I in ("%PRISM_BIN%") do set "MANAGER_PS1=%%~dpIprism-manager.ps1"
+if exist "%MANAGER_PS1%" (
+  start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%MANAGER_PS1%"
+) else (
+  start "" "%PRISM_BIN%" manage
+)
+"""
+
+
+def _manage_bat_body(api_base: str) -> str:
+    return f"""@echo off
+setlocal EnableExtensions
+title Prism Bridge Manager
+
+set "PRISM_API={api_base}"
+set "PRISM_BIN=%USERPROFILE%\\.prism\\bin\\prism-bridge.exe"
+set "MANAGER_PS1=%USERPROFILE%\\.prism\\bin\\prism-manager.ps1"
+
+if not exist "%PRISM_BIN%" (
+  echo.
+  echo  Prism Bridge is not installed yet.
+  echo  Open the Prism web app and click Connect to install.
+  echo.
+  pause
+  exit /b 1
+)
+
+if not exist "%MANAGER_PS1%" (
+  echo Installing manager assets...
+)
+
+"%PRISM_BIN%" manage
+if errorlevel 1 (
+  echo.
+  echo  Could not open Bridge Manager.
+  pause
+  exit /b 1
+)
 """
 
 
@@ -207,6 +246,19 @@ async def bootstrap_windows_batch(
         _bootstrap_bat_body(api_base, code),
         media_type="application/x-bat",
         headers={"Content-Disposition": 'attachment; filename="Install-Prism-Bridge.bat"'},
+    )
+
+
+@bridge_assets_router.get("/manage.bat")
+async def manage_windows_batch(
+    api: str = Query(..., alias="api"),
+) -> PlainTextResponse:
+    """Windows Bridge manager — status display and disconnect button."""
+    api_base = api.rstrip("/")
+    return PlainTextResponse(
+        _manage_bat_body(api_base),
+        media_type="application/x-bat",
+        headers={"Content-Disposition": 'attachment; filename="Manage-Prism-Bridge.bat"'},
     )
 
 
