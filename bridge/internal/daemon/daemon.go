@@ -12,54 +12,181 @@ import (
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
 	"github.com/prism-app/prism-bridge/internal/localserver"
+	"github.com/prism-app/prism-bridge/internal/outbox"
+	"github.com/prism-app/prism-bridge/internal/watcher"
+	"github.com/prism-app/prism-bridge/internal/workspace"
 )
 
-// Run starts the background daemon: local pair server + heartbeat loop.
+// Run starts the background daemon:
+//   - Local pair server on :3737 (handles /pair, /health, /v1/notify)
+//   - Heartbeat loop (every 30 s)
+//   - Outbox flush loop (reliable event delivery)
+//   - fsnotify watcher for the active workspace
 func Run(ctx context.Context) error {
-	srv := localserver.New(localserver.DefaultPort, localserver.DefaultAllowedOrigins(), nil)
-
 	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	wsMgr, err := workspace.New()
+	if err != nil {
+		log.Printf("workspace manager init failed: %v (continuing without persistence)", err)
+		wsMgr, _ = workspace.New()
+	}
+
+	// Build API client (may not be logged in yet; reloaded per-call)
+	buildClient := func() *api.Client {
+		cfg, _ := config.Load()
+		if cfg == nil || !cfg.IsLoggedIn() {
+			return nil
+		}
+		return api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
+	}
+
+	// Outbox for reliable delivery
+	var ob *outbox.Outbox
+	if client := buildClient(); client != nil {
+		ob, err = outbox.New(client)
+		if err != nil {
+			log.Printf("outbox init failed: %v", err)
+		}
+	}
+
+	// sendEvent tries direct delivery first, falls back to outbox
+	sendEvent := func(eventType, workspaceRoot string, payload map[string]interface{}) {
+		cfg, _ := config.Load()
+		if cfg == nil || !cfg.IsLoggedIn() {
+			return
+		}
+		client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
+		event := api.BridgeEvent{
+			EventType:   eventType,
+			DeviceToken: cfg.DeviceToken,
+			ProjectRoot: workspaceRoot,
+			Payload:     payload,
+		}
+		tCtx, tCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer tCancel()
+		_, sendErr := client.SendEvent(tCtx, event)
+		if sendErr != nil {
+			log.Printf("event send failed, queueing: %v", sendErr)
+			if ob == nil {
+				ob, _ = outbox.New(client)
+			}
+			if ob != nil {
+				_ = ob.Enqueue(event)
+				ob.FlushNow(ctx)
+			}
+		}
+	}
+
+	// Watcher management
+	var activeWatcher *watcher.Watcher
+	var watcherCancel context.CancelFunc
+
+	startWatcher := func(root string) {
+		if watcherCancel != nil {
+			watcherCancel()
+		}
+		cfg, _ := config.Load()
+		if cfg == nil || !cfg.IsLoggedIn() {
+			return
+		}
+		wCtx, wCancel := context.WithCancel(ctx)
+		watcherCancel = wCancel
+		w, watchErr := watcher.New(cfg, root)
+		if watchErr != nil {
+			log.Printf("watcher create failed for %s: %v", root, watchErr)
+			return
+		}
+		activeWatcher = w
+		go func() {
+			if runErr := w.Start(wCtx); runErr != nil {
+				log.Printf("watcher stopped: %v", runErr)
+			}
+		}()
+		log.Printf("daemon: watching workspace %s", root)
+	}
+
+	// Local server with notify handler
+	srv := localserver.New(localserver.DefaultPort, localserver.DefaultAllowedOrigins(), nil).
+		WithNotifyHandler(func(workspacePath, event, filePath string) {
+			prevRoot := wsMgr.Active()
+
+			if err := wsMgr.SetActive(workspacePath); err != nil {
+				log.Printf("workspace manager: SetActive: %v", err)
+			}
+
+			bridgeEvent := "workspace_opened"
+			if event == "file_changed" || event == "afterFileSave" || event == "afterFileEdit" {
+				bridgeEvent = "file_changed"
+			}
+
+			if workspacePath != prevRoot {
+				startWatcher(workspacePath)
+			}
+
+			payload := map[string]interface{}{
+				"name":   lastSegment(workspacePath),
+				"source": "cursor_hook",
+			}
+			if filePath != "" {
+				payload["path"] = filePath
+				payload["source"] = "hook_file_save"
+			}
+
+			sendEvent(bridgeEvent, workspacePath, payload)
+		})
 
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- srv.ListenAndServe(ctx)
 	}()
 
-	go runHeartbeat(ctx)
+	// Restart watcher for persisted workspace on daemon startup
+	if root := wsMgr.Active(); root != "" {
+		log.Printf("daemon: restoring watcher for %s", root)
+		startWatcher(root)
+		// Reconcile — send workspace_opened so backend can detect drift
+		sendEvent("workspace_opened", root, map[string]interface{}{
+			"name":   lastSegment(root),
+			"source": "daemon_restart",
+		})
+	}
+
+	go runHeartbeat(ctx, buildClient)
+
+	// Start outbox loop
+	if ob != nil {
+		go ob.Run(ctx)
+	}
 
 	select {
 	case <-ctx.Done():
+		if activeWatcher != nil {
+			activeWatcher.Stop()
+		}
 		return nil
 	case err := <-errCh:
 		return err
 	}
 }
 
-func runHeartbeat(ctx context.Context) {
+func runHeartbeat(ctx context.Context, buildClient func() *api.Client) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
 	for {
-		cfg, err := config.Load()
-		if err != nil || !cfg.IsLoggedIn() {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				continue
-			}
-		}
-
-		client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
-		if err := client.Heartbeat(ctx); err != nil {
-			log.Printf("heartbeat: %v", err)
-		}
-
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+
+		client := buildClient()
+		if client == nil {
+			continue
+		}
+		if err := client.Heartbeat(ctx); err != nil {
+			log.Printf("heartbeat: %v", err)
 		}
 	}
 }
@@ -77,4 +204,13 @@ func EnsureRunning() error {
 	cmd := exec.Command(exe, "daemon")
 	detach(cmd)
 	return cmd.Start()
+}
+
+func lastSegment(path string) string {
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' || path[i] == '\\' {
+			return path[i+1:]
+		}
+	}
+	return path
 }
