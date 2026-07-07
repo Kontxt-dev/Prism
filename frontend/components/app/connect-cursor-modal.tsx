@@ -325,6 +325,7 @@ export function ConnectCursorModal({
             </ul>
             <p className="mt-3 text-xs text-white/25">
               Restart Cursor once if Prism tools do not appear under MCP.
+              On Windows, run Manage-Prism-Bridge from Connections to disconnect later.
             </p>
             <Button onClick={onClose} className="mt-6 bg-white text-void hover:bg-white/90">
               Done

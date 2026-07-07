@@ -89,7 +89,7 @@ export function ConnectionCard({
               onClick={onManage}
               className="bg-white text-void hover:bg-white/90"
             >
-              Manage
+              Manage Bridge
             </Button>
             <Button
               onClick={onDisconnect}

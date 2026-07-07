@@ -12,7 +12,7 @@ import {
   listConnections,
   startPairing,
 } from "@/lib/api/connections";
-import { formatApiError } from "@/lib/api-client";
+import { bridgeManageBatUrl } from "@/lib/bridge-client";
 import type { ConnectorCategory, ConnectorWithState, PairStartResponse } from "@/lib/types/backend";
 
 export default function ConnectionsPage() {
@@ -65,6 +65,15 @@ export default function ConnectionsPage() {
     } finally {
       setBusySlug(null);
     }
+  };
+
+  const handleManageBridge = (slug: string) => {
+    if (slug !== "cursor") return;
+    const url = bridgeManageBatUrl();
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "Manage-Prism-Bridge.bat";
+    anchor.click();
   };
 
   const handleDisconnect = async (slug: string) => {
@@ -128,7 +137,7 @@ export default function ConnectionsPage() {
                     accent={CONNECTOR_ACCENT[item.connector.slug] ?? "cyan"}
                     busy={busySlug === item.connector.slug}
                     onConnect={() => void handleConnect(item.connector.slug)}
-                    onManage={() => setModalOpen(true)}
+                    onManage={() => handleManageBridge(item.connector.slug)}
                     onDisconnect={() => void handleDisconnect(item.connector.slug)}
                   />
                 ))}

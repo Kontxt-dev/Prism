@@ -1,5 +1,7 @@
 /** Client helpers for the local Prism Bridge daemon (127.0.0.1:3737). */
 
+import { getApiBaseUrl } from "@/lib/api";
+
 const BRIDGE_HEALTH_URL = "http://127.0.0.1:3737/health";
 const TIMEOUT_MS = 3000;
 
@@ -57,4 +59,10 @@ export async function tryLocalPair(
   });
   pairInFlight.set(localPairUrl, promise);
   return promise;
+}
+
+/** Download URL for the Windows Bridge manager (status + disconnect GUI). */
+export function bridgeManageBatUrl(): string {
+  const api = getApiBaseUrl().replace(/\/$/, "");
+  return `${api}/api/v1/connections/bridge/manage.bat?api=${encodeURIComponent(api)}`;
 }
