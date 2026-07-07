@@ -16,9 +16,11 @@ import (
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
 	"github.com/prism-app/prism-bridge/internal/daemon"
+	"github.com/prism-app/prism-bridge/internal/disconnect"
 	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/launchd"
 	"github.com/prism-app/prism-bridge/internal/localserver"
+	"github.com/prism-app/prism-bridge/internal/manage"
 	"github.com/prism-app/prism-bridge/internal/mcp"
 	"github.com/prism-app/prism-bridge/internal/pair"
 	"github.com/prism-app/prism-bridge/internal/watcher"
@@ -43,6 +45,8 @@ func main() {
 		installServiceCmd(),
 		statusCmd(),
 		logoutCmd(),
+		disconnectCmd(),
+		manageCmd(),
 	)
 
 	// Handle prism-bridge://pair?code=...&api=... when passed as sole arg
@@ -193,6 +197,10 @@ func installCmd() *cobra.Command {
 				return err
 			}
 
+			if err := manage.InstallAssets(binDir); err != nil {
+				log.Printf("warn: manager script install failed: %v", err)
+			}
+
 			fmt.Printf("✓ Installed to %s\n", dest)
 
 			if err := daemon.EnsureRunning(); err != nil {
@@ -280,8 +288,13 @@ func statusCmd() *cobra.Command {
 			}
 			fmt.Printf("Account      : connected (%s)\n", cfg.MachineName)
 			fmt.Printf("API          : %s\n", cfg.APIBase())
-			mcpPath, _ := mcp.GlobalConfigPath()
-			fmt.Printf("Cursor MCP   : %s\n", mcpPath)
+			mcpURL := fmt.Sprintf("%s/mcp", cfg.APIBase())
+			if err := mcp.WriteGlobal(mcpURL, cfg.DeviceToken); err != nil {
+				fmt.Printf("Cursor MCP   : sync failed (%v)\n", err)
+			} else {
+				mcpPath, _ := mcp.GlobalConfigPath()
+				fmt.Printf("Cursor MCP   : %s (synced)\n", mcpPath)
+			}
 			fmt.Printf("Hooks        : %s\n", onOff(hooks.IsInstalled()))
 			fmt.Printf("Auto-start   : %s\n", onOff(launchd.IsInstalled()))
 			return nil
@@ -292,14 +305,38 @@ func statusCmd() *cobra.Command {
 func logoutCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "logout",
-		Short: "Disconnect and remove MCP config",
+		Short: "Disconnect and remove MCP config (alias for disconnect)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, _ := config.Load()
-			cfg.DeviceToken = ""
-			_ = cfg.Save()
-			_ = mcp.RemoveGlobal()
-			fmt.Println("Disconnected.")
-			return nil
+			return runDisconnect()
+		},
+	}
+}
+
+func disconnectCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "disconnect",
+		Short: "Disconnect Prism Bridge, stop daemon, and remove local Cursor config",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runDisconnect()
+		},
+	}
+}
+
+func runDisconnect() error {
+	if err := disconnect.Full(); err != nil {
+		return err
+	}
+	fmt.Println("Disconnected.")
+	fmt.Println("  Local bridge stopped. Reconnect from the Prism web app when ready.")
+	return nil
+}
+
+func manageCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "manage",
+		Short: "Open Prism Bridge manager (status + disconnect)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return manage.Launch()
 		},
 	}
 }
