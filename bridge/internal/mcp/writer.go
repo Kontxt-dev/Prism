@@ -1,8 +1,7 @@
 // Package mcp writes the Cursor .mcp.json config file.
 //
-// Cursor reads ~/.cursor/mcp.json (global) or <workspace>/.cursor/mcp.json
-// (workspace-scoped). We write to the global path so it works across all
-// projects without re-writing per-workspace.
+// Cursor reads ~/.cursor/mcp.json (global) on all platforms, including Windows.
+// Some builds also read under Cursor's globalStorage/cursor.mcp/ — we write both.
 package mcp
 
 import (
@@ -11,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // MCPConfig is the shape Cursor expects in mcp.json.
@@ -18,44 +18,131 @@ type MCPConfig struct {
 	MCPServers map[string]MCPServer `json:"mcpServers"`
 }
 
-// MCPServer represents one MCP server entry.
+// MCPServer represents one MCP server entry (HTTP transport).
 type MCPServer struct {
 	URL     string            `json:"url"`
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
-// GlobalConfigPath returns the path to ~/.cursor/mcp.json.
+// GlobalConfigPath returns the primary Cursor MCP config path (~/.cursor/mcp.json).
 func GlobalConfigPath() (string, error) {
-	home, err := os.UserHomeDir()
+	paths, err := globalConfigPaths()
 	if err != nil {
-		return "", fmt.Errorf("home dir: %w", err)
+		return "", err
 	}
-	switch runtime.GOOS {
-	case "windows":
-		appData := os.Getenv("APPDATA")
-		if appData != "" {
-			return filepath.Join(appData, "Cursor", "User", "globalStorage", "mcp.json"), nil
-		}
-	}
-	return filepath.Join(home, ".cursor", "mcp.json"), nil
+	return paths[0], nil
 }
 
-// WriteGlobal writes (or updates) the Prism entry in the global mcp.json.
+// globalConfigPaths returns every known global MCP config location, primary first.
+func globalConfigPaths() ([]string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("home dir: %w", err)
+	}
+
+	paths := []string{filepath.Join(home, ".cursor", "mcp.json")}
+
+	switch runtime.GOOS {
+	case "windows":
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			paths = append(paths,
+				filepath.Join(appData, "Cursor", "User", "globalStorage", "cursor.mcp", "mcp.json"),
+				// Legacy bridge path — read for migration, still written so old installs pick up fixes.
+				filepath.Join(appData, "Cursor", "User", "globalStorage", "mcp.json"),
+			)
+		}
+	case "darwin":
+		paths = append(paths, filepath.Join(
+			home, "Library", "Application Support", "Cursor", "User", "globalStorage", "cursor.mcp", "mcp.json",
+		))
+	default:
+		configRoot := os.Getenv("XDG_CONFIG_HOME")
+		if configRoot == "" {
+			configRoot = filepath.Join(home, ".config")
+		}
+		paths = append(paths, filepath.Join(
+			configRoot, "Cursor", "User", "globalStorage", "cursor.mcp", "mcp.json",
+		))
+	}
+
+	return dedupePaths(paths), nil
+}
+
+func dedupePaths(paths []string) []string {
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+func readMergedConfig(paths []string) MCPConfig {
+	merged := MCPConfig{MCPServers: make(map[string]MCPServer)}
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+			continue
+		}
+		if !json.Valid(data) {
+			continue
+		}
+		var partial MCPConfig
+		if err := json.Unmarshal(data, &partial); err != nil {
+			continue
+		}
+		for name, server := range partial.MCPServers {
+			merged.MCPServers[name] = server
+		}
+	}
+	if merged.MCPServers == nil {
+		merged.MCPServers = make(map[string]MCPServer)
+	}
+	return merged
+}
+
+func writeConfigToPaths(paths []string, cfg MCPConfig) error {
+	if len(paths) == 0 {
+		return fmt.Errorf("no mcp config paths")
+	}
+
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal mcp config: %w", err)
+	}
+
+	if err := writeConfigFile(paths[0], data); err != nil {
+		return err
+	}
+	for _, path := range paths[1:] {
+		_ = writeConfigFile(path, data)
+	}
+	return nil
+}
+
+func writeConfigFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
+// WriteGlobal writes (or updates) the Prism entry in all global mcp.json locations.
 func WriteGlobal(mcpURL, deviceToken string) error {
-	path, err := GlobalConfigPath()
+	paths, err := globalConfigPaths()
 	if err != nil {
 		return err
 	}
 
-	// Read existing config so we don't clobber other MCP servers
-	existing := MCPConfig{MCPServers: make(map[string]MCPServer)}
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &existing)
-	}
-	if existing.MCPServers == nil {
-		existing.MCPServers = make(map[string]MCPServer)
-	}
-
+	existing := readMergedConfig(paths)
 	existing.MCPServers["prism"] = MCPServer{
 		URL: mcpURL,
 		Headers: map[string]string{
@@ -63,31 +150,18 @@ func WriteGlobal(mcpURL, deviceToken string) error {
 		},
 	}
 
-	data, err := json.MarshalIndent(existing, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal mcp config: %w", err)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
-	}
-	return os.WriteFile(path, data, 0o644)
+	return writeConfigToPaths(paths, existing)
 }
 
-// RemoveGlobal removes the Prism entry from the global mcp.json.
+// RemoveGlobal removes the Prism entry from all global mcp.json locations.
 func RemoveGlobal() error {
-	path, err := GlobalConfigPath()
+	paths, err := globalConfigPaths()
 	if err != nil {
 		return err
 	}
-	existing := MCPConfig{MCPServers: make(map[string]MCPServer)}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil // nothing to remove
-	}
-	_ = json.Unmarshal(data, &existing)
+
+	existing := readMergedConfig(paths)
 	delete(existing.MCPServers, "prism")
 
-	updated, _ := json.MarshalIndent(existing, "", "  ")
-	return os.WriteFile(path, updated, 0o644)
+	return writeConfigToPaths(paths, existing)
 }
