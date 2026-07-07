@@ -132,6 +132,7 @@ func (c *Client) post(ctx context.Context, path string, body, out interface{}) e
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("ngrok-skip-browser-warning", "1")
 	if c.token != "" {
 		req.Header.Set("X-Prism-Token", c.token)
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/prism-app/prism-bridge/internal/mcp"
 	"github.com/prism-app/prism-bridge/internal/pair"
 	"github.com/prism-app/prism-bridge/internal/watcher"
+	"github.com/prism-app/prism-bridge/internal/workspace"
 )
 
 var version = "0.1.0"
@@ -49,6 +50,7 @@ func main() {
 		disconnectCmd(),
 		manageCmd(),
 		syncWorkspaceCmd(),
+		pickWorkspaceCmd(),
 	)
 
 	// Handle prism-bridge://pair?code=...&api=... when passed as sole arg
@@ -350,12 +352,12 @@ func manageCmd() *cobra.Command {
 }
 
 func syncWorkspaceCmd() *cobra.Command {
-	var workspace string
+	var workspacePath string
 	c := &cobra.Command{
 		Use:   "sync-workspace",
 		Short: "Manually report the open Cursor workspace to Prism",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			root := workspace
+			root := workspacePath
 			if root == "" {
 				var err error
 				root, err = os.Getwd()
@@ -363,15 +365,17 @@ func syncWorkspaceCmd() *cobra.Command {
 					return err
 				}
 			}
-			abs, err := filepath.Abs(root)
+			abs, err := filepath.Abs(workspace.NormalizePath(root))
 			if err != nil {
 				return err
 			}
 
+			ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+			defer cancel()
 			if err := daemon.EnsureRunning(); err != nil {
 				return fmt.Errorf("start daemon: %w", err)
 			}
-			if err := hooks.NotifyWorkspace(localserver.DefaultPort, abs, "workspace_opened", ""); err != nil {
+			if err := workspace.ReportOpened(ctx, abs, "sync-workspace"); err != nil {
 				return err
 			}
 			fmt.Printf("✓ Reported workspace to Prism: %s\n", abs)
@@ -379,8 +383,21 @@ func syncWorkspaceCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringVar(&workspace, "path", "", "Workspace root path (defaults to current directory)")
+	c.Flags().StringVar(&workspacePath, "path", "", "Workspace root path (defaults to current directory)")
 	return c
+}
+
+func pickWorkspaceCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "pick-workspace",
+		Short: "Pick a project folder and sync it to Prism (Windows GUI)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if runtime.GOOS != "windows" {
+				return fmt.Errorf("pick-workspace is only available on Windows — use sync-workspace --path instead")
+			}
+			return manage.LaunchPickWorkspace()
+		},
+	}
 }
 
 // ── install-hooks (write ~/.cursor/hooks.json) ───────────────────────────────

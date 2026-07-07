@@ -16,15 +16,21 @@ import (
 //go:embed assets/prism-manager.ps1
 var windowsManagerPS1 []byte
 
+//go:embed assets/pick-workspace.ps1
+var windowsPickWorkspacePS1 []byte
+
 const managerScriptName = "prism-manager.ps1"
+const pickWorkspaceScriptName = "pick-workspace.ps1"
 
 // InstallAssets copies bundled manager scripts next to the installed binary.
 func InstallAssets(binDir string) error {
 	if runtime.GOOS != "windows" {
 		return nil
 	}
-	path := filepath.Join(binDir, managerScriptName)
-	return os.WriteFile(path, windowsManagerPS1, 0o644)
+	if err := os.WriteFile(filepath.Join(binDir, managerScriptName), windowsManagerPS1, 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(binDir, pickWorkspaceScriptName), windowsPickWorkspacePS1, 0o644)
 }
 
 // ManagerScriptPath returns the path to the Windows manager PowerShell script.
@@ -34,6 +40,42 @@ func ManagerScriptPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".prism", "bin", managerScriptName), nil
+}
+
+func PickWorkspaceScriptPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".prism", "bin", pickWorkspaceScriptName), nil
+}
+
+// LaunchPickWorkspace opens the Windows folder picker and syncs the selection to Prism.
+func LaunchPickWorkspace() error {
+	script, err := PickWorkspaceScriptPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(script); err != nil {
+		if path, ok := disconnect.InstalledBinary(); ok {
+			if installErr := InstallAssets(filepath.Dir(path)); installErr != nil {
+				return installErr
+			}
+		}
+	}
+	if _, err := os.Stat(script); err != nil {
+		return fmt.Errorf("pick-workspace script not found — run install first")
+	}
+	cmd := exec.Command(
+		"powershell.exe",
+		"-NoProfile",
+		"-ExecutionPolicy", "Bypass",
+		"-STA",
+		"-File", script,
+	)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
 // Launch opens the platform-appropriate Bridge manager UI.
