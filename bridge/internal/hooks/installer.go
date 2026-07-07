@@ -1,9 +1,8 @@
 // Package hooks installs Cursor user-level hooks that notify the Bridge when
-// a workspace is opened or a file is saved.
+// a workspace is opened or files change.
 //
-// Cursor's hooks system reads ~/.cursor/hooks.json and runs shell scripts for
-// specific events.  We write a small shell script that calls the Bridge's
-// local /v1/notify endpoint with the workspace path.
+// Cursor hooks v1 reads ~/.cursor/hooks.json with {"version":1,"hooks":{...}}.
+// Command hooks receive JSON on stdin including workspace_roots.
 package hooks
 
 import (
@@ -13,164 +12,197 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
-
-// hooksJSON is the structure of ~/.cursor/hooks.json
-type hooksJSON struct {
-	Hooks []hookEntry `json:"hooks"`
-}
-
-type hookEntry struct {
-	ID      string   `json:"id"`
-	Event   string   `json:"event"`
-	Command []string `json:"command"`
-}
 
 const (
-	scriptName = "prism-sync.sh"
-	hookID     = "prism-workspace-sync"
+	hookScriptUnix    = "prism-sync.sh"
+	hookScriptWindows = "prism-sync.ps1"
+	prismCommandToken = "prism-sync"
 )
 
-// Install writes ~/.cursor/hooks.json and the sync shell script.
-// bridgePort is the local Bridge API port (default 3737).
-func Install(bridgePort int) error {
-	if runtime.GOOS == "windows" {
-		return installWindows(bridgePort)
-	}
-	return installUnix(bridgePort)
+type hooksV1 struct {
+	Version int                       `json:"version"`
+	Hooks   map[string][]hookCommand  `json:"hooks"`
 }
 
-func installUnix(bridgePort int) error {
+type hookCommand struct {
+	Command string `json:"command"`
+}
+
+var prismHookEvents = []string{
+	"sessionStart",
+	"beforeSubmitPrompt",
+	"afterFileEdit",
+}
+
+// Install writes ~/.cursor/hooks.json and the sync script for the current OS.
+func Install(bridgePort int) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("home dir: %w", err)
 	}
 
-	// 1. Write the sync script
 	scriptDir := filepath.Join(home, ".cursor", "hooks")
 	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir hooks: %w", err)
 	}
+
+	var scriptName, scriptBody, hookCommandPath string
+	if runtime.GOOS == "windows" {
+		scriptName = hookScriptWindows
+		scriptBody = buildWindowsSyncScript(bridgePort)
+		hookCommandPath = `./hooks/` + hookScriptWindows
+	} else {
+		scriptName = hookScriptUnix
+		scriptBody = buildUnixSyncScript(bridgePort)
+		hookCommandPath = `./hooks/` + hookScriptUnix
+	}
+
 	scriptPath := filepath.Join(scriptDir, scriptName)
-	script := buildSyncScript(bridgePort)
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+	mode := os.FileMode(0o755)
+	if runtime.GOOS == "windows" {
+		mode = 0o644
+	}
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), mode); err != nil {
 		return fmt.Errorf("write sync script: %w", err)
 	}
 
-	// 2. Merge entry into hooks.json
 	hooksPath := filepath.Join(home, ".cursor", "hooks.json")
-	return mergeHooksJSON(hooksPath, scriptPath)
+	return mergeHooksV1(hooksPath, hookCommandPath)
 }
 
-func installWindows(bridgePort int) error {
-	// On Windows write a .bat wrapper; Cursor picks it up the same way
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	scriptDir := filepath.Join(home, ".cursor", "hooks")
-	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
-		return err
-	}
-	scriptPath := filepath.Join(scriptDir, "prism-sync.bat")
-	script := fmt.Sprintf("@echo off\ncurl -s -X POST http://127.0.0.1:%d/v1/notify -H \"Content-Type: application/json\" -d \"{\\\"workspace\\\":\\\"%%CURSOR_WORKSPACE_PATH%%\\\",\\\"event\\\":\\\"%%CURSOR_EVENT%%\\\"}\"\r\n", bridgePort)
-	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
-		return err
-	}
-	hooksPath := filepath.Join(home, ".cursor", "hooks.json")
-	return mergeHooksJSON(hooksPath, scriptPath)
-}
-
-func buildSyncScript(port int) string {
+func buildUnixSyncScript(port int) string {
 	return fmt.Sprintf(`#!/usr/bin/env bash
 # Prism Bridge workspace sync — auto-generated, do not edit manually.
-# Called by Cursor on sessionStart / afterFileSave events.
+set -euo pipefail
 
 BRIDGE_URL="http://127.0.0.1:%d/v1/notify"
-WORKSPACE="${CURSOR_WORKSPACE_PATH:-$PWD}"
-EVENT="${CURSOR_EVENT:-sessionStart}"
-
-# Cursor hooks pass JSON on stdin with file_path, workspace_roots, etc.
-STDIN_JSON=""
-if [ ! -t 0 ]; then
-  STDIN_JSON=$(cat 2>/dev/null || echo "")
+STDIN_JSON="$(cat 2>/dev/null || true)"
+if [ -z "$STDIN_JSON" ]; then
+  exit 0
 fi
 
-FILE_PATH=""
-if [ -n "$STDIN_JSON" ]; then
-  if command -v jq &>/dev/null; then
-    FILE_PATH=$(echo "$STDIN_JSON" | jq -r '.file_path // .path // empty' 2>/dev/null)
-    WS_FROM_STDIN=$(echo "$STDIN_JSON" | jq -r '.workspace_roots[0] // .workspace // empty' 2>/dev/null)
-    if [ -n "$WS_FROM_STDIN" ] && [ "$WS_FROM_STDIN" != "null" ]; then
-      WORKSPACE="$WS_FROM_STDIN"
-    fi
-  fi
+if ! command -v python3 >/dev/null 2>&1; then
+  exit 0
 fi
 
-# Map Cursor hook event names to our event types
-case "$EVENT" in
-  sessionStart|workspace_opened) BRIDGE_EVENT="workspace_opened" ;;
-  afterFileSave|afterFileEdit|file_changed) BRIDGE_EVENT="file_changed" ;;
-  *) BRIDGE_EVENT="workspace_opened" ;;
-esac
+PAYLOAD="$(printf '%%s' "$STDIN_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+roots = d.get("workspace_roots") or []
+workspace = roots[0] if roots else d.get("cwd") or ""
+if not workspace:
+    sys.exit(0)
+hook = d.get("hook_event_name") or "sessionStart"
+event = "file_changed" if hook in ("afterFileEdit", "afterFileSave") else "workspace_opened"
+body = {"workspace": workspace, "event": event}
+fp = d.get("file_path") or d.get("path")
+if fp:
+    body["path"] = fp
+print(json.dumps(body))
+' 2>/dev/null || true)"
 
-PAYLOAD="{\"workspace\":\"$WORKSPACE\",\"event\":\"$BRIDGE_EVENT\""
-if [ -n "$FILE_PATH" ] && [ "$FILE_PATH" != "null" ]; then
-  PAYLOAD="${PAYLOAD},\"path\":\"$FILE_PATH\""
+if [ -z "$PAYLOAD" ]; then
+  exit 0
 fi
-PAYLOAD="${PAYLOAD}}"
 
 curl -s --max-time 3 -X POST "$BRIDGE_URL" \
   -H "Content-Type: application/json" \
   -d "$PAYLOAD" \
-  > /dev/null 2>&1 || true
+  >/dev/null 2>&1 || true
 `, port)
 }
 
-func mergeHooksJSON(hooksPath, scriptPath string) error {
-	var h hooksJSON
+func buildWindowsSyncScript(port int) string {
+	return fmt.Sprintf(`# Prism Bridge workspace sync — auto-generated, do not edit manually.
+$ErrorActionPreference = 'SilentlyContinue'
+
+$raw = [Console]::In.ReadToEnd()
+if ([string]::IsNullOrWhiteSpace($raw)) { exit 0 }
+
+try {
+    $input = $raw | ConvertFrom-Json
+} catch {
+    exit 0
+}
+
+$workspace = $null
+if ($input.workspace_roots -and $input.workspace_roots.Count -gt 0) {
+    $workspace = [string]$input.workspace_roots[0]
+} elseif ($input.cwd) {
+    $workspace = [string]$input.cwd
+}
+if ([string]::IsNullOrWhiteSpace($workspace)) { exit 0 }
+
+$hookEvent = [string]$input.hook_event_name
+if ([string]::IsNullOrWhiteSpace($hookEvent)) { $hookEvent = 'sessionStart' }
+
+switch -Regex ($hookEvent) {
+    '^(sessionStart|beforeSubmitPrompt)$' { $bridgeEvent = 'workspace_opened' }
+    '^(afterFileEdit|afterFileSave)$' { $bridgeEvent = 'file_changed' }
+    default { $bridgeEvent = 'workspace_opened' }
+}
+
+$body = @{
+    workspace = $workspace
+    event     = $bridgeEvent
+}
+$filePath = [string]$input.file_path
+if ([string]::IsNullOrWhiteSpace($filePath)) { $filePath = [string]$input.path }
+if (-not [string]::IsNullOrWhiteSpace($filePath)) {
+    $body.path = $filePath
+}
+
+$json = $body | ConvertTo-Json -Compress
+Invoke-RestMethod -Uri 'http://127.0.0.1:%d/v1/notify' -Method Post -ContentType 'application/json' -Body $json -TimeoutSec 3 | Out-Null
+`, port)
+}
+
+func mergeHooksV1(hooksPath, hookCommandPath string) error {
+	cfg := hooksV1{
+		Version: 1,
+		Hooks:   map[string][]hookCommand{},
+	}
 
 	data, err := os.ReadFile(hooksPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read hooks.json: %w", err)
 	}
 	if len(data) > 0 {
-		_ = json.Unmarshal(data, &h)
-	}
-
-	// Remove existing prism entries
-	filtered := h.Hooks[:0]
-	for _, hook := range h.Hooks {
-		if !isPrismHook(hook.ID) {
-			filtered = append(filtered, hook)
+		if err := json.Unmarshal(data, &cfg); err != nil || cfg.Version != 1 || cfg.Hooks == nil {
+			cfg = hooksV1{Version: 1, Hooks: map[string][]hookCommand{}}
 		}
 	}
 
-	// Add new entries for workspace + file change events
-	filtered = append(filtered,
-		hookEntry{
-			ID:      hookID + "-session",
-			Event:   "sessionStart",
-			Command: []string{scriptPath},
-		},
-		hookEntry{
-			ID:      hookID + "-file-save",
-			Event:   "afterFileSave",
-			Command: []string{scriptPath},
-		},
-		hookEntry{
-			ID:      hookID + "-file-edit",
-			Event:   "afterFileEdit",
-			Command: []string{scriptPath},
-		},
-	)
-	h.Hooks = filtered
+	for event, entries := range cfg.Hooks {
+		filtered := entries[:0]
+		for _, entry := range entries {
+			if !isPrismHookCommand(entry.Command) {
+				filtered = append(filtered, entry)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(cfg.Hooks, event)
+		} else {
+			cfg.Hooks[event] = filtered
+		}
+	}
 
-	out, err := json.MarshalIndent(h, "", "  ")
+	prismEntry := hookCommand{Command: hookCommandPath}
+	for _, event := range prismHookEvents {
+		cfg.Hooks[event] = append([]hookCommand{prismEntry}, cfg.Hooks[event]...)
+	}
+
+	out, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(hooksPath, out, 0o644)
+}
+
+func isPrismHookCommand(command string) bool {
+	return strings.Contains(command, prismCommandToken)
 }
 
 // Uninstall removes Prism hook entries and generated sync scripts.
@@ -182,53 +214,61 @@ func Uninstall() error {
 
 	hooksPath := filepath.Join(home, ".cursor", "hooks.json")
 	if data, err := os.ReadFile(hooksPath); err == nil && len(data) > 0 {
-		var h hooksJSON
-		if err := json.Unmarshal(data, &h); err == nil {
-			filtered := h.Hooks[:0]
-			for _, hook := range h.Hooks {
-				if !isPrismHook(hook.ID) {
-					filtered = append(filtered, hook)
+		var cfg hooksV1
+		if err := json.Unmarshal(data, &cfg); err == nil && cfg.Version == 1 && cfg.Hooks != nil {
+			for event, entries := range cfg.Hooks {
+				filtered := entries[:0]
+				for _, entry := range entries {
+					if !isPrismHookCommand(entry.Command) {
+						filtered = append(filtered, entry)
+					}
+				}
+				if len(filtered) == 0 {
+					delete(cfg.Hooks, event)
+				} else {
+					cfg.Hooks[event] = filtered
 				}
 			}
-			h.Hooks = filtered
-			out, err := json.MarshalIndent(h, "", "  ")
+			out, err := json.MarshalIndent(cfg, "", "  ")
 			if err == nil {
 				_ = os.WriteFile(hooksPath, out, 0o644)
 			}
 		}
 	}
 
-	_ = os.Remove(filepath.Join(home, ".cursor", "hooks", scriptName))
-	_ = os.Remove(filepath.Join(home, ".cursor", "hooks", "prism-sync.bat"))
+	_ = os.Remove(filepath.Join(home, ".cursor", "hooks", hookScriptUnix))
+	_ = os.Remove(filepath.Join(home, ".cursor", "hooks", hookScriptWindows))
 	return nil
 }
 
-func isPrismHook(id string) bool {
-	return id == hookID ||
-		id == hookID+"-session" ||
-		id == hookID+"-file-save" ||
-		id == hookID+"-file-edit"
-}
-
-// IsInstalled returns true if the Prism sync hook is present in hooks.json.
+// IsInstalled returns true if Prism sync hooks are present in hooks.json v1.
 func IsInstalled() bool {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return false
 	}
-	hooksPath := filepath.Join(home, ".cursor", "hooks.json")
-	data, err := os.ReadFile(hooksPath)
+	data, err := os.ReadFile(filepath.Join(home, ".cursor", "hooks.json"))
 	if err != nil {
 		return false
 	}
-	var h hooksJSON
-	if err := json.Unmarshal(data, &h); err != nil {
+	var cfg hooksV1
+	if err := json.Unmarshal(data, &cfg); err != nil || cfg.Version != 1 || cfg.Hooks == nil {
 		return false
 	}
-	for _, hook := range h.Hooks {
-		if isPrismHook(hook.ID) {
-			return true
+	for _, entries := range cfg.Hooks {
+		for _, entry := range entries {
+			if isPrismHookCommand(entry.Command) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// NotifyURL returns the local bridge notify endpoint.
+func NotifyURL(port int) string {
+	if port == 0 {
+		port = 3737
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/v1/notify", port)
 }
