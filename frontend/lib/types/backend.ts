@@ -118,9 +118,15 @@ export interface ConnectStartResponse {
 // ── Pairing flow ─────────────────────────────────────────────────────────────
 
 export interface PairStartResponse {
-  pairing_code: string;        // e.g. "ABCD-1234"
-  expires_in_seconds: number;  // 900
+  pairing_code: string;
+  expires_in_seconds: number;
   connector_slug: string;
+  api_url: string;
+  local_pair_url: string;
+  deep_link_url: string;
+  download_url: string;
+  bootstrap_sh_url: string;
+  bootstrap_command_url: string;
 }
 
 // ── Project registry ─────────────────────────────────────────────────────────
