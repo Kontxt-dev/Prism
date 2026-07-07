@@ -72,8 +72,10 @@ export function ActiveWorkspaceCard({ workspace, loading }: Props) {
       <div className="glass-strong rounded-2xl p-6">
         <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Active workspace</p>
         <p className="mt-3 text-sm text-white/55">
-          Cursor connected — open a project folder, restart Cursor, or run{" "}
-          <code className="text-white/45">prism-bridge sync-workspace</code> on your machine.
+          Cursor connected — pick your project folder during install, run{" "}
+          <code className="text-white/45">prism-bridge pick-workspace</code> (Windows) or{" "}
+          <code className="text-white/45">prism-bridge sync-workspace --path &quot;…&quot;</code>,
+          or ask Cursor to call the <code className="text-white/45">prism_sync_workspace</code> MCP tool.
         </p>
       </div>
     );
