@@ -4,6 +4,7 @@ package watcher
 
 import (
 	"context"
+	"io/fs"
 	"log"
 	"path/filepath"
 	"strings"
@@ -153,7 +154,7 @@ func (w *Watcher) sendEvent(ctx context.Context, eventType, relPath string, extr
 }
 
 func (w *Watcher) addRecursive(root string) error {
-	return filepath.WalkDir(root, func(path string, d interface{ IsDir() bool }, err error) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // skip unreadable paths
 		}

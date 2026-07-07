@@ -1,21 +1,13 @@
-// prism-bridge — Cursor-to-Prism local bridge daemon.
-//
-// Commands:
-//   prism-bridge login  <pairing-code>   — exchange code for device token
-//   prism-bridge start  [workspace]      — start watching + heartbeat loop
-//   prism-bridge status                  — print current config
-//   prism-bridge logout                  — remove stored device token
+// prism-bridge — connects Cursor to Prism (pair, daemon, MCP config).
 package main
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"runtime"
-	"strings"
 	"syscall"
 	"time"
 
@@ -23,7 +15,10 @@ import (
 
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
+	"github.com/prism-app/prism-bridge/internal/daemon"
+	"github.com/prism-app/prism-bridge/internal/localserver"
 	"github.com/prism-app/prism-bridge/internal/mcp"
+	"github.com/prism-app/prism-bridge/internal/pair"
 	"github.com/prism-app/prism-bridge/internal/watcher"
 )
 
@@ -31,102 +26,188 @@ var version = "0.1.0"
 
 func main() {
 	rootCmd := &cobra.Command{
-		Use:   "prism-bridge",
-		Short: "Prism Bridge — connects your local Cursor workspace to Prism",
+		Use:     "prism-bridge",
+		Short:   "Prism Bridge — connects Cursor to Prism",
 		Version: version,
 	}
 
-	rootCmd.AddCommand(loginCmd(), startCmd(), statusCmd(), logoutCmd())
+	rootCmd.AddCommand(
+		daemonCmd(),
+		openCmd(),
+		loginCmd(),
+		startCmd(),
+		installCmd(),
+		statusCmd(),
+		logoutCmd(),
+	)
+
+	// Handle prism-bridge://pair?code=...&api=... when passed as sole arg
+	if len(os.Args) == 2 {
+		if code, apiURL, ok := localserver.ParsePairURL(os.Args[1]); ok {
+			os.Args = []string{os.Args[0], "open", "--code", code, "--api-url", apiURL}
+		}
+	}
 
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
 }
 
-// ── login ────────────────────────────────────────────────────────────────────
+// ── daemon (background: local pair server + heartbeat) ───────────────────────
+
+func daemonCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    "daemon",
+		Short:  "Run Bridge in the background (local pair server + heartbeat)",
+		Hidden: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return daemon.Run(cmd.Context())
+		},
+	}
+}
+
+// ── open (invoked from web UI or deep link) ──────────────────────────────────
+
+func openCmd() *cobra.Command {
+	var code, apiURL, pairURL string
+	c := &cobra.Command{
+		Use:   "open",
+		Short: "Complete pairing from the web app (auto-starts daemon)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if pairURL != "" {
+				var ok bool
+				code, apiURL, ok = localserver.ParsePairURL(pairURL)
+				if !ok {
+					return fmt.Errorf("invalid pair URL")
+				}
+			}
+			if code == "" || apiURL == "" {
+				return fmt.Errorf("--code and --api-url required (or --url prism-bridge://pair?...)")
+			}
+
+			ctx, cancel := context.WithTimeout(cmd.Context(), 45*time.Second)
+			defer cancel()
+
+			result, err := pair.Complete(ctx, code, apiURL)
+			if err != nil {
+				return err
+			}
+
+			if err := daemon.EnsureRunning(); err != nil {
+				log.Printf("warn: could not start daemon: %v", err)
+			}
+
+			fmt.Printf("✓ Connected as %s\n", result.DeviceName)
+			fmt.Printf("✓ Cursor MCP config: %s\n", result.MCPPath)
+			fmt.Println("  Restart Cursor once if Prism tools do not appear.")
+			return nil
+		},
+	}
+	c.Flags().StringVar(&code, "code", "", "Pairing code from web UI")
+	c.Flags().StringVar(&apiURL, "api-url", "", "Prism API base URL")
+	c.Flags().StringVar(&pairURL, "url", "", "Deep link: prism-bridge://pair?code=...&api=...")
+	return c
+}
+
+// ── login (CLI fallback) ─────────────────────────────────────────────────────
 
 func loginCmd() *cobra.Command {
 	var apiURL string
-	cmd := &cobra.Command{
+	c := &cobra.Command{
 		Use:   "login [pairing-code]",
-		Short: "Pair this machine with Prism using the 8-char code shown in the web UI",
+		Short: "Pair using a code (prefer Connect in the web app)",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			pairingCode := ""
+			code := ""
 			if len(args) > 0 {
-				pairingCode = args[0]
+				code = args[0]
 			}
-			if pairingCode == "" {
-				fmt.Print("Enter your Prism pairing code (e.g. ABCD-1234): ")
-				scanner := bufio.NewScanner(os.Stdin)
-				scanner.Scan()
-				pairingCode = strings.TrimSpace(scanner.Text())
+			if code == "" {
+				return fmt.Errorf("pairing code required")
 			}
-			if len(pairingCode) != 9 {
-				return fmt.Errorf("pairing code must be in format XXXX-XXXX (9 chars)")
-			}
-
-			deviceName, _ := os.Hostname()
-			if deviceName == "" {
-				deviceName = fmt.Sprintf("my-%s-machine", runtime.GOOS)
-			}
-
 			if apiURL == "" {
 				apiURL = "http://localhost:8000"
 			}
 
-			client := api.NewClient(apiURL)
-			resp, err := client.ExchangePairingCode(cmd.Context(), api.PairExchangeRequest{
-				PairingCode:   pairingCode,
-				DeviceName:    deviceName,
-				ConnectorSlug: "cursor",
-			})
+			ctx, cancel := context.WithTimeout(cmd.Context(), 45*time.Second)
+			defer cancel()
+
+			result, err := pair.Complete(ctx, code, apiURL)
 			if err != nil {
-				return fmt.Errorf("exchange failed: %w", err)
+				return err
 			}
+			_ = daemon.EnsureRunning()
 
-			cfg := &config.Config{
-				APIBaseURL:  apiURL,
-				DeviceToken: resp.DeviceToken,
-				MachineName: deviceName,
-			}
-			if err := cfg.Save(); err != nil {
-				return fmt.Errorf("saving config: %w", err)
-			}
-
-			// Write Cursor mcp.json
-			mcpURL := fmt.Sprintf("%s/mcp", apiURL)
-			if err := mcp.WriteGlobal(mcpURL, resp.DeviceToken); err != nil {
-				fmt.Printf("Warning: could not write Cursor mcp.json: %v\n", err)
-			} else {
-				mcpPath, _ := mcp.GlobalConfigPath()
-				fmt.Printf("✓ Cursor MCP config written to %s\n", mcpPath)
-			}
-
-			fmt.Printf("✓ Logged in as %s\n", deviceName)
-			fmt.Printf("  Device token stored. Start the daemon with:\n")
-			fmt.Printf("    prism-bridge start\n")
+			fmt.Printf("✓ Connected as %s\n", result.DeviceName)
+			fmt.Printf("✓ MCP config: %s\n", result.MCPPath)
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&apiURL, "api-url", "", "Override API base URL (default: http://localhost:8000)")
-	return cmd
+	c.Flags().StringVar(&apiURL, "api-url", "", "Prism API URL")
+	return c
 }
 
-// ── start ────────────────────────────────────────────────────────────────────
+// ── install (copy binary + start daemon) ─────────────────────────────────────
+
+func installCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "install",
+		Short: "Install Bridge to ~/.prism/bin and start the background daemon",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			binDir := fmt.Sprintf("%s/.prism/bin", home)
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				return err
+			}
+
+			exe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+
+			destName := "prism-bridge"
+			if runtime.GOOS == "windows" {
+				destName = "prism-bridge.exe"
+			}
+			dest := fmt.Sprintf("%s/%s", binDir, destName)
+
+			src, err := os.ReadFile(exe)
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(dest, src, 0o755); err != nil {
+				return err
+			}
+
+			fmt.Printf("✓ Installed to %s\n", dest)
+			fmt.Printf("  Add to PATH: export PATH=\"%s:$PATH\"\n", binDir)
+
+			if err := daemon.EnsureRunning(); err != nil {
+				return fmt.Errorf("start daemon: %w", err)
+			}
+			fmt.Println("✓ Background daemon started (local pair server on :3737)")
+			return nil
+		},
+	}
+}
+
+// ── start (full: watch workspace + heartbeat) ────────────────────────────────
 
 func startCmd() *cobra.Command {
 	var workspace string
-	cmd := &cobra.Command{
+	c := &cobra.Command{
 		Use:   "start",
-		Short: "Start the Bridge daemon (watch workspace + send heartbeats)",
+		Short: "Start workspace file watcher (optional; daemon handles connect)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load()
 			if err != nil {
-				return fmt.Errorf("load config: %w", err)
+				return err
 			}
 			if !cfg.IsLoggedIn() {
-				return fmt.Errorf("not logged in — run `prism-bridge login` first")
+				return fmt.Errorf("not connected — use Connect in the Prism web app first")
 			}
 
 			if workspace == "" {
@@ -137,113 +218,79 @@ func startCmd() *cobra.Command {
 			}
 
 			client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
-
-			// Register on startup
-			if err := client.Register(cmd.Context(), api.RegisterRequest{
+			_ = client.Register(cmd.Context(), api.RegisterRequest{
 				DeviceToken:   cfg.DeviceToken,
 				DeviceName:    cfg.MachineName,
 				ConnectorSlug: "cursor",
-			}); err != nil {
-				log.Printf("warn: register failed: %v", err)
-			}
-
-			fmt.Printf("Prism Bridge v%s started\n", version)
-			fmt.Printf("  Workspace : %s\n", workspace)
-			fmt.Printf("  API       : %s\n", cfg.APIBase())
-			fmt.Printf("  Machine   : %s\n", cfg.MachineName)
+			})
 
 			ctx, cancel := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer cancel()
 
-			// Start file watcher
 			w, err := watcher.New(cfg, workspace)
 			if err != nil {
-				return fmt.Errorf("watcher init: %w", err)
+				return err
 			}
 
-			watchErr := make(chan error, 1)
-			go func() {
-				watchErr <- w.Start(ctx)
-			}()
+			go func() { _ = w.Start(ctx) }()
 
-			// Heartbeat loop — every 30s
-			heartbeatTicker := time.NewTicker(30 * time.Second)
-			defer heartbeatTicker.Stop()
-
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
 					w.Stop()
-					fmt.Println("\nBridge stopped.")
 					return nil
-				case err := <-watchErr:
-					if err != nil {
-						log.Printf("watcher error: %v", err)
-					}
-					return nil
-				case <-heartbeatTicker.C:
-					if err := client.Heartbeat(ctx); err != nil {
-						log.Printf("heartbeat failed: %v", err)
-					}
+				case <-ticker.C:
+					_ = client.Heartbeat(ctx)
 				}
 			}
 		},
 	}
-	cmd.Flags().StringVar(&workspace, "workspace", "", "Workspace directory to watch (default: current dir)")
-	return cmd
+	c.Flags().StringVar(&workspace, "workspace", "", "Workspace to watch")
+	return c
 }
-
-// ── status ───────────────────────────────────────────────────────────────────
 
 func statusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "Show current Bridge configuration",
+		Short: "Show Bridge status",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			running := localserver.IsRunning(localserver.DefaultPort)
+			fmt.Printf("Daemon       : %s\n", onOff(running))
+
 			cfg, err := config.Load()
-			if err != nil {
-				return err
-			}
-			if !cfg.IsLoggedIn() {
-				fmt.Println("Not logged in. Run `prism-bridge login` to pair with Prism.")
+			if err != nil || !cfg.IsLoggedIn() {
+				fmt.Println("Account      : not connected")
 				return nil
 			}
-			fmt.Printf("Logged in\n")
-			fmt.Printf("  API URL     : %s\n", cfg.APIBase())
-			fmt.Printf("  Machine     : %s\n", cfg.MachineName)
-			fmt.Printf("  Token prefix: %s...\n", cfg.DeviceToken[:12])
-
+			fmt.Printf("Account      : connected (%s)\n", cfg.MachineName)
+			fmt.Printf("API          : %s\n", cfg.APIBase())
 			mcpPath, _ := mcp.GlobalConfigPath()
-			if _, err := os.Stat(mcpPath); err == nil {
-				fmt.Printf("  MCP config  : %s\n", mcpPath)
-			} else {
-				fmt.Printf("  MCP config  : not found — re-run `prism-bridge login`\n")
-			}
+			fmt.Printf("Cursor MCP   : %s\n", mcpPath)
 			return nil
 		},
 	}
 }
 
-// ── logout ───────────────────────────────────────────────────────────────────
-
 func logoutCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "logout",
-		Short: "Remove stored device token and MCP configuration",
+		Short: "Disconnect and remove MCP config",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
-			if err != nil {
-				return err
-			}
+			cfg, _ := config.Load()
 			cfg.DeviceToken = ""
-			if err := cfg.Save(); err != nil {
-				return err
-			}
-			if err := mcp.RemoveGlobal(); err != nil {
-				fmt.Printf("Warning: could not remove MCP entry: %v\n", err)
-			}
-			fmt.Println("Logged out. Run `prism-bridge login` to re-pair.")
+			_ = cfg.Save()
+			_ = mcp.RemoveGlobal()
+			fmt.Println("Disconnected.")
 			return nil
 		},
 	}
+}
+
+func onOff(v bool) string {
+	if v {
+		return "running"
+	}
+	return "stopped"
 }
