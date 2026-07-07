@@ -1,5 +1,6 @@
 import { authJson } from "@/lib/api-client";
 import type {
+  ActiveWorkspace,
   ConnectStartResponse,
   ConnectionDetail,
   ConnectionList,
@@ -8,6 +9,10 @@ import type {
 
 export async function listConnections(): Promise<ConnectionList> {
   return authJson<ConnectionList>("/api/v1/connections");
+}
+
+export async function getActiveWorkspace(): Promise<ActiveWorkspace> {
+  return authJson<ActiveWorkspace>("/api/v1/connections/cursor/workspace");
 }
 
 export async function getConnection(connectorSlug: string): Promise<ConnectionDetail> {

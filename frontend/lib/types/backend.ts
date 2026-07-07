@@ -131,20 +131,41 @@ export interface PairStartResponse {
 
 // ── Project registry ─────────────────────────────────────────────────────────
 
-export type IndexStatus = "pending" | "indexing" | "ready" | "failed";
+export type IndexStatus =
+  | "pending"
+  | "indexing_fast"
+  | "indexing"
+  | "ready_fast"
+  | "indexing_deep"
+  | "ready"
+  | "failed";
 export type ProjectSource = "manual" | "bridge";
 
 export interface Project {
   id: string;
   name: string;
   root_path: string;
+  host_root_path: string | null;
   source: ProjectSource;
   index_status: IndexStatus;
   index_error: string | null;
   file_count: number;
   last_synced_at: string | null;
+  deep_scan_progress: number | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface ActiveWorkspace {
+  project_id: string | null;
+  project_name: string | null;
+  root_path: string | null;
+  host_root_path: string | null;
+  index_status: IndexStatus | null;
+  file_count: number;
+  deep_scan_progress: number | null;
+  last_synced_at: string | null;
+  connected: boolean;
 }
 
 export interface ProjectList {

@@ -31,8 +31,23 @@ const STATUS_CONFIG: Record<IndexStatus, { label: string; icon: React.ReactNode;
       icon: <Loader2 className="h-3.5 w-3.5 animate-spin" />,
       color: "text-prism-cyan/80",
     },
+    indexing_fast: {
+      label: "Scanning…",
+      icon: <Loader2 className="h-3.5 w-3.5 animate-spin" />,
+      color: "text-yellow-300/80",
+    },
+    ready_fast: {
+      label: "Fast indexed",
+      icon: <CheckCircle2 className="h-3.5 w-3.5" />,
+      color: "text-prism-cyan/80",
+    },
+    indexing_deep: {
+      label: "Deep indexing…",
+      icon: <Loader2 className="h-3.5 w-3.5 animate-spin" />,
+      color: "text-yellow-300/80",
+    },
     ready: {
-      label: "Ready",
+      label: "Fully indexed",
       icon: <CheckCircle2 className="h-3.5 w-3.5" />,
       color: "text-emerald-300/90",
     },

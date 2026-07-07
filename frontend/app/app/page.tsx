@@ -3,16 +3,21 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { LoadingState, PageHeader } from "@/components/app/app-shell";
+import { ActiveWorkspaceCard } from "@/components/app/active-workspace-card";
 import { useAsyncData } from "@/lib/hooks/use-async-data";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
-import { listConnections } from "@/lib/api/connections";
+import { getActiveWorkspace, listConnections } from "@/lib/api/connections";
 import { listTasks } from "@/lib/api/tasks";
 
 export default function DashboardPage() {
   const router = useRouter();
   const { data: connections, loading: connectionsLoading } = useAsyncData(() => listConnections());
   const { data: tasks, loading: tasksLoading } = useAsyncData(() => listTasks(5));
+  const { data: workspace, loading: workspaceLoading } = useAsyncData(
+    () => getActiveWorkspace(),
+    { poll: 10000 }, // poll every 10s to reflect indexing progress
+  );
 
   if (connectionsLoading) return <LoadingState />;
 
@@ -37,17 +42,20 @@ export default function DashboardPage() {
       />
 
       <div className="mt-10 grid gap-4 lg:grid-cols-3">
-        <div className="glass-strong rounded-2xl p-6 lg:col-span-2">
-          <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">
-            Connections
-          </p>
+        {/* Active workspace — full width on small, 2/3 on large */}
+        <div className="lg:col-span-2">
+          <ActiveWorkspaceCard workspace={workspace ?? null} loading={workspaceLoading} />
+        </div>
+
+        <div className="glass-strong rounded-2xl p-6">
+          <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Connections</p>
           <p className="mt-3 font-display text-2xl font-semibold text-white">
-            {connectedCount > 0 ? `${connectedCount} connected` : "Nothing connected yet"}
+            {connectedCount > 0 ? `${connectedCount} connected` : "Nothing yet"}
           </p>
           <p className="mt-2 text-sm text-white/50">
             {cursorConnected
-              ? `Cursor is linked${cursor?.connection?.device_name ? ` on ${cursor.connection.device_name}` : ""}.`
-              : "Start with Cursor — Bridge syncs your workspace and MCP config."}
+              ? `Cursor linked${cursor?.connection?.device_name ? ` on ${cursor.connection.device_name}` : ""}.`
+              : "Start with Cursor to enable workspace sync."}
           </p>
           <Link
             href="/app/connections"
@@ -55,15 +63,6 @@ export default function DashboardPage() {
           >
             {cursorConnected ? "Manage connections →" : "Connect Cursor →"}
           </Link>
-        </div>
-
-        <div className="glass-strong rounded-2xl p-6">
-          <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Next step</p>
-          <p className="mt-3 text-sm leading-relaxed text-white/55">
-            {cursorConnected
-              ? "Create a task and Prism will compile context into a short prompt you can paste into Cursor."
-              : "Connect Cursor first so Prism can see your codebase and feed context via MCP."}
-          </p>
         </div>
       </div>
 
