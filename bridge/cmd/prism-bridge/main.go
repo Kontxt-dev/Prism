@@ -119,9 +119,28 @@ func openCmd() *cobra.Command {
 			fmt.Printf("✓ Connected as %s\n", result.DeviceName)
 			fmt.Printf("✓ Cursor MCP config: %s\n", result.MCPPath)
 			fmt.Println("  Restart Cursor once if Prism tools do not appear.")
-			fmt.Println("  If the dashboard still says 'open a project', run:")
-			fmt.Println("    prism-bridge sync-workspace --path \"<your-repo-path>\"")
-			fmt.Println("  Or send any message in Cursor Agent to trigger workspace sync.")
+
+			if wsMgr, err := workspace.New(); err == nil {
+				if root := wsMgr.Active(); root != "" {
+					syncCtx, syncCancel := context.WithTimeout(context.Background(), 15*time.Second)
+					if err := workspace.ReportOpened(syncCtx, root, "open_restore"); err != nil {
+						log.Printf("warn: restore workspace sync failed: %v", err)
+					} else {
+						fmt.Printf("✓ Restored workspace sync: %s\n", root)
+					}
+					syncCancel()
+				}
+			}
+
+			if runtime.GOOS == "windows" {
+				fmt.Println("  Select your Cursor project folder to sync with Prism...")
+				if err := manage.LaunchPickWorkspace(); err != nil {
+					log.Printf("warn: pick-workspace failed: %v", err)
+				}
+			} else {
+				fmt.Println("  If the dashboard still says 'open a project', run:")
+				fmt.Println("    prism-bridge sync-workspace --path \"<your-repo-path>\"")
+			}
 			return nil
 		},
 	}

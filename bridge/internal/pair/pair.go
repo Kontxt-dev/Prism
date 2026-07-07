@@ -3,8 +3,10 @@ package pair
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -68,6 +70,19 @@ func Complete(ctx context.Context, pairingCode, apiURL string) (*Result, error) 
 		return nil, fmt.Errorf("register: %w", err)
 	}
 
+	// Re-report persisted workspace after reconnect so the dashboard updates.
+	if root := persistedWorkspaceRoot(); root != "" {
+		_, _ = authClient.SendEvent(ctx, api.BridgeEvent{
+			EventType:   "workspace_opened",
+			DeviceToken: resp.DeviceToken,
+			ProjectRoot: root,
+			Payload: map[string]interface{}{
+				"name":   filepath.Base(root),
+				"source": "pair_restore",
+			},
+		})
+	}
+
 	mcpPath, _ := mcp.GlobalConfigPath()
 	return &Result{
 		DeviceName: deviceName,
@@ -78,4 +93,22 @@ func Complete(ctx context.Context, pairingCode, apiURL string) (*Result, error) 
 
 func normalizeCode(code string) string {
 	return strings.ToUpper(strings.TrimSpace(code))
+}
+
+func persistedWorkspaceRoot() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".config", "prism", "workspace_state.json"))
+	if err != nil {
+		return ""
+	}
+	var state struct {
+		ActiveRoot string `json:"active_root"`
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(state.ActiveRoot)
 }

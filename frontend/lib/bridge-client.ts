@@ -2,11 +2,38 @@
 
 import { getApiBaseUrl } from "@/lib/api";
 
-const BRIDGE_HEALTH_URL = "http://127.0.0.1:3737/health";
+const BRIDGE_BASE = "http://127.0.0.1:3737";
+const BRIDGE_HEALTH_URL = `${BRIDGE_BASE}/health`;
 const TIMEOUT_MS = 3000;
 
 /** Dedupe in-flight pair requests (React Strict Mode fires effects twice). */
 const pairInFlight = new Map<string, Promise<{ ok: boolean; error?: string }>>();
+
+export interface BridgeWorkspaceEntry {
+  name: string;
+  path: string;
+  last_opened: string;
+}
+
+export interface BridgeRecentWorkspacesResponse {
+  workspaces: BridgeWorkspaceEntry[];
+  available: boolean;
+  message?: string;
+}
+
+export interface BridgePickJobResponse {
+  job_id: string;
+  status: "pending" | "done" | "cancelled" | "error";
+  path?: string;
+  error?: string;
+  poll_url?: string;
+}
+
+export interface BridgeSyncResponse {
+  status: string;
+  path: string;
+  message: string;
+}
 
 export async function checkBridgeHealth(): Promise<boolean> {
   try {
@@ -59,6 +86,79 @@ export async function tryLocalPair(
   });
   pairInFlight.set(localPairUrl, promise);
   return promise;
+}
+
+/** List recently opened Cursor project folders from the local bridge. */
+export async function listBridgeRecentWorkspaces(
+  query = "",
+): Promise<BridgeRecentWorkspacesResponse> {
+  const url = new URL(`${BRIDGE_BASE}/v1/workspaces/recent`);
+  if (query.trim()) {
+    url.searchParams.set("q", query.trim());
+  }
+  const res = await fetch(url.toString(), { mode: "cors" });
+  if (!res.ok) {
+    throw new Error(`Bridge returned ${res.status}`);
+  }
+  return res.json() as Promise<BridgeRecentWorkspacesResponse>;
+}
+
+/** Open native folder picker via bridge (async job + poll). */
+export async function pickBridgeWorkspace(
+  onStatus?: (status: string) => void,
+): Promise<string | null> {
+  const startRes = await fetch(`${BRIDGE_BASE}/v1/workspaces/pick`, {
+    method: "POST",
+    mode: "cors",
+  });
+  if (startRes.status !== 202) {
+    const body = (await startRes.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `Picker failed (${startRes.status})`);
+  }
+  const started = (await startRes.json()) as BridgePickJobResponse;
+  const jobId = started.job_id;
+  if (!jobId) {
+    throw new Error("Bridge did not return a pick job id");
+  }
+
+  onStatus?.("pending");
+  const deadline = Date.now() + 5 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 500));
+    const pollRes = await fetch(`${BRIDGE_BASE}/v1/workspaces/pick/${jobId}`, {
+      mode: "cors",
+    });
+    if (!pollRes.ok) {
+      throw new Error(`Pick poll failed (${pollRes.status})`);
+    }
+    const job = (await pollRes.json()) as BridgePickJobResponse;
+    onStatus?.(job.status);
+    if (job.status === "done" && job.path) {
+      return job.path;
+    }
+    if (job.status === "cancelled") {
+      return null;
+    }
+    if (job.status === "error") {
+      throw new Error(job.error ?? "Folder picker failed");
+    }
+  }
+  throw new Error("Folder picker timed out");
+}
+
+/** Sync a workspace path through the local bridge (registers with Prism API). */
+export async function syncBridgeWorkspace(path: string): Promise<BridgeSyncResponse> {
+  const res = await fetch(`${BRIDGE_BASE}/v1/workspaces/sync`, {
+    method: "POST",
+    mode: "cors",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+  const body = (await res.json().catch(() => ({}))) as BridgeSyncResponse & { error?: string };
+  if (!res.ok) {
+    throw new Error(body.error ?? `Sync failed (${res.status})`);
+  }
+  return body;
 }
 
 /** Download URL for the Windows Bridge manager (status + disconnect GUI). */

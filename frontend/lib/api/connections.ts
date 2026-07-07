@@ -15,6 +15,13 @@ export async function getActiveWorkspace(): Promise<ActiveWorkspace> {
   return authJson<ActiveWorkspace>("/api/v1/connections/cursor/workspace");
 }
 
+export async function syncCursorWorkspace(path: string): Promise<{ project_id: string | null; path: string; message: string }> {
+  return authJson("/api/v1/connections/cursor/sync-workspace", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
 export async function getConnection(connectorSlug: string): Promise<ConnectionDetail> {
   return authJson<ConnectionDetail>(`/api/v1/connections/${connectorSlug}`);
 }

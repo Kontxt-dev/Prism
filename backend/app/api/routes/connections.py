@@ -8,6 +8,7 @@ from app.api.dependencies import (
     get_current_user,
     get_db,
 )
+from app.core.logging import get_logger
 from app.db.models.user import User
 from app.schemas.connection import (
     BridgeHeartbeatRequest,
@@ -19,11 +20,14 @@ from app.schemas.connection import (
     PairExchangeRequest,
     PairExchangeResponse,
     PairStartResponse,
+    SyncWorkspaceRequest,
+    SyncWorkspaceResponse,
 )
 from app.schemas.project import ActiveWorkspaceResponse
 from app.services.connection_service import ConnectionService
 
 router = APIRouter(prefix="/connections", tags=["connections"])
+logger = get_logger(__name__)
 
 
 # ── Connector list / detail ─────────────────────────────────────────────────
@@ -159,4 +163,52 @@ async def get_active_workspace(
         deep_scan_progress=project.deep_scan_progress,
         last_synced_at=project.last_synced_at,
         connected=True,
+    )
+
+
+@router.post("/cursor/sync-workspace", response_model=SyncWorkspaceResponse)
+async def sync_cursor_workspace(
+    body: SyncWorkspaceRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> SyncWorkspaceResponse:
+    """Register the user's Cursor project folder (web UI alternative to bridge sync-workspace)."""
+    from app.bridge.event_handler import BridgeEventHandler
+    from app.core.enums import BridgeEventType
+    from app.core.exceptions import NotFoundError, ValidationError
+    from app.repositories.connection_repository import ConnectionRepository
+    from app.schemas.bridge import BridgeEventRequest
+
+    path = body.path.strip()
+    if not path:
+        raise ValidationError("path is required")
+
+    conn_repo = ConnectionRepository(db)
+    connection = await conn_repo.get_by_slug_for_user(current_user.id, "cursor")
+    if connection is None or not connection.device_token:
+        raise NotFoundError("Cursor connection", current_user.id)
+
+    name = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or "Untitled"
+    logger.info(
+        "connection.workspace_sync",
+        user_id=str(current_user.id),
+        path=path,
+        source="web_sync",
+    )
+    handler = BridgeEventHandler(db)
+    project_id = await handler.handle(
+        BridgeEventRequest(
+            event_type=BridgeEventType.WORKSPACE_OPENED,
+            device_token=connection.device_token,
+            project_root=path,
+            payload={"name": name, "source": "web_sync"},
+        )
+    )
+    await db.commit()
+
+    return SyncWorkspaceResponse(
+        project_id=project_id,
+        path=path,
+        message="Workspace registered. Indexing will start shortly.",
     )

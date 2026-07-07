@@ -50,6 +50,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/pair", s.handlePair)
 	mux.HandleFunc("/v1/notify", s.handleNotify)
+	mux.HandleFunc("/v1/workspaces/recent", s.handleWorkspacesRecent)
+	mux.HandleFunc("/v1/workspaces/pick/", s.handleWorkspacesPick)
+	mux.HandleFunc("/v1/workspaces/pick", s.handleWorkspacesPick)
+	mux.HandleFunc("/v1/workspaces/sync", s.handleWorkspacesSync)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
 	srv := &http.Server{
@@ -208,6 +212,9 @@ func DefaultAllowedOrigins() []string {
 		"http://127.0.0.1:3000",
 		"http://localhost:3001",
 		"http://127.0.0.1:3001",
+		"http://localhost:3002",
+		"http://127.0.0.1:3002",
+		"http://192.168.1.101:3002",
 		"*",
 	}
 }

@@ -14,7 +14,7 @@ export default function DashboardPage() {
   const router = useRouter();
   const { data: connections, loading: connectionsLoading } = useAsyncData(() => listConnections());
   const { data: tasks, loading: tasksLoading } = useAsyncData(() => listTasks(5));
-  const { data: workspace, loading: workspaceLoading } = useAsyncData(
+  const { data: workspace, loading: workspaceLoading, reload: reloadWorkspace } = useAsyncData(
     () => getActiveWorkspace(),
     { poll: 10000 }, // poll every 10s to reflect indexing progress
   );
@@ -44,7 +44,11 @@ export default function DashboardPage() {
       <div className="mt-10 grid gap-4 lg:grid-cols-3">
         {/* Active workspace — full width on small, 2/3 on large */}
         <div className="lg:col-span-2">
-          <ActiveWorkspaceCard workspace={workspace ?? null} loading={workspaceLoading} />
+          <ActiveWorkspaceCard
+            workspace={workspace ?? null}
+            loading={workspaceLoading}
+            onSynced={reloadWorkspace}
+          />
         </div>
 
         <div className="glass-strong rounded-2xl p-6">

@@ -42,6 +42,17 @@ class ConnectionDetailResponse(BaseModel):
     connection: ConnectionState | None = None
 
 
+class SyncWorkspaceRequest(BaseModel):
+    """Register the Cursor project folder with Prism (same as prism_sync_workspace MCP tool)."""
+    path: str = Field(..., min_length=1, max_length=4096)
+
+
+class SyncWorkspaceResponse(BaseModel):
+    project_id: UUID | None = None
+    path: str
+    message: str
+
+
 # ── Pairing flow ────────────────────────────────────────────────────────────
 
 
