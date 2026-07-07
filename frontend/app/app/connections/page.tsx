@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { LoadingState, PageHeader } from "@/components/app/app-shell";
 import { ConnectCursorModal } from "@/components/app/connect-cursor-modal";
 import { ConnectionCard } from "@/components/app/connection-card";
@@ -48,6 +48,25 @@ export default function ConnectionsPage() {
     }
   };
 
+  const handleConnected = useCallback(() => {
+    setModalOpen(false);
+    setPairing(null);
+    reload();
+  }, [reload]);
+
+  const handleRetryConnect = async () => {
+    setBusySlug("cursor");
+    setMessage(null);
+    try {
+      const started = await startPairing("cursor");
+      setPairing(started);
+    } catch (err) {
+      setMessage(formatApiError(err, "Could not start pairing"));
+    } finally {
+      setBusySlug(null);
+    }
+  };
+
   const handleDisconnect = async (slug: string) => {
     setBusySlug(slug);
     setMessage(null);
@@ -62,11 +81,20 @@ export default function ConnectionsPage() {
     }
   };
 
-  if (loading) return <LoadingState message="Loading connections…" />;
-  if (error || !data) {
+  if (loading && !data) return <LoadingState message="Loading connections…" />;
+  if ((error && !data) || !data) {
     return (
       <Container className="py-12">
         <p className="text-red-200/90">{error ?? "Could not load connections"}</p>
+        {error?.toLowerCase().includes("rate limit") && (
+          <button
+            type="button"
+            onClick={() => reload()}
+            className="mt-4 text-sm text-prism-cyan/80 hover:text-prism-cyan"
+          >
+            Wait a minute, then retry
+          </button>
+        )}
       </Container>
     );
   }
@@ -113,8 +141,12 @@ export default function ConnectionsPage() {
       <ConnectCursorModal
         open={modalOpen}
         pairing={pairing}
-        onClose={() => setModalOpen(false)}
-        onConnected={() => reload()}
+        onClose={() => {
+          setModalOpen(false);
+          setPairing(null);
+        }}
+        onConnected={handleConnected}
+        onRetryConnect={handleRetryConnect}
       />
     </>
   );
