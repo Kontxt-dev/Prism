@@ -24,6 +24,61 @@ async def test_list_connections_returns_catalog(client: AsyncClient):
 
 
 @pytest.mark.asyncio
+async def test_start_cursor_pair_returns_connect_urls(client: AsyncClient):
+    _, token, _, _ = await register_user(client)
+
+    response = await client.post(
+        "/api/v1/connections/cursor/pair",
+        headers=auth_headers(token),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["pairing_code"]) == 9
+    assert "-" in body["pairing_code"]
+    assert body["expires_in_seconds"] == 900
+    assert body["local_pair_url"].startswith("http://127.0.0.1:3737/pair")
+    assert body["deep_link_url"].startswith("prism-bridge://pair")
+    assert "/connections/bridge/download" in body["download_url"]
+
+
+@pytest.mark.asyncio
+async def test_pair_exchange_returns_device_token(client: AsyncClient):
+    _, token, _, _ = await register_user(client)
+
+    started = await client.post(
+        "/api/v1/connections/cursor/pair",
+        headers=auth_headers(token),
+    )
+    code = started.json()["pairing_code"]
+
+    exchanged = await client.post(
+        "/api/v1/connections/pair/exchange",
+        json={
+            "pairing_code": code,
+            "device_name": "Test Machine",
+            "connector_slug": "cursor",
+        },
+    )
+    assert exchanged.status_code == 200
+    body = exchanged.json()
+    assert body["device_token"].startswith("prism_dev_")
+    assert "mcpServers" in body["mcp_config"]
+
+    # Idempotent retry returns the same token while the session is still valid
+    again = await client.post(
+        "/api/v1/connections/pair/exchange",
+        json={
+            "pairing_code": code,
+            "device_name": "Other",
+            "connector_slug": "cursor",
+        },
+    )
+    assert again.status_code == 200
+    assert again.json()["device_token"] == body["device_token"]
+
+
+@pytest.mark.asyncio
 async def test_start_cursor_connection_returns_pairing_token(client: AsyncClient):
     _, token, _, _ = await register_user(client)
 

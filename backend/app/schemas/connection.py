@@ -46,10 +46,16 @@ class ConnectionDetailResponse(BaseModel):
 
 
 class PairStartResponse(BaseModel):
-    """Returned when UI initiates pairing — shows code to user."""
-    pairing_code: str          # e.g. "ABCD-1234"
-    expires_in_seconds: int    # time until code expires (900 = 15 min)
+    """Returned when UI initiates pairing — drives one-click Connect flow."""
+    pairing_code: str
+    expires_in_seconds: int
     connector_slug: str = "cursor"
+    api_url: str
+    local_pair_url: str
+    deep_link_url: str
+    download_url: str
+    bootstrap_sh_url: str
+    bootstrap_command_url: str
 
 
 class PairExchangeRequest(BaseModel):

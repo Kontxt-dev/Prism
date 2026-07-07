@@ -96,10 +96,26 @@ class ConnectionService:
             user_id=str(user_id),
             connector_slug=connector_slug,
         )
+        api_base = settings.api_base_url.rstrip("/")
+        code_str = code.code
         return PairStartResponse(
-            pairing_code=code.code,
+            pairing_code=code_str,
             expires_in_seconds=PAIRING_CODE_TTL_MINUTES * 60,
             connector_slug=connector_slug,
+            api_url=api_base,
+            local_pair_url=(
+                f"http://127.0.0.1:3737/pair?code={code_str}&api={api_base}"
+            ),
+            deep_link_url=f"prism-bridge://pair?code={code_str}&api={api_base}",
+            download_url=f"{api_base}/api/v1/connections/bridge/download",
+            bootstrap_sh_url=(
+                f"{api_base}/api/v1/connections/bridge/bootstrap.sh"
+                f"?code={code_str}&api={api_base}"
+            ),
+            bootstrap_command_url=(
+                f"{api_base}/api/v1/connections/bridge/bootstrap.command"
+                f"?code={code_str}&api={api_base}"
+            ),
         )
 
     async def exchange_pair(self, body: PairExchangeRequest) -> PairExchangeResponse:
@@ -107,16 +123,30 @@ class ConnectionService:
         code = await self._pairing.get_by_code(body.pairing_code)
         now = datetime.now(UTC)
 
-        if code is None or code.used or code.expires_at <= now:
+        if code is None:
             raise ValidationError("Pairing code is invalid or expired")
 
         if code.connector_slug != body.connector_slug:
             raise ValidationError("Connector slug does not match pairing code")
 
+        # Idempotent retry (React Strict Mode / double-click fires exchange twice)
+        if code.used:
+            if code.device_token and code.expires_at > now:
+                logger.info(
+                    "connection.pair_exchange_idempotent",
+                    user_id=str(code.user_id),
+                    connector_slug=code.connector_slug,
+                )
+                return self._pair_exchange_response(code.device_token)
+            raise ValidationError("Pairing code is invalid or expired")
+
+        if code.expires_at <= now:
+            raise ValidationError("Pairing code is invalid or expired")
+
         device_token = ConnectionRepository.generate_device_token()
         await self._pairing.mark_used(code, device_token)
 
-        # Upsert connection in pending state — Bridge will register on first heartbeat
+        # Upsert connection in pending state — Bridge register completes connect
         await self._connections.upsert_for_user(
             user_id=code.user_id,
             connector_slug=code.connector_slug,
@@ -135,6 +165,10 @@ class ConnectionService:
             device_name=body.device_name,
         )
 
+        return self._pair_exchange_response(device_token)
+
+    @staticmethod
+    def _pair_exchange_response(device_token: str) -> PairExchangeResponse:
         api_base = settings.api_base_url.rstrip("/")
         return PairExchangeResponse(
             device_token=device_token,
