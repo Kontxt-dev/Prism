@@ -112,6 +112,10 @@ class ConnectionService:
                 f"{api_base}/api/v1/connections/bridge/bootstrap.sh"
                 f"?code={code_str}&api={api_base}"
             ),
+            bootstrap_bat_url=(
+                f"{api_base}/api/v1/connections/bridge/bootstrap.bat"
+                f"?code={code_str}&api={api_base}"
+            ),
             bootstrap_command_url=(
                 f"{api_base}/api/v1/connections/bridge/bootstrap.command"
                 f"?code={code_str}&api={api_base}"

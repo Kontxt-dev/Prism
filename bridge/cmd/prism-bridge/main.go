@@ -194,12 +194,15 @@ func installCmd() *cobra.Command {
 			}
 
 			fmt.Printf("✓ Installed to %s\n", dest)
-			fmt.Printf("  Add to PATH: export PATH=\"%s:$PATH\"\n", binDir)
 
 			if err := daemon.EnsureRunning(); err != nil {
 				return fmt.Errorf("start daemon: %w", err)
 			}
 			fmt.Println("✓ Background daemon started (local pair server on :3737)")
+
+			if err := launchd.Install(dest); err != nil {
+				log.Printf("warn: auto-start service not installed: %v", err)
+			}
 			return nil
 		},
 	}

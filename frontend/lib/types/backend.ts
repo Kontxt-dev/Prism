@@ -126,6 +126,7 @@ export interface PairStartResponse {
   deep_link_url: string;
   download_url: string;
   bootstrap_sh_url: string;
+  bootstrap_bat_url: string;
   bootstrap_command_url: string;
 }
 

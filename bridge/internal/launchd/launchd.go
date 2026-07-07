@@ -1,5 +1,4 @@
-// Package launchd installs/removes a macOS launchd plist so the Bridge daemon
-// starts automatically on login.  No-ops on non-darwin platforms.
+// Package launchd installs Bridge as an OS background service (launchd / schtasks).
 package launchd
 
 import (
@@ -12,6 +11,7 @@ import (
 )
 
 const plistID = "app.prism.bridge"
+const windowsTaskName = "Prism Bridge"
 
 var plistTemplate = template.Must(template.New("plist").Parse(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -48,13 +48,19 @@ type plistData struct {
 	LogDir string
 }
 
-// Install registers the Bridge daemon with launchd.
-// exe is the path to the prism-bridge binary (os.Executable() from the caller).
+// Install registers the Bridge daemon to auto-start on login.
 func Install(exe string) error {
-	if runtime.GOOS != "darwin" {
-		return nil // only macOS for now
+	switch runtime.GOOS {
+	case "darwin":
+		return installDarwin(exe)
+	case "windows":
+		return installWindows(exe)
+	default:
+		return nil
 	}
+}
 
+func installDarwin(exe string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -86,7 +92,6 @@ func Install(exe string) error {
 		return fmt.Errorf("render plist: %w", err)
 	}
 
-	// Unload (ignore error if not loaded) then load
 	_ = exec.Command("launchctl", "unload", plistPath).Run()
 	if err := exec.Command("launchctl", "load", plistPath).Run(); err != nil {
 		return fmt.Errorf("launchctl load: %w", err)
@@ -97,30 +102,60 @@ func Install(exe string) error {
 	return nil
 }
 
-// Uninstall removes the launchd service.
-func Uninstall() error {
-	if runtime.GOOS != "darwin" {
-		return nil
-	}
-	home, err := os.UserHomeDir()
+func installWindows(exe string) error {
+	// /TR must quote the executable path when it contains spaces.
+	taskRun := fmt.Sprintf(`\"%s\" daemon`, exe)
+	cmd := exec.Command(
+		"schtasks",
+		"/Create",
+		"/TN", windowsTaskName,
+		"/TR", taskRun,
+		"/SC", "ONLOGON",
+		"/RL", "LIMITED",
+		"/F",
+	)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return err
+		return fmt.Errorf("schtasks create: %w: %s", err, string(out))
 	}
-	plistPath := filepath.Join(home, "Library", "LaunchAgents", plistID+".plist")
-	_ = exec.Command("launchctl", "unload", plistPath).Run()
-	_ = os.Remove(plistPath)
+	fmt.Println("✓ Windows scheduled task installed (starts Bridge on login).")
 	return nil
 }
 
-// IsInstalled returns true if the plist file exists on disk.
+// Uninstall removes the OS service registration.
+func Uninstall() error {
+	switch runtime.GOOS {
+	case "darwin":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		plistPath := filepath.Join(home, "Library", "LaunchAgents", plistID+".plist")
+		_ = exec.Command("launchctl", "unload", plistPath).Run()
+		_ = os.Remove(plistPath)
+		return nil
+	case "windows":
+		_ = exec.Command("schtasks", "/Delete", "/TN", windowsTaskName, "/F").Run()
+		return nil
+	default:
+		return nil
+	}
+}
+
+// IsInstalled returns true if an auto-start service is registered.
 func IsInstalled() bool {
-	if runtime.GOOS != "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		_, err = os.Stat(filepath.Join(home, "Library", "LaunchAgents", plistID+".plist"))
+		return err == nil
+	case "windows":
+		err := exec.Command("schtasks", "/Query", "/TN", windowsTaskName).Run()
+		return err == nil
+	default:
 		return false
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return false
-	}
-	_, err = os.Stat(filepath.Join(home, "Library", "LaunchAgents", plistID+".plist"))
-	return err == nil
 }

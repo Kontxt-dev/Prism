@@ -29,13 +29,6 @@ def _bridge_dist_dir() -> Path:
         return repo_dist
     return here.parents[3] / "bridge" / "dist"
 
-_PLATFORM_FILES: dict[str, str] = {
-    "darwin-arm64": "prism-bridge-darwin-arm64",
-    "darwin-amd64": "prism-bridge-darwin-amd64",
-    "linux-amd64": "prism-bridge-linux-amd64",
-    "windows-amd64": "prism-bridge-windows-amd64.exe",
-}
-
 
 def _detect_platform(user_agent: str, explicit: str | None) -> str:
     if explicit and explicit in _PLATFORM_FILES:
@@ -98,20 +91,16 @@ async def download_bridge(
     )
 
 
-@bridge_assets_router.get("/bootstrap.sh")
-async def bootstrap_shell_script(
-    code: str = Query(..., min_length=9, max_length=9),
-    api: str = Query(..., alias="api"),
-) -> PlainTextResponse:
-    """One-shot install script: download Bridge, install, pair, start daemon."""
-    api_base = api.rstrip("/")
-    script = f"""#!/usr/bin/env bash
+def _bootstrap_sh_body(api_base: str, code: str) -> str:
+    return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 PRISM_API="{api_base}"
 PAIR_CODE="{code.upper()}"
 
+echo ""
 echo "→ Installing Prism Bridge..."
+echo ""
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
@@ -129,17 +118,95 @@ curl -fsSL "$PRISM_API/api/v1/connections/bridge/download?platform=$PLATFORM" -o
 chmod +x "$TMP/prism-bridge"
 
 "$TMP/prism-bridge" install
-export PATH="$HOME/.prism/bin:$PATH"
 
-"$HOME/.prism/bin/prism-bridge" open --code "$PAIR_CODE" --api-url "$PRISM_API"
+PRISM_BIN="$HOME/.prism/bin/prism-bridge"
+"$PRISM_BIN" open --code "$PAIR_CODE" --api-url "$PRISM_API"
+"$PRISM_BIN" install-hooks
 
 echo ""
-echo "✓ Prism Bridge is connected. Restart Cursor once if tools do not appear."
+echo "✓ Prism Bridge is connected."
+echo "  Restart Cursor once if Prism tools do not appear under MCP."
+echo ""
+read -r -p "Press Enter to close..."
 """
+
+
+def _bootstrap_bat_body(api_base: str, code: str) -> str:
+    return f"""@echo off
+setlocal EnableExtensions
+title Prism Bridge Installer
+
+set "PRISM_API={api_base}"
+set "PAIR_CODE={code.upper()}"
+
+echo.
+echo  Installing Prism Bridge...
+echo.
+
+set "TMP_DIR=%TEMP%\\prism-install-%RANDOM%"
+mkdir "%TMP_DIR%" 2>nul
+set "DL=%TMP_DIR%\\prism-bridge.exe"
+
+curl -fsSL "%PRISM_API%/api/v1/connections/bridge/download?platform=windows-amd64" -o "%DL%"
+if errorlevel 1 (
+  echo [ERROR] Download failed. Check your internet connection.
+  pause
+  exit /b 1
+)
+
+"%DL%" install
+if errorlevel 1 (
+  echo [ERROR] Install failed.
+  pause
+  exit /b 1
+)
+
+set "PRISM_BIN=%USERPROFILE%\\.prism\\bin\\prism-bridge.exe"
+
+"%PRISM_BIN%" open --code %PAIR_CODE% --api-url %PRISM_API%
+if errorlevel 1 (
+  echo [ERROR] Pairing failed. Return to the Prism web app and click Connect again.
+  pause
+  exit /b 1
+)
+
+"%PRISM_BIN%" install-hooks
+
+rmdir /s /q "%TMP_DIR%" 2>nul
+
+echo.
+echo  Prism Bridge is connected.
+echo  Restart Cursor once if Prism tools do not appear under MCP.
+echo.
+pause
+"""
+
+
+@bridge_assets_router.get("/bootstrap.sh")
+async def bootstrap_shell_script(
+    code: str = Query(..., min_length=9, max_length=9),
+    api: str = Query(..., alias="api"),
+) -> PlainTextResponse:
+    """One-shot install script: download Bridge, install, pair, hooks (macOS/Linux)."""
+    api_base = api.rstrip("/")
     return PlainTextResponse(
-        script,
+        _bootstrap_sh_body(api_base, code),
         media_type="text/x-shellscript",
-        headers={"Content-Disposition": 'attachment; filename="install-prism-bridge.sh"'},
+        headers={"Content-Disposition": 'attachment; filename="Install-Prism-Bridge.sh"'},
+    )
+
+
+@bridge_assets_router.get("/bootstrap.bat")
+async def bootstrap_windows_batch(
+    code: str = Query(..., min_length=9, max_length=9),
+    api: str = Query(..., alias="api"),
+) -> PlainTextResponse:
+    """One-shot Windows installer: download Bridge, install, pair, hooks."""
+    api_base = api.rstrip("/")
+    return PlainTextResponse(
+        _bootstrap_bat_body(api_base, code),
+        media_type="application/x-bat",
+        headers={"Content-Disposition": 'attachment; filename="Install-Prism-Bridge.bat"'},
     )
 
 
@@ -153,7 +220,6 @@ async def bootstrap_macos_command(
     script = f"""#!/bin/bash
 cd "$(dirname "$0")"
 curl -fsSL "{api_base}/api/v1/connections/bridge/bootstrap.sh?code={code.upper()}&api={api_base}" | bash
-read -p "Press Enter to close..."
 """
     return PlainTextResponse(
         script,

@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -196,7 +198,7 @@ func EnsureRunning() error {
 	if localserver.IsRunning(localserver.DefaultPort) {
 		return nil
 	}
-	exe, err := os.Executable()
+	exe, err := resolveDaemonBinary()
 	if err != nil {
 		return err
 	}
@@ -204,6 +206,22 @@ func EnsureRunning() error {
 	cmd := exec.Command(exe, "daemon")
 	detach(cmd)
 	return cmd.Start()
+}
+
+// resolveDaemonBinary prefers the installed copy in ~/.prism/bin over the temp bootstrap path.
+func resolveDaemonBinary() (string, error) {
+	name := "prism-bridge"
+	if runtime.GOOS == "windows" {
+		name = "prism-bridge.exe"
+	}
+	home, err := os.UserHomeDir()
+	if err == nil {
+		installed := filepath.Join(home, ".prism", "bin", name)
+		if _, statErr := os.Stat(installed); statErr == nil {
+			return installed, nil
+		}
+	}
+	return os.Executable()
 }
 
 func lastSegment(path string) string {

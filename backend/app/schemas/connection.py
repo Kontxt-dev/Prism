@@ -55,6 +55,7 @@ class PairStartResponse(BaseModel):
     deep_link_url: str
     download_url: str
     bootstrap_sh_url: str
+    bootstrap_bat_url: str
     bootstrap_command_url: str
 
 

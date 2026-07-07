@@ -4,7 +4,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Download,
-  ExternalLink,
   Loader2,
   RefreshCw,
   X,
@@ -18,7 +17,7 @@ import type { PairStartResponse } from "@/lib/types/backend";
 type Step = "connecting" | "install" | "connected";
 
 const POLL_INTERVAL_MS = 3000;
-const MAX_POLL_ATTEMPTS = 20;
+const MAX_POLL_ATTEMPTS = 40;
 const RATE_LIMIT_BACKOFF_MS = 8000;
 
 /** Dedupe connection polling across Strict Mode remounts. */
@@ -32,16 +31,43 @@ interface ConnectCursorModalProps {
   onRetryConnect: () => Promise<void>;
 }
 
-function detectPlatform(): string {
-  if (typeof navigator === "undefined") return "linux-amd64";
+type PlatformKind = "mac" | "windows" | "linux";
+
+function detectPlatform(): PlatformKind {
+  if (typeof navigator === "undefined") return "linux";
   const ua = navigator.userAgent.toLowerCase();
-  if (ua.includes("mac")) {
-    return ua.includes("arm") || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
-      ? "darwin-arm64"
-      : "darwin-arm64";
+  if (ua.includes("mac")) return "mac";
+  if (ua.includes("win")) return "windows";
+  return "linux";
+}
+
+function installerForPlatform(
+  pairing: PairStartResponse,
+  platform: PlatformKind,
+): { href: string; filename: string; label: string; hint: string } {
+  switch (platform) {
+    case "mac":
+      return {
+        href: pairing.bootstrap_command_url,
+        filename: "Install-Prism-Bridge.command",
+        label: "Download & Install",
+        hint: "Double-click Install-Prism-Bridge.command in Downloads, then return here.",
+      };
+    case "windows":
+      return {
+        href: pairing.bootstrap_bat_url,
+        filename: "Install-Prism-Bridge.bat",
+        label: "Download & Install",
+        hint: "Double-click Install-Prism-Bridge.bat in Downloads, then return here.",
+      };
+    default:
+      return {
+        href: pairing.bootstrap_sh_url,
+        filename: "Install-Prism-Bridge.sh",
+        label: "Download & Install",
+        hint: "Open a terminal, run: bash ~/Downloads/Install-Prism-Bridge.sh — or double-click if your file manager allows.",
+      };
   }
-  if (ua.includes("win")) return "windows-amd64";
-  return "linux-amd64";
 }
 
 function sleep(ms: number): Promise<void> {
@@ -179,12 +205,33 @@ export function ConnectCursorModal({
     });
   }, [open, pairing?.pairing_code]);
 
+  // While on install step, poll for connection after user runs the installer
+  useEffect(() => {
+    if (!open || !pairing || step !== "install") return;
+    const id = setInterval(() => {
+      void (async () => {
+        const healthy = await checkBridgeHealth();
+        if (!healthy) return;
+        const status = await fetchConnectionStatus();
+        if (status === "connected") {
+          setStep("connected");
+          notifyConnected();
+          return;
+        }
+        if (status === "pending" || healthy) {
+          await tryLocalPair(pairing.local_pair_url);
+          await waitForConnected();
+        }
+      })();
+    }, POLL_INTERVAL_MS);
+    return () => clearInterval(id);
+  }, [open, pairing, step, fetchConnectionStatus, notifyConnected, waitForConnected]);
+
   if (!open || !pairing) return null;
 
   const expired = secondsLeft === 0;
   const platform = detectPlatform();
-  const downloadHref = `${pairing.download_url}?platform=${platform}`;
-  const isMac = platform.startsWith("darwin");
+  const installer = installerForPlatform(pairing, platform);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -231,45 +278,22 @@ export function ConnectCursorModal({
         {step === "install" && (
           <div className="mt-6 space-y-5">
             <p className="text-sm text-white/55">
-              Install Prism Bridge once — it runs in the background and links Cursor to
-              your account automatically.
+              Download the installer below and run it once. It installs Bridge, connects
+              your account, and sets up Cursor hooks automatically.
             </p>
 
-            <div className="space-y-3">
-              {isMac ? (
-                <a href={pairing.bootstrap_command_url} download="Install-Prism-Bridge.command">
-                  <Button className="w-full bg-white text-void hover:bg-white/90">
-                    <Download className="mr-2 h-4 w-4" />
-                    Download &amp; Install (Mac)
-                  </Button>
-                </a>
-              ) : (
-                <a href={downloadHref} download="prism-bridge">
-                  <Button className="w-full bg-white text-void hover:bg-white/90">
-                    <Download className="mr-2 h-4 w-4" />
-                    Download Bridge
-                  </Button>
-                </a>
-              )}
+            <a href={installer.href} download={installer.filename}>
+              <Button className="w-full bg-white text-void hover:bg-white/90">
+                <Download className="mr-2 h-4 w-4" />
+                {installer.label}
+              </Button>
+            </a>
 
-              {isMac && (
-                <p className="text-xs text-white/35">
-                  Double-click <strong className="text-white/50">Install-Prism-Bridge.command</strong>
-                  {" "}in Downloads, then return here.
-                </p>
-              )}
+            <p className="text-xs text-white/35">{installer.hint}</p>
 
-              {!isMac && (
-                <a
-                  href={pairing.bootstrap_sh_url}
-                  download="install-prism-bridge.sh"
-                  className="flex items-center justify-center gap-1.5 text-xs text-prism-cyan/70 hover:text-prism-cyan"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  Or use install script (terminal)
-                </a>
-              )}
-            </div>
+            <p className="text-xs text-white/25">
+              Waiting for installer to finish… this page will update when connected.
+            </p>
 
             <Button
               onClick={() => void onRetryConnect()}
@@ -277,7 +301,7 @@ export function ConnectCursorModal({
               className="w-full glass text-white/80 hover:text-white"
             >
               <RefreshCw className="mr-2 h-4 w-4" />
-              I installed Bridge — Connect
+              Retry connection
             </Button>
 
             {expired && (

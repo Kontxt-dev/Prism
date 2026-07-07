@@ -40,6 +40,8 @@ async def test_start_cursor_pair_returns_connect_urls(client: AsyncClient):
     assert body["local_pair_url"].startswith("http://127.0.0.1:3737/pair")
     assert body["deep_link_url"].startswith("prism-bridge://pair")
     assert "/connections/bridge/download" in body["download_url"]
+    assert "/connections/bridge/bootstrap.bat" in body["bootstrap_bat_url"]
+    assert "/connections/bridge/bootstrap.sh" in body["bootstrap_sh_url"]
 
 
 @pytest.mark.asyncio
