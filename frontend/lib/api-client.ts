@@ -1,13 +1,8 @@
 import { getStoredSession } from "@/lib/auth-storage";
-import { ApiError, formatApiError } from "@/lib/api";
+import { ApiError, formatApiError, getApiBaseUrl } from "@/lib/api";
+import { apiUrl, withApiHeaders } from "@/lib/api-request";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-
-export { formatApiError, ApiError };
-
-export function getApiBaseUrl(): string {
-  return API_URL;
-}
+export { formatApiError, ApiError, getApiBaseUrl };
 
 interface ApiErrorBody {
   error?: string;
@@ -47,13 +42,13 @@ export async function authFetch(
     throw new ApiError("Not authenticated", 401, "unauthorized");
   }
 
-  const headers = new Headers(init.headers);
+  const headers = withApiHeaders(init.headers);
   headers.set("Authorization", `Bearer ${token}`);
   if (init.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
-  return fetch(`${API_URL}${path}`, { ...init, headers, cache: "no-store" });
+  return fetch(apiUrl(path), { ...init, headers, cache: "no-store" });
 }
 
 export async function authJson<T>(path: string, init: RequestInit = {}): Promise<T> {

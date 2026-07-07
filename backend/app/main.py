@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +18,24 @@ from app.services.rate_limit_service import init_rate_limit_service, refresh_rat
 from app.services.session_service import init_session_service
 
 logger = get_logger(__name__)
+
+
+def _cors_origins() -> list[str]:
+    """Allowed browser origins — FRONTEND_URL plus common local variants on the same port."""
+    origins: set[str] = {
+        settings.frontend_url,
+        "http://localhost:3000",
+        "http://localhost:3002",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:3002",
+    }
+    parsed = urlparse(settings.frontend_url)
+    if parsed.scheme and parsed.hostname and parsed.port:
+        port = parsed.port
+        origins.add(f"{parsed.scheme}://{parsed.hostname}:{port}")
+        origins.add(f"http://localhost:{port}")
+        origins.add(f"http://127.0.0.1:{port}")
+    return sorted(o for o in origins if o)
 
 
 @asynccontextmanager
@@ -63,7 +82,7 @@ def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None)
     app.add_middleware(CorrelationIdMiddleware)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[settings.frontend_url, "http://localhost:3000"],
+        allow_origins=_cors_origins(),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
