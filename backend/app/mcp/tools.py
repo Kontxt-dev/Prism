@@ -63,6 +63,22 @@ TOOL_DEFINITIONS: list[ToolDefinition] = [
         description="Get the current Prism Bridge and project connection status.",
         inputSchema=ToolInputSchema(),
     ),
+    ToolDefinition(
+        name="prism_sync_workspace",
+        description=(
+            "Register the current Cursor project folder with Prism so it appears on the dashboard "
+            "and indexing can start. Pass the absolute workspace root path."
+        ),
+        inputSchema=ToolInputSchema(
+            properties={
+                "path": ToolInputProperty(
+                    type="string",
+                    description="Absolute path to the project root folder open in Cursor",
+                ),
+            },
+            required=["path"],
+        ),
+    ),
 ]
 
 TOOL_MAP = {t.name: t for t in TOOL_DEFINITIONS}
@@ -94,6 +110,9 @@ async def call_tool(
             return await _create_task(user_id, description, project_id_str, session), False
         elif name == "prism_get_connection_status":
             return await _connection_status(user_id, session), False
+        elif name == "prism_sync_workspace":
+            path = arguments.get("path", "")
+            return await _sync_workspace(user_id, path, session), False
         else:
             return f"Unknown tool: {name}", True
     except Exception as exc:  # noqa: BLE001
@@ -181,6 +200,38 @@ async def _create_task(
         "status": task.status,
         "raw_input": task.raw_input,
         "message": "Task created. Open the Prism web app to run the pipeline.",
+    })
+
+
+async def _sync_workspace(user_id: UUID, path: str, session: AsyncSession) -> str:
+    from app.bridge.event_handler import BridgeEventHandler
+    from app.core.enums import BridgeEventType
+    from app.schemas.bridge import BridgeEventRequest
+
+    path = path.strip()
+    if not path:
+        return json.dumps({"error": "path is required"})
+
+    conn_repo = ConnectionRepository(session)
+    connection = await conn_repo.get_by_slug_for_user(user_id, "cursor")
+    if connection is None or not connection.device_token:
+        return json.dumps({"error": "Cursor bridge is not connected"})
+
+    name = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or "Untitled"
+    handler = BridgeEventHandler(session)
+    project_id = await handler.handle(
+        BridgeEventRequest(
+            event_type=BridgeEventType.WORKSPACE_OPENED,
+            device_token=connection.device_token,
+            project_root=path,
+            payload={"name": name, "source": "mcp_sync"},
+        )
+    )
+    return json.dumps({
+        "status": "ok",
+        "project_id": str(project_id) if project_id else None,
+        "path": path,
+        "message": "Workspace registered with Prism. Check the dashboard Active workspace card.",
     })
 
 

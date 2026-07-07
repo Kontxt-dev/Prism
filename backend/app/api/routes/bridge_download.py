@@ -125,6 +125,10 @@ PRISM_BIN="$HOME/.prism/bin/prism-bridge"
 
 echo ""
 echo "✓ Prism Bridge is connected."
+read -r -p "Enter your project folder path to sync (or press Enter to skip): " PROJECT_PATH
+if [ -n "$PROJECT_PATH" ]; then
+  "$PRISM_BIN" sync-workspace --path "$PROJECT_PATH"
+fi
 echo "  Restart Cursor once if Prism tools do not appear under MCP."
 echo ""
 "$PRISM_BIN" manage &
@@ -177,6 +181,17 @@ rmdir /s /q "%TMP_DIR%" 2>nul
 
 echo.
 echo  Prism Bridge is connected.
+echo  Select your Cursor project folder to sync with Prism...
+echo.
+
+for %%I in ("%PRISM_BIN%") do set "PICK_PS1=%%~dpIpick-workspace.ps1"
+if exist "%PICK_PS1%" (
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%PICK_PS1%"
+) else (
+  "%PRISM_BIN%" pick-workspace
+)
+
+echo.
 echo  Opening Bridge Manager — use Disconnect there when you want to stop.
 echo.
 

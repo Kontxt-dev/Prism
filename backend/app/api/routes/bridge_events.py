@@ -20,6 +20,12 @@ async def ingest_event(
     body: BridgeEventRequest,
     session=Depends(get_db),
 ) -> BridgeEventResponse:
+    logger.info(
+        "bridge.event.received",
+        event_type=body.event_type,
+        project_root=body.project_root,
+        source=body.payload.get("source"),
+    )
     handler = BridgeEventHandler(session)
     try:
         project_id = await handler.handle(body)
