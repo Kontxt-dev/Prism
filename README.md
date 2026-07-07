@@ -46,6 +46,24 @@ npm run dev
 
 The frontend runs outside Docker for faster hot reload. It talks to the API at `http://localhost:8000` (set `NEXT_PUBLIC_API_URL` in `.env` if you need a different URL).
 
+### Connect Cursor (one-click)
+
+1. Open **Connections** → click **Connect** on Cursor.
+2. If Bridge is already installed, pairing completes automatically.
+3. If not, download **Install-Prism-Bridge.command** (Mac) or the Bridge binary, run it once, then click **Connect** again.
+4. Restart Cursor once — Prism MCP tools appear under MCP settings.
+
+**Dev: build Bridge binaries** (required for download endpoint):
+
+```bash
+# Requires Go 1.22+
+./scripts/build-bridge.sh
+# Or install Bridge locally for testing:
+cd bridge && make install-dev
+```
+
+Bridge runs a background daemon on `127.0.0.1:3737` so the web app can pair without terminal commands.
+
 ## Docs
 
 - [System Architecture](docs/ARCHITECTURE.md)
