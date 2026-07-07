@@ -141,7 +141,7 @@ func mergeHooksJSON(hooksPath, scriptPath string) error {
 	// Remove existing prism entries
 	filtered := h.Hooks[:0]
 	for _, hook := range h.Hooks {
-		if hook.ID != hookID {
+		if !isPrismHook(hook.ID) {
 			filtered = append(filtered, hook)
 		}
 	}
@@ -173,6 +173,43 @@ func mergeHooksJSON(hooksPath, scriptPath string) error {
 	return os.WriteFile(hooksPath, out, 0o644)
 }
 
+// Uninstall removes Prism hook entries and generated sync scripts.
+func Uninstall() error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("home dir: %w", err)
+	}
+
+	hooksPath := filepath.Join(home, ".cursor", "hooks.json")
+	if data, err := os.ReadFile(hooksPath); err == nil && len(data) > 0 {
+		var h hooksJSON
+		if err := json.Unmarshal(data, &h); err == nil {
+			filtered := h.Hooks[:0]
+			for _, hook := range h.Hooks {
+				if !isPrismHook(hook.ID) {
+					filtered = append(filtered, hook)
+				}
+			}
+			h.Hooks = filtered
+			out, err := json.MarshalIndent(h, "", "  ")
+			if err == nil {
+				_ = os.WriteFile(hooksPath, out, 0o644)
+			}
+		}
+	}
+
+	_ = os.Remove(filepath.Join(home, ".cursor", "hooks", scriptName))
+	_ = os.Remove(filepath.Join(home, ".cursor", "hooks", "prism-sync.bat"))
+	return nil
+}
+
+func isPrismHook(id string) bool {
+	return id == hookID ||
+		id == hookID+"-session" ||
+		id == hookID+"-file-save" ||
+		id == hookID+"-file-edit"
+}
+
 // IsInstalled returns true if the Prism sync hook is present in hooks.json.
 func IsInstalled() bool {
 	home, err := os.UserHomeDir()
@@ -189,7 +226,7 @@ func IsInstalled() bool {
 		return false
 	}
 	for _, hook := range h.Hooks {
-		if hook.ID == hookID+"-session" || hook.ID == hookID+"-file-save" || hook.ID == hookID+"-file-edit" {
+		if isPrismHook(hook.ID) {
 			return true
 		}
 	}
