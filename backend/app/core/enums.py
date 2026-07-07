@@ -33,7 +33,10 @@ class ProjectSource(StrEnum):
 
 class IndexStatus(StrEnum):
     PENDING = "pending"
-    INDEXING = "indexing"
+    INDEXING_FAST = "indexing_fast"
+    INDEXING = "indexing"          # legacy alias kept for compat
+    READY_FAST = "ready_fast"
+    INDEXING_DEEP = "indexing_deep"
     READY = "ready"
     FAILED = "failed"
 

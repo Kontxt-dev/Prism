@@ -54,6 +54,10 @@ class ProjectFileRepository:
         content_hash: str | None,
         summary: str | None = None,
         symbol_count: int | None = None,
+        symbols_json: dict | None = None,
+        domain: str | None = None,
+        embedding_point_count: int | None = None,
+        deep_indexed: bool | None = None,
     ) -> ProjectFile:
         from datetime import UTC, datetime
 
@@ -72,6 +76,10 @@ class ProjectFileRepository:
                 content_hash=content_hash,
                 summary=summary,
                 symbol_count=symbol_count,
+                symbols_json=symbols_json,
+                domain=domain,
+                embedding_point_count=embedding_point_count or 0,
+                deep_indexed=deep_indexed or False,
                 last_indexed_at=datetime.now(UTC),
             )
             self._session.add(file)
@@ -82,10 +90,26 @@ class ProjectFileRepository:
                 file.summary = summary
             if symbol_count is not None:
                 file.symbol_count = symbol_count
+            if symbols_json is not None:
+                file.symbols_json = symbols_json
+            if domain is not None:
+                file.domain = domain
+            if embedding_point_count is not None:
+                file.embedding_point_count = embedding_point_count
+            if deep_indexed is not None:
+                file.deep_indexed = deep_indexed
             file.last_indexed_at = datetime.now(UTC)
 
         await self._session.flush()
         return file
+
+    async def get_by_project_and_path(self, project_id: UUID, path: str) -> ProjectFile | None:
+        stmt = select(ProjectFile).where(
+            ProjectFile.project_id == project_id,
+            ProjectFile.path == path,
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
 
     async def list_for_project(
         self,

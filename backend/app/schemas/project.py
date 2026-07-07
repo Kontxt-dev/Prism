@@ -17,11 +17,13 @@ class ProjectResponse(BaseModel):
     id: UUID
     name: str
     root_path: str
+    host_root_path: str | None = None
     source: ProjectSource
-    index_status: IndexStatus
+    index_status: str
     index_error: str | None = None
     file_count: int
     last_synced_at: datetime | None = None
+    deep_scan_progress: float | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -33,7 +35,7 @@ class ProjectListResponse(BaseModel):
 
 class ReindexResponse(BaseModel):
     project_id: UUID
-    index_status: IndexStatus
+    index_status: str
     message: str
 
 
@@ -43,11 +45,26 @@ class ProjectFileResponse(BaseModel):
     id: UUID
     path: str
     language: str | None = None
+    domain: str | None = None
     summary: str | None = None
     symbol_count: int | None = None
+    deep_indexed: bool = False
     last_indexed_at: datetime | None = None
 
 
 class RelevantFilesRequest(BaseModel):
     task: str = Field(..., min_length=1, description="Task or query to find relevant files for")
     limit: int = Field(default=15, ge=1, le=50)
+
+
+class ActiveWorkspaceResponse(BaseModel):
+    """Active workspace currently open in Cursor for the authenticated user."""
+    project_id: UUID | None = None
+    project_name: str | None = None
+    root_path: str | None = None
+    host_root_path: str | None = None
+    index_status: str | None = None
+    file_count: int = 0
+    deep_scan_progress: float | None = None
+    last_synced_at: datetime | None = None
+    connected: bool = False
