@@ -164,6 +164,7 @@ export interface ActiveWorkspace {
   host_root_path: string | null;
   index_status: IndexStatus | null;
   file_count: number;
+  index_error: string | null;
   deep_scan_progress: number | null;
   last_synced_at: string | null;
   connected: boolean;

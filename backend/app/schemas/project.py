@@ -65,6 +65,7 @@ class ActiveWorkspaceResponse(BaseModel):
     host_root_path: str | None = None
     index_status: str | None = None
     file_count: int = 0
+    index_error: str | None = None
     deep_scan_progress: float | None = None
     last_synced_at: datetime | None = None
     connected: bool = False

@@ -160,6 +160,7 @@ async def get_active_workspace(
         host_root_path=project.host_root_path,
         index_status=project.index_status,
         file_count=project.file_count,
+        index_error=project.index_error,
         deep_scan_progress=project.deep_scan_progress,
         last_synced_at=project.last_synced_at,
         connected=True,

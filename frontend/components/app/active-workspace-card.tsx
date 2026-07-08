@@ -44,11 +44,21 @@ function IndexStatusBadge({ status }: { status: string | null }) {
 function IndexHelpText({
   status,
   fileCount,
+  indexError,
 }: {
   status: string | null;
   fileCount: number;
+  indexError?: string | null;
 }) {
   if (!status) return null;
+
+  if (status === "failed" && indexError) {
+    return (
+      <p className="mt-2 text-xs text-red-400/80">
+        Indexing failed: {indexError}
+      </p>
+    );
+  }
 
   if (["indexing_fast", "indexing", "indexing_deep"].includes(status)) {
     return (
@@ -413,7 +423,11 @@ export function ActiveWorkspaceCard({ workspace, loading, onSynced }: Props) {
         )}
       </div>
 
-      <IndexHelpText status={workspace.index_status} fileCount={workspace.file_count} />
+      <IndexHelpText
+        status={workspace.index_status}
+        fileCount={workspace.file_count}
+        indexError={workspace.index_error}
+      />
 
       {showProgress && (
         <ProgressBar progress={workspace.deep_scan_progress!} />
