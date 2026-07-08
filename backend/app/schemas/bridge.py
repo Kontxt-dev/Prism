@@ -28,3 +28,7 @@ class BridgeEventResponse(BaseModel):
     accepted: int
     project_id: UUID | None = None
     message: str
+    index_request: dict | None = Field(
+        default=None,
+        description="When set, Bridge should scan host_root locally and POST /bridge/index/push",
+    )

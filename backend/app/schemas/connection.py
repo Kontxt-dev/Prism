@@ -25,6 +25,7 @@ class ConnectionState(BaseModel):
     connected_at: datetime | None = None
     error_message: str | None = None
     project_id: UUID | None = None
+    index_requests: list[dict] = Field(default_factory=list)
 
 
 class ConnectorWithState(BaseModel):

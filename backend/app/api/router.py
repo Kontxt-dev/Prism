@@ -1,7 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.routes import auth, connections, health, preferences, projects, runs, tasks
-from app.api.routes import registry, bridge_events, bridge_download
+from app.api.routes import registry, bridge_events, bridge_download, bridge_index
 from app.config import settings
 from app.mcp.server import mcp_router
 
@@ -15,6 +15,7 @@ api_router.include_router(connections.router)
 api_router.include_router(projects.projects_router)
 api_router.include_router(registry.registry_router)
 api_router.include_router(bridge_events.bridge_router)
+api_router.include_router(bridge_index.bridge_index_router)
 api_router.include_router(tasks.router)
 api_router.include_router(runs.router)
 

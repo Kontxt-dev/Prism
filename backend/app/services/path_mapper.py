@@ -70,6 +70,30 @@ class PathMapper:
         """Return the container path for a project's root directory."""
         return self.to_container(host_project_root)
 
+    def is_under_mount(self, host_path: str) -> bool:
+        """True when host_path is inside the configured workspace mount."""
+        if not self.is_configured():
+            return True
+        host_path = host_path.rstrip("/\\")
+        host_root = self._host.rstrip("/\\")
+        if host_path == host_root:
+            return True
+        sep = "/" if "/" in host_root else os.sep
+        return host_path.startswith(host_root + sep)
+
+    def is_local_accessible(self, root_path: str) -> bool:
+        """True when the backend can read files at root_path on this machine."""
+        try:
+            return os.path.isdir(root_path)
+        except OSError:
+            return False
+
+    def needs_remote_index(self, host_root: str, container_root: str) -> bool:
+        """True when indexing must be performed by the Bridge (cross-device)."""
+        if not self.is_under_mount(host_root):
+            return True
+        return not self.is_local_accessible(container_root)
+
 
 def _build_default_mapper() -> PathMapper:
     host = settings.workspace_host_path or ""
