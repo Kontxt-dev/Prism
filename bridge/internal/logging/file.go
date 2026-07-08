@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 )
 
-// SetupFileLogging writes daemon logs under ~/.prism/logs/.
+// SetupFileLogging writes daemon logs under ~/.prism/logs/ with rotation.
 // Callers in foreground terminals are unaffected — we tee to both stdout and file.
 func SetupFileLogging() (closeFn func(), logPath string, err error) {
 	home, err := os.UserHomeDir()
@@ -21,16 +21,16 @@ func SetupFileLogging() (closeFn func(), logPath string, err error) {
 		return nil, "", fmt.Errorf("mkdir logs: %w", err)
 	}
 	path := filepath.Join(dir, "prism-bridge.log")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	w, err := NewRotatingWriter(path, defaultMaxBytes, defaultMaxFiles)
 	if err != nil {
 		return nil, "", err
 	}
 
-	log.SetOutput(io.MultiWriter(os.Stdout, f))
+	log.SetOutput(io.MultiWriter(os.Stdout, w))
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("prism-bridge ")
 
-	return func() { _ = f.Close() }, path, nil
+	return func() { _ = w.Close() }, path, nil
 }
 
 // DefaultLogPath returns the expected log file location.
