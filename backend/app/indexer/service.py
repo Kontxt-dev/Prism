@@ -28,7 +28,10 @@ from app.core.enums import IndexStatus
 from app.core.logging import get_logger
 from app.indexer.chunker import chunk_file
 from app.indexer.scanner import ScannedFile, scan_directory
-from app.indexer.structural_parser import parse_file
+from app.indexer.structural_parser import imports_to_json, parse_file, symbols_to_json
+from app.indexer.graph_builder import build_edges_batch, delete_edges_for_paths, replace_edges_for_paths
+from app.indexer.graph_rebuild import rebuild_project_graph
+from app.indexer.stack_detector import detect_stack
 from app.repositories.project_repository import ProjectFileRepository, ProjectRepository
 from app.schemas.bridge_index import RemoteFileEntry
 from app.services.path_mapper import path_mapper
@@ -99,6 +102,7 @@ class IndexerService:
         deep: bool = False,
         batch_index: int = 0,
         total_batches: int | None = None,
+        deleted_paths: list[str] | None = None,
     ) -> tuple[int, str]:
         """Process a batch of files pushed by the Bridge. Returns (file_count, index_status)."""
         if batch_index == 0:
@@ -129,6 +133,16 @@ class IndexerService:
             )
             if content is not None:
                 contents[rel] = content
+
+        norm_deleted = [
+            p.replace("\\", "/").lstrip("/")
+            for p in (deleted_paths or [])
+            if p
+        ]
+        if norm_deleted:
+            await self._remove_paths(project_id, norm_deleted)
+            for p in norm_deleted:
+                path_set.discard(p)
 
         file_count, changed_files = await self._upsert_scanned_files(
             project_id,
@@ -233,6 +247,36 @@ class IndexerService:
             name=f"file_deep:{project_id}:{rel_path[:40]}",
         )
 
+    async def index_changed_file(
+        self,
+        project_id: UUID,
+        rel_path: str,
+        content: bytes,
+        language: str | None,
+        content_hash: str,
+    ) -> None:
+        """Unified fast-index update for a single changed file."""
+        rel_path = rel_path.replace("\\", "/").lstrip("/")
+        async with self._session_factory() as session:
+            file_repo = ProjectFileRepository(session)
+            existing = await file_repo.list_for_project(project_id, limit=50000)
+            all_paths = {f.path for f in existing}
+            all_paths.add(rel_path)
+
+        contents = {rel_path: content}
+        scanned = [ScannedFile(path=rel_path, language=language, content_hash=content_hash)]
+        await self._upsert_scanned_files(
+            project_id,
+            scanned,
+            contents,
+            finalize=False,
+            all_paths=None,
+            known_paths=all_paths,
+        )
+
+    async def remove_indexed_paths(self, project_id: UUID, paths: list[str]) -> None:
+        await self._remove_paths(project_id, paths)
+
     # ── Stage 1+2: Fast scan ─────────────────────────────────────────────────
 
     async def _fast_scan(self, project_id: UUID, root_path: str) -> None:
@@ -253,8 +297,9 @@ class IndexerService:
                 except (OSError, PermissionError):
                     continue
 
+            all_path_set = {f.path for f in files}
             file_count, changed_files = await self._upsert_scanned_files(
-                project_id, files, contents, finalize=True, all_paths=None
+                project_id, files, contents, finalize=True, all_paths=all_path_set
             )
 
             project = None
@@ -303,26 +348,37 @@ class IndexerService:
         *,
         finalize: bool,
         all_paths: set[str] | None = None,
+        known_paths: set[str] | None = None,
     ) -> tuple[int, list[tuple[ScannedFile, bytes]]]:
         """Stage 2 upsert for scanned files. Returns (file_count, changed_files)."""
         async with self._session_factory() as session:
             file_repo = ProjectFileRepository(session)
             proj_repo = ProjectRepository(session)
 
+            existing_files = await file_repo.list_for_project(project_id, limit=50000)
             existing_hashes: dict[str, str] = {}
-            existing_files = await file_repo.list_for_project(project_id, limit=10000)
             for ef in existing_files:
                 if ef.content_hash:
                     existing_hashes[ef.path] = ef.content_hash
 
+            path_universe = known_paths or all_paths or {f.path for f in existing_files}
+            path_universe = set(path_universe)
+            for f in files:
+                path_universe.add(f.path)
+
             changed_files: list[tuple[ScannedFile, bytes]] = []
+            parse_results = []
+            edges_batch = []
 
             for f in files:
                 content = contents.get(f.path)
                 if content is None:
                     continue
 
-                parse_result = await asyncio.to_thread(parse_file, f.path, f.language, content)
+                parse_result = await asyncio.to_thread(
+                    parse_file, f.path, f.language, content, all_paths=path_universe
+                )
+                parse_results.append(parse_result)
 
                 await file_repo.upsert(
                     project_id=project_id,
@@ -331,17 +387,22 @@ class IndexerService:
                     content_hash=f.content_hash,
                     summary=parse_result.summary or None,
                     symbol_count=len(parse_result.symbols),
-                    symbols_json={
-                        "symbols": [
-                            {"name": s.name, "kind": s.kind, "line": s.line}
-                            for s in parse_result.symbols
-                        ]
-                    } if parse_result.symbols else None,
+                    symbols_json=symbols_to_json(parse_result.symbols),
+                    imports_json=imports_to_json(parse_result.imports),
                     domain=parse_result.domain,
                 )
 
                 if existing_hashes.get(f.path) != f.content_hash:
                     changed_files.append((f, content))
+
+            if parse_results:
+                edges_batch = build_edges_batch(parse_results, path_universe)
+                await replace_edges_for_paths(
+                    session,
+                    project_id,
+                    {pr.path for pr in parse_results},
+                    edges_batch,
+                )
 
             if finalize:
                 current_paths = all_paths if all_paths is not None else {f.path for f in files}
@@ -350,10 +411,12 @@ class IndexerService:
                     from sqlalchemy import delete
                     from app.db.models.project import ProjectFile
 
+                    stale_paths = {ef.path for ef in stale}
                     stale_ids = [ef.id for ef in stale]
                     await session.execute(
                         delete(ProjectFile).where(ProjectFile.id.in_(stale_ids))
                     )
+                    await delete_edges_for_paths(session, project_id, stale_paths)
                     logger.info(
                         "indexer.scan.stale_removed",
                         project_id=str(project_id),
@@ -368,21 +431,50 @@ class IndexerService:
                     project.index_status = IndexStatus.READY_FAST
                     project.last_synced_at = datetime.now(UTC)
                     project.index_error = None
-                    lang_counts = Counter(f.language for f in files if f.language)
+                    all_files = await file_repo.list_for_project(project_id, limit=50000)
+                    lang_counts = Counter(f.language for f in all_files if f.language)
+                    prev_mode = (project.stack_json or {}).get("index_mode", "local")
+                    stack = detect_stack(
+                        current_paths,
+                        lang_counts,
+                        {k: v for k, v in contents.items() if k in current_paths},
+                    )
                     project.stack_json = {
                         **(project.stack_json or {}),
-                        "languages": dict(lang_counts.most_common(10)),
-                        "inferred": True,
-                        "index_mode": "local",
+                        **stack.to_json(),
+                        "index_mode": prev_mode,
+                        "parse_version": 2,
                     }
+                    edge_count = await rebuild_project_graph(session, project_id)
+                    logger.info(
+                        "indexer.graph.rebuilt",
+                        project_id=str(project_id),
+                        edges=edge_count,
+                    )
                 else:
-                    # Partial batch — update count from DB
-                    all_files = await file_repo.list_for_project(project_id, limit=10000)
+                    all_files = await file_repo.list_for_project(project_id, limit=50000)
                     project.file_count = len(all_files)
 
             await session.commit()
 
         return (len(all_paths) if finalize and all_paths is not None else len(files)), changed_files
+
+    async def _remove_paths(self, project_id: UUID, paths: list[str]) -> None:
+        norm = [p.replace("\\", "/").lstrip("/") for p in paths if p]
+        if not norm:
+            return
+        async with self._session_factory() as session:
+            file_repo = ProjectFileRepository(session)
+            proj_repo = ProjectRepository(session)
+            removed = await file_repo.delete_paths(project_id, norm)
+            await delete_edges_for_paths(session, project_id, set(norm))
+            project = await proj_repo.get_by_id(project_id)
+            if project and removed:
+                all_files = await file_repo.list_for_project(project_id, limit=50000)
+                project.file_count = len(all_files)
+                project.last_synced_at = datetime.now(UTC)
+            await session.commit()
+        logger.info("indexer.paths_removed", project_id=str(project_id), count=len(norm))
 
     # ── Stage 3+4: Deep scan ─────────────────────────────────────────────────
 
@@ -535,12 +627,8 @@ class IndexerService:
                     summary=summary,
                     embedding_point_count=point_count,
                     deep_indexed=True,
-                    symbols_json={
-                        "symbols": [
-                            {"name": s.name, "kind": s.kind, "line": s.line}
-                            for s in parse_result.symbols
-                        ]
-                    } if parse_result.symbols else None,
+                    symbols_json=symbols_to_json(parse_result.symbols),
+                    imports_json=imports_to_json(parse_result.imports),
                     domain=parse_result.domain,
                 )
                 await session.commit()
