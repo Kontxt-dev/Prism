@@ -1,6 +1,8 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
+from sqlalchemy import select
+
 from app.config import settings
 from app.core.connector_catalog import CONNECTOR_CATALOG, get_connector
 from app.core.enums import ConnectionStatus, ConnectorAvailability
@@ -292,7 +294,39 @@ class ConnectionService:
             connection.connected_at = connection.connected_at or now
 
         await self._connections.session.flush()
-        return self._to_state(connection)  # type: ignore[return-value]
+
+        index_requests = await self._pending_remote_index_requests(connection.user_id)
+
+        state = self._to_state(connection)
+        if state is not None:
+            state.index_requests = index_requests
+            state.project_id = connection.active_project_id
+        return state  # type: ignore[return-value]
+
+    async def _pending_remote_index_requests(self, user_id: UUID) -> list[dict]:
+        from app.core.enums import IndexStatus
+        from app.db.models.project import Project
+
+        stmt = select(Project).where(
+            Project.user_id == user_id,
+            Project.index_status == IndexStatus.INDEXING_FAST,
+        )
+        result = await self._connections.session.execute(stmt)
+        projects = result.scalars().all()
+
+        requests: list[dict] = []
+        for project in projects:
+            stack = project.stack_json or {}
+            if not stack.get("pending_remote_scan"):
+                continue
+            requests.append(
+                {
+                    "project_id": str(project.id),
+                    "host_root": project.host_root_path or project.root_path,
+                    "deep": bool(stack.get("pending_remote_deep")),
+                }
+            )
+        return requests
 
     # ── Bridge status (F20.5) ───────────────────────────────────────────────
 

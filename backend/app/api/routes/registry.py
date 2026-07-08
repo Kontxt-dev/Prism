@@ -130,11 +130,16 @@ async def reindex_project(
         raise NotFoundError("Project", str(project_id))
 
     indexer = get_indexer()
+    host_root = project.host_root_path or project.root_path
     if deep:
-        background_tasks.add_task(indexer.enqueue_deep_scan, project.id, project.root_path)
+        background_tasks.add_task(
+            indexer.enqueue_deep_scan, project.id, project.root_path, host_root
+        )
         msg = "Deep scan enqueued"
     else:
-        background_tasks.add_task(indexer.enqueue_fast_scan, project.id, project.root_path)
+        background_tasks.add_task(
+            indexer.enqueue_fast_scan, project.id, project.root_path, host_root
+        )
         msg = "Fast scan enqueued"
 
     # Reset status immediately so the UI shows "indexing"

@@ -16,6 +16,7 @@ Design principles:
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import Counter
 from datetime import UTC, datetime
 from uuid import UUID
@@ -29,6 +30,8 @@ from app.indexer.chunker import chunk_file
 from app.indexer.scanner import ScannedFile, scan_directory
 from app.indexer.structural_parser import parse_file
 from app.repositories.project_repository import ProjectFileRepository, ProjectRepository
+from app.schemas.bridge_index import RemoteFileEntry
+from app.services.path_mapper import path_mapper
 
 logger = get_logger(__name__)
 
@@ -38,21 +41,161 @@ class IndexerService:
 
     def __init__(self, session_factory) -> None:
         self._session_factory = session_factory
+        self._remote_scan_paths: dict[UUID, set[str]] = {}
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    async def enqueue_fast_scan(self, project_id: UUID, root_path: str) -> None:
+    async def enqueue_fast_scan(self, project_id: UUID, root_path: str, host_root: str | None = None) -> None:
         """Start a fast scan (stages 1+2) in the background."""
+        host = host_root or root_path
+        if path_mapper.needs_remote_index(host, root_path):
+            asyncio.create_task(
+                self._await_remote_index(project_id, host, deep=False),
+                name=f"remote_wait:{project_id}",
+            )
+            return
         asyncio.create_task(
             self._fast_scan(project_id, root_path),
             name=f"fast_scan:{project_id}",
         )
 
-    async def enqueue_deep_scan(self, project_id: UUID, root_path: str) -> None:
+    async def enqueue_deep_scan(self, project_id: UUID, root_path: str, host_root: str | None = None) -> None:
         """Start a full deep scan (stages 1-4) in the background."""
+        host = host_root or root_path
+        if path_mapper.needs_remote_index(host, root_path):
+            asyncio.create_task(
+                self._await_remote_index(project_id, host, deep=True),
+                name=f"remote_wait_deep:{project_id}",
+            )
+            return
         asyncio.create_task(
             self._deep_scan(project_id, root_path),
             name=f"deep_scan:{project_id}",
+        )
+
+    async def ingest_remote_batch(
+        self,
+        project_id: UUID,
+        host_root: str,
+        files: list[RemoteFileEntry],
+        *,
+        done: bool = False,
+        deep: bool = False,
+        batch_index: int = 0,
+        total_batches: int | None = None,
+    ) -> tuple[int, str]:
+        """Process a batch of files pushed by the Bridge. Returns (file_count, index_status)."""
+        if batch_index == 0:
+            await self._set_status(project_id, IndexStatus.INDEXING_FAST)
+
+        scanned: list[ScannedFile] = []
+        contents: dict[str, bytes] = {}
+        path_set = self._remote_scan_paths.setdefault(project_id, set())
+
+        for entry in files:
+            rel = entry.path.replace("\\", "/").lstrip("/")
+            path_set.add(rel)
+            content: bytes | None = None
+            if entry.content_b64:
+                try:
+                    content = base64.b64decode(entry.content_b64)
+                except Exception:
+                    logger.warning("indexer.remote.decode_failed", path=rel, project_id=str(project_id))
+                    continue
+            scanned.append(
+                ScannedFile(path=rel, language=entry.language, content_hash=entry.content_hash)
+            )
+            if content is not None:
+                contents[rel] = content
+
+        file_count, changed_files = await self._upsert_scanned_files(
+            project_id,
+            scanned,
+            contents,
+            finalize=done,
+            all_paths=path_set if done else None,
+        )
+
+        if done:
+            self._remote_scan_paths.pop(project_id, None)
+
+        index_status = IndexStatus.INDEXING_FAST
+        if done:
+            index_status = IndexStatus.READY_FAST
+            async with self._session_factory() as session:
+                repo = ProjectRepository(session)
+                project = await repo.get_by_id(project_id)
+                if project:
+                    project.index_status = IndexStatus.READY_FAST
+                    project.last_synced_at = datetime.now(UTC)
+                    project.index_error = None
+                    stack = dict(project.stack_json or {})
+                    stack["index_mode"] = "remote"
+                    stack["pending_remote_scan"] = False
+                    stack.pop("pending_remote_deep", None)
+                    project.stack_json = stack
+                await session.commit()
+
+            if changed_files and settings.google_api_key and deep:
+                asyncio.create_task(
+                    self._enrich_changed_files(project_id, changed_files),
+                    name=f"remote_enrich:{project_id}",
+                )
+            elif changed_files and settings.google_api_key and not deep:
+                # Fast scan still triggers enrichment for changed files when API key set
+                asyncio.create_task(
+                    self._enrich_changed_files(project_id, changed_files),
+                    name=f"remote_enrich:{project_id}",
+                )
+
+            async with self._session_factory() as session:
+                repo = ProjectRepository(session)
+                project = await repo.get_by_id(project_id)
+                sample_paths = [f.path for f in scanned[:50]]
+                lang_breakdown: dict[str, int] = {}
+                if project and project.stack_json:
+                    lang_breakdown = (project.stack_json or {}).get("languages", {})
+
+            if settings.google_api_key and done:
+                asyncio.create_task(
+                    self._build_profile(
+                        project_id,
+                        host_root,
+                        file_count,
+                        lang_breakdown,
+                        sample_paths,
+                    ),
+                    name=f"profile:{project_id}",
+                )
+
+            logger.info(
+                "indexer.remote.done",
+                project_id=str(project_id),
+                file_count=file_count,
+                batches=total_batches,
+                deep=deep,
+            )
+
+        return file_count, index_status
+
+    async def _await_remote_index(self, project_id: UUID, host_root: str, deep: bool) -> None:
+        """Mark project as waiting for Bridge to push index batches."""
+        await self._set_status(project_id, IndexStatus.INDEXING_FAST)
+        async with self._session_factory() as session:
+            repo = ProjectRepository(session)
+            project = await repo.get_by_id(project_id)
+            if project:
+                stack = dict(project.stack_json or {})
+                stack["index_mode"] = "remote"
+                stack["pending_remote_scan"] = True
+                stack["pending_remote_deep"] = deep
+                project.stack_json = stack
+            await session.commit()
+        logger.info(
+            "indexer.remote.pending",
+            project_id=str(project_id),
+            host_root=host_root,
+            deep=deep,
         )
 
     async def enqueue_file_deep_index(
@@ -75,116 +218,51 @@ class IndexerService:
         try:
             await self._set_status(project_id, IndexStatus.INDEXING_FAST)
 
-            # Stage 1: directory walk (in thread)
             files: list[ScannedFile] = await asyncio.to_thread(scan_directory, root_path)
             logger.info("indexer.fast_scan.walked", project_id=str(project_id), count=len(files))
 
-            # Stage 2: structural parse + upsert
             import pathlib
 
+            contents: dict[str, bytes] = {}
+            for f in files:
+                abs_path = pathlib.Path(root_path) / f.path
+                try:
+                    contents[f.path] = abs_path.read_bytes()
+                except (OSError, PermissionError):
+                    continue
+
+            file_count, changed_files = await self._upsert_scanned_files(
+                project_id, files, contents, finalize=True, all_paths=None
+            )
+
+            project = None
+            sample_paths = [f.path for f in files[:50]]
+            lang_breakdown: dict[str, int] = {}
             async with self._session_factory() as session:
-                file_repo = ProjectFileRepository(session)
                 proj_repo = ProjectRepository(session)
-
-                existing_hashes: dict[str, str] = {}
-                existing_files = await file_repo.list_for_project(project_id, limit=10000)
-                for ef in existing_files:
-                    if ef.content_hash:
-                        existing_hashes[ef.path] = ef.content_hash
-
-                changed_files: list[tuple[ScannedFile, bytes]] = []
-                project_for_profile = None
-                sample_paths: list[str] = []
-                lang_breakdown: dict[str, int] = {}
-
-                for f in files:
-                    abs_path = pathlib.Path(root_path) / f.path
-                    try:
-                        content = abs_path.read_bytes()
-                    except (OSError, PermissionError):
-                        continue
-
-                    # Stage 2: parse symbols
-                    parse_result = await asyncio.to_thread(parse_file, f.path, f.language, content)
-
-                    await file_repo.upsert(
-                        project_id=project_id,
-                        path=f.path,
-                        language=f.language,
-                        content_hash=f.content_hash,
-                        summary=parse_result.summary or None,
-                        symbol_count=len(parse_result.symbols),
-                        symbols_json={
-                            "symbols": [
-                                {"name": s.name, "kind": s.kind, "line": s.line}
-                                for s in parse_result.symbols
-                            ]
-                        } if parse_result.symbols else None,
-                        domain=parse_result.domain,
-                    )
-
-                    if existing_hashes.get(f.path) != f.content_hash:
-                        changed_files.append((f, content))
-
-                # Remove stale files (files that existed before but not now)
-                current_paths = {f.path for f in files}
-                stale = [ef for ef in existing_files if ef.path not in current_paths]
-                if stale:
-                    from sqlalchemy import delete
-                    from app.db.models.project import ProjectFile
-                    stale_ids = [ef.id for ef in stale]
-                    await session.execute(
-                        delete(ProjectFile).where(ProjectFile.id.in_(stale_ids))
-                    )
-                    logger.info(
-                        "indexer.fast_scan.stale_removed",
-                        project_id=str(project_id),
-                        count=len(stale),
-                    )
-
                 project = await proj_repo.get_by_id(project_id)
-                if project:
-                    project.file_count = len(files)
-                    project.index_status = IndexStatus.READY_FAST
-                    project.last_synced_at = datetime.now(UTC)
-                    project.index_error = None
-
-                    # Infer stack if not set
-                    if not project.stack_json:
-                        lang_counts = Counter(f.language for f in files if f.language)
-                        project.stack_json = {
-                            "languages": dict(lang_counts.most_common(10)),
-                            "inferred": True,
-                        }
-
-                await session.commit()
-
-                # Capture data for profile generation outside session
-                project_for_profile = project
-                sample_paths = [f.path for f in files[:50]]
-                lang_breakdown = dict(Counter(f.language for f in files if f.language).most_common(10))
+                if project and project.stack_json:
+                    lang_breakdown = (project.stack_json or {}).get("languages", {})
 
             logger.info(
                 "indexer.fast_scan.done",
                 project_id=str(project_id),
-                file_count=len(files),
+                file_count=file_count,
                 changed=len(changed_files),
             )
 
-            # Build project profile (async, non-blocking)
-            if settings.google_api_key and project_for_profile:
+            if settings.google_api_key and project:
                 asyncio.create_task(
                     self._build_profile(
                         project_id,
                         root_path,
-                        len(files),
+                        file_count,
                         lang_breakdown,
                         sample_paths,
                     ),
                     name=f"profile:{project_id}",
                 )
 
-            # Fire deep scan for changed files (stages 3+4) if API key is set
             if changed_files and settings.google_api_key:
                 asyncio.create_task(
                     self._enrich_changed_files(project_id, changed_files),
@@ -194,6 +272,95 @@ class IndexerService:
         except Exception as exc:
             logger.error("indexer.fast_scan.failed", project_id=str(project_id), error=str(exc))
             await self._set_status(project_id, IndexStatus.FAILED, error=str(exc))
+
+    async def _upsert_scanned_files(
+        self,
+        project_id: UUID,
+        files: list[ScannedFile],
+        contents: dict[str, bytes],
+        *,
+        finalize: bool,
+        all_paths: set[str] | None = None,
+    ) -> tuple[int, list[tuple[ScannedFile, bytes]]]:
+        """Stage 2 upsert for scanned files. Returns (file_count, changed_files)."""
+        async with self._session_factory() as session:
+            file_repo = ProjectFileRepository(session)
+            proj_repo = ProjectRepository(session)
+
+            existing_hashes: dict[str, str] = {}
+            existing_files = await file_repo.list_for_project(project_id, limit=10000)
+            for ef in existing_files:
+                if ef.content_hash:
+                    existing_hashes[ef.path] = ef.content_hash
+
+            changed_files: list[tuple[ScannedFile, bytes]] = []
+
+            for f in files:
+                content = contents.get(f.path)
+                if content is None:
+                    continue
+
+                parse_result = await asyncio.to_thread(parse_file, f.path, f.language, content)
+
+                await file_repo.upsert(
+                    project_id=project_id,
+                    path=f.path,
+                    language=f.language,
+                    content_hash=f.content_hash,
+                    summary=parse_result.summary or None,
+                    symbol_count=len(parse_result.symbols),
+                    symbols_json={
+                        "symbols": [
+                            {"name": s.name, "kind": s.kind, "line": s.line}
+                            for s in parse_result.symbols
+                        ]
+                    } if parse_result.symbols else None,
+                    domain=parse_result.domain,
+                )
+
+                if existing_hashes.get(f.path) != f.content_hash:
+                    changed_files.append((f, content))
+
+            if finalize:
+                current_paths = all_paths if all_paths is not None else {f.path for f in files}
+                stale = [ef for ef in existing_files if ef.path not in current_paths]
+                if stale:
+                    from sqlalchemy import delete
+                    from app.db.models.project import ProjectFile
+
+                    stale_ids = [ef.id for ef in stale]
+                    await session.execute(
+                        delete(ProjectFile).where(ProjectFile.id.in_(stale_ids))
+                    )
+                    logger.info(
+                        "indexer.scan.stale_removed",
+                        project_id=str(project_id),
+                        count=len(stale),
+                    )
+
+            project = await proj_repo.get_by_id(project_id)
+            if project:
+                if finalize:
+                    total = len(all_paths) if all_paths is not None else len(files)
+                    project.file_count = total
+                    project.index_status = IndexStatus.READY_FAST
+                    project.last_synced_at = datetime.now(UTC)
+                    project.index_error = None
+                    lang_counts = Counter(f.language for f in files if f.language)
+                    project.stack_json = {
+                        **(project.stack_json or {}),
+                        "languages": dict(lang_counts.most_common(10)),
+                        "inferred": True,
+                        "index_mode": "local",
+                    }
+                else:
+                    # Partial batch — update count from DB
+                    all_files = await file_repo.list_for_project(project_id, limit=10000)
+                    project.file_count = len(all_files)
+
+            await session.commit()
+
+        return (len(all_paths) if finalize and all_paths is not None else len(files)), changed_files
 
     # ── Stage 3+4: Deep scan ─────────────────────────────────────────────────
 

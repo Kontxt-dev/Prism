@@ -33,10 +33,23 @@ async def ingest_event(
         from fastapi import HTTPException, status
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
 
+    index_request = None
+    if project_id and body.project_root and body.event_type.value == "workspace_opened":
+        from app.services.path_mapper import path_mapper
+
+        container_root = path_mapper.to_container(body.project_root)
+        if path_mapper.needs_remote_index(body.project_root, container_root):
+            index_request = {
+                "project_id": str(project_id),
+                "host_root": body.project_root,
+                "deep": False,
+            }
+
     return BridgeEventResponse(
         accepted=1,
         project_id=project_id,
         message="event accepted",
+        index_request=index_request,
     )
 
 

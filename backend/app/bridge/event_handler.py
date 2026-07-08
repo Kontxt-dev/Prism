@@ -101,8 +101,8 @@ class BridgeEventHandler:
                 host_root=host_root,
                 container_root=container_root,
             )
-            # Fire fast scan asynchronously
-            asyncio.create_task(self._trigger_fast_scan(project.id, container_root))
+            # Fire fast scan asynchronously (local or remote via Bridge)
+            asyncio.create_task(self._trigger_fast_scan(project.id, container_root, host_root))
         else:
             project = existing
             # Keep host_root_path and container path up to date
@@ -118,7 +118,7 @@ class BridgeEventHandler:
                 IndexStatus.PENDING, IndexStatus.FAILED
             )
             if needs_reconcile:
-                asyncio.create_task(self._trigger_fast_scan(project.id, container_root))
+                asyncio.create_task(self._trigger_fast_scan(project.id, container_root, host_root))
 
         await self._events.create(
             project_id=project.id,
@@ -252,11 +252,11 @@ class BridgeEventHandler:
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
-    async def _trigger_fast_scan(self, project_id: UUID, root_path: str) -> None:
+    async def _trigger_fast_scan(self, project_id: UUID, root_path: str, host_root: str | None = None) -> None:
         try:
             from app.indexer.service import get_indexer
             indexer = get_indexer()
-            await indexer.enqueue_fast_scan(project_id, root_path)
+            await indexer.enqueue_fast_scan(project_id, root_path, host_root=host_root or root_path)
         except Exception as e:
             logger.error("bridge.trigger_fast_scan.error", project_id=str(project_id), error=str(e))
 
