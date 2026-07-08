@@ -143,12 +143,12 @@ async def reindex_project(
         msg = "Fast scan enqueued"
 
     # Reset status immediately so the UI shows "indexing"
-    project.index_status = IndexStatus.INDEXING
+    project.index_status = IndexStatus.INDEXING_FAST
     logger.info("registry.reindex_enqueued", project_id=str(project_id), deep=deep)
 
     return ReindexResponse(
         project_id=project.id,
-        index_status=IndexStatus.INDEXING,
+        index_status=IndexStatus.INDEXING_FAST,
         message=msg,
     )
 

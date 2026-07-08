@@ -1,4 +1,11 @@
 import os
+
+# Allow host-side pytest against Docker Postgres (see docs/CODEBASE_INDEXING.md).
+if os.getenv("TEST_DATABASE_URL"):
+    os.environ.setdefault("DATABASE_URL", os.environ["TEST_DATABASE_URL"])
+if os.getenv("TEST_REDIS_URL"):
+    os.environ.setdefault("REDIS_URL", os.environ["TEST_REDIS_URL"])
+
 from collections.abc import AsyncGenerator
 from uuid import uuid4
 

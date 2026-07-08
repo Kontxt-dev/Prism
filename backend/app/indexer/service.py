@@ -105,14 +105,18 @@ class IndexerService:
         deleted_paths: list[str] | None = None,
     ) -> tuple[int, str]:
         """Process a batch of files pushed by the Bridge. Returns (file_count, index_status)."""
+        prior_status: str | None = None
         if batch_index == 0:
-            await self._set_status(project_id, IndexStatus.INDEXING_FAST)
             async with self._session_factory() as session:
                 repo = ProjectRepository(session)
                 project = await repo.get_by_id(project_id)
                 if project:
+                    prior_status = project.index_status
                     project.index_error = None
                 await session.commit()
+            # Full remote scan: show indexing. Incremental delta: keep ready_fast/ready.
+            if done or prior_status not in (IndexStatus.READY_FAST, IndexStatus.READY):
+                await self._set_status(project_id, IndexStatus.INDEXING_FAST)
 
         scanned: list[ScannedFile] = []
         contents: dict[str, bytes] = {}
@@ -155,8 +159,16 @@ class IndexerService:
         if done:
             self._remote_scan_paths.pop(project_id, None)
 
-        index_status = IndexStatus.INDEXING_FAST
-        if done:
+        index_status = prior_status or IndexStatus.INDEXING_FAST
+        if not done and prior_status in (IndexStatus.READY_FAST, IndexStatus.READY):
+            index_status = prior_status
+            async with self._session_factory() as session:
+                repo = ProjectRepository(session)
+                project = await repo.get_by_id(project_id)
+                if project:
+                    project.last_synced_at = datetime.now(UTC)
+                await session.commit()
+        elif done:
             index_status = IndexStatus.READY_FAST
             async with self._session_factory() as session:
                 repo = ProjectRepository(session)

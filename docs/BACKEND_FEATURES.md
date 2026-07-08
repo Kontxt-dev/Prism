@@ -37,9 +37,12 @@ Use this when building F04+ so you **reuse existing code** instead of re-impleme
 | `RunContext`, Layer 3 load, `bootstrap_run_context` | F07.1 (partial), F02.4, F03.4 | Do **not** duplicate bootstrap in F04 — extend with L1/L2/L5 |
 | `approval_mode` on runs + default from prefs | F11.1 (partial) | F11 gate reads existing column |
 | `FeedbackRepository`, `PreferenceLearningService` | F15.4–F15.5 (partial) | Wire HTTP + post-feedback hook; respect `auto_learn_preferences` + rate limit from F02.6 |
-| `projects` table, ownership checks, `project_preferences` CRUD | F17.4 (partial), F02.6 | Connect/list/reindex still missing; tasks already validate `project_id` |
+| `projects` table, ownership checks, `project_preferences` CRUD | F17.4 (partial), F02.6 | **Updated 2026-07-09:** F17.1–F17.5 shipped at `/registry/*`; see F17 |
 | `PromptNode` ORM + GET nodes API | F08.5 (partial), F03.5 | F08 inserts rows; UI polls F03.5 today |
 | `pipeline.resume_requested` log on clarify complete | F04.4 hook | F04 orchestrator must consume (poll, queue, or event bus) |
+| Codebase indexer (fast scan, graph, remote push) | **F18** | See [CODEBASE_INDEXING.md](./CODEBASE_INDEXING.md) |
+| Hybrid retriever + relevant-files API | **F19** | `POST /registry/projects/{id}/relevant-files` |
+| Bridge events + remote index batches | **F20** | `POST /bridge/events`, `POST /bridge/index/push` |
 
 **Architectural gap:** `ARCHITECTURE.md` shows `POST /tasks` → run pipeline. Current code creates a task in `created` status with **no auto-start**; run bootstrap happens on `POST /tasks/{id}/runs`. F04 must resolve this entry point (see F04.6).
 
@@ -391,19 +394,22 @@ Phase D — Execute Mode & learning
 
 **Goal:** Connect user repos to PromptOS (manual path or bridge path).
 
+**API prefix:** `/api/v1/registry` (not `/projects` — project *preferences* remain at `/projects/{id}/preferences`).
+
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F17.1 | `[ ]` **Connect project endpoint** — `POST /api/v1/projects` with name + root_path, validate path exists/mounted | Manual folder connect |
-| F17.2 | `[ ]` **Project profile storage** — `projects` row with source (`manual` \| `bridge`), index_status — **table exists**; connect flow not wired | Registry of connected repos |
-| F17.3 | `[ ]` **List & get project** — `GET /api/v1/projects`, `GET /api/v1/projects/{id}` returns stack_json, index_status, last_synced_at | UI project status |
-| F17.4 | `[~]` **User-project ownership** — `ProjectRepository.get_by_id_for_user` used by F03.1 task create; full CRUD not exposed | Isolation |
-| F17.5 | `[ ]` **Reindex trigger** — `POST /api/v1/projects/{id}/reindex` enqueues F18 index job | Force refresh |
+| F17.1 | `[x]` **Connect project endpoint** — `POST /api/v1/registry/projects` with name + root_path; triggers fast scan | Manual folder connect |
+| F17.2 | `[x]` **Project profile storage** — `projects` row with source (`manual` \| `bridge`), `stack_json`, `profile_json`, `host_root_path` | Registry of connected repos |
+| F17.3 | `[x]` **List & get project** — `GET /api/v1/registry/projects`, `GET /api/v1/registry/projects/{id}` | UI project status |
+| F17.4 | `[x]` **User-project ownership** — all registry routes scoped by `get_by_id_for_user` | Isolation |
+| F17.5 | `[x]` **Reindex trigger** — `POST /api/v1/registry/projects/{id}/reindex?deep=false\|true` enqueues fast/deep scan | Force refresh |
 | F17.6 | `[x]` **Project preference overrides** — GET/PATCH/DELETE `/projects/{id}/preferences` (shipped with F02.6; requires valid project id) | Per-repo policy without changing global profile |
 
 **Wire-up notes**
 
-- F03.1 already accepts `project_id` — once F17.1 ships, tasks auto-inherit project context for F07/F19.
-- `project_files` / `project_events` tables exist — F18/F20 populate them.
+- Bridge auto-registration (F20.2) also creates projects with `source=bridge`.
+- F03.1 accepts `project_id` — tasks can link to indexed projects today.
+- F19 relevant-files endpoint lives under registry: `POST /registry/projects/{id}/relevant-files`.
 
 **Depends on:** F01  
 **Blocks:** F18, F06 indexed mode, F07
@@ -414,15 +420,19 @@ Phase D — Execute Mode & learning
 
 **Goal:** Build and maintain ProjectProfile via fast, deep, and incremental scans.
 
+**Approach:** Four-stage asyncio pipeline in `IndexerService` — no Celery. See [CODEBASE_INDEXING.md](./CODEBASE_INDEXING.md).
+
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F18.1 | `[ ]` **Fast scan job** — repo tree respecting .gitignore, detect configs (package.json, pyproject.toml, etc.) | 2–5s initial profile |
-| F18.2 | `[ ]` **Stack inference** — language, framework, database from configs and file extensions | `stack_json` on project |
-| F18.3 | `[ ]` **Domain tagging** — label paths/domains: auth, api, db, frontend | Domain-aware retrieval |
-| F18.4 | `[ ]` **Deep scan job** — tree-sitter symbols, file summaries, `project_files` rows | Rich file index |
-| F18.5 | `[ ]` **Incremental re-index** — on file change (F20), re-hash and update only changed paths | Efficient sync |
+| F18.1 | `[x]` **Fast scan job** — repo tree respecting root `.gitignore` + ignore dirs; config markers via stack detector | 2–5s initial profile |
+| F18.2 | `[x]` **Stack inference** — language counts, frameworks, databases, package managers → `stack_json` | Stack on project |
+| F18.3 | `[x]` **Domain tagging** — path-pattern labels (api, frontend, test, …) on `project_files.domain` | Domain-aware retrieval |
+| F18.4 | `[~]` **Deep scan job** — symbols/imports in fast scan; LLM summaries + Qdrant embeddings when `GOOGLE_API_KEY` set | Rich file index |
+| F18.5 | `[~]` **Incremental re-index** — local `file_changed` + remote Bridge push; hash-based skip | Efficient sync |
 
-**Depends on:** F17, Celery, Qdrant (for embeddings in deep scan)  
+**Why asyncio not Celery:** Indexer is I/O-bound (file walk, optional LLM); `asyncio.create_task` keeps ops simple for MVP. Celery reserved for F13 execution engine.
+
+**Depends on:** F17, Qdrant (optional, stage 4)  
 **Blocks:** F19
 
 ---
@@ -431,15 +441,17 @@ Phase D — Execute Mode & learning
 
 **Goal:** Return the right files for a task to feed Graph Builder and Optimizer.
 
+**Approach:** RRF merge of keyword ranks + Qdrant semantic ranks + 2-hop graph expansion (`retriever.py`).
+
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F19.1 | `[ ]` **Keyword & path matching** — match intent keywords to paths and domain tags | Baseline retrieval |
-| F19.2 | `[ ]` **Symbol search** — find files by function/class names related to intent | Precision for code tasks |
-| F19.3 | `[ ]` **Embedding similarity search** — Qdrant `project_files` collection, top-K chunks | Semantic retrieval |
+| F19.1 | `[x]` **Keyword & path matching** — TF-IDF-lite on path, summary, domain | Baseline retrieval |
+| F19.2 | `[x]` **Symbol search** — symbol name overlap in keyword scorer | Precision for code tasks |
+| F19.3 | `[~]` **Embedding similarity search** — Qdrant when vectors exist + API key | Semantic retrieval |
 | F19.4 | `[ ]` **Recency boost from bridge** — rank up recently opened/edited files from F20 events | Active file awareness |
-| F19.5 | `[ ]` **FileSummary response contract** — path, language, summary, relevance_score for RunContext | Stable retriever output |
+| F19.5 | `[x]` **FileSummary response contract** — path, language, summary, score via relevant-files API | Stable retriever output |
 
-**Depends on:** F18, F20  
+**Depends on:** F18, F20 (for F19.4)  
 **Blocks:** F07, F08
 
 ---
@@ -450,14 +462,14 @@ Phase D — Execute Mode & learning
 
 | ID | Sub-feature | Delivers |
 |----|-------------|----------|
-| F20.1 | `[ ]` **Event ingestion endpoint** — `POST /api/v1/bridge/events` with typed payload validation | Bridge → API channel |
-| F20.2 | `[ ]` **workspace_opened handler** — create/update project, set root_path, enqueue F18 full index | Auto-connect from Cursor |
-| F20.3 | `[ ]` **file_changed / file_opened handlers** — log `project_events`, enqueue incremental F18 | Live sync |
-| F20.4 | `[ ]` **git_commit & selection_shared handlers** — update recent_changes; inject selection into session/context | Richer context |
-| F20.5 | `[ ]` **Bridge health endpoint** — `GET /api/v1/bridge/status` last seen, connected project_id | UI connection indicator |
+| F20.1 | `[x]` **Event ingestion endpoint** — `POST /api/v1/bridge/events` with typed payload validation | Bridge → API channel |
+| F20.2 | `[x]` **workspace_opened handler** — create/update project, set paths, enqueue fast scan; returns `index_request` when remote | Auto-connect from Cursor |
+| F20.3 | `[~]` **file_changed / file_opened handlers** — local incremental index; remote via Bridge `PushChangesForWorkspace` (not backend handler) | Live sync |
+| F20.4 | `[~]` **git_commit & selection_shared handlers** — git triggers rescan; selection/feedback logged (not yet injected into tasks) | Richer context |
+| F20.5 | `[~]` **Bridge health / status** — heartbeat + `GET /connections/.../active-workspace` (no dedicated `/bridge/status`) | UI connection indicator |
 
 **Depends on:** F17, F18  
-**Blocks:** F19 recency boost, hybrid 2+3 flow
+**Blocks:** F19.4, hybrid 2+3 flow
 
 ---
 
@@ -481,11 +493,11 @@ Phase D — Execute Mode & learning
 | F14 | LLM Gateway | 0/5 | ⬜⬜⬜⬜⬜ |
 | F15 | Result Processor & Quality Judge | 0/5 | ⬜⬜⬜~ ~ |
 | F16 | Memory Engine | 0/5 | ⬜⬜⬜⬜⬜ |
-| F17 | Project Registry & Connection | 1/6 | ⬜⬜⬜~⬜✅ |
-| F18 | Codebase Indexer | 0/5 | ⬜⬜⬜⬜⬜ |
-| F19 | Relevant File Retriever | 0/5 | ⬜⬜⬜⬜⬜ |
-| F20 | Bridge Sync & Event Ingestion | 0/5 | ⬜⬜⬜⬜⬜ |
-| **TOTAL** | | **24/102** | |
+| F17 | Project Registry & Connection | 6/6 | ✅ complete |
+| F18 | Codebase Indexer | 3/5 | ✅✅✅~ ~ |
+| F19 | Relevant File Retriever | 3/5 | ✅✅~⬜✅ |
+| F20 | Bridge Sync & Event Ingestion | 2/5 | ✅✅~ ~ ~ |
+| **TOTAL** | | **41/102** | |
 
 **Legend:** ✅ = `[x]` done · ~ = `[~]` partial · ⬜ = not started
 
@@ -507,23 +519,25 @@ User can: submit task → get scoped Cursor prompts → approve/edit → copy ex
 
 ### MVP 2 — Codebase-aware Copy Mode
 
-Add: **F17 (finish F17.1–F17.5; F17.6 done), F18 (fast scan only), F19, F07.5**
+Add: **F17 ✅, F18 (fast scan ✅), F19 (partial ✅), F07.5**
 
-User can: connect folder → prompts target real files.
+User can: connect folder or open in Cursor → index runs → relevant-files API returns scored paths.
 
-**Note:** Project preference overrides (F17.6) already work if project rows exist — connect API is the blocker.
+**Shipped toward MVP 2:** Full registry API, fast scan + graph, hybrid retriever, Bridge remote push, frontend index status UI.
+
+**Remaining for MVP 2:** F07.5 wire retriever into run bootstrap; F19.4 recency; F08 target file binding.
 
 ### MVP 3 — Execute Mode + learning
 
-Add: **F13, F15, F16, F18 (deep scan), F07 layers 4**
+Add: **F13, F15, F16, F18 (deep scan finish), F07 layers 4**
 
 User can: run prompts inside PromptOS; system learns from feedback.
 
 ### MVP 4 — Cursor Bridge hybrid
 
-Add: **F20, F18.5, F19.4**
+Add: **F20.4–F20.5 polish, F19.4**
 
-User can: auto-sync workspace from Cursor without manual folder pick.
+User can: auto-sync workspace from Cursor without manual folder pick — **largely working today**; polish selection injection and dedicated bridge status endpoint.
 
 ---
 

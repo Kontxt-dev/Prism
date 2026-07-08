@@ -65,7 +65,7 @@ async def push_index_batch(
 
     indexer = get_indexer()
     try:
-            file_count, index_status = await indexer.ingest_remote_batch(
+        file_count, index_status = await indexer.ingest_remote_batch(
             project_id=body.project_id,
             host_root=body.host_root,
             files=body.files,

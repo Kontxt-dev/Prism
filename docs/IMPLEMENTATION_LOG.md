@@ -2,7 +2,7 @@
 
 > **A living document.** Every time meaningful work is committed to this repo, this file gets updated with what changed, why it matters, and how it affects the app — in plain English.
 
-**Last updated:** 2026-06-21 · **Latest commit:** `574c870` — F03.6 list runs for task API
+**Last updated:** 2026-07-09 · **Latest commit:** indexing docs, tests, and remote incremental status fix
 
 ---
 
@@ -53,10 +53,14 @@ When you commit a feature, bug fix, or meaningful refactor:
 | Get run & nodes | ✅ Done | Poll run status/graph and list node prompts + execution status |
 | List runs for task | ✅ Done | GET all runs for a task (newest first) for retry/history UI |
 | Task pipeline (export) | ⬜ Partial | Run query works; export endpoint not yet |
-| Codebase indexing | ⬜ Not yet | Connect a repo and scope prompts to real files |
+| Codebase indexing (fast scan) | ✅ Done | Connect project or open in Cursor → files, symbols, import graph indexed |
+| Codebase indexing (deep / embeddings) | ⬜ Partial | Runs when `GOOGLE_API_KEY` set; optional Qdrant vectors |
+| Relevant file retrieval | ✅ Done | `POST /registry/projects/{id}/relevant-files` hybrid keyword + semantic + graph |
+| Bridge remote indexing | ✅ Done | Cross-device/ngrok: Bridge scans locally, pushes batches to API |
+| Frontend index status UI | ✅ Done | Dashboard + projects show live `indexing_fast` / `ready_fast` states |
 | Frontend settings UI | ⬜ Partial | Login/signup/dashboard exist; preference screens not wired yet |
 
-**Tests:** 164 backend tests passing (as of `574c870`).
+**Tests:** 200+ backend tests (unit + API); indexer module tests in `tests/test_scanner.py`, `tests/test_indexer_service.py`, etc. Run with `./scripts/test.sh` or see [CODEBASE_INDEXING.md](./CODEBASE_INDEXING.md#testing).
 
 ---
 
@@ -961,6 +965,50 @@ You can create an account and land in the app in a browser.
 
 ---
 
+### Codebase indexing (F17–F20) — 2026-07-09
+
+#### What was built
+
+- **Four-stage indexer** in `backend/app/indexer/service.py`: file walk → structural parse → optional LLM summaries → optional Qdrant embeddings.
+- **Import dependency graph** (`project_edges`) built from parsed imports; stack detection writes `stack_json`.
+- **Project registry API** at `/api/v1/registry/projects` (connect, list, reindex, relevant-files).
+- **Bridge integration:** events auto-register projects; remote mode pushes file batches when Docker cannot read the host filesystem.
+- **Frontend:** live index status on dashboard and projects pages.
+
+#### Why
+
+Prompts need to know **which files matter** in a real repo. Without indexing, scope mode `indexed` cannot target the right paths. Bridge remote indexing solves ngrok / cross-device setups where the API runs in Docker but code lives on the developer machine.
+
+#### How (plain English)
+
+1. You open a project in Cursor (or connect a folder in the web UI).
+2. Prism walks the tree, skips `node_modules` and `.gitignore` entries, hashes each file.
+3. For each file it extracts function/class names and imports (tree-sitter when available).
+4. It builds a graph of which file imports which, and guesses stack (FastAPI, Next.js, etc.) from config files.
+5. Status becomes **`ready_fast`** — enough for relevant-file search.
+6. If `GOOGLE_API_KEY` is set, it optionally summarizes files and stores embeddings for semantic search.
+
+#### User impact
+
+- Dashboard shows **“Scanning files…”** then **“N files indexed”**.
+- Projects page lists connected repos with index status.
+- API can answer “which files relate to this task?” before the full prompt pipeline exists.
+
+#### App behaviour
+
+| Trigger | Backend action |
+|---------|----------------|
+| `workspace_opened` (Bridge) | Auto-create project, start fast scan (local or remote) |
+| `POST /registry/projects` | Manual connect + fast scan |
+| `file_changed` (local mount) | Incremental re-index one file |
+| `file_changed` (remote) | Bridge pushes delta batch; status stays `ready_fast` |
+| `git_commit` | Full fast rescan |
+| `POST .../reindex` | User-triggered fast or deep scan |
+
+**Deep dive:** [CODEBASE_INDEXING.md](./CODEBASE_INDEXING.md)
+
+---
+
 ## What’s next
 
 Build order from the feature tracker:
@@ -977,7 +1025,8 @@ F04 (orchestrator) → F05 (intent parser) → …
 | No intent parser | F05 | Nothing auto-sets `clarifying` + `missing_info` yet |
 | No graph builder | F08 | `graph_json` and nodes must be seeded manually until F08 |
 | No feedback API | F15 | Learning service never triggered by user actions |
-| No task/run UI | Frontend | APIs only |
+| Retriever not in runs | F07.5 | Relevant files not attached to prompt runs yet |
+| No task/run UI polish | Frontend | Task UI exists; export / pipeline UI incomplete |
 
 ---
 
@@ -995,6 +1044,11 @@ Quick pointer for developers:
 | Context bootstrap | `backend/app/services/context_assembler.py` |
 | Learning | `backend/app/services/preference_learning_service.py` |
 | Change budget schema | `backend/app/schemas/change_budget.py` |
+| Indexer service | `backend/app/indexer/service.py` |
+| Registry API | `backend/app/api/routes/registry.py` |
+| Bridge index push | `backend/app/api/routes/bridge_index.py` |
+| Bridge events | `backend/app/bridge/event_handler.py` |
+| Indexing design doc | `docs/CODEBASE_INDEXING.md` |
 
 ---
 

@@ -82,9 +82,21 @@ Bridge runs a background daemon on `127.0.0.1:3737` so the web app can pair with
 ## Docs
 
 - [System Architecture](docs/ARCHITECTURE.md)
+- [Codebase Indexing](docs/CODEBASE_INDEXING.md) — fast scan, graph, remote Bridge push, retrieval
 - [Implementation Log](docs/IMPLEMENTATION_LOG.md) — **what’s built, why, and how it affects you** (updated on every commit)
-- [Backend Feature Tracker](docs/BACKEND_FEATURES.md) — 20 features, 100 sub-items
+- [Backend Feature Tracker](docs/BACKEND_FEATURES.md) — 20 features, 102 sub-items
 - [Coding Standards](docs/CODING_STANDARDS.md) — SOLID, logging, DB, patterns
+
+### Running tests
+
+```bash
+# Docker (recommended — matches CI)
+./scripts/test.sh
+
+# Local host (requires Postgres on localhost:5432)
+TEST_DATABASE_URL='postgresql+asyncpg://prism:prism@localhost:5432/prism' \
+  cd backend && .venv/bin/pytest -q
+```
 
 ## Stack
 
