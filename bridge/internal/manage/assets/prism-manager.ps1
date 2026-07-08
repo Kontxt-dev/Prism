@@ -5,6 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $Bin = Join-Path $env:USERPROFILE '.prism\bin\prism-bridge.exe'
+$LogFile = Join-Path $env:USERPROFILE '.prism\logs\prism-bridge.log'
 
 function Test-BridgeInstalled {
     return (Test-Path -LiteralPath $Bin)
@@ -39,7 +40,7 @@ function Update-StatusLabel {
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Prism Bridge'
-$form.Size = New-Object System.Drawing.Size(420, 280)
+$form.Size = New-Object System.Drawing.Size(420, 330)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -62,28 +63,35 @@ $form.Controls.Add($status)
 
 $hint = New-Object System.Windows.Forms.Label
 $hint.Location = New-Object System.Drawing.Point(24, 115)
-$hint.Size = New-Object System.Drawing.Size(360, 40)
+$hint.Size = New-Object System.Drawing.Size(360, 48)
 $hint.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $hint.ForeColor = [System.Drawing.Color]::Gray
-$hint.Text = 'Disconnect stops the local bridge and removes Prism from Cursor MCP. Reconnect from the Prism web app.'
+$hint.Text = 'Works in the background after Connect. Open the Prism web app to sync projects — no commands needed.'
 $form.Controls.Add($hint)
 
 $disconnectBtn = New-Object System.Windows.Forms.Button
-$disconnectBtn.Location = New-Object System.Drawing.Point(24, 165)
+$disconnectBtn.Location = New-Object System.Drawing.Point(24, 175)
 $disconnectBtn.Size = New-Object System.Drawing.Size(160, 36)
 $disconnectBtn.Text = 'Disconnect'
 $disconnectBtn.Font = New-Object System.Drawing.Font('Segoe UI', 10)
 $form.Controls.Add($disconnectBtn)
 
 $closeBtn = New-Object System.Windows.Forms.Button
-$closeBtn.Location = New-Object System.Drawing.Point(224, 165)
+$closeBtn.Location = New-Object System.Drawing.Point(224, 175)
 $closeBtn.Size = New-Object System.Drawing.Size(160, 36)
 $closeBtn.Text = 'Close'
 $closeBtn.Font = New-Object System.Drawing.Font('Segoe UI', 10)
 $form.Controls.Add($closeBtn)
 
+$logsBtn = New-Object System.Windows.Forms.Button
+$logsBtn.Location = New-Object System.Drawing.Point(24, 225)
+$logsBtn.Size = New-Object System.Drawing.Size(360, 32)
+$logsBtn.Text = 'Open logs folder'
+$logsBtn.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$form.Controls.Add($logsBtn)
+
 $refreshBtn = New-Object System.Windows.Forms.Button
-$refreshBtn.Location = New-Object System.Drawing.Point(24, 215)
+$refreshBtn.Location = New-Object System.Drawing.Point(24, 265)
 $refreshBtn.Size = New-Object System.Drawing.Size(360, 32)
 $refreshBtn.Text = 'Refresh status'
 $refreshBtn.Font = New-Object System.Drawing.Font('Segoe UI', 9)
@@ -129,5 +137,16 @@ $disconnectBtn.Add_Click({
 
 $closeBtn.Add_Click({ $form.Close() })
 $refreshBtn.Add_Click({ Update-StatusLabel $status })
+$logsBtn.Add_Click({
+    $dir = Split-Path -Parent $LogFile
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $LogFile) {
+        Invoke-Item $LogFile
+    } else {
+        Invoke-Item $dir
+    }
+})
 
 [void]$form.ShowDialog()

@@ -180,8 +180,9 @@ if errorlevel 1 (
 rmdir /s /q "%TMP_DIR%" 2>nul
 
 echo.
-echo  Prism Bridge is connected.
-echo  Opening Bridge Manager — use Disconnect there when you want to stop.
+echo  Prism Bridge is connected and running in the background.
+echo  Return to the Prism web app — pick a project and Sync.
+echo  Opening Bridge Manager (optional: Disconnect / view logs).
 echo.
 
 for %%I in ("%PRISM_BIN%") do set "MANAGER_PS1=%%~dpIprism-manager.ps1"

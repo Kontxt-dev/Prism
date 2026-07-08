@@ -103,7 +103,17 @@ func installDarwin(exe string) error {
 }
 
 func installWindows(exe string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	logDir := filepath.Join(home, ".prism", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir logs: %w", err)
+	}
+
 	// /TR must quote the executable path when it contains spaces.
+	// Daemon itself also tees logs to ~/.prism/logs/prism-bridge.log.
 	taskRun := fmt.Sprintf(`\"%s\" daemon`, exe)
 	cmd := exec.Command(
 		"schtasks",
@@ -119,6 +129,7 @@ func installWindows(exe string) error {
 		return fmt.Errorf("schtasks create: %w: %s", err, string(out))
 	}
 	fmt.Println("✓ Windows scheduled task installed (starts Bridge on login).")
+	fmt.Printf("  Logs: %s\n", filepath.Join(logDir, "prism-bridge.log"))
 	return nil
 }
 
