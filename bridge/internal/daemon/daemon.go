@@ -14,7 +14,9 @@ import (
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
 	"github.com/prism-app/prism-bridge/internal/localserver"
+	"github.com/prism-app/prism-bridge/internal/logging"
 	"github.com/prism-app/prism-bridge/internal/outbox"
+	"github.com/prism-app/prism-bridge/internal/remotindex"
 	"github.com/prism-app/prism-bridge/internal/watcher"
 	"github.com/prism-app/prism-bridge/internal/workspace"
 )
@@ -27,6 +29,15 @@ import (
 func Run(ctx context.Context) error {
 	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	// Always write logs to ~/.prism/logs so Windows users never need PowerShell.
+	closeLogs, logPath, logErr := logging.SetupFileLogging()
+	if logErr != nil {
+		log.Printf("warn: could not open log file: %v", logErr)
+	} else {
+		defer closeLogs()
+		log.Printf("daemon starting (logs: %s)", logPath)
+	}
 
 	wsMgr, err := workspace.New()
 	if err != nil {
@@ -67,7 +78,7 @@ func Run(ctx context.Context) error {
 		}
 		tCtx, tCancel := context.WithTimeout(ctx, 10*time.Second)
 		defer tCancel()
-		_, sendErr := client.SendEvent(tCtx, event)
+		resp, sendErr := client.SendEvent(tCtx, event)
 		if sendErr != nil {
 			log.Printf("event send failed, queueing: %v", sendErr)
 			if ob == nil {
@@ -77,6 +88,8 @@ func Run(ctx context.Context) error {
 				_ = ob.Enqueue(event)
 				ob.FlushNow(ctx)
 			}
+		} else {
+			remotindex.MaybeStartFromEvent(client, resp)
 		}
 	}
 
@@ -187,9 +200,14 @@ func runHeartbeat(ctx context.Context, buildClient func() *api.Client) {
 		if client == nil {
 			continue
 		}
-		if err := client.Heartbeat(ctx); err != nil {
+		hCtx, hCancel := context.WithTimeout(ctx, 15*time.Second)
+		state, err := client.Heartbeat(hCtx)
+		hCancel()
+		if err != nil {
 			log.Printf("heartbeat: %v", err)
+			continue
 		}
+		remotindex.MaybeStartFromHeartbeat(client, state)
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/prism-app/prism-bridge/internal/cursorrecent"
 	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/picker"
+	"github.com/prism-app/prism-bridge/internal/remotindex"
 )
 
 type pickJob struct {
@@ -183,7 +184,7 @@ func syncWorkspacePath(ctx context.Context, path string) error {
 	_ = hooks.NotifyWorkspace(DefaultPort, path, "workspace_opened", "")
 
 	client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
-	_, err = client.SendEvent(ctx, api.BridgeEvent{
+	resp, err := client.SendEvent(ctx, api.BridgeEvent{
 		EventType:   "workspace_opened",
 		DeviceToken: cfg.DeviceToken,
 		ProjectRoot: path,
@@ -195,6 +196,7 @@ func syncWorkspacePath(ctx context.Context, path string) error {
 	if err != nil {
 		return fmt.Errorf("send workspace event: %w", err)
 	}
+	remotindex.MaybeStartFromEvent(client, resp)
 	return nil
 }
 

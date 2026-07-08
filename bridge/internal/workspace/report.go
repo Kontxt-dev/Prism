@@ -10,6 +10,7 @@ import (
 	"github.com/prism-app/prism-bridge/internal/config"
 	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/localserver"
+	"github.com/prism-app/prism-bridge/internal/remotindex"
 )
 
 // ReportOpened notifies the local daemon and sends workspace_opened to the Prism API.
@@ -35,7 +36,7 @@ func ReportOpened(ctx context.Context, workspace, source string) error {
 	_ = hooks.NotifyWorkspace(localserver.DefaultPort, workspace, "workspace_opened", "")
 
 	client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
-	_, err = client.SendEvent(ctx, api.BridgeEvent{
+	resp, err := client.SendEvent(ctx, api.BridgeEvent{
 		EventType:   "workspace_opened",
 		DeviceToken: cfg.DeviceToken,
 		ProjectRoot: workspace,
@@ -47,6 +48,7 @@ func ReportOpened(ctx context.Context, workspace, source string) error {
 	if err != nil {
 		return fmt.Errorf("send workspace event: %w", err)
 	}
+	remotindex.MaybeStartFromEvent(client, resp)
 	return nil
 }
 

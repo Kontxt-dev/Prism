@@ -290,7 +290,7 @@ func startCmd() *cobra.Command {
 					w.Stop()
 					return nil
 				case <-ticker.C:
-					_ = client.Heartbeat(ctx)
+					_, _ = client.Heartbeat(ctx)
 				}
 			}
 		},

@@ -81,11 +81,23 @@ type HeartbeatRequest struct {
 	DeviceToken string `json:"device_token"`
 }
 
-func (c *Client) Heartbeat(ctx context.Context) error {
+func (c *Client) Heartbeat(ctx context.Context) (*ConnectionState, error) {
 	if c.token == "" {
-		return fmt.Errorf("no device token configured")
+		return nil, fmt.Errorf("no device token configured")
 	}
-	return c.post(ctx, "/api/v1/connections/bridge/heartbeat", HeartbeatRequest{DeviceToken: c.token}, nil)
+	var resp ConnectionState
+	err := c.post(ctx, "/api/v1/connections/bridge/heartbeat", HeartbeatRequest{DeviceToken: c.token}, &resp)
+	return &resp, err
+}
+
+func (c *Client) PushIndexBatch(ctx context.Context, req IndexPushRequest) (*IndexPushResponse, error) {
+	if c.token == "" {
+		return nil, fmt.Errorf("no device token configured")
+	}
+	req.DeviceToken = c.token
+	var resp IndexPushResponse
+	err := c.postWithTimeout(ctx, "/api/v1/bridge/index/push", req, &resp, 2*time.Minute)
+	return &resp, err
 }
 
 // ── Events ───────────────────────────────────────────────────────────────────
@@ -102,9 +114,50 @@ type BridgeEventBatch struct {
 }
 
 type BridgeEventResponse struct {
-	Accepted  int    `json:"accepted"`
-	ProjectID string `json:"project_id,omitempty"`
-	Message   string `json:"message"`
+	Accepted     int          `json:"accepted"`
+	ProjectID    string       `json:"project_id,omitempty"`
+	Message      string       `json:"message"`
+	IndexRequest *IndexRequest `json:"index_request,omitempty"`
+}
+
+type IndexRequest struct {
+	ProjectID string `json:"project_id"`
+	HostRoot  string `json:"host_root"`
+	Deep      bool   `json:"deep"`
+}
+
+type ConnectionState struct {
+	ConnectorSlug string                   `json:"connector_slug"`
+	Status        string                   `json:"status"`
+	DeviceName    string                   `json:"device_name,omitempty"`
+	ProjectID     string                   `json:"project_id,omitempty"`
+	IndexRequests []map[string]interface{} `json:"index_requests"`
+}
+
+type IndexFileEntry struct {
+	Path          string `json:"path"`
+	Language      string `json:"language,omitempty"`
+	ContentHash   string `json:"content_hash"`
+	ContentBase64 string `json:"content_b64,omitempty"`
+}
+
+type IndexPushRequest struct {
+	DeviceToken  string           `json:"device_token"`
+	ProjectID    string           `json:"project_id"`
+	HostRoot     string           `json:"host_root"`
+	Files        []IndexFileEntry `json:"files"`
+	BatchIndex   int              `json:"batch_index"`
+	TotalBatches int              `json:"total_batches,omitempty"`
+	Done         bool             `json:"done"`
+	Deep         bool             `json:"deep"`
+}
+
+type IndexPushResponse struct {
+	Accepted    int    `json:"accepted"`
+	ProjectID   string `json:"project_id"`
+	FileCount   int    `json:"file_count"`
+	IndexStatus string `json:"index_status"`
+	Message     string `json:"message"`
 }
 
 func (c *Client) SendEvent(ctx context.Context, event BridgeEvent) (*BridgeEventResponse, error) {
@@ -122,6 +175,10 @@ func (c *Client) SendEventBatch(ctx context.Context, events []BridgeEvent) (*Bri
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
 
 func (c *Client) post(ctx context.Context, path string, body, out interface{}) error {
+	return c.postWithTimeout(ctx, path, body, out, defaultTimeout)
+}
+
+func (c *Client) postWithTimeout(ctx context.Context, path string, body, out interface{}, timeout time.Duration) error {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
@@ -137,7 +194,12 @@ func (c *Client) post(ctx context.Context, path string, body, out interface{}) e
 		req.Header.Set("X-Prism-Token", c.token)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	httpClient := c.httpClient
+	if timeout != defaultTimeout {
+		httpClient = &http.Client{Timeout: timeout}
+	}
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("POST %s: %w", path, err)
 	}
