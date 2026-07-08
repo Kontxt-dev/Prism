@@ -6,14 +6,27 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/codescan"
+	"github.com/prism-app/prism-bridge/internal/logging"
+)
+
+const (
+	maxFilesPerBatch = 150
+	maxBatchBytes    = 2 * 1024 * 1024
 )
 
 var inFlight sync.Map
+
+// ProjectIDStore persists the Prism project id for the active workspace.
+type ProjectIDStore interface {
+	ProjectID() string
+	SetProjectID(string) error
+}
 
 // Request describes a remote index job from the API.
 type Request struct {
@@ -51,20 +64,11 @@ func Run(ctx context.Context, client *api.Client, req Request) error {
 		return err
 	}
 
-	batches := codescan.SplitBySize(files, 3*1024*1024)
+	batches := buildBatches(files)
 	total := len(batches)
 
 	for i, batch := range batches {
-		entries := make([]api.IndexFileEntry, 0, len(batch))
-		for _, f := range batch {
-			entries = append(entries, api.IndexFileEntry{
-				Path:         f.Path,
-				Language:     f.Language,
-				ContentHash:  f.ContentHash,
-				ContentBase64: base64.StdEncoding.EncodeToString(f.Content),
-			})
-		}
-
+		entries := filesToEntries(batch)
 		done := i == total-1
 		pushCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		_, err = client.PushIndexBatch(pushCtx, api.IndexPushRequest{
@@ -86,6 +90,69 @@ func Run(ctx context.Context, client *api.Client, req Request) error {
 	return nil
 }
 
+// PushFileChanges uploads incremental updates for changed relative paths.
+func PushFileChanges(ctx context.Context, client *api.Client, req Request, relPaths []string) error {
+	if client == nil || req.ProjectID == "" || req.HostRoot == "" || len(relPaths) == 0 {
+		return nil
+	}
+
+	var files []codescan.File
+	for _, rel := range relPaths {
+		rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
+		if rel == "" {
+			continue
+		}
+		f, err := codescan.ReadRelativeFile(req.HostRoot, rel)
+		if err != nil {
+			continue
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		return nil
+	}
+
+	batches := buildBatches(files)
+	for i, batch := range batches {
+		pushCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		_, err := client.PushIndexBatch(pushCtx, api.IndexPushRequest{
+			ProjectID:  req.ProjectID,
+			HostRoot:   req.HostRoot,
+			Files:      filesToEntries(batch),
+			BatchIndex: i,
+			Done:       false,
+			Deep:       false,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildBatches(files []codescan.File) [][]codescan.File {
+	sizeBatches := codescan.SplitBySize(files, maxBatchBytes)
+	var batches [][]codescan.File
+	for _, b := range sizeBatches {
+		batches = append(batches, codescan.Chunk(b, maxFilesPerBatch)...)
+	}
+	return batches
+}
+
+func filesToEntries(batch []codescan.File) []api.IndexFileEntry {
+	entries := make([]api.IndexFileEntry, 0, len(batch))
+	for _, f := range batch {
+		entries = append(entries, api.IndexFileEntry{
+			Path:          f.Path,
+			Language:      f.Language,
+			ContentHash:   f.ContentHash,
+			ContentBase64: base64.StdEncoding.EncodeToString(f.Content),
+		})
+	}
+	return entries
+}
+
 // RunAsync starts indexing in a background goroutine (skips if already running for project).
 func RunAsync(client *api.Client, req Request) {
 	if req.ProjectID == "" {
@@ -99,13 +166,17 @@ func RunAsync(client *api.Client, req Request) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 		if err := Run(ctx, client, req); err != nil {
-			log.Printf("remotindex failed: %v", err)
+			logKey := "remotindex:" + req.ProjectID
+			logging.RateLimitedf(logKey, 60*time.Second, "remotindex failed: %v", err)
+			reportCtx, reportCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = client.ReportIndexError(reportCtx, req.ProjectID, err.Error())
+			reportCancel()
 		}
 	}()
 }
 
 // MaybeStartFromEvent checks an event response for a remote index request.
-func MaybeStartFromEvent(client *api.Client, resp *api.BridgeEventResponse) {
+func MaybeStartFromEvent(client *api.Client, resp *api.BridgeEventResponse, store ProjectIDStore) {
 	if client == nil || resp == nil || resp.IndexRequest == nil {
 		return
 	}
@@ -114,13 +185,19 @@ func MaybeStartFromEvent(client *api.Client, resp *api.BridgeEventResponse) {
 		HostRoot:  resp.IndexRequest.HostRoot,
 		Deep:      resp.IndexRequest.Deep,
 	}
+	if store != nil && req.ProjectID != "" {
+		_ = store.SetProjectID(req.ProjectID)
+	}
 	RunAsync(client, req)
 }
 
 // MaybeStartFromHeartbeat processes pending index jobs returned by heartbeat.
-func MaybeStartFromHeartbeat(client *api.Client, state *api.ConnectionState) {
+func MaybeStartFromHeartbeat(client *api.Client, state *api.ConnectionState, store ProjectIDStore) {
 	if client == nil || state == nil {
 		return
+	}
+	if store != nil && state.ProjectID != "" {
+		_ = store.SetProjectID(state.ProjectID)
 	}
 	for _, raw := range state.IndexRequests {
 		req := Request{
@@ -129,9 +206,31 @@ func MaybeStartFromHeartbeat(client *api.Client, state *api.ConnectionState) {
 			Deep:      boolField(raw, "deep"),
 		}
 		if req.ProjectID != "" && req.HostRoot != "" {
+			if store != nil {
+				_ = store.SetProjectID(req.ProjectID)
+			}
 			RunAsync(client, req)
 		}
 	}
+}
+
+// PushChangesForWorkspace uploads file deltas when project id is known.
+func PushChangesForWorkspace(ctx context.Context, client *api.Client, store ProjectIDStore, hostRoot string, relPaths []string) {
+	if client == nil || store == nil || hostRoot == "" || len(relPaths) == 0 {
+		return
+	}
+	projectID := store.ProjectID()
+	if projectID == "" {
+		return
+	}
+	req := Request{ProjectID: projectID, HostRoot: hostRoot}
+	go func() {
+		pushCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		if err := PushFileChanges(pushCtx, client, req, relPaths); err != nil {
+			logging.RateLimitedf("filepush:"+projectID, 30*time.Second, "file push failed: %v", err)
+		}
+	}()
 }
 
 func stringField(m map[string]interface{}, key string) string {

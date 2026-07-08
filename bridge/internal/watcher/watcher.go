@@ -40,6 +40,12 @@ type Watcher struct {
 	fsw         *fsnotify.Watcher
 	pending     map[string]time.Time
 	done        chan struct{}
+	onChanges   func(paths []string)
+}
+
+// SetOnChanges registers a callback invoked with relative paths after debounce.
+func (w *Watcher) SetOnChanges(fn func(paths []string)) {
+	w.onChanges = fn
 }
 
 // New creates a Watcher for the given workspace.
@@ -108,12 +114,14 @@ func (w *Watcher) Stop() {
 
 func (w *Watcher) flushPending(ctx context.Context, now time.Time) {
 	var toSend []api.BridgeEvent
+	var relPaths []string
 	for path, ts := range w.pending {
 		if now.Sub(ts) >= debounceWindow {
 			relPath, err := filepath.Rel(w.projectRoot, path)
 			if err != nil {
 				relPath = path
 			}
+			relPaths = append(relPaths, relPath)
 			toSend = append(toSend, api.BridgeEvent{
 				EventType:   "file_changed",
 				DeviceToken: w.cfg.DeviceToken,
@@ -130,6 +138,9 @@ func (w *Watcher) flushPending(ctx context.Context, now time.Time) {
 	defer cancel()
 	if _, err := w.client.SendEventBatch(ctx2, toSend); err != nil {
 		log.Printf("warn: failed to send %d file events: %v", len(toSend), err)
+	}
+	if w.onChanges != nil && len(relPaths) > 0 {
+		w.onChanges(relPaths)
 	}
 }
 

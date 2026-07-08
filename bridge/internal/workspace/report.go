@@ -48,7 +48,7 @@ func ReportOpened(ctx context.Context, workspace, source string) error {
 	if err != nil {
 		return fmt.Errorf("send workspace event: %w", err)
 	}
-	remotindex.MaybeStartFromEvent(client, resp)
+	remotindex.MaybeStartFromEvent(client, resp, nil)
 	return nil
 }
 

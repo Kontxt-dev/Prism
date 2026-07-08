@@ -16,6 +16,7 @@ const stateFileName = "workspace_state.json"
 // State is stored on disk.
 type State struct {
 	ActiveRoot string    `json:"active_root"`
+	ProjectID  string    `json:"project_id,omitempty"`
 	OpenedAt   time.Time `json:"opened_at"`
 }
 
@@ -47,7 +48,30 @@ func (m *Manager) Active() string {
 // SetActive updates the active workspace and persists.
 func (m *Manager) SetActive(root string) error {
 	m.mu.Lock()
-	m.state = State{ActiveRoot: root, OpenedAt: time.Now().UTC()}
+	prev := m.state
+	m.state = State{
+		ActiveRoot: root,
+		ProjectID:  prev.ProjectID,
+		OpenedAt:   time.Now().UTC(),
+	}
+	if prev.ActiveRoot != root {
+		m.state.ProjectID = ""
+	}
+	m.mu.Unlock()
+	return m.save()
+}
+
+// ProjectID returns the Prism project id for the active workspace (if known).
+func (m *Manager) ProjectID() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.state.ProjectID
+}
+
+// SetProjectID associates the active workspace with a Prism project id.
+func (m *Manager) SetProjectID(projectID string) error {
+	m.mu.Lock()
+	m.state.ProjectID = projectID
 	m.mu.Unlock()
 	return m.save()
 }

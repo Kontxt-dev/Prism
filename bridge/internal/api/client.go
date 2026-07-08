@@ -205,10 +205,10 @@ func (c *Client) postWithTimeout(ctx context.Context, path string, body, out int
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("POST %s → %d: %s", path, resp.StatusCode, string(respBody))
+		return fmt.Errorf("POST %s → %d: %s", path, resp.StatusCode, truncateForError(string(respBody), 512))
 	}
 
 	if out != nil && len(respBody) > 0 {
@@ -217,4 +217,23 @@ func (c *Client) postWithTimeout(ctx context.Context, path string, body, out int
 		}
 	}
 	return nil
+}
+
+func truncateForError(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[:max] + "…(truncated)"
+}
+
+func (c *Client) ReportIndexError(ctx context.Context, projectID, message string) error {
+	if c.token == "" {
+		return fmt.Errorf("no device token configured")
+	}
+	body := map[string]string{
+		"device_token": c.token,
+		"project_id":   projectID,
+		"message":      truncateForError(message, 2000),
+	}
+	return c.post(ctx, "/api/v1/bridge/index/error", body, nil)
 }

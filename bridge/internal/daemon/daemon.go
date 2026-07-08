@@ -89,7 +89,7 @@ func Run(ctx context.Context) error {
 				ob.FlushNow(ctx)
 			}
 		} else {
-			remotindex.MaybeStartFromEvent(client, resp)
+			remotindex.MaybeStartFromEvent(client, resp, wsMgr)
 		}
 	}
 
@@ -112,6 +112,12 @@ func Run(ctx context.Context) error {
 			log.Printf("watcher create failed for %s: %v", root, watchErr)
 			return
 		}
+		w.SetOnChanges(func(paths []string) {
+			client := buildClient()
+			if client != nil {
+				remotindex.PushChangesForWorkspace(ctx, client, wsMgr, root, paths)
+			}
+		})
 		activeWatcher = w
 		go func() {
 			if runErr := w.Start(wCtx); runErr != nil {
@@ -149,6 +155,12 @@ func Run(ctx context.Context) error {
 			}
 
 			sendEvent(bridgeEvent, workspacePath, payload)
+
+			if bridgeEvent == "file_changed" && filePath != "" {
+				if client := buildClient(); client != nil {
+					remotindex.PushChangesForWorkspace(ctx, client, wsMgr, workspacePath, []string{filePath})
+				}
+			}
 		})
 
 	errCh := make(chan error, 1)
@@ -167,7 +179,7 @@ func Run(ctx context.Context) error {
 		})
 	}
 
-	go runHeartbeat(ctx, buildClient)
+	go runHeartbeat(ctx, buildClient, wsMgr)
 
 	// Start outbox loop
 	if ob != nil {
@@ -185,7 +197,7 @@ func Run(ctx context.Context) error {
 	}
 }
 
-func runHeartbeat(ctx context.Context, buildClient func() *api.Client) {
+func runHeartbeat(ctx context.Context, buildClient func() *api.Client, store remotindex.ProjectIDStore) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
@@ -207,7 +219,7 @@ func runHeartbeat(ctx context.Context, buildClient func() *api.Client) {
 			log.Printf("heartbeat: %v", err)
 			continue
 		}
-		remotindex.MaybeStartFromHeartbeat(client, state)
+		remotindex.MaybeStartFromHeartbeat(client, state, store)
 	}
 }
 
