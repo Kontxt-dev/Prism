@@ -25,9 +25,9 @@ function IndexStatusBadge({ status }: { status: string | null }) {
 
   const map: Record<string, { label: string; color: string }> = {
     pending: { label: "Pending", color: "text-white/40" },
-    indexing_fast: { label: "Scanning…", color: "text-yellow-300/80" },
-    indexing: { label: "Scanning…", color: "text-yellow-300/80" },
-    ready_fast: { label: "Indexed (fast)", color: "text-prism-cyan/80" },
+    indexing_fast: { label: "Indexing files…", color: "text-yellow-300/80" },
+    indexing: { label: "Indexing files…", color: "text-yellow-300/80" },
+    ready_fast: { label: "Ready", color: "text-prism-cyan/80" },
     indexing_deep: { label: "Deep indexing…", color: "text-yellow-300/80" },
     ready: { label: "Fully indexed", color: "text-emerald-400/90" },
     failed: { label: "Index failed", color: "text-red-400/80" },
@@ -39,6 +39,36 @@ function IndexStatusBadge({ status }: { status: string | null }) {
       {info.label}
     </span>
   );
+}
+
+function IndexHelpText({
+  status,
+  fileCount,
+}: {
+  status: string | null;
+  fileCount: number;
+}) {
+  if (!status) return null;
+
+  if (["indexing_fast", "indexing", "indexing_deep"].includes(status)) {
+    return (
+      <p className="mt-2 text-xs text-white/45">
+        Prism Bridge is uploading your project files in the background. This usually
+        finishes in under a minute — keep Cursor connected.
+      </p>
+    );
+  }
+
+  if ((status === "ready_fast" || status === "ready") && fileCount === 0) {
+    return (
+      <p className="mt-2 text-xs text-amber-300/70">
+        Project synced, but no files were indexed yet. Open the project in Cursor or
+        click Sync again with Bridge connected.
+      </p>
+    );
+  }
+
+  return null;
 }
 
 function ProgressBar({ progress }: { progress: number }) {
@@ -382,6 +412,8 @@ export function ActiveWorkspaceCard({ workspace, loading, onSynced }: Props) {
           <span>synced {new Date(workspace.last_synced_at).toLocaleTimeString()}</span>
         )}
       </div>
+
+      <IndexHelpText status={workspace.index_status} fileCount={workspace.file_count} />
 
       {showProgress && (
         <ProgressBar progress={workspace.deep_scan_progress!} />
