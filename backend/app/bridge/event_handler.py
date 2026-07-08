@@ -148,57 +148,50 @@ class BridgeEventHandler:
             import pathlib
 
             from app.indexer.scanner import _EXT_LANG
+            from app.indexer.service import get_indexer
 
-            # Normalize: hook may send absolute path — convert to relative
             if changed_path.startswith(host_root):
                 changed_path = changed_path[len(host_root.rstrip("/\\")) + 1:]
             elif changed_path.startswith(container_root):
                 changed_path = changed_path[len(container_root.rstrip("/")) + 1:]
             changed_path = changed_path.replace("\\", "/").lstrip("/")
 
-            full_path = pathlib.Path(container_root) / changed_path
-            try:
-                ext = full_path.suffix.lower()
-                language = _EXT_LANG.get(ext)
-                content = full_path.read_bytes()
-                content_hash = hashlib.sha256(content).hexdigest()
+            change_type = event.payload.get("change_type", "modified")
+            indexer = get_indexer()
 
-                # Check if content actually changed before re-indexing
-                existing_file = await self._files.get_by_project_and_path(project.id, changed_path)
-                if existing_file and existing_file.content_hash == content_hash:
-                    # No change — still record the event but skip re-index
-                    await self._events.create(
-                        project_id=project.id,
-                        event_type=event.event_type,
-                        payload=event.payload,
-                    )
-                    return project.id
-
-                text = content.decode("utf-8", errors="ignore")
-
-                from app.indexer.symbol_extractor import extract_symbols
-                symbols = extract_symbols(changed_path, language, text)
-
-                await self._files.upsert(
-                    project_id=project.id,
-                    path=changed_path,
-                    language=language,
-                    content_hash=content_hash,
-                    summary=symbols.summary,
-                    symbol_count=len(symbols.symbols),
-                    symbols_json={"symbols": [s.__dict__ for s in symbols.symbols]} if symbols.symbols else None,
-                )
+            if change_type == "deleted":
+                await indexer.remove_indexed_paths(project.id, [changed_path])
                 project.last_synced_at = datetime.now(UTC)
+            else:
+                full_path = pathlib.Path(container_root) / changed_path
+                try:
+                    ext = full_path.suffix.lower()
+                    language = _EXT_LANG.get(ext)
+                    content = full_path.read_bytes()
+                    content_hash = hashlib.sha256(content).hexdigest()
 
-                # Enqueue deep indexing for this single file
-                asyncio.create_task(self._trigger_file_deep_index(project.id, changed_path, content, language))
+                    existing_file = await self._files.get_by_project_and_path(project.id, changed_path)
+                    if existing_file and existing_file.content_hash == content_hash:
+                        await self._events.create(
+                            project_id=project.id,
+                            event_type=event.event_type,
+                            payload=event.payload,
+                        )
+                        return project.id
 
-            except (OSError, PermissionError) as e:
-                logger.warning(
-                    "bridge.file_changed.read_error",
-                    path=str(full_path),
-                    error=str(e),
-                )
+                    await indexer.index_changed_file(
+                        project.id, changed_path, content, language, content_hash
+                    )
+                    project.last_synced_at = datetime.now(UTC)
+                    asyncio.create_task(
+                        self._trigger_file_deep_index(project.id, changed_path, content, language)
+                    )
+                except (OSError, PermissionError) as e:
+                    logger.warning(
+                        "bridge.file_changed.read_error",
+                        path=str(full_path),
+                        error=str(e),
+                    )
         elif changed_path and remote_index:
             logger.debug(
                 "bridge.file_changed.remote_deferred",

@@ -9,7 +9,6 @@ Falls back to keyword-only if Qdrant or LLM API is unavailable.
 """
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass
 from uuid import UUID
@@ -17,7 +16,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
-from app.repositories.project_repository import ProjectFileRepository
+from app.repositories.project_repository import ProjectEdgeRepository, ProjectFileRepository
 
 logger = get_logger(__name__)
 
@@ -131,6 +130,19 @@ async def find_relevant_files(
         keyword_scored.append((f.path, score))
 
     keyword_scored.sort(key=lambda x: x[1], reverse=True)
+    graph_expanded: set[str] = set()
+    seed_paths = {path for path, score in keyword_scored[:12] if score > 0}
+    if seed_paths:
+        edge_repo = ProjectEdgeRepository(session)
+        graph_expanded = await edge_repo.neighbors(project_id, seed_paths, hops=2, limit=80)
+        for path in graph_expanded:
+            if path not in file_map:
+                continue
+            if path in seed_paths:
+                continue
+            keyword_scored.append((path, 0.75))
+
+    keyword_scored.sort(key=lambda x: x[1], reverse=True)
     keyword_ranks = {path: rank + 1 for rank, (path, _) in enumerate(keyword_scored)}
 
     # ── Semantic ranking (Qdrant) ──────────────────────────────────────────
@@ -169,6 +181,8 @@ async def find_relevant_files(
         if f.symbols_json:
             symbols = [s.get("name", "") for s in f.symbols_json.get("symbols", [])]
         reason = "semantic+keyword" if path in semantic_ranks else "keyword"
+        if path in graph_expanded and path not in seed_paths:
+            reason = "graph+" + reason
         results.append(ScoredFile(
             path=f.path,
             language=f.language,
