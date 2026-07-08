@@ -20,6 +20,7 @@ class BridgeIndexPushRequest(BaseModel):
     project_id: UUID
     host_root: str = Field(..., min_length=1)
     files: list[RemoteFileEntry] = Field(default_factory=list, max_length=200)
+    deleted_paths: list[str] = Field(default_factory=list, max_length=200)
     batch_index: int = Field(default=0, ge=0)
     total_batches: int | None = Field(default=None, ge=1)
     done: bool = False
@@ -27,9 +28,8 @@ class BridgeIndexPushRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_files_nonempty_unless_done(self) -> "BridgeIndexPushRequest":
-        # Allow an empty final batch to mark completion (e.g. no indexable files).
-        if not self.files and not self.done:
-            raise ValueError("files must be non-empty unless done=true")
+        if not self.files and not self.deleted_paths and not self.done:
+            raise ValueError("files must be non-empty unless done=true or deleted_paths provided")
         return self
 
 

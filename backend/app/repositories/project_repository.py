@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db.models.project import Project, ProjectEvent, ProjectFile
+from app.db.models.project import Project, ProjectEvent, ProjectFile, ProjectEdge
 from app.repositories.base import UserScopedRepository
 
 
@@ -55,6 +55,7 @@ class ProjectFileRepository:
         summary: str | None = None,
         symbol_count: int | None = None,
         symbols_json: dict | None = None,
+        imports_json: dict | None = None,
         domain: str | None = None,
         embedding_point_count: int | None = None,
         deep_indexed: bool | None = None,
@@ -77,6 +78,7 @@ class ProjectFileRepository:
                 summary=summary,
                 symbol_count=symbol_count,
                 symbols_json=symbols_json,
+                imports_json=imports_json,
                 domain=domain,
                 embedding_point_count=embedding_point_count or 0,
                 deep_indexed=deep_indexed or False,
@@ -92,6 +94,8 @@ class ProjectFileRepository:
                 file.symbol_count = symbol_count
             if symbols_json is not None:
                 file.symbols_json = symbols_json
+            if imports_json is not None:
+                file.imports_json = imports_json
             if domain is not None:
                 file.domain = domain
             if embedding_point_count is not None:
@@ -115,7 +119,7 @@ class ProjectFileRepository:
         self,
         project_id: UUID,
         *,
-        limit: int = 500,
+        limit: int = 50000,
         offset: int = 0,
     ) -> list[ProjectFile]:
         stmt = (
@@ -127,11 +131,66 @@ class ProjectFileRepository:
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def delete_paths(self, project_id: UUID, paths: list[str]) -> int:
+        if not paths:
+            return 0
+        from sqlalchemy import delete
+
+        stmt = delete(ProjectFile).where(
+            ProjectFile.project_id == project_id,
+            ProjectFile.path.in_(paths),
+        )
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+        return result.rowcount or 0
+
     async def delete_for_project(self, project_id: UUID) -> None:
         from sqlalchemy import delete
         stmt = delete(ProjectFile).where(ProjectFile.project_id == project_id)
         await self._session.execute(stmt)
         await self._session.flush()
+
+
+class ProjectEdgeRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def neighbors(
+        self,
+        project_id: UUID,
+        seed_paths: set[str],
+        *,
+        hops: int = 2,
+        limit: int = 100,
+    ) -> set[str]:
+        from sqlalchemy import or_, select
+
+        if not seed_paths:
+            return set()
+        found = set(seed_paths)
+        frontier = set(seed_paths)
+        for _ in range(hops):
+            if not frontier:
+                break
+            stmt = select(ProjectEdge).where(
+                ProjectEdge.project_id == project_id,
+                or_(
+                    ProjectEdge.from_path.in_(frontier),
+                    ProjectEdge.to_path.in_(frontier),
+                ),
+            )
+            result = await self._session.execute(stmt)
+            edges = list(result.scalars().all())
+            next_frontier: set[str] = set()
+            for edge in edges:
+                for p in (edge.from_path, edge.to_path):
+                    if p not in found:
+                        next_frontier.add(p)
+                        found.add(p)
+            frontier = next_frontier
+            if len(found) >= limit:
+                break
+        return found
 
 
 class ProjectEventRepository:
