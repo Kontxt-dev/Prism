@@ -141,7 +141,9 @@ class BridgeEventHandler:
             return None
 
         changed_path: str | None = event.payload.get("path")
-        if changed_path:
+        remote_index = path_mapper.needs_remote_index(host_root, container_root)
+
+        if changed_path and not remote_index:
             import hashlib
             import pathlib
 
@@ -149,7 +151,7 @@ class BridgeEventHandler:
 
             # Normalize: hook may send absolute path — convert to relative
             if changed_path.startswith(host_root):
-                changed_path = changed_path[len(host_root.rstrip("/")) + 1:]
+                changed_path = changed_path[len(host_root.rstrip("/\\")) + 1:]
             elif changed_path.startswith(container_root):
                 changed_path = changed_path[len(container_root.rstrip("/")) + 1:]
             changed_path = changed_path.replace("\\", "/").lstrip("/")
@@ -197,6 +199,12 @@ class BridgeEventHandler:
                     path=str(full_path),
                     error=str(e),
                 )
+        elif changed_path and remote_index:
+            logger.debug(
+                "bridge.file_changed.remote_deferred",
+                project_id=str(project.id),
+                path=changed_path,
+            )
 
         await self._events.create(
             project_id=project.id,
@@ -223,7 +231,7 @@ class BridgeEventHandler:
             payload=event.payload,
         )
 
-        asyncio.create_task(self._trigger_fast_scan(project.id, project.root_path))
+        asyncio.create_task(self._trigger_fast_scan(project.id, project.root_path, host_root))
         return project.id
 
     async def _on_generic(self, user_id: UUID, event: BridgeEventRequest) -> UUID | None:
