@@ -1,4 +1,5 @@
 from fastapi import Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.core.exceptions import DomainError
@@ -47,6 +48,25 @@ async def unhandled_error_handler(_request: Request, exc: Exception) -> JSONResp
         content={
             "error": "internal_error",
             "message": "An unexpected error occurred",
+            "correlation_id": get_correlation_id(),
+        },
+    )
+
+
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    errors = exc.errors()
+    logger.warning(
+        "http.validation_error",
+        path=request.url.path,
+        errors=errors[:5],
+        error_count=len(errors),
+    )
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": "validation_error",
+            "message": "Request validation failed",
+            "details": errors,
             "correlation_id": get_correlation_id(),
         },
     )

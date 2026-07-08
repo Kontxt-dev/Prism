@@ -2,9 +2,14 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.exception_handlers import domain_error_handler, unhandled_error_handler
+from app.api.exception_handlers import (
+    domain_error_handler,
+    unhandled_error_handler,
+    validation_error_handler,
+)
 from app.api.middleware.correlation import CorrelationIdMiddleware
 from app.api.middleware.logging import RequestLoggingMiddleware
 from app.api.router import api_router, mcp_standalone
@@ -92,6 +97,7 @@ def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None)
 
     app.add_exception_handler(DomainError, domain_error_handler)
     app.add_exception_handler(Exception, unhandled_error_handler)
+    app.add_exception_handler(RequestValidationError, validation_error_handler)
 
     app.include_router(api_router)
     app.include_router(mcp_standalone)

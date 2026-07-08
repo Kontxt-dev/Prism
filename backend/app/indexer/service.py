@@ -73,6 +73,22 @@ class IndexerService:
             name=f"deep_scan:{project_id}",
         )
 
+    async def report_remote_index_error(self, project_id: UUID, message: str) -> None:
+        """Record a remote indexing failure reported by the Bridge."""
+        async with self._session_factory() as session:
+            repo = ProjectRepository(session)
+            project = await repo.get_by_id(project_id)
+            if project is None:
+                return
+            project.index_status = IndexStatus.FAILED
+            project.index_error = message[:4000]
+            stack = dict(project.stack_json or {})
+            stack["pending_remote_scan"] = False
+            stack.pop("pending_remote_deep", None)
+            project.stack_json = stack
+            await session.commit()
+        logger.warning("indexer.remote.error", project_id=str(project_id), error=message[:500])
+
     async def ingest_remote_batch(
         self,
         project_id: UUID,
@@ -87,6 +103,12 @@ class IndexerService:
         """Process a batch of files pushed by the Bridge. Returns (file_count, index_status)."""
         if batch_index == 0:
             await self._set_status(project_id, IndexStatus.INDEXING_FAST)
+            async with self._session_factory() as session:
+                repo = ProjectRepository(session)
+                project = await repo.get_by_id(project_id)
+                if project:
+                    project.index_error = None
+                await session.commit()
 
         scanned: list[ScannedFile] = []
         contents: dict[str, bytes] = {}
