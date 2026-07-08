@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class RemoteFileEntry(BaseModel):
@@ -19,11 +19,18 @@ class BridgeIndexPushRequest(BaseModel):
     device_token: str = Field(..., min_length=16, max_length=128)
     project_id: UUID
     host_root: str = Field(..., min_length=1)
-    files: list[RemoteFileEntry] = Field(..., min_length=1, max_length=200)
+    files: list[RemoteFileEntry] = Field(default_factory=list, max_length=200)
     batch_index: int = Field(default=0, ge=0)
     total_batches: int | None = Field(default=None, ge=1)
     done: bool = False
     deep: bool = False
+
+    @model_validator(mode="after")
+    def _validate_files_nonempty_unless_done(self) -> "BridgeIndexPushRequest":
+        # Allow an empty final batch to mark completion (e.g. no indexable files).
+        if not self.files and not self.done:
+            raise ValueError("files must be non-empty unless done=true")
+        return self
 
 
 class BridgeIndexPushResponse(BaseModel):
@@ -32,6 +39,12 @@ class BridgeIndexPushResponse(BaseModel):
     file_count: int
     index_status: str
     message: str
+
+
+class BridgeIndexErrorRequest(BaseModel):
+    device_token: str = Field(..., min_length=16, max_length=128)
+    project_id: UUID
+    message: str = Field(..., min_length=1, max_length=4000)
 
 
 class BridgeIndexRequest(BaseModel):
