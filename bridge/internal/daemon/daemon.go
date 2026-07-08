@@ -112,10 +112,10 @@ func Run(ctx context.Context) error {
 			log.Printf("watcher create failed for %s: %v", root, watchErr)
 			return
 		}
-		w.SetOnChanges(func(paths []string) {
+		w.SetOnChanges(func(paths []string, deleted []string) {
 			client := buildClient()
 			if client != nil {
-				remotindex.PushChangesForWorkspace(ctx, client, wsMgr, root, paths)
+				remotindex.PushChangesForWorkspace(ctx, client, wsMgr, root, paths, deleted)
 			}
 		})
 		activeWatcher = w
@@ -158,7 +158,7 @@ func Run(ctx context.Context) error {
 
 			if bridgeEvent == "file_changed" && filePath != "" {
 				if client := buildClient(); client != nil {
-					remotindex.PushChangesForWorkspace(ctx, client, wsMgr, workspacePath, []string{filePath})
+					remotindex.PushChangesForWorkspace(ctx, client, wsMgr, workspacePath, []string{filePath}, nil)
 				}
 			}
 		})

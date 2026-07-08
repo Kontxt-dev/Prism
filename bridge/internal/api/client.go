@@ -142,14 +142,15 @@ type IndexFileEntry struct {
 }
 
 type IndexPushRequest struct {
-	DeviceToken  string           `json:"device_token"`
-	ProjectID    string           `json:"project_id"`
-	HostRoot     string           `json:"host_root"`
-	Files        []IndexFileEntry `json:"files"`
-	BatchIndex   int              `json:"batch_index"`
-	TotalBatches int              `json:"total_batches,omitempty"`
-	Done         bool             `json:"done"`
-	Deep         bool             `json:"deep"`
+	DeviceToken   string           `json:"device_token"`
+	ProjectID     string           `json:"project_id"`
+	HostRoot      string           `json:"host_root"`
+	Files         []IndexFileEntry `json:"files"`
+	DeletedPaths  []string         `json:"deleted_paths,omitempty"`
+	BatchIndex    int              `json:"batch_index"`
+	TotalBatches  int              `json:"total_batches,omitempty"`
+	Done          bool             `json:"done"`
+	Deep          bool             `json:"deep"`
 }
 
 type IndexPushResponse struct {

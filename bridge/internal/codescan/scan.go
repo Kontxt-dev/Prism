@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const maxFileSize = 512 * 1024
+const maxFileSize = 2 * 1024 * 1024
 
 var ignoreDirs = map[string]struct{}{
 	".git": {}, ".hg": {}, ".svn": {}, "__pycache__": {}, ".pytest_cache": {},
@@ -53,19 +53,9 @@ func ScanDirectory(root string) ([]File, error) {
 	}
 
 	var results []File
+	gi := loadGitignore(root)
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return nil
-		}
-
-		if d.IsDir() {
-			name := d.Name()
-			if _, skip := ignoreDirs[name]; skip {
-				return filepath.SkipDir
-			}
-			if strings.HasPrefix(name, ".") && name != ".github" {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 
@@ -74,6 +64,24 @@ func ScanDirectory(root string) ([]File, error) {
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
+
+		if d.IsDir() {
+			name := d.Name()
+			if _, skip := ignoreDirs[name]; skip {
+				return filepath.SkipDir
+			}
+			if rel != "." && gi != nil && gi.match(rel+"/") {
+				return filepath.SkipDir
+			}
+			if strings.HasPrefix(name, ".") && name != ".github" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		if gi != nil && gi.match(rel) {
+			return nil
+		}
 
 		fi, err := d.Info()
 		if err != nil || fi.Size() > maxFileSize {

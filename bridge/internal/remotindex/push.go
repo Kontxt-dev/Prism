@@ -214,9 +214,37 @@ func MaybeStartFromHeartbeat(client *api.Client, state *api.ConnectionState, sto
 	}
 }
 
+// PushDeletedPaths notifies backend that files were removed from the workspace.
+func PushDeletedPaths(ctx context.Context, client *api.Client, req Request, relPaths []string) error {
+	if client == nil || req.ProjectID == "" || req.HostRoot == "" || len(relPaths) == 0 {
+		return nil
+	}
+	norm := make([]string, 0, len(relPaths))
+	for _, rel := range relPaths {
+		rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
+		if rel != "" {
+			norm = append(norm, rel)
+		}
+	}
+	if len(norm) == 0 {
+		return nil
+	}
+	pushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	_, err := client.PushIndexBatch(pushCtx, api.IndexPushRequest{
+		ProjectID:    req.ProjectID,
+		HostRoot:     req.HostRoot,
+		DeletedPaths: norm,
+		BatchIndex:   0,
+		Done:         false,
+		Deep:         false,
+	})
+	return err
+}
+
 // PushChangesForWorkspace uploads file deltas when project id is known.
-func PushChangesForWorkspace(ctx context.Context, client *api.Client, store ProjectIDStore, hostRoot string, relPaths []string) {
-	if client == nil || store == nil || hostRoot == "" || len(relPaths) == 0 {
+func PushChangesForWorkspace(ctx context.Context, client *api.Client, store ProjectIDStore, hostRoot string, relPaths []string, deleted []string) {
+	if client == nil || store == nil || hostRoot == "" {
 		return
 	}
 	projectID := store.ProjectID()
@@ -227,8 +255,15 @@ func PushChangesForWorkspace(ctx context.Context, client *api.Client, store Proj
 	go func() {
 		pushCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		if err := PushFileChanges(pushCtx, client, req, relPaths); err != nil {
-			logging.RateLimitedf("filepush:"+projectID, 30*time.Second, "file push failed: %v", err)
+		if len(deleted) > 0 {
+			if err := PushDeletedPaths(pushCtx, client, req, deleted); err != nil {
+				logging.RateLimitedf("filedelete:"+projectID, 30*time.Second, "delete push failed: %v", err)
+			}
+		}
+		if len(relPaths) > 0 {
+			if err := PushFileChanges(pushCtx, client, req, relPaths); err != nil {
+				logging.RateLimitedf("filepush:"+projectID, 30*time.Second, "file push failed: %v", err)
+			}
 		}
 	}()
 }

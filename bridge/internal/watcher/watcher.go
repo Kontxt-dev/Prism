@@ -32,19 +32,25 @@ var ignoredExt = map[string]bool{
 // debounce window — collect changes for this long before sending
 const debounceWindow = 2 * time.Second
 
+// pendingChange tracks a debounced filesystem event.
+type pendingChange struct {
+	at         time.Time
+	changeType string
+}
+
 // Watcher watches a workspace and sends file events.
 type Watcher struct {
 	client      *api.Client
 	cfg         *config.Config
 	projectRoot string
 	fsw         *fsnotify.Watcher
-	pending     map[string]time.Time
+	pending     map[string]pendingChange
 	done        chan struct{}
-	onChanges   func(paths []string)
+	onChanges   func(paths []string, deleted []string)
 }
 
-// SetOnChanges registers a callback invoked with relative paths after debounce.
-func (w *Watcher) SetOnChanges(fn func(paths []string)) {
+// SetOnChanges registers a callback invoked after debounce with modified and deleted paths.
+func (w *Watcher) SetOnChanges(fn func(paths []string, deleted []string)) {
 	w.onChanges = fn
 }
 
@@ -60,7 +66,7 @@ func New(cfg *config.Config, projectRoot string) (*Watcher, error) {
 		cfg:         cfg,
 		projectRoot: filepath.Clean(projectRoot),
 		fsw:         fsw,
-		pending:     make(map[string]time.Time),
+		pending:     make(map[string]pendingChange),
 		done:        make(chan struct{}),
 	}, nil
 }
@@ -91,8 +97,11 @@ func (w *Watcher) Start(ctx context.Context) error {
 			if w.shouldIgnore(event.Name) {
 				continue
 			}
-			if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Remove) {
-				w.pending[event.Name] = time.Now()
+			if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) {
+				w.pending[event.Name] = pendingChange{at: time.Now(), changeType: "modified"}
+			}
+			if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
+				w.pending[event.Name] = pendingChange{at: time.Now(), changeType: "deleted"}
 			}
 
 		case err, ok := <-w.fsw.Errors:
@@ -115,18 +124,28 @@ func (w *Watcher) Stop() {
 func (w *Watcher) flushPending(ctx context.Context, now time.Time) {
 	var toSend []api.BridgeEvent
 	var relPaths []string
-	for path, ts := range w.pending {
-		if now.Sub(ts) >= debounceWindow {
+	var deleted []string
+	for path, ch := range w.pending {
+		if now.Sub(ch.at) >= debounceWindow {
 			relPath, err := filepath.Rel(w.projectRoot, path)
 			if err != nil {
 				relPath = path
 			}
-			relPaths = append(relPaths, relPath)
+			relPath = filepath.ToSlash(relPath)
+			changeType := ch.changeType
+			if changeType == "deleted" {
+				deleted = append(deleted, relPath)
+			} else {
+				relPaths = append(relPaths, relPath)
+			}
 			toSend = append(toSend, api.BridgeEvent{
 				EventType:   "file_changed",
 				DeviceToken: w.cfg.DeviceToken,
 				ProjectRoot: w.projectRoot,
-				Payload:     map[string]interface{}{"path": relPath},
+				Payload: map[string]interface{}{
+					"path":         relPath,
+					"change_type":  changeType,
+				},
 			})
 			delete(w.pending, path)
 		}
@@ -139,8 +158,8 @@ func (w *Watcher) flushPending(ctx context.Context, now time.Time) {
 	if _, err := w.client.SendEventBatch(ctx2, toSend); err != nil {
 		log.Printf("warn: failed to send %d file events: %v", len(toSend), err)
 	}
-	if w.onChanges != nil && len(relPaths) > 0 {
-		w.onChanges(relPaths)
+	if w.onChanges != nil && (len(relPaths) > 0 || len(deleted) > 0) {
+		w.onChanges(relPaths, deleted)
 	}
 }
 
