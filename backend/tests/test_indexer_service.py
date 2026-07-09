@@ -66,7 +66,7 @@ async def test_fast_scan_indexes_local_project(indexer: IndexerService, db_engin
 
     project_id = await _create_project(db_engine, root_path=str(root))
 
-    await indexer._fast_scan(project_id, str(root))
+    await indexer._structural_scan(project_id, str(root))
     await asyncio.sleep(0.1)
 
     factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)

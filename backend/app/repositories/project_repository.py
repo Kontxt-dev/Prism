@@ -1,10 +1,10 @@
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db.models.project import Project, ProjectEvent, ProjectFile, ProjectEdge
+from app.db.models.project import Project, ProjectEvent, ProjectFile, ProjectEdge, ProjectSymbol
 from app.repositories.base import UserScopedRepository
 
 
@@ -191,6 +191,93 @@ class ProjectEdgeRepository:
             if len(found) >= limit:
                 break
         return found
+
+
+class ProjectSymbolRepository:
+    """Fast symbol lookup by name or path — backed by project_symbols table."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def upsert_for_file(
+        self,
+        project_id: UUID,
+        path: str,
+        symbols: list[dict],
+        content_hash: str,
+    ) -> None:
+        """Replace all symbols for a file with the new set."""
+        await self._session.execute(
+            sa_delete(ProjectSymbol).where(
+                ProjectSymbol.project_id == project_id,
+                ProjectSymbol.path == path,
+            )
+        )
+        for sym in symbols:
+            self._session.add(
+                ProjectSymbol(
+                    project_id=project_id,
+                    path=path,
+                    name=sym.get("name", ""),
+                    kind=sym.get("kind", "function"),
+                    line_start=sym.get("line_start") or sym.get("line") or 0,
+                    line_end=sym.get("line_end") or sym.get("line") or 0,
+                    parent=sym.get("parent"),
+                    signature=sym.get("signature"),
+                    is_exported=sym.get("is_exported", False),
+                    content_hash=content_hash,
+                )
+            )
+        await self._session.flush()
+
+    async def delete_for_paths(self, project_id: UUID, paths: set[str]) -> None:
+        if not paths:
+            return
+        await self._session.execute(
+            sa_delete(ProjectSymbol).where(
+                ProjectSymbol.project_id == project_id,
+                ProjectSymbol.path.in_(paths),
+            )
+        )
+        await self._session.flush()
+
+    async def search_by_name(
+        self,
+        project_id: UUID,
+        tokens: set[str],
+        limit: int = 50,
+    ) -> list[ProjectSymbol]:
+        """Return symbols whose names contain any of the given tokens (case-insensitive)."""
+        if not tokens:
+            return []
+        from sqlalchemy import or_, func
+        conditions = [
+            func.lower(ProjectSymbol.name).contains(t.lower())
+            for t in tokens
+        ]
+        stmt = (
+            select(ProjectSymbol)
+            .where(ProjectSymbol.project_id == project_id, or_(*conditions))
+            .order_by(ProjectSymbol.is_exported.desc())
+            .limit(limit)
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def list_for_paths(
+        self,
+        project_id: UUID,
+        paths: set[str],
+    ) -> list[ProjectSymbol]:
+        """Return all symbols for a set of file paths."""
+        if not paths:
+            return []
+        stmt = select(ProjectSymbol).where(
+            ProjectSymbol.project_id == project_id,
+            ProjectSymbol.path.in_(paths),
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
 
 
 class ProjectEventRepository:
