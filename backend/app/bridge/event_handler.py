@@ -107,25 +107,29 @@ class BridgeEventHandler:
             asyncio.create_task(self._trigger_fast_scan(project.id, container_root, host_root))
         else:
             project = existing
-            # Keep host_root_path and container path up to date
             if project.host_root_path != host_root:
                 project.host_root_path = host_root
             if project.root_path != container_root:
                 project.root_path = container_root
             await self._session.flush()
 
-            # Reconcile: if deep scan not done, re-trigger fast scan
-            source = event.payload.get("source", "")
-            needs_reconcile = source == "daemon_restart" or project.index_status in (
-                IndexStatus.PENDING, IndexStatus.FAILED
-            )
-            if needs_reconcile:
+            # Reconcile pending/failed index only
+            if project.index_status in (IndexStatus.PENDING, IndexStatus.FAILED):
                 asyncio.create_task(self._trigger_fast_scan(project.id, container_root, host_root))
+
+        _touch_workspace_meta(project, event.payload, event.event_type.value)
 
         await self._events.create(
             project_id=project.id,
             event_type=event.event_type,
             payload={**event.payload, "host_root": host_root, "container_root": container_root},
+        )
+        logger.info(
+            "bridge.workspace_opened",
+            project_id=str(project.id),
+            host_root=host_root,
+            source=event.payload.get("source"),
+            hook=event.payload.get("hook"),
         )
         return project.id
 
@@ -208,6 +212,7 @@ class BridgeEventHandler:
             event_type=event.event_type,
             payload=event.payload,
         )
+        _touch_workspace_meta(project, event.payload, event.event_type.value)
         return project.id
 
     async def _on_git_commit(self, user_id: UUID, event: BridgeEventRequest) -> UUID | None:
@@ -255,9 +260,15 @@ class BridgeEventHandler:
             event_type=event.event_type,
             payload=event.payload,
         )
+        _touch_workspace_meta(project, event.payload, event.event_type.value)
+        logger.info(
+            "bridge.file_opened",
+            project_id=str(project.id),
+            path=event.payload.get("path"),
+            source=event.payload.get("source"),
+            hook=event.payload.get("hook"),
+        )
         return project.id
-
-    async def _on_selection_shared(self, user_id: UUID, event: BridgeEventRequest) -> UUID | None:
         if not event.project_root:
             return None
         container_root = path_mapper.to_container(event.project_root)
@@ -315,6 +326,37 @@ def _basename(path: str) -> str:
         return ""
     normalized = path.replace("\\", "/").rstrip("/")
     return normalized.rsplit("/", 1)[-1] if normalized else ""
+
+
+def _touch_workspace_meta(project, payload: dict, event_type: str) -> None:
+    """Track whether workspace activity came from live Cursor hooks vs manual sync."""
+    stack = dict(project.stack_json or {})
+    source = str(payload.get("source") or "")
+    hook = payload.get("hook")
+    if source == "cursor_live" or hook:
+        stack["workspace_source"] = "cursor_live"
+        stack["last_cursor_event_at"] = datetime.now(UTC).isoformat()
+        stack["last_cursor_hook"] = hook or event_type
+        if payload.get("path"):
+            stack["last_cursor_file"] = payload["path"]
+    elif source:
+        stack["workspace_source"] = source
+    project.stack_json = stack
+
+
+def _workspace_is_live(stack: dict | None, *, within_minutes: int = 10) -> bool:
+    if not stack or stack.get("workspace_source") != "cursor_live":
+        return False
+    raw = stack.get("last_cursor_event_at")
+    if not raw:
+        return False
+    try:
+        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+    except (TypeError, ValueError):
+        return False
+    return (datetime.now(UTC) - ts).total_seconds() < within_minutes * 60
 
 
 # ── Hot-cache fire-and-forget coroutines ──────────────────────────────────────

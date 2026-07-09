@@ -58,7 +58,7 @@ class RelevantFilesRequest(BaseModel):
 
 
 class ActiveWorkspaceResponse(BaseModel):
-    """Active workspace currently open in Cursor for the authenticated user."""
+    """Active workspace for the authenticated user's Cursor connection."""
     project_id: UUID | None = None
     project_name: str | None = None
     root_path: str | None = None
@@ -71,3 +71,7 @@ class ActiveWorkspaceResponse(BaseModel):
     connected: bool = False
     hot_context: dict = Field(default_factory=dict)
     bridge_paired: bool | None = None
+    workspace_source: str | None = None
+    workspace_live: bool = False
+    last_cursor_event_at: datetime | None = None
+    last_cursor_hook: str | None = None

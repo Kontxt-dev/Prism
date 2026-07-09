@@ -144,18 +144,35 @@ async def get_active_workspace(
     conn = result.scalar_one_or_none()
 
     if conn is None or conn.active_project_id is None:
-        return ActiveWorkspaceResponse(connected=conn is not None)
+        return ActiveWorkspaceResponse(
+            connected=conn is not None,
+            bridge_paired=conn is not None and conn.status == ConnectionStatus.CONNECTED,
+        )
 
     proj_stmt = select(Project).where(Project.id == conn.active_project_id)
     proj_result = await db.execute(proj_stmt)
     project = proj_result.scalar_one_or_none()
 
     if project is None:
-        return ActiveWorkspaceResponse(connected=True)
+        return ActiveWorkspaceResponse(
+            connected=True,
+            bridge_paired=conn.status == ConnectionStatus.CONNECTED,
+        )
 
+    from app.bridge.event_handler import _workspace_is_live
+    from app.core.enums import ConnectionStatus
     from app.sync.hot_cache import get_hot_context
 
     hot_ctx = await get_hot_context(project.id)
+    stack = project.stack_json or {}
+    workspace_source = stack.get("workspace_source")
+    last_cursor_raw = stack.get("last_cursor_event_at")
+    last_cursor_at: datetime | None = None
+    if last_cursor_raw:
+        try:
+            last_cursor_at = datetime.fromisoformat(str(last_cursor_raw).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            last_cursor_at = None
 
     return ActiveWorkspaceResponse(
         project_id=project.id,
@@ -169,6 +186,11 @@ async def get_active_workspace(
         last_synced_at=project.last_synced_at,
         connected=True,
         hot_context=hot_ctx,
+        bridge_paired=conn.status == ConnectionStatus.CONNECTED,
+        workspace_source=workspace_source,
+        workspace_live=_workspace_is_live(stack),
+        last_cursor_event_at=last_cursor_at,
+        last_cursor_hook=stack.get("last_cursor_hook"),
     )
 
 
