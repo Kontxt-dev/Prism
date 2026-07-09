@@ -10,6 +10,8 @@ from app.core.enums import IndexStatus, ProjectSource
 from app.db.base import Base
 from app.db.mixins import CreatedAtMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
+# ProjectSymbol is defined below — forward-reference safe via TYPE_CHECKING
+
 if TYPE_CHECKING:
     from app.db.models.project_preference import ProjectPreference
     from app.db.models.task import Task
@@ -65,6 +67,10 @@ class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     preferences: Mapped["ProjectPreference | None"] = relationship(
         back_populates="project",
         uselist=False,
+        cascade="all, delete-orphan",
+    )
+    symbols: Mapped[list["ProjectSymbol"]] = relationship(
+        back_populates="project",
         cascade="all, delete-orphan",
     )
 
@@ -148,4 +154,40 @@ class ProjectEdge(UUIDPrimaryKeyMixin, Base):
             name="uq_project_edges_unique",
         ),
         Index("ix_project_edges_project_id_to_path", "project_id", "to_path"),
+    )
+
+
+class ProjectSymbol(UUIDPrimaryKeyMixin, Base):
+    """Denormalized symbol table — one row per symbol for fast name/path search.
+
+    Populated/updated on every structural index. Replaces scanning symbols_json
+    for retrieval. Enables sub-millisecond symbol name lookup across 50k+ symbols.
+    """
+    __tablename__ = "project_symbols"
+
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    line_start: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    line_end: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    parent: Mapped[str | None] = mapped_column(String(255))
+    signature: Mapped[str | None] = mapped_column(Text)
+    is_exported: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+
+    project: Mapped["Project"] = relationship(back_populates="symbols")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id", "path", "name", "kind",
+            name="uq_project_symbols_project_path_name_kind",
+        ),
+        Index("ix_project_symbols_project_name", "project_id", "name"),
+        Index("ix_project_symbols_project_path", "project_id", "path"),
     )
