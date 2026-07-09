@@ -58,9 +58,13 @@ async def lifespan(app: FastAPI):
     await init_db()
     init_indexer(async_session_factory)
 
-    # Initialize Qdrant collection (non-fatal if Qdrant is down)
-    from app.indexer.init_qdrant import ensure_collection
-    await ensure_collection()
+    # Qdrant is optional — used only for semantic fallback in retrieval.
+    # Non-fatal if unavailable; synthesis still works via structural signals.
+    try:
+        from app.indexer.init_qdrant import ensure_collection
+        await ensure_collection()
+    except Exception as exc:
+        logger.warning("app.qdrant_unavailable", error=str(exc))
 
     logger.info("app.started", version=settings.app_version, debug=settings.debug)
     yield

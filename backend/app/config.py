@@ -29,7 +29,8 @@ class Settings(BaseSettings):
 
     # LLM / Gemini via LiteLLM
     google_api_key: str = ""
-    summarizer_model: str = "gemini/gemini-2.0-flash"
+    summarizer_model: str = "gemini/gemini-2.0-flash"        # Flash — locator simple tasks
+    locator_pro_model: str = "gemini/gemini-2.0-pro-exp"    # Pro — locator complex tasks
     embedding_model: str = "gemini/gemini-embedding-001"
     embedding_dimension: int = 3072
 
