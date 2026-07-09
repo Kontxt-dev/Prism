@@ -4,11 +4,13 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { LoadingState, PageHeader } from "@/components/app/app-shell";
+import { SynthesizePanel } from "@/components/app/synthesize-panel";
 import { StatusBadge } from "@/components/app/status-badge";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { getActiveWorkspace } from "@/lib/api/connections";
 import {
   clarifyTask,
   createRun,
@@ -41,15 +43,18 @@ export default function TaskDetailPage() {
   const [submitting, setSubmitting] = useState(false);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [approvalMode, setApprovalMode] = useState("step");
+  const [projectId, setProjectId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
-      const [taskData, runData] = await Promise.all([
+      const [taskData, runData, workspace] = await Promise.all([
         getTask(taskId),
         listTaskRuns(taskId),
+        getActiveWorkspace().catch(() => null),
       ]);
       setTask(taskData);
       setRuns(runData);
+      setProjectId(taskData.project_id ?? workspace?.project_id ?? null);
       setError(null);
     } catch (err) {
       setError(formatApiError(err, "Could not load task"));
@@ -228,6 +233,22 @@ export default function TaskDetailPage() {
           )}
         </div>
       )}
+
+      <div className="mt-10 glass-strong rounded-2xl p-6 sm:p-8">
+        <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">
+          Generate prompt
+        </p>
+        <p className="mt-2 text-sm text-white/50">
+          One Gemini call — scoped, paste-ready prompt for Cursor with exact file targets.
+        </p>
+        <div className="mt-5">
+          <SynthesizePanel
+            projectId={projectId}
+            taskText={task.raw_input}
+            taskType={intent?.task_type === "bugfix" ? "fix" : "feature"}
+          />
+        </div>
+      </div>
 
       <div className="mt-10 glass-strong rounded-2xl p-6 sm:p-8">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
