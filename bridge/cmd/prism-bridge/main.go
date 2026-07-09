@@ -3,8 +3,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,6 +23,7 @@ import (
 	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/launchd"
 	"github.com/prism-app/prism-bridge/internal/localserver"
+	"github.com/prism-app/prism-bridge/internal/logging"
 	"github.com/prism-app/prism-bridge/internal/manage"
 	"github.com/prism-app/prism-bridge/internal/mcp"
 	"github.com/prism-app/prism-bridge/internal/pair"
@@ -28,7 +31,7 @@ import (
 	"github.com/prism-app/prism-bridge/internal/workspace"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
 	rootCmd := &cobra.Command{
@@ -119,18 +122,7 @@ func openCmd() *cobra.Command {
 			fmt.Printf("✓ Connected as %s\n", result.DeviceName)
 			fmt.Printf("✓ Cursor MCP config: %s\n", result.MCPPath)
 			fmt.Println("  Restart Cursor once if Prism tools do not appear.")
-
-			if wsMgr, err := workspace.New(); err == nil {
-				if root := wsMgr.Active(); root != "" {
-					syncCtx, syncCancel := context.WithTimeout(context.Background(), 15*time.Second)
-					if err := workspace.ReportOpened(syncCtx, root, "open_restore"); err != nil {
-						log.Printf("warn: restore workspace sync failed: %v", err)
-					} else {
-						fmt.Printf("✓ Restored workspace sync: %s\n", root)
-					}
-					syncCancel()
-				}
-			}
+			fmt.Println("  Then open your project folder in Cursor — Prism will detect it live via hooks.")
 
 			if runtime.GOOS == "windows" {
 				fmt.Println("  Select your Cursor project folder to sync with Prism...")
@@ -181,6 +173,11 @@ func loginCmd() *cobra.Command {
 
 			fmt.Printf("✓ Connected as %s\n", result.DeviceName)
 			fmt.Printf("✓ MCP config: %s\n", result.MCPPath)
+			if hookErr := hooks.Install(localserver.DefaultPort); hookErr != nil {
+				log.Printf("warn: hook install failed: %v", hookErr)
+			} else {
+				fmt.Println("✓ Cursor hooks installed")
+			}
 			return nil
 		},
 	}
@@ -221,6 +218,12 @@ func installCmd() *cobra.Command {
 			}
 			if err := os.WriteFile(dest, src, 0o755); err != nil {
 				return err
+			}
+
+			if err := logging.ResetLogsForInstall(version); err != nil {
+				log.Printf("warn: log reset failed: %v", err)
+			} else {
+				fmt.Println("✓ Fresh log files created at ~/.prism/logs/")
 			}
 
 			if err := manage.InstallAssets(binDir); err != nil {
@@ -317,15 +320,29 @@ func statusCmd() *cobra.Command {
 			mcpURL := fmt.Sprintf("%s/mcp", cfg.APIBase())
 			if err := mcp.WriteGlobal(mcpURL, cfg.DeviceToken); err != nil {
 				fmt.Printf("Cursor MCP   : sync failed (%v)\n", err)
-			} else {
-				mcpPath, _ := mcp.GlobalConfigPath()
-				fmt.Printf("Cursor MCP   : %s (synced)\n", mcpPath)
 			}
+			mcpPath, _ := mcp.GlobalConfigPath()
+			_, mcpConfigured := mcp.PrimaryConfigStatus()
+			fmt.Printf("Cursor MCP   : %s (configured=%s)\n", mcpPath, onOff(mcpConfigured))
 			fmt.Printf("Hooks        : %s\n", onOff(hooks.IsInstalled()))
 			if !hooks.IsInstalled() {
 				fmt.Println("  Run: prism-bridge install-hooks")
 			}
+			fmt.Printf("Log file     : %s\n", logging.DefaultLogPath())
+			fmt.Printf("Hook log     : %s\n", logging.HookLogPath())
 			fmt.Printf("Auto-start   : %s\n", onOff(launchd.IsInstalled()))
+			if running {
+				client := &http.Client{Timeout: 2 * time.Second}
+				if resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/health", localserver.DefaultPort)); err == nil {
+					defer resp.Body.Close()
+					var health map[string]interface{}
+					if json.NewDecoder(resp.Body).Decode(&health) == nil {
+						fmt.Printf("Last hook    : %v (%v)\n", health["last_hook_name"], health["last_hook_at"])
+						fmt.Printf("Hook count   : %v\n", health["hook_count"])
+						fmt.Printf("Cursor live  : %v\n", health["cursor_live"])
+					}
+				}
+			}
 			return nil
 		},
 	}
