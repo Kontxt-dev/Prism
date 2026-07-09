@@ -23,7 +23,7 @@ class ProjectResponse(BaseModel):
     index_error: str | None = None
     file_count: int
     last_synced_at: datetime | None = None
-    deep_scan_progress: float | None = None
+    deep_scan_progress: float | None = None  # legacy — unused
     created_at: datetime
     updated_at: datetime
 
@@ -66,12 +66,9 @@ class ActiveWorkspaceResponse(BaseModel):
     index_status: str | None = None
     file_count: int = 0
     index_error: str | None = None
-    deep_scan_progress: float | None = None
+    deep_scan_progress: float | None = None  # legacy — unused
     last_synced_at: datetime | None = None
     connected: bool = False
     hot_context: dict = Field(default_factory=dict)
     bridge_paired: bool | None = None
     workspace_source: str | None = None
-    workspace_live: bool = False
-    last_cursor_event_at: datetime | None = None
-    last_cursor_hook: str | None = None

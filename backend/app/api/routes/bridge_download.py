@@ -121,15 +121,15 @@ chmod +x "$TMP/prism-bridge"
 
 PRISM_BIN="$HOME/.prism/bin/prism-bridge"
 "$PRISM_BIN" open --code "$PAIR_CODE" --api-url "$PRISM_API"
-"$PRISM_BIN" install-hooks
 
 echo ""
 echo "✓ Prism Bridge is connected."
-read -r -p "Enter your project folder path to sync (or press Enter to skip): " PROJECT_PATH
+echo "  Add your project folder in the Prism web app dashboard."
+read -r -p "Enter project folder path to sync now (optional): " PROJECT_PATH
 if [ -n "$PROJECT_PATH" ]; then
   "$PRISM_BIN" sync-workspace --path "$PROJECT_PATH"
 fi
-echo "  Restart Cursor once if Prism tools do not appear under MCP."
+echo "  Restart Cursor once if Prism MCP tools do not appear."
 echo ""
 "$PRISM_BIN" manage &
 read -r -p "Press Enter to close..."
@@ -174,8 +174,6 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-
-"%PRISM_BIN%" install-hooks
 
 rmdir /s /q "%TMP_DIR%" 2>nul
 
@@ -231,7 +229,7 @@ async def bootstrap_shell_script(
     code: str = Query(..., min_length=9, max_length=9),
     api: str = Query(..., alias="api"),
 ) -> PlainTextResponse:
-    """One-shot install script: download Bridge, install, pair, hooks (macOS/Linux)."""
+    """One-shot install script: download Bridge, install, and pair (macOS/Linux)."""
     api_base = api.rstrip("/")
     return PlainTextResponse(
         _bootstrap_sh_body(api_base, code),
@@ -245,7 +243,7 @@ async def bootstrap_windows_batch(
     code: str = Query(..., min_length=9, max_length=9),
     api: str = Query(..., alias="api"),
 ) -> PlainTextResponse:
-    """One-shot Windows installer: download Bridge, install, pair, hooks."""
+    """One-shot Windows installer: download Bridge, install, and pair."""
     api_base = api.rstrip("/")
     return PlainTextResponse(
         _bootstrap_bat_body(api_base, code),

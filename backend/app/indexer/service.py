@@ -240,15 +240,6 @@ class IndexerService:
     async def remove_indexed_paths(self, project_id: UUID, paths: list[str]) -> None:
         await self._remove_paths(project_id, paths)
 
-    # kept for bridge event_handler compat — now a no-op
-    async def enqueue_file_deep_index(
-        self,
-        project_id: UUID,
-        rel_path: str,
-        content: bytes,
-        language: str | None,
-    ) -> None:
-        pass
 
     # ── Core structural scan ──────────────────────────────────────────────────
 

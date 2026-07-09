@@ -129,11 +129,13 @@ async def get_active_workspace(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ActiveWorkspaceResponse:
-    """Return the workspace currently active in Cursor for the authenticated user."""
+    """Return the workspace currently bound for the authenticated user's Bridge connection."""
     from sqlalchemy import select
 
+    from app.core.enums import ConnectionStatus
     from app.db.models.project import Project
     from app.db.models.user_connection import UserConnection
+    from app.sync.hot_cache import get_hot_context
 
     # Find the cursor connection with an active project
     stmt = select(UserConnection).where(
@@ -159,20 +161,8 @@ async def get_active_workspace(
             bridge_paired=conn.status == ConnectionStatus.CONNECTED,
         )
 
-    from app.bridge.event_handler import _workspace_is_live
-    from app.core.enums import ConnectionStatus
-    from app.sync.hot_cache import get_hot_context
-
     hot_ctx = await get_hot_context(project.id)
     stack = project.stack_json or {}
-    workspace_source = stack.get("workspace_source")
-    last_cursor_raw = stack.get("last_cursor_event_at")
-    last_cursor_at: datetime | None = None
-    if last_cursor_raw:
-        try:
-            last_cursor_at = datetime.fromisoformat(str(last_cursor_raw).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            last_cursor_at = None
 
     return ActiveWorkspaceResponse(
         project_id=project.id,
@@ -182,15 +172,11 @@ async def get_active_workspace(
         index_status=project.index_status,
         file_count=project.file_count,
         index_error=project.index_error,
-        deep_scan_progress=project.deep_scan_progress,
         last_synced_at=project.last_synced_at,
         connected=True,
         hot_context=hot_ctx,
         bridge_paired=conn.status == ConnectionStatus.CONNECTED,
-        workspace_source=workspace_source,
-        workspace_live=_workspace_is_live(stack),
-        last_cursor_event_at=last_cursor_at,
-        last_cursor_hook=stack.get("last_cursor_hook"),
+        workspace_source=stack.get("workspace_source"),
     )
 
 

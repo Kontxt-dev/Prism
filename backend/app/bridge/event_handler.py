@@ -62,27 +62,21 @@ class BridgeEventHandler:
         elif event.event_type == BridgeEventType.PROMPT_FEEDBACK:
             project_id = await self._on_prompt_feedback(connection.user_id, event)
 
-        # Update active_project_id on the connection for quick lookup
         if project_id is not None and connection.active_project_id != project_id:
             connection.active_project_id = project_id
             await self._session.flush()
 
         return project_id
 
-    # ── Handlers ─────────────────────────────────────────────────────────────
-
     async def _on_workspace_opened(self, connection, event: BridgeEventRequest) -> UUID | None:
         user_id = connection.user_id
         if not event.project_root:
             return None
 
-        # Bridge sends host paths; map to container path for the indexer
         host_root = event.project_root
         container_root = path_mapper.to_container(host_root)
-
         project_name = event.payload.get("name") or _basename(host_root) or "Untitled"
 
-        # Try by container path first, then host path (handles first-time setup)
         existing = await self._projects.get_by_path_for_user(user_id, container_root)
         if existing is None and host_root != container_root:
             existing = await self._projects.get_by_path_for_user(user_id, host_root)
@@ -103,7 +97,6 @@ class BridgeEventHandler:
                 host_root=host_root,
                 container_root=container_root,
             )
-            # Fire fast scan asynchronously (local or remote via Bridge)
             asyncio.create_task(self._trigger_fast_scan(project.id, container_root, host_root))
         else:
             project = existing
@@ -113,11 +106,15 @@ class BridgeEventHandler:
                 project.root_path = container_root
             await self._session.flush()
 
-            # Reconcile pending/failed index only
-            if project.index_status in (IndexStatus.PENDING, IndexStatus.FAILED):
+            if project.index_status in (
+                IndexStatus.PENDING,
+                IndexStatus.FAILED,
+                IndexStatus.INDEXING_FAST,
+                IndexStatus.INDEXING,
+            ):
                 asyncio.create_task(self._trigger_fast_scan(project.id, container_root, host_root))
 
-        _touch_workspace_meta(project, event.payload, event.event_type.value)
+        _touch_workspace_meta(project, event.payload)
 
         await self._events.create(
             project_id=project.id,
@@ -129,7 +126,6 @@ class BridgeEventHandler:
             project_id=str(project.id),
             host_root=host_root,
             source=event.payload.get("source"),
-            hook=event.payload.get("hook"),
         )
         return project.id
 
@@ -189,10 +185,7 @@ class BridgeEventHandler:
                         project.id, changed_path, content, language, content_hash
                     )
                     project.last_synced_at = datetime.now(UTC)
-                    # Update hot cache — boost this file in synthesis retrieval
-                    asyncio.create_task(
-                        _record_file_edited_bg(project.id, changed_path)
-                    )
+                    asyncio.create_task(_record_file_edited_bg(project.id, changed_path))
                 except (OSError, PermissionError) as e:
                     logger.warning(
                         "bridge.file_changed.read_error",
@@ -212,7 +205,6 @@ class BridgeEventHandler:
             event_type=event.event_type,
             payload=event.payload,
         )
-        _touch_workspace_meta(project, event.payload, event.event_type.value)
         return project.id
 
     async def _on_git_commit(self, user_id: UUID, event: BridgeEventRequest) -> UUID | None:
@@ -260,15 +252,9 @@ class BridgeEventHandler:
             event_type=event.event_type,
             payload=event.payload,
         )
-        _touch_workspace_meta(project, event.payload, event.event_type.value)
-        logger.info(
-            "bridge.file_opened",
-            project_id=str(project.id),
-            path=event.payload.get("path"),
-            source=event.payload.get("source"),
-            hook=event.payload.get("hook"),
-        )
         return project.id
+
+    async def _on_selection_shared(self, user_id: UUID, event: BridgeEventRequest) -> UUID | None:
         if not event.project_root:
             return None
         container_root = path_mapper.to_container(event.project_root)
@@ -310,8 +296,6 @@ class BridgeEventHandler:
         )
         return None
 
-    # ── Internal helpers ──────────────────────────────────────────────────────
-
     async def _trigger_fast_scan(self, project_id: UUID, root_path: str, host_root: str | None = None) -> None:
         try:
             from app.indexer.service import get_indexer
@@ -328,38 +312,16 @@ def _basename(path: str) -> str:
     return normalized.rsplit("/", 1)[-1] if normalized else ""
 
 
-def _touch_workspace_meta(project, payload: dict, event_type: str) -> None:
-    """Track whether workspace activity came from live Cursor hooks vs manual sync."""
-    stack = dict(project.stack_json or {})
+def _touch_workspace_meta(project, payload: dict) -> None:
+    """Record how the workspace was bound (explicit sync source)."""
     source = str(payload.get("source") or "")
-    hook = payload.get("hook")
-    if source == "cursor_live" or hook:
-        stack["workspace_source"] = "cursor_live"
-        stack["last_cursor_event_at"] = datetime.now(UTC).isoformat()
-        stack["last_cursor_hook"] = hook or event_type
-        if payload.get("path"):
-            stack["last_cursor_file"] = payload["path"]
-    elif source:
-        stack["workspace_source"] = source
+    if not source:
+        return
+    stack = dict(project.stack_json or {})
+    stack["workspace_source"] = source
+    stack["last_sync_at"] = datetime.now(UTC).isoformat()
     project.stack_json = stack
 
-
-def _workspace_is_live(stack: dict | None, *, within_minutes: int = 10) -> bool:
-    if not stack or stack.get("workspace_source") != "cursor_live":
-        return False
-    raw = stack.get("last_cursor_event_at")
-    if not raw:
-        return False
-    try:
-        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=UTC)
-    except (TypeError, ValueError):
-        return False
-    return (datetime.now(UTC) - ts).total_seconds() < within_minutes * 60
-
-
-# ── Hot-cache fire-and-forget coroutines ──────────────────────────────────────
 
 async def _record_file_edited_bg(project_id, path: str) -> None:
     try:
