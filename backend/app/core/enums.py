@@ -34,11 +34,32 @@ class ProjectSource(StrEnum):
 class IndexStatus(StrEnum):
     PENDING = "pending"
     INDEXING_FAST = "indexing_fast"
-    INDEXING = "indexing"          # legacy alias kept for compat
+    INDEXING = "indexing"               # legacy alias
+    INDEXING_DEEP = "indexing_deep"     # legacy — bulk deep removed
     READY_FAST = "ready_fast"
-    INDEXING_DEEP = "indexing_deep"
-    READY = "ready"
+    READY = "ready"                     # legacy alias
     FAILED = "failed"
+
+
+def is_index_ready(status: str | None) -> bool:
+    """True when structural index is usable for synthesis/retrieval."""
+    return status in (IndexStatus.READY_FAST, IndexStatus.READY, "ready_fast", "ready")
+
+
+def is_indexing_status(status: str | None) -> bool:
+    """True while a scan is in progress (including legacy status values)."""
+    if not status:
+        return False
+    return status in (
+        IndexStatus.PENDING,
+        IndexStatus.INDEXING_FAST,
+        IndexStatus.INDEXING,
+        IndexStatus.INDEXING_DEEP,
+        "pending",
+        "indexing_fast",
+        "indexing",
+        "indexing_deep",
+    )
 
 
 class TaskStatus(StrEnum):

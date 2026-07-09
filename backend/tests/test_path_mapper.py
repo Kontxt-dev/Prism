@@ -24,3 +24,12 @@ def test_is_under_mount():
 def test_needs_remote_index_when_container_path_unreadable(tmp_path):
     mapper = PathMapper(str(tmp_path / "host"), "/workspace")
     assert mapper.needs_remote_index(str(tmp_path / "host" / "proj"), "/workspace") is True
+
+
+def test_to_relative_strips_host_root():
+    mapper = PathMapper("/Users/alice/projects/app", "/workspace")
+    rel = mapper.to_relative(
+        "/Users/alice/projects/app",
+        "/Users/alice/projects/app/src/main.py",
+    )
+    assert rel == "src/main.py"

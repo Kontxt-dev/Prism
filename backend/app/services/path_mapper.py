@@ -88,6 +88,26 @@ class PathMapper:
         except OSError:
             return False
 
+    def to_relative(self, workspace_root: str, file_path: str) -> str:
+        """Normalize file_path to be relative to workspace_root (host or container)."""
+        if not file_path:
+            return ""
+        normalized = file_path.replace("\\", "/").lstrip("/")
+        candidates = [workspace_root, self._host, self._container]
+        for root in candidates:
+            if not root:
+                continue
+            root_slash = root.replace("\\", "/").rstrip("/")
+            path_slash = file_path.replace("\\", "/")
+            if path_slash == root_slash:
+                return ""
+            prefix = root_slash + "/"
+            if path_slash.startswith(prefix):
+                return path_slash[len(prefix):].lstrip("/")
+        if not file_path.startswith(("/", "\\")):
+            return normalized
+        return normalized
+
     def needs_remote_index(self, host_root: str, container_root: str) -> bool:
         """True when indexing must be performed by the Bridge (cross-device)."""
         if not self.is_under_mount(host_root):
