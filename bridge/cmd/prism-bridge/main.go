@@ -20,7 +20,6 @@ import (
 	"github.com/prism-app/prism-bridge/internal/config"
 	"github.com/prism-app/prism-bridge/internal/daemon"
 	"github.com/prism-app/prism-bridge/internal/disconnect"
-	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/launchd"
 	"github.com/prism-app/prism-bridge/internal/localserver"
 	"github.com/prism-app/prism-bridge/internal/logging"
@@ -31,7 +30,7 @@ import (
 	"github.com/prism-app/prism-bridge/internal/workspace"
 )
 
-var version = "0.2.0"
+var version = "0.3.0"
 
 func main() {
 	rootCmd := &cobra.Command{
@@ -46,7 +45,6 @@ func main() {
 		loginCmd(),
 		startCmd(),
 		installCmd(),
-		installHooksCmd(),
 		installServiceCmd(),
 		statusCmd(),
 		logoutCmd(),
@@ -112,27 +110,10 @@ func openCmd() *cobra.Command {
 				log.Printf("warn: could not start daemon: %v", err)
 			}
 
-			// Auto-install hooks so workspace events flow immediately
-			if hookErr := hooks.Install(localserver.DefaultPort); hookErr != nil {
-				log.Printf("warn: hook install failed: %v", hookErr)
-			} else {
-				fmt.Println("✓ Cursor hooks installed (workspace sync enabled)")
-			}
-
 			fmt.Printf("✓ Connected as %s\n", result.DeviceName)
 			fmt.Printf("✓ Cursor MCP config: %s\n", result.MCPPath)
-			fmt.Println("  Restart Cursor once if Prism tools do not appear.")
-			fmt.Println("  Then open your project folder in Cursor — Prism will detect it live via hooks.")
-
-			if runtime.GOOS == "windows" {
-				fmt.Println("  Select your Cursor project folder to sync with Prism...")
-				if err := manage.LaunchPickWorkspace(); err != nil {
-					log.Printf("warn: pick-workspace failed: %v", err)
-				}
-			} else {
-				fmt.Println("  If the dashboard still says 'open a project', run:")
-				fmt.Println("    prism-bridge sync-workspace --path \"<your-repo-path>\"")
-			}
+			fmt.Println("  Restart Cursor once if Prism MCP tools do not appear.")
+			fmt.Println("  In the Prism web app, add your project folder to start indexing.")
 			return nil
 		},
 	}
@@ -173,11 +154,6 @@ func loginCmd() *cobra.Command {
 
 			fmt.Printf("✓ Connected as %s\n", result.DeviceName)
 			fmt.Printf("✓ MCP config: %s\n", result.MCPPath)
-			if hookErr := hooks.Install(localserver.DefaultPort); hookErr != nil {
-				log.Printf("warn: hook install failed: %v", hookErr)
-			} else {
-				fmt.Println("✓ Cursor hooks installed")
-			}
 			return nil
 		},
 	}
@@ -324,12 +300,7 @@ func statusCmd() *cobra.Command {
 			mcpPath, _ := mcp.GlobalConfigPath()
 			_, mcpConfigured := mcp.PrimaryConfigStatus()
 			fmt.Printf("Cursor MCP   : %s (configured=%s)\n", mcpPath, onOff(mcpConfigured))
-			fmt.Printf("Hooks        : %s\n", onOff(hooks.IsInstalled()))
-			if !hooks.IsInstalled() {
-				fmt.Println("  Run: prism-bridge install-hooks")
-			}
 			fmt.Printf("Log file     : %s\n", logging.DefaultLogPath())
-			fmt.Printf("Hook log     : %s\n", logging.HookLogPath())
 			fmt.Printf("Auto-start   : %s\n", onOff(launchd.IsInstalled()))
 			if running {
 				client := &http.Client{Timeout: 2 * time.Second}
@@ -337,9 +308,8 @@ func statusCmd() *cobra.Command {
 					defer resp.Body.Close()
 					var health map[string]interface{}
 					if json.NewDecoder(resp.Body).Decode(&health) == nil {
-						fmt.Printf("Last hook    : %v (%v)\n", health["last_hook_name"], health["last_hook_at"])
-						fmt.Printf("Hook count   : %v\n", health["hook_count"])
-						fmt.Printf("Cursor live  : %v\n", health["cursor_live"])
+						fmt.Printf("Active ws    : %v\n", health["active_workspace"])
+						fmt.Printf("Bridge ver   : %v\n", health["bridge_version"])
 					}
 				}
 			}
@@ -391,7 +361,7 @@ func syncWorkspaceCmd() *cobra.Command {
 	var workspacePath string
 	c := &cobra.Command{
 		Use:   "sync-workspace",
-		Short: "Manually report the open Cursor workspace to Prism",
+		Short: "Manually report a project folder to Prism",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			root := workspacePath
 			if root == "" {
@@ -432,25 +402,6 @@ func pickWorkspaceCmd() *cobra.Command {
 				return fmt.Errorf("pick-workspace is only available on Windows — use sync-workspace --path instead")
 			}
 			return manage.LaunchPickWorkspace()
-		},
-	}
-}
-
-// ── install-hooks (write ~/.cursor/hooks.json) ───────────────────────────────
-
-func installHooksCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "install-hooks",
-		Short: "Install Cursor user hooks so Prism gets notified when you open a workspace",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := hooks.Install(localserver.DefaultPort); err != nil {
-				return fmt.Errorf("install hooks: %w", err)
-			}
-			fmt.Println("✓ Cursor hooks installed.")
-			fmt.Println("  Restart Cursor, then open your project folder.")
-			fmt.Println("  If the dashboard still shows no workspace, run:")
-			fmt.Println("    prism-bridge sync-workspace --path \"<your-repo-path>\"")
-			return nil
 		},
 	}
 }

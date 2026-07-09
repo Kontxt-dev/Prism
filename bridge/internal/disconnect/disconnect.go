@@ -1,4 +1,3 @@
-// Package disconnect clears local Bridge state and stops background processes.
 package disconnect
 
 import (
@@ -8,12 +7,11 @@ import (
 	"runtime"
 
 	"github.com/prism-app/prism-bridge/internal/config"
-	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/launchd"
 	"github.com/prism-app/prism-bridge/internal/mcp"
 )
 
-// Local clears saved credentials, MCP config, Cursor hooks, and auto-start.
+// Local clears saved credentials, MCP config, and auto-start.
 func Local() error {
 	cfg, _ := config.Load()
 	if cfg != nil {
@@ -21,7 +19,6 @@ func Local() error {
 		_ = cfg.Save()
 	}
 	_ = mcp.RemoveGlobal()
-	_ = hooks.Uninstall()
 	_ = launchd.Uninstall()
 	return nil
 }
@@ -40,7 +37,6 @@ func Full() error {
 func stopDaemon() error {
 	switch runtime.GOOS {
 	case "windows":
-		// Only kill daemon processes — not "disconnect" / "manage" invocations.
 		script := `Get-CimInstance Win32_Process -Filter "Name='prism-bridge.exe'" ` +
 			`| Where-Object { $_.CommandLine -match '\sdaemon(\s|$)' } ` +
 			`| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
