@@ -40,8 +40,8 @@ func TestMergeHooksV1_preservesOtherHooks(t *testing.T) {
 	if len(cfg.Hooks["stop"]) != 1 || cfg.Hooks["stop"][0].Command != "./hooks/other.sh" {
 		t.Fatalf("other hook missing: %+v", cfg.Hooks["stop"])
 	}
-	if len(cfg.Hooks["sessionStart"]) == 0 || !isPrismHookCommand(cfg.Hooks["sessionStart"][0].Command) {
-		t.Fatalf("prism sessionStart hook missing: %+v", cfg.Hooks["sessionStart"])
+	if len(cfg.Hooks["workspaceOpen"]) == 0 || !isPrismHookCommand(cfg.Hooks["workspaceOpen"][0].Command) {
+		t.Fatalf("prism workspaceOpen hook missing: %+v", cfg.Hooks["workspaceOpen"])
 	}
 }
 
@@ -57,7 +57,7 @@ func TestIsInstalled_detectsV1PrismHook(t *testing.T) {
 	cfg := hooksV1{
 		Version: 1,
 		Hooks: map[string][]hookCommand{
-			"sessionStart": {{Command: "./hooks/prism-sync.ps1"}},
+			"workspaceOpen": {{Command: "./hooks/prism-sync.ps1"}},
 		},
 	}
 	out, _ := json.MarshalIndent(cfg, "", "  ")

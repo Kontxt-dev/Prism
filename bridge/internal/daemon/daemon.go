@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,10 +17,13 @@ import (
 	"github.com/prism-app/prism-bridge/internal/localserver"
 	"github.com/prism-app/prism-bridge/internal/logging"
 	"github.com/prism-app/prism-bridge/internal/outbox"
+	"github.com/prism-app/prism-bridge/internal/pending"
 	"github.com/prism-app/prism-bridge/internal/remotindex"
 	"github.com/prism-app/prism-bridge/internal/watcher"
 	"github.com/prism-app/prism-bridge/internal/workspace"
 )
+
+const workspaceDedupeWindow = 30 * time.Second
 
 // Run starts the background daemon:
 //   - Local pair server on :3737 (handles /pair, /health, /v1/notify)
@@ -45,6 +49,8 @@ func Run(ctx context.Context) error {
 		wsMgr, _ = workspace.New()
 	}
 
+	var lastWorkspaceEvent sync.Map // workspace root → time.Time
+
 	// Build API client (may not be logged in yet; reloaded per-call)
 	buildClient := func() *api.Client {
 		cfg, _ := config.Load()
@@ -63,10 +69,27 @@ func Run(ctx context.Context) error {
 		}
 	}
 
-	// sendEvent tries direct delivery first, falls back to outbox
-	sendEvent := func(eventType, workspaceRoot string, payload map[string]interface{}) {
+	flushPending := func() {
 		cfg, _ := config.Load()
 		if cfg == nil || !cfg.IsLoggedIn() {
+			return
+		}
+		client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
+		if n := pending.Flush(client, cfg.DeviceToken); n > 0 {
+			log.Printf("daemon: flushed %d pending event(s)", n)
+		}
+	}
+
+	// sendEvent tries direct delivery first, falls back to outbox or pending queue
+	sendEvent := func(eventType, workspaceRoot string, payload map[string]interface{}) {
+		workspaceRoot = workspace.NormalizePath(workspaceRoot)
+		cfg, _ := config.Load()
+		if cfg == nil || !cfg.IsLoggedIn() {
+			if err := pending.Enqueue(eventType, workspaceRoot, payload); err != nil {
+				log.Printf("pending enqueue failed: %v", err)
+			} else {
+				log.Printf("event queued (not paired): %s %s", eventType, workspaceRoot)
+			}
 			return
 		}
 		client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
@@ -93,6 +116,30 @@ func Run(ctx context.Context) error {
 		}
 	}
 
+	shouldSendWorkspace := func(root string) bool {
+		now := time.Now()
+		if v, ok := lastWorkspaceEvent.Load(root); ok {
+			if now.Sub(v.(time.Time)) < workspaceDedupeWindow {
+				return false
+			}
+		}
+		lastWorkspaceEvent.Store(root, now)
+		return true
+	}
+
+	mapBridgeEvent := func(event string) string {
+		switch event {
+		case "file_changed", "afterFileSave", "afterFileEdit", "afterTabFileEdit":
+			return "file_changed"
+		case "file_opened", "beforeReadFile", "beforeTabFileRead":
+			return "file_opened"
+		case "workspace_opened", "workspaceOpen":
+			return "workspace_opened"
+		default:
+			return "workspace_opened"
+		}
+	}
+
 	// Watcher management
 	var activeWatcher *watcher.Watcher
 	var watcherCancel context.CancelFunc
@@ -103,6 +150,7 @@ func Run(ctx context.Context) error {
 		}
 		cfg, _ := config.Load()
 		if cfg == nil || !cfg.IsLoggedIn() {
+			log.Printf("daemon: watcher skipped (not paired) for %s", root)
 			return
 		}
 		wCtx, wCancel := context.WithCancel(ctx)
@@ -128,17 +176,19 @@ func Run(ctx context.Context) error {
 	}
 
 	// Local server with notify handler
-	srv := localserver.New(localserver.DefaultPort, localserver.DefaultAllowedOrigins(), nil).
+	srv := localserver.New(localserver.DefaultPort, localserver.DefaultAllowedOrigins(), flushPending).
 		WithNotifyHandler(func(workspacePath, event, filePath string) {
+			workspacePath = workspace.NormalizePath(workspacePath)
 			prevRoot := wsMgr.Active()
 
 			if err := wsMgr.SetActive(workspacePath); err != nil {
 				log.Printf("workspace manager: SetActive: %v", err)
 			}
 
-			bridgeEvent := "workspace_opened"
-			if event == "file_changed" || event == "afterFileSave" || event == "afterFileEdit" {
-				bridgeEvent = "file_changed"
+			bridgeEvent := mapBridgeEvent(event)
+			relPath := ""
+			if filePath != "" {
+				relPath = workspace.ToRelative(workspacePath, filePath)
 			}
 
 			if workspacePath != prevRoot {
@@ -149,16 +199,25 @@ func Run(ctx context.Context) error {
 				"name":   lastSegment(workspacePath),
 				"source": "cursor_hook",
 			}
-			if filePath != "" {
-				payload["path"] = filePath
-				payload["source"] = "hook_file_save"
+			if relPath != "" {
+				payload["path"] = relPath
+			}
+			if event != "" && event != bridgeEvent {
+				payload["hook"] = event
+			}
+
+			if bridgeEvent == "workspace_opened" {
+				if !shouldSendWorkspace(workspacePath) {
+					log.Printf("daemon: deduped workspace_opened for %s", workspacePath)
+					return
+				}
 			}
 
 			sendEvent(bridgeEvent, workspacePath, payload)
 
-			if bridgeEvent == "file_changed" && filePath != "" {
+			if bridgeEvent == "file_changed" && relPath != "" {
 				if client := buildClient(); client != nil {
-					remotindex.PushChangesForWorkspace(ctx, client, wsMgr, workspacePath, []string{filePath}, nil)
+					remotindex.PushChangesForWorkspace(ctx, client, wsMgr, workspacePath, []string{relPath}, nil)
 				}
 			}
 		})
@@ -172,14 +231,15 @@ func Run(ctx context.Context) error {
 	if root := wsMgr.Active(); root != "" {
 		log.Printf("daemon: restoring watcher for %s", root)
 		startWatcher(root)
-		// Reconcile — send workspace_opened so backend can detect drift
 		sendEvent("workspace_opened", root, map[string]interface{}{
 			"name":   lastSegment(root),
 			"source": "daemon_restart",
 		})
 	}
 
-	go runHeartbeat(ctx, buildClient, wsMgr)
+	flushPending()
+
+	go runHeartbeat(ctx, buildClient, wsMgr, flushPending)
 
 	// Start outbox loop
 	if ob != nil {
@@ -197,7 +257,7 @@ func Run(ctx context.Context) error {
 	}
 }
 
-func runHeartbeat(ctx context.Context, buildClient func() *api.Client, store remotindex.ProjectIDStore) {
+func runHeartbeat(ctx context.Context, buildClient func() *api.Client, store remotindex.ProjectIDStore, flushPending func()) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
@@ -212,6 +272,7 @@ func runHeartbeat(ctx context.Context, buildClient func() *api.Client, store rem
 		if client == nil {
 			continue
 		}
+		flushPending()
 		hCtx, hCancel := context.WithTimeout(ctx, 15*time.Second)
 		state, err := client.Heartbeat(hCtx)
 		hCancel()

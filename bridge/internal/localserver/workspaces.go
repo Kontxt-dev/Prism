@@ -19,6 +19,7 @@ import (
 	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/picker"
 	"github.com/prism-app/prism-bridge/internal/remotindex"
+	"github.com/prism-app/prism-bridge/internal/workspace"
 )
 
 type pickJob struct {
@@ -181,7 +182,12 @@ func syncWorkspacePath(ctx context.Context, path string) error {
 		return fmt.Errorf("not connected — run Connect in the Prism web app first")
 	}
 
-	_ = hooks.NotifyWorkspace(DefaultPort, path, "workspace_opened", "")
+	path = workspace.NormalizePath(path)
+
+	// Route through the daemon notify handler when running (starts watcher + dedupes).
+	if IsRunning(DefaultPort) {
+		return hooks.NotifyWorkspace(DefaultPort, path, "workspace_opened", "")
+	}
 
 	client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
 	resp, err := client.SendEvent(ctx, api.BridgeEvent{

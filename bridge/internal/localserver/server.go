@@ -12,7 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prism-app/prism-bridge/internal/config"
+	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/pair"
+	"github.com/prism-app/prism-bridge/internal/pending"
 )
 
 const DefaultPort = 3737
@@ -88,7 +91,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "prism-bridge"})
+	paired := false
+	if cfg, err := config.Load(); err == nil && cfg != nil {
+		paired = cfg.IsLoggedIn()
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":          "ok",
+		"service":         "prism-bridge",
+		"paired":          paired,
+		"pending_events":  pending.Count(),
+		"hooks_installed": hooks.IsInstalled(),
+	})
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {

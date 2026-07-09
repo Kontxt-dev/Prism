@@ -30,10 +30,16 @@ type hookCommand struct {
 	Command string `json:"command"`
 }
 
+// prismHookEvents — Cursor hooks that notify the Bridge daemon.
+// workspaceOpen fires on folder open/change (app lifecycle, no agent session).
+// beforeReadFile / beforeTabFileRead proxy "active file" for synthesis hot cache.
 var prismHookEvents = []string{
-	"sessionStart",
-	"beforeSubmitPrompt",
+	"workspaceOpen",
 	"afterFileEdit",
+	"afterTabFileEdit",
+	"afterFileSave",
+	"beforeReadFile",
+	"beforeTabFileRead",
 }
 
 // Install writes ~/.cursor/hooks.json and the sync script for the current OS.
@@ -94,9 +100,16 @@ roots = d.get("workspace_roots") or []
 workspace = roots[0] if roots else d.get("cwd") or ""
 if not workspace:
     sys.exit(0)
-hook = d.get("hook_event_name") or "sessionStart"
-event = "file_changed" if hook in ("afterFileEdit", "afterFileSave") else "workspace_opened"
-body = {"workspace": workspace, "event": event}
+hook = d.get("hook_event_name") or "workspaceOpen"
+if hook in ("workspaceOpen",):
+    event = "workspace_opened"
+elif hook in ("afterFileEdit", "afterTabFileEdit", "afterFileSave"):
+    event = "file_changed"
+elif hook in ("beforeReadFile", "beforeTabFileRead"):
+    event = "file_opened"
+else:
+    event = "workspace_opened"
+body = {"workspace": workspace, "event": event, "hook": hook}
 fp = d.get("file_path") or d.get("path")
 if fp:
     body["path"] = fp
@@ -136,17 +149,19 @@ if ($input.workspace_roots -and $input.workspace_roots.Count -gt 0) {
 if ([string]::IsNullOrWhiteSpace($workspace)) { exit 0 }
 
 $hookEvent = [string]$input.hook_event_name
-if ([string]::IsNullOrWhiteSpace($hookEvent)) { $hookEvent = 'sessionStart' }
+if ([string]::IsNullOrWhiteSpace($hookEvent)) { $hookEvent = 'workspaceOpen' }
 
 switch -Regex ($hookEvent) {
-    '^(sessionStart|beforeSubmitPrompt)$' { $bridgeEvent = 'workspace_opened' }
-    '^(afterFileEdit|afterFileSave)$' { $bridgeEvent = 'file_changed' }
+    '^workspaceOpen$' { $bridgeEvent = 'workspace_opened' }
+    '^(afterFileEdit|afterTabFileEdit|afterFileSave)$' { $bridgeEvent = 'file_changed' }
+    '^(beforeReadFile|beforeTabFileRead)$' { $bridgeEvent = 'file_opened' }
     default { $bridgeEvent = 'workspace_opened' }
 }
 
 $body = @{
     workspace = $workspace
     event     = $bridgeEvent
+    hook      = $hookEvent
 }
 $filePath = [string]$input.file_path
 if ([string]::IsNullOrWhiteSpace($filePath)) { $filePath = [string]$input.path }

@@ -13,6 +13,7 @@ import (
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
 	"github.com/prism-app/prism-bridge/internal/mcp"
+	"github.com/prism-app/prism-bridge/internal/pending"
 )
 
 // Result is returned after a successful pairing.
@@ -69,6 +70,9 @@ func Complete(ctx context.Context, pairingCode, apiURL string) (*Result, error) 
 	}); err != nil {
 		return nil, fmt.Errorf("register: %w", err)
 	}
+
+	// Flush events queued before pairing.
+	pending.Flush(authClient, resp.DeviceToken)
 
 	// Re-report persisted workspace after reconnect so the dashboard updates.
 	if root := persistedWorkspaceRoot(); root != "" {
