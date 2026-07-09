@@ -6,6 +6,29 @@ const BRIDGE_BASE = "http://127.0.0.1:3737";
 const BRIDGE_HEALTH_URL = `${BRIDGE_BASE}/health`;
 const TIMEOUT_MS = 3000;
 
+export interface BridgeHealthResponse {
+  status: string;
+  service: string;
+  paired: boolean;
+  pending_events: number;
+  hooks_installed: boolean;
+  mcp_configured: boolean;
+  mcp_path?: string;
+  mcp_url?: string;
+  active_workspace?: string;
+  last_hook_at?: string;
+  last_hook_name?: string;
+  last_hook_event?: string;
+  last_hook_file?: string;
+  last_hook_source?: string;
+  hook_count: number;
+  cursor_live: boolean;
+  log_path?: string;
+  hook_log_path?: string;
+  bridge_version?: string;
+  daemon_started_at?: string;
+}
+
 /** Dedupe in-flight pair requests (React Strict Mode fires effects twice). */
 const pairInFlight = new Map<string, Promise<{ ok: boolean; error?: string }>>();
 
@@ -36,6 +59,12 @@ export interface BridgeSyncResponse {
 }
 
 export async function checkBridgeHealth(): Promise<boolean> {
+  const health = await getBridgeHealthDetailed();
+  return health !== null && health.status === "ok";
+}
+
+/** Full local Bridge diagnostics from GET /health. */
+export async function getBridgeHealthDetailed(): Promise<BridgeHealthResponse | null> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -44,9 +73,10 @@ export async function checkBridgeHealth(): Promise<boolean> {
       mode: "cors",
     });
     clearTimeout(timer);
-    return res.ok;
+    if (!res.ok) return null;
+    return (await res.json()) as BridgeHealthResponse;
   } catch {
-    return false;
+    return null;
   }
 }
 

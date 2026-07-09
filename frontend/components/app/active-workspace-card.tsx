@@ -75,8 +75,26 @@ export function ActiveWorkspaceCard({ workspace, loading, onSynced }: Props) {
         <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">
           Active workspace
         </p>
-        <IndexStatusBadge status={workspace.index_status} />
+        <div className="flex items-center gap-2">
+          {workspace.workspace_live ? (
+            <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300/90">
+              Live from Cursor
+            </span>
+          ) : (
+            <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-200/90">
+              {workspace.workspace_source === "cursor_live" ? "Cursor idle" : "Manual / cached"}
+            </span>
+          )}
+          <IndexStatusBadge status={workspace.index_status} />
+        </div>
       </div>
+
+      {!workspace.workspace_live && (
+        <p className="mt-2 text-xs text-amber-200/80">
+          Prism does not see Cursor activity right now. Open this project in Cursor (restart Cursor
+          once after connecting Bridge) or use Switch project to sync manually.
+        </p>
+      )}
 
       <p className="mt-3 font-display text-lg font-semibold text-white truncate" title={displayPath}>
         {workspace.project_name ?? dirName}

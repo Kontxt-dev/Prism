@@ -6,6 +6,7 @@ import { useMemo } from "react";
 import { Loader2 } from "lucide-react";
 import { LoadingState, PageHeader } from "@/components/app/app-shell";
 import { ActiveWorkspaceCard } from "@/components/app/active-workspace-card";
+import { CursorDiagnosticsPanel } from "@/components/app/cursor-diagnostics-panel";
 import { isIndexingStatus, LiveIndicator } from "@/components/app/index-status-ui";
 import { useAsyncData } from "@/lib/hooks/use-async-data";
 import { Button } from "@/components/ui/button";
@@ -141,6 +142,7 @@ export default function DashboardPage() {
         </div>
 
         <div className="space-y-4">
+          <CursorDiagnosticsPanel />
           <div className="glass-strong rounded-2xl p-6">
             <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Connections</p>
             <p className="mt-3 font-display text-2xl font-semibold text-white">
