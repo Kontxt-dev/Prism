@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/prism-app/prism-bridge/internal/logging"
 )
 
 const (
@@ -79,17 +81,27 @@ func Install(bridgePort int) error {
 }
 
 func buildUnixSyncScript(port int) string {
+	hookLog := logging.HookLogPath()
 	return fmt.Sprintf(`#!/usr/bin/env bash
 # Prism Bridge workspace sync — auto-generated, do not edit manually.
 set -euo pipefail
 
 BRIDGE_URL="http://127.0.0.1:%d/v1/notify"
+HOOK_LOG="%s"
 STDIN_JSON="$(cat 2>/dev/null || true)"
+
+log_hook() {
+  mkdir -p "$(dirname "$HOOK_LOG")"
+  printf '%%s %%s\n' "$(date -u '+%%Y-%%m-%%d %%H:%%M:%%S')" "$1" >> "$HOOK_LOG"
+}
+
 if [ -z "$STDIN_JSON" ]; then
+  log_hook "hook: empty stdin — skipped"
   exit 0
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
+  log_hook "hook: python3 missing — cannot parse Cursor hook JSON"
   exit 0
 fi
 
@@ -109,7 +121,7 @@ elif hook in ("beforeReadFile", "beforeTabFileRead"):
     event = "file_opened"
 else:
     event = "workspace_opened"
-body = {"workspace": workspace, "event": event, "hook": hook}
+body = {"workspace": workspace, "event": event, "hook": hook, "source": "cursor_live"}
 fp = d.get("file_path") or d.get("path")
 if fp:
     body["path"] = fp
@@ -117,26 +129,46 @@ print(json.dumps(body))
 ' 2>/dev/null || true)"
 
 if [ -z "$PAYLOAD" ]; then
+  log_hook "hook: parse failed — skipped"
   exit 0
 fi
 
-curl -s --max-time 3 -X POST "$BRIDGE_URL" \
+log_hook "hook: firing payload=$PAYLOAD"
+
+if ! command -v curl >/dev/null 2>&1; then
+  log_hook "hook: curl missing — event not delivered to bridge"
+  exit 0
+fi
+
+HTTP_CODE="$(curl -s --max-time 3 -o /dev/null -w "%%{http_code}" -X POST "$BRIDGE_URL" \
   -H "Content-Type: application/json" \
-  -d "$PAYLOAD" \
-  >/dev/null 2>&1 || true
-`, port)
+  -d "$PAYLOAD" 2>/dev/null || echo "000")"
+log_hook "hook: bridge response http=$HTTP_CODE"
+`, port, hookLog)
 }
 
 func buildWindowsSyncScript(port int) string {
 	return fmt.Sprintf(`# Prism Bridge workspace sync — auto-generated, do not edit manually.
 $ErrorActionPreference = 'SilentlyContinue'
+$HookLog = Join-Path $env:USERPROFILE '.prism\logs\cursor-hooks.log'
+
+function Write-HookLog([string]$Message) {
+    $dir = Split-Path -Parent $HookLog
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $line = ('{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
+    Add-Content -Path $HookLog -Value $line
+}
 
 $raw = [Console]::In.ReadToEnd()
-if ([string]::IsNullOrWhiteSpace($raw)) { exit 0 }
+if ([string]::IsNullOrWhiteSpace($raw)) {
+    Write-HookLog 'hook: empty stdin — skipped'
+    exit 0
+}
 
 try {
     $input = $raw | ConvertFrom-Json
 } catch {
+    Write-HookLog 'hook: JSON parse failed — skipped'
     exit 0
 }
 
@@ -146,7 +178,10 @@ if ($input.workspace_roots -and $input.workspace_roots.Count -gt 0) {
 } elseif ($input.cwd) {
     $workspace = [string]$input.cwd
 }
-if ([string]::IsNullOrWhiteSpace($workspace)) { exit 0 }
+if ([string]::IsNullOrWhiteSpace($workspace)) {
+    Write-HookLog 'hook: no workspace in payload — skipped'
+    exit 0
+}
 
 $hookEvent = [string]$input.hook_event_name
 if ([string]::IsNullOrWhiteSpace($hookEvent)) { $hookEvent = 'workspaceOpen' }
@@ -162,6 +197,7 @@ $body = @{
     workspace = $workspace
     event     = $bridgeEvent
     hook      = $hookEvent
+    source    = 'cursor_live'
 }
 $filePath = [string]$input.file_path
 if ([string]::IsNullOrWhiteSpace($filePath)) { $filePath = [string]$input.path }
@@ -170,7 +206,14 @@ if (-not [string]::IsNullOrWhiteSpace($filePath)) {
 }
 
 $json = $body | ConvertTo-Json -Compress
-Invoke-RestMethod -Uri 'http://127.0.0.1:%d/v1/notify' -Method Post -ContentType 'application/json' -Body $json -TimeoutSec 3 | Out-Null
+Write-HookLog ("hook: firing hook=$hookEvent event=$bridgeEvent workspace=$workspace path=$filePath")
+
+try {
+    Invoke-RestMethod -Uri 'http://127.0.0.1:%d/v1/notify' -Method Post -ContentType 'application/json' -Body $json -TimeoutSec 3 | Out-Null
+    Write-HookLog 'hook: bridge accepted'
+} catch {
+    Write-HookLog ("hook: bridge error — $($_.Exception.Message)")
+}
 `, port)
 }
 

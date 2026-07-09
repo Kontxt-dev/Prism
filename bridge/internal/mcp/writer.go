@@ -135,6 +135,24 @@ func writeConfigFile(path string, data []byte) error {
 	return nil
 }
 
+// PrimaryConfigStatus returns whether the Prism MCP entry exists in the primary config file.
+func PrimaryConfigStatus() (path string, ok bool) {
+	path, err := GlobalConfigPath()
+	if err != nil {
+		return "", false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+		return path, false
+	}
+	var cfg MCPConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return path, false
+	}
+	srv, exists := cfg.MCPServers["prism"]
+	return path, exists && strings.TrimSpace(srv.URL) != ""
+}
+
 // WriteGlobal writes (or updates) the Prism entry in all global mcp.json locations.
 func WriteGlobal(mcpURL, deviceToken string) error {
 	paths, err := globalConfigPaths()

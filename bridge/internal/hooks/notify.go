@@ -8,21 +8,28 @@ import (
 	"time"
 )
 
-// NotifyWorkspace posts a workspace event to the local Bridge daemon.
-func NotifyWorkspace(port int, workspace, event, filePath string) error {
+// NotifyBridge posts a structured notify event to the local Bridge daemon.
+func NotifyBridge(port int, workspace, event, filePath, hook, source string) error {
 	if workspace == "" {
 		return fmt.Errorf("workspace path is required")
 	}
 	if event == "" {
 		event = "workspace_opened"
 	}
+	if source == "" {
+		source = "bridge_sync"
+	}
 
 	body := map[string]string{
 		"workspace": workspace,
 		"event":     event,
+		"source":    source,
 	}
 	if filePath != "" {
 		body["path"] = filePath
+	}
+	if hook != "" {
+		body["hook"] = hook
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -45,4 +52,9 @@ func NotifyWorkspace(port int, workspace, event, filePath string) error {
 		return fmt.Errorf("bridge notify: HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// NotifyWorkspace posts a workspace event to the local Bridge daemon (manual sync).
+func NotifyWorkspace(port int, workspace, event, filePath string) error {
+	return NotifyBridge(port, workspace, event, filePath, "", "bridge_sync")
 }

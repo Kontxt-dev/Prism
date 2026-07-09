@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -14,8 +15,10 @@ import (
 
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
+	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/localserver"
 	"github.com/prism-app/prism-bridge/internal/logging"
+	"github.com/prism-app/prism-bridge/internal/mcp"
 	"github.com/prism-app/prism-bridge/internal/outbox"
 	"github.com/prism-app/prism-bridge/internal/pending"
 	"github.com/prism-app/prism-bridge/internal/remotindex"
@@ -23,35 +26,37 @@ import (
 	"github.com/prism-app/prism-bridge/internal/workspace"
 )
 
-const workspaceDedupeWindow = 30 * time.Second
+const (
+	workspaceDedupeWindow = 30 * time.Second
+	bridgeVersion         = "0.2.0"
+)
 
-// Run starts the background daemon:
-//   - Local pair server on :3737 (handles /pair, /health, /v1/notify)
-//   - Heartbeat loop (every 30 s)
-//   - Outbox flush loop (reliable event delivery)
-//   - fsnotify watcher for the active workspace
+// Run starts the background daemon.
 func Run(ctx context.Context) error {
 	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	// Always write logs to ~/.prism/logs so Windows users never need PowerShell.
 	closeLogs, logPath, logErr := logging.SetupFileLogging()
 	if logErr != nil {
 		log.Printf("warn: could not open log file: %v", logErr)
 	} else {
 		defer closeLogs()
-		log.Printf("daemon starting (logs: %s)", logPath)
 	}
+	logging.InitDiagnostics(bridgeVersion, logPath, logging.HookLogPath())
+	logging.LogSessionStart(bridgeVersion, logPath)
 
 	wsMgr, err := workspace.New()
 	if err != nil {
 		log.Printf("workspace manager init failed: %v (continuing without persistence)", err)
 		wsMgr, _ = workspace.New()
 	}
+	if root := wsMgr.Active(); root != "" {
+		logging.SetActiveWorkspace(root)
+		log.Printf("daemon: persisted workspace=%s (local watcher only — not reporting to API until Cursor opens it)", root)
+	}
 
-	var lastWorkspaceEvent sync.Map // workspace root → time.Time
+	var lastWorkspaceEvent sync.Map
 
-	// Build API client (may not be logged in yet; reloaded per-call)
 	buildClient := func() *api.Client {
 		cfg, _ := config.Load()
 		if cfg == nil || !cfg.IsLoggedIn() {
@@ -60,7 +65,6 @@ func Run(ctx context.Context) error {
 		return api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
 	}
 
-	// Outbox for reliable delivery
 	var ob *outbox.Outbox
 	if client := buildClient(); client != nil {
 		ob, err = outbox.New(client)
@@ -68,6 +72,21 @@ func Run(ctx context.Context) error {
 			log.Printf("outbox init failed: %v", err)
 		}
 	}
+
+	refreshIntegrationStatus := func() {
+		cfg, _ := config.Load()
+		paired := cfg != nil && cfg.IsLoggedIn()
+		logging.SetPaired(paired)
+		logging.SetHooksInstalled(hooks.IsInstalled())
+		if paired {
+			mcpPath, mcpOK := mcp.PrimaryConfigStatus()
+			logging.SetMCPConfigured(mcpOK, mcpPath, fmt.Sprintf("%s/mcp", cfg.APIBase()))
+			log.Printf("integration: paired=%v hooks=%v mcp=%v path=%s", paired, hooks.IsInstalled(), mcpOK, mcpPath)
+		} else {
+			log.Printf("integration: not paired — hooks=%v", hooks.IsInstalled())
+		}
+	}
+	refreshIntegrationStatus()
 
 	flushPending := func() {
 		cfg, _ := config.Load()
@@ -80,15 +99,16 @@ func Run(ctx context.Context) error {
 		}
 	}
 
-	// sendEvent tries direct delivery first, falls back to outbox or pending queue
 	sendEvent := func(eventType, workspaceRoot string, payload map[string]interface{}) {
 		workspaceRoot = workspace.NormalizePath(workspaceRoot)
 		cfg, _ := config.Load()
 		if cfg == nil || !cfg.IsLoggedIn() {
 			if err := pending.Enqueue(eventType, workspaceRoot, payload); err != nil {
 				log.Printf("pending enqueue failed: %v", err)
+				logging.RecordEventSent(eventType, err)
 			} else {
-				log.Printf("event queued (not paired): %s %s", eventType, workspaceRoot)
+				log.Printf("event queued (not paired): %s %s source=%v", eventType, workspaceRoot, payload["source"])
+				logging.RecordEventSent(eventType, nil)
 			}
 			return
 		}
@@ -104,6 +124,7 @@ func Run(ctx context.Context) error {
 		resp, sendErr := client.SendEvent(tCtx, event)
 		if sendErr != nil {
 			log.Printf("event send failed, queueing: %v", sendErr)
+			logging.RecordEventSent(eventType, sendErr)
 			if ob == nil {
 				ob, _ = outbox.New(client)
 			}
@@ -112,6 +133,8 @@ func Run(ctx context.Context) error {
 				ob.FlushNow(ctx)
 			}
 		} else {
+			log.Printf("event sent: type=%s workspace=%s source=%v", eventType, workspaceRoot, payload["source"])
+			logging.RecordEventSent(eventType, nil)
 			remotindex.MaybeStartFromEvent(client, resp, wsMgr)
 		}
 	}
@@ -136,11 +159,27 @@ func Run(ctx context.Context) error {
 		case "workspace_opened", "workspaceOpen":
 			return "workspace_opened"
 		default:
-			return "workspace_opened"
+			if event == "" {
+				return "workspace_opened"
+			}
+			return event
 		}
 	}
 
-	// Watcher management
+	shouldSendToBackend := func(bridgeEvent, source string) bool {
+		switch source {
+		case "cursor_live", "bridge_sync", "web_sync", "ui_sync", "sync-workspace":
+			return true
+		default:
+			// Never fake "Cursor is open" from daemon restart / pair restore.
+			if bridgeEvent == "workspace_opened" {
+				return false
+			}
+			// File events only from live Cursor hooks.
+			return source == "cursor_live"
+		}
+	}
+
 	var activeWatcher *watcher.Watcher
 	var watcherCancel context.CancelFunc
 
@@ -175,35 +214,59 @@ func Run(ctx context.Context) error {
 		log.Printf("daemon: watching workspace %s", root)
 	}
 
-	// Local server with notify handler
-	srv := localserver.New(localserver.DefaultPort, localserver.DefaultAllowedOrigins(), flushPending).
-		WithNotifyHandler(func(workspacePath, event, filePath string) {
-			workspacePath = workspace.NormalizePath(workspacePath)
+	srv := localserver.New(localserver.DefaultPort, localserver.DefaultAllowedOrigins(), func() {
+		flushPending()
+		refreshIntegrationStatus()
+	}).
+		WithNotifyHandler(func(ev localserver.NotifyEvent) {
+			workspacePath := workspace.NormalizePath(ev.Workspace)
 			prevRoot := wsMgr.Active()
 
 			if err := wsMgr.SetActive(workspacePath); err != nil {
 				log.Printf("workspace manager: SetActive: %v", err)
 			}
+			logging.SetActiveWorkspace(workspacePath)
 
-			bridgeEvent := mapBridgeEvent(event)
+			bridgeEvent := mapBridgeEvent(ev.Event)
+			if ev.Hook != "" && bridgeEvent == "workspace_opened" && ev.Event != "workspace_opened" {
+				bridgeEvent = mapBridgeEvent(ev.Hook)
+			}
+
 			relPath := ""
-			if filePath != "" {
-				relPath = workspace.ToRelative(workspacePath, filePath)
+			if ev.FilePath != "" {
+				relPath = workspace.ToRelative(workspacePath, ev.FilePath)
 			}
 
 			if workspacePath != prevRoot {
 				startWatcher(workspacePath)
 			}
 
+			source := ev.Source
+			if source == "" {
+				if ev.Hook != "" {
+					source = "cursor_live"
+				} else {
+					source = "bridge_internal"
+				}
+			}
+
 			payload := map[string]interface{}{
 				"name":   lastSegment(workspacePath),
-				"source": "cursor_hook",
+				"source": source,
 			}
 			if relPath != "" {
 				payload["path"] = relPath
 			}
-			if event != "" && event != bridgeEvent {
-				payload["hook"] = event
+			if ev.Hook != "" {
+				payload["hook"] = ev.Hook
+			}
+
+			if !shouldSendToBackend(bridgeEvent, source) {
+				log.Printf(
+					"notify: local-only source=%s hook=%s event=%s workspace=%s (not sent to API)",
+					source, ev.Hook, bridgeEvent, workspacePath,
+				)
+				return
 			}
 
 			if bridgeEvent == "workspace_opened" {
@@ -227,21 +290,16 @@ func Run(ctx context.Context) error {
 		errCh <- srv.ListenAndServe(ctx)
 	}()
 
-	// Restart watcher for persisted workspace on daemon startup
+	// Restore local file watcher only — do NOT tell the API Cursor has this workspace open.
 	if root := wsMgr.Active(); root != "" {
-		log.Printf("daemon: restoring watcher for %s", root)
+		log.Printf("daemon: restoring local watcher for %s", root)
 		startWatcher(root)
-		sendEvent("workspace_opened", root, map[string]interface{}{
-			"name":   lastSegment(root),
-			"source": "daemon_restart",
-		})
 	}
 
 	flushPending()
 
 	go runHeartbeat(ctx, buildClient, wsMgr, flushPending)
 
-	// Start outbox loop
 	if ob != nil {
 		go ob.Run(ctx)
 	}
@@ -276,10 +334,12 @@ func runHeartbeat(ctx context.Context, buildClient func() *api.Client, store rem
 		hCtx, hCancel := context.WithTimeout(ctx, 15*time.Second)
 		state, err := client.Heartbeat(hCtx)
 		hCancel()
+		logging.RecordHeartbeat(err)
 		if err != nil {
 			log.Printf("heartbeat: %v", err)
 			continue
 		}
+		log.Printf("heartbeat: ok project_id=%s index_requests=%d", state.ProjectID, len(state.IndexRequests))
 		remotindex.MaybeStartFromHeartbeat(client, state, store)
 	}
 }
@@ -299,7 +359,6 @@ func EnsureRunning() error {
 	return cmd.Start()
 }
 
-// resolveDaemonBinary prefers the installed copy in ~/.prism/bin over the temp bootstrap path.
 func resolveDaemonBinary() (string, error) {
 	name := "prism-bridge"
 	if runtime.GOOS == "windows" {

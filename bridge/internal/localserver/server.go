@@ -14,16 +14,14 @@ import (
 
 	"github.com/prism-app/prism-bridge/internal/config"
 	"github.com/prism-app/prism-bridge/internal/hooks"
+	"github.com/prism-app/prism-bridge/internal/logging"
+	"github.com/prism-app/prism-bridge/internal/mcp"
 	"github.com/prism-app/prism-bridge/internal/pair"
 	"github.com/prism-app/prism-bridge/internal/pending"
+	"github.com/prism-app/prism-bridge/internal/workspace"
 )
 
 const DefaultPort = 3737
-
-// NotifyHandler is called when a Cursor hook calls /v1/notify.
-// workspace is the host-side absolute project root; event is e.g. "workspace_opened".
-// filePath is the relative path of the changed file (empty for workspace events).
-type NotifyHandler func(workspace, event, filePath string)
 
 // Server handles local pairing requests from the browser.
 type Server struct {
@@ -92,16 +90,54 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	paired := false
+	mcpURL := ""
 	if cfg, err := config.Load(); err == nil && cfg != nil {
 		paired = cfg.IsLoggedIn()
+		if paired {
+			mcpURL = fmt.Sprintf("%s/mcp", cfg.APIBase())
+		}
 	}
+	hooksOK := hooks.IsInstalled()
+	mcpPath, mcpOK := mcp.PrimaryConfigStatus()
+	logging.SetPaired(paired)
+	logging.SetHooksInstalled(hooksOK)
+	logging.SetMCPConfigured(mcpOK, mcpPath, mcpURL)
+
+	snap := logging.Snapshot()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":          "ok",
-		"service":         "prism-bridge",
-		"paired":          paired,
-		"pending_events":  pending.Count(),
-		"hooks_installed": hooks.IsInstalled(),
+		"status":            "ok",
+		"service":           "prism-bridge",
+		"paired":            paired,
+		"pending_events":    pending.Count(),
+		"hooks_installed":   hooksOK,
+		"mcp_configured":    mcpOK,
+		"mcp_path":          mcpPath,
+		"mcp_url":           mcpURL,
+		"active_workspace":  snap.ActiveWorkspace,
+		"last_hook_at":      formatTimePtr(snap.LastHookAt),
+		"last_hook_name":    snap.LastHookName,
+		"last_hook_event":   snap.LastHookEvent,
+		"last_hook_file":    snap.LastHookFile,
+		"last_hook_source":  snap.LastHookSource,
+		"hook_count":        snap.HookCount,
+		"last_event_sent_at": formatTimePtr(snap.LastEventSentAt),
+		"last_event_type":   snap.LastEventType,
+		"last_event_error":  snap.LastEventError,
+		"last_heartbeat_at": formatTimePtr(snap.LastHeartbeatAt),
+		"daemon_started_at": snap.DaemonStartedAt.Format(time.RFC3339),
+		"bridge_version":    snap.BridgeVersion,
+		"log_path":          snap.LogPath,
+		"hook_log_path":     snap.HookLogPath,
+		"cursor_live":       snap.LastHookSource == "cursor_live" && snap.LastHookAt != nil &&
+			time.Since(*snap.LastHookAt) < 10*time.Minute,
 	})
+}
+
+func formatTimePtr(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
@@ -143,8 +179,8 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleNotify is called by Cursor hooks (sessionStart / afterFileSave).
-// Body: {"workspace": "/abs/path/to/project", "event": "workspace_opened"}
+// handleNotify is called by Cursor hooks and bridge-initiated sync.
+// Body: {"workspace": "...", "event": "...", "path": "...", "hook": "workspaceOpen", "source": "cursor_live"}
 func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	// Allow local-only; no CORS needed (called by shell script, not browser)
 	if r.Method == http.MethodOptions {
@@ -160,6 +196,8 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 		Workspace string `json:"workspace"`
 		Event     string `json:"event"`
 		Path      string `json:"path"`
+		Hook      string `json:"hook"`
+		Source    string `json:"source"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
@@ -169,11 +207,37 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	if body.Event == "" {
 		body.Event = "workspace_opened"
 	}
+	body.Workspace = workspace.NormalizePath(body.Workspace)
 
-	log.Printf("notify: event=%s workspace=%s path=%s", body.Event, body.Workspace, body.Path)
+	source := body.Source
+	if source == "" {
+		if body.Hook != "" {
+			source = "cursor_live"
+		} else {
+			source = "bridge_internal"
+		}
+	}
+
+	log.Printf(
+		"notify: source=%s hook=%s event=%s workspace=%s path=%s",
+		source, body.Hook, body.Event, body.Workspace, body.Path,
+	)
+	logging.RecordHookCall(source, body.Hook, body.Event, body.Workspace, body.Path)
+	logging.AppendHookLog(fmt.Sprintf(
+		"source=%s hook=%s event=%s workspace=%s path=%s",
+		source, body.Hook, body.Event, body.Workspace, body.Path,
+	))
 
 	if s.onNotify != nil && body.Workspace != "" {
-		s.onNotify(body.Workspace, body.Event, body.Path)
+		s.onNotify(NotifyEvent{
+			Workspace: body.Workspace,
+			Event:     body.Event,
+			FilePath:  body.Path,
+			Hook:      body.Hook,
+			Source:    source,
+		})
+	} else if body.Workspace == "" {
+		log.Printf("notify: dropped — empty workspace (hook=%s source=%s)", body.Hook, source)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
