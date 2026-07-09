@@ -156,3 +156,43 @@ async def test_remote_batch_done_sets_ready_fast(indexer: IndexerService, db_eng
         project = await ProjectRepository(session).get_by_id(project_id)
     assert project.index_status == IndexStatus.READY_FAST
     assert project.file_count == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_batch_symbolless_file_does_not_crash(indexer: IndexerService, db_engine, monkeypatch):
+    """Files with no extractable symbols must not break remote ingest."""
+    monkeypatch.setattr("app.indexer.service.settings.google_api_key", "")
+    host_root = f"/tmp/prism-symbolless-{uuid4().hex[:8]}"
+    content = b"x = 1\n"
+    content_hash = hashlib.sha256(content).hexdigest()
+    entry = RemoteFileEntry(
+        path="config.py",
+        language="python",
+        content_hash=content_hash,
+        content_b64=base64.b64encode(content).decode("ascii"),
+    )
+
+    project_id = await _create_project(
+        db_engine,
+        root_path="/workspace",
+        host_root=host_root,
+        status=IndexStatus.INDEXING_FAST,
+    )
+
+    file_count, status = await indexer.ingest_remote_batch(
+        project_id=project_id,
+        host_root=host_root,
+        files=[entry],
+        done=True,
+        batch_index=0,
+        total_batches=1,
+    )
+
+    assert file_count == 1
+    assert status == IndexStatus.READY_FAST
+
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as session:
+        files = await ProjectFileRepository(session).list_for_project(project_id, limit=10)
+    assert len(files) == 1
+    assert files[0].path == "config.py"

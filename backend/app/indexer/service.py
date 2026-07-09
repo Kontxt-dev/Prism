@@ -335,7 +335,8 @@ class IndexerService:
                 # Denormalize symbols into project_symbols for fast retrieval
                 if existing_hashes.get(f.path) != f.content_hash:
                     changed_files.append((f, content))
-                    syms = symbols_to_json(parse_result.symbols).get("symbols", [])
+                    sym_payload = symbols_to_json(parse_result.symbols) or {}
+                    syms = sym_payload.get("symbols", [])
                     await sym_repo.upsert_for_file(
                         project_id, f.path, syms, f.content_hash
                     )

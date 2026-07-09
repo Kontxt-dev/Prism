@@ -33,3 +33,11 @@ def test_to_relative_strips_host_root():
         "/Users/alice/projects/app/src/main.py",
     )
     assert rel == "src/main.py"
+
+
+def test_cross_device_windows_path_passthrough():
+    """Bridge on Windows + backend in Docker: host path stays as-is for remote index."""
+    mapper = PathMapper("/workspace", "/workspace")
+    host = "C:/Users/dev/stardust"
+    assert mapper.to_container(host) == host
+    assert mapper.needs_remote_index(host, host) is True

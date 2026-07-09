@@ -49,8 +49,9 @@ class PathMapper:
         if host_path.startswith(self._host + "/"):
             rel = host_path[len(self._host) + 1:]
             return self._container + "/" + rel
-        # Path outside mount — return as-is and log warning
-        logger.warning("path_mapper.out_of_mount", host_path=host_path, host_root=self._host)
+        # Cross-device / different OS path — return as-is (remote indexing via Bridge).
+        log_fn = logger.debug if _is_cross_device_path(host_path, self._host) else logger.warning
+        log_fn("path_mapper.out_of_mount", host_path=host_path, host_root=self._host)
         return host_path
 
     def to_host(self, container_path: str) -> str:
@@ -113,6 +114,19 @@ class PathMapper:
         if not self.is_under_mount(host_root):
             return True
         return not self.is_local_accessible(container_root)
+
+
+def _is_cross_device_path(host_path: str, configured_host_root: str) -> bool:
+    """True when paths look like different machines/OS roots (expected for remote Bridge)."""
+    hp = host_path.replace("\\", "/")
+    root = configured_host_root.replace("\\", "/")
+    windows_path = len(hp) >= 2 and hp[1] == ":"
+    unix_root = root.startswith("/") and not (len(root) >= 2 and root[1] == ":")
+    if windows_path and unix_root:
+        return True
+    unix_path = hp.startswith("/") and not windows_path
+    windows_root = len(root) >= 2 and root[1] == ":"
+    return unix_path and windows_root
 
 
 def _build_default_mapper() -> PathMapper:
