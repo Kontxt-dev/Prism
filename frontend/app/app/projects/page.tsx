@@ -16,7 +16,6 @@ import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import { LoadingState, PageHeader } from "@/components/app/app-shell";
 import {
-  IndexProgressBar,
   IndexStatusBadge,
   isIndexingStatus,
   LiveIndicator,
@@ -135,12 +134,6 @@ function ProjectCard({
         </p>
       )}
 
-      {project.index_status === "indexing_deep" &&
-        project.deep_scan_progress != null &&
-        project.deep_scan_progress > 0 && (
-          <IndexProgressBar progress={project.deep_scan_progress} />
-        )}
-
       <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.05] pt-3">
         <Button
           disabled={busy || indexing}
@@ -148,15 +141,7 @@ function ProjectCard({
           className="h-8 px-3 text-xs text-white/40 hover:bg-white/[0.04] hover:text-white/70"
         >
           <RefreshCw className={`mr-1.5 h-3 w-3 ${busy ? "animate-spin" : ""}`} />
-          Fast scan
-        </Button>
-        <Button
-          disabled={busy || indexing}
-          onClick={() => onReindex(project.id, true)}
-          className="h-8 px-3 text-xs text-white/40 hover:bg-white/[0.04] hover:text-white/70"
-        >
-          <RefreshCw className={`mr-1.5 h-3 w-3 ${busy ? "animate-spin" : ""}`} />
-          Deep scan
+          Re-index
         </Button>
         <Button
           disabled={busy}

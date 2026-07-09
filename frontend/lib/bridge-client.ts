@@ -11,20 +11,14 @@ export interface BridgeHealthResponse {
   service: string;
   paired: boolean;
   pending_events: number;
-  hooks_installed: boolean;
   mcp_configured: boolean;
   mcp_path?: string;
   mcp_url?: string;
   active_workspace?: string;
-  last_hook_at?: string;
-  last_hook_name?: string;
-  last_hook_event?: string;
-  last_hook_file?: string;
-  last_hook_source?: string;
-  hook_count: number;
-  cursor_live: boolean;
+  last_event_sent_at?: string;
+  last_event_type?: string;
+  last_event_error?: string;
   log_path?: string;
-  hook_log_path?: string;
   bridge_version?: string;
   daemon_started_at?: string;
 }

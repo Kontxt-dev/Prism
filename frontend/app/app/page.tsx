@@ -6,7 +6,6 @@ import { useMemo } from "react";
 import { Loader2 } from "lucide-react";
 import { LoadingState, PageHeader } from "@/components/app/app-shell";
 import { ActiveWorkspaceCard } from "@/components/app/active-workspace-card";
-import { CursorDiagnosticsPanel } from "@/components/app/cursor-diagnostics-panel";
 import { isIndexingStatus, LiveIndicator } from "@/components/app/index-status-ui";
 import { useAsyncData } from "@/lib/hooks/use-async-data";
 import { Button } from "@/components/ui/button";
@@ -75,8 +74,7 @@ function IndexActivityFeed({
         </ul>
       ) : (
         <p className="mt-2 text-sm text-white/40">
-          {projectCount} project{projectCount !== 1 ? "s" : ""} connected — open one in Cursor to
-          set the active workspace.
+          {projectCount} project{projectCount !== 1 ? "s" : ""} connected — use Switch project to bind a folder.
         </p>
       )}
 
@@ -142,7 +140,6 @@ export default function DashboardPage() {
         </div>
 
         <div className="space-y-4">
-          <CursorDiagnosticsPanel />
           <div className="glass-strong rounded-2xl p-6">
             <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Connections</p>
             <p className="mt-3 font-display text-2xl font-semibold text-white">
@@ -150,8 +147,8 @@ export default function DashboardPage() {
             </p>
             <p className="mt-2 text-sm text-white/50">
               {cursorConnected
-                ? `Cursor linked${cursor?.connection?.device_name ? ` on ${cursor.connection.device_name}` : ""}.`
-                : "Start with Cursor to enable workspace sync."}
+                ? `Bridge linked${cursor?.connection?.device_name ? ` on ${cursor.connection.device_name}` : ""}. Add a project folder in the dashboard.`
+                : "Install Bridge from Connections to sync your local projects."}
             </p>
             <Link
               href="/app/connections"

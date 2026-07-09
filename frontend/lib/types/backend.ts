@@ -171,9 +171,6 @@ export interface ActiveWorkspace {
   hot_context?: Record<string, unknown>;
   bridge_paired?: boolean | null;
   workspace_source?: string | null;
-  workspace_live?: boolean;
-  last_cursor_event_at?: string | null;
-  last_cursor_hook?: string | null;
 }
 
 export interface ProjectList {

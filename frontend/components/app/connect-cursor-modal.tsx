@@ -278,8 +278,8 @@ export function ConnectCursorModal({
         {step === "install" && (
           <div className="mt-6 space-y-5">
             <p className="text-sm text-white/55">
-              Download the installer below and run it once. It installs Bridge, connects
-              your account, and sets up Cursor hooks automatically.
+              Download the installer below and run it once. It installs Bridge and connects
+              your account. Add your project folder in the dashboard to sync.
             </p>
 
             <a href={installer.href} download={installer.filename}>

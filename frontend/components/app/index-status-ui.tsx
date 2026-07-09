@@ -85,8 +85,7 @@ export function IndexHelpText({
   if ((status === "ready_fast" || status === "ready") && fileCount === 0) {
     return (
       <p className="mt-2 text-xs text-amber-300/70">
-        Project synced, but no files were indexed yet. Open the project in Cursor or
-        trigger a re-index.
+        Project synced, but no files were indexed yet. Use Switch project to bind the correct folder.
       </p>
     );
   }
