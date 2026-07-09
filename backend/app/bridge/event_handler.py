@@ -1,11 +1,11 @@
 """F20 — Bridge event handler.
 
 Processes events sent by the local Bridge CLI and takes appropriate action:
-  - workspace_opened  → auto-register or update project; trigger fast scan; update active_project_id
-  - file_changed      → incremental re-index affected file
-  - git_commit        → record event + trigger fast scan
-  - file_opened       → record event (analytics)
-  - selection_shared  → store selection for next task creation
+  - workspace_opened  → auto-register or update project; trigger structural scan
+  - file_changed      → structural re-index + hot_cache.record_file_edited
+  - file_opened       → hot_cache.record_file_opened (recency boost)
+  - selection_shared  → hot_cache.record_selection (highest-priority anchor)
+  - git_commit        → record event + trigger full structural scan
   - prompt_feedback   → pass to preference learning pipeline
 """
 from __future__ import annotations
@@ -55,8 +55,10 @@ class BridgeEventHandler:
             project_id = await self._on_file_changed(connection.user_id, event)
         elif event.event_type == BridgeEventType.GIT_COMMIT:
             project_id = await self._on_git_commit(connection.user_id, event)
-        elif event.event_type in (BridgeEventType.FILE_OPENED, BridgeEventType.SELECTION_SHARED):
-            project_id = await self._on_generic(connection.user_id, event)
+        elif event.event_type == BridgeEventType.FILE_OPENED:
+            project_id = await self._on_file_opened(connection.user_id, event)
+        elif event.event_type == BridgeEventType.SELECTION_SHARED:
+            project_id = await self._on_selection_shared(connection.user_id, event)
         elif event.event_type == BridgeEventType.PROMPT_FEEDBACK:
             project_id = await self._on_prompt_feedback(connection.user_id, event)
 
@@ -143,18 +145,18 @@ class BridgeEventHandler:
         changed_path: str | None = event.payload.get("path")
         remote_index = path_mapper.needs_remote_index(host_root, container_root)
 
+        if changed_path:
+            changed_path = path_mapper.to_relative(host_root, changed_path)
+            if container_root != host_root:
+                changed_path = path_mapper.to_relative(container_root, changed_path) or changed_path
+            changed_path = changed_path.replace("\\", "/").lstrip("/")
+
         if changed_path and not remote_index:
             import hashlib
             import pathlib
 
             from app.indexer.scanner import _EXT_LANG
             from app.indexer.service import get_indexer
-
-            if changed_path.startswith(host_root):
-                changed_path = changed_path[len(host_root.rstrip("/\\")) + 1:]
-            elif changed_path.startswith(container_root):
-                changed_path = changed_path[len(container_root.rstrip("/")) + 1:]
-            changed_path = changed_path.replace("\\", "/").lstrip("/")
 
             change_type = event.payload.get("change_type", "modified")
             indexer = get_indexer()
@@ -183,8 +185,9 @@ class BridgeEventHandler:
                         project.id, changed_path, content, language, content_hash
                     )
                     project.last_synced_at = datetime.now(UTC)
+                    # Update hot cache — boost this file in synthesis retrieval
                     asyncio.create_task(
-                        self._trigger_file_deep_index(project.id, changed_path, content, language)
+                        _record_file_edited_bg(project.id, changed_path)
                     )
                 except (OSError, PermissionError) as e:
                     logger.warning(
@@ -193,8 +196,9 @@ class BridgeEventHandler:
                         error=str(e),
                     )
         elif changed_path and remote_index:
+            asyncio.create_task(_record_file_edited_bg(project.id, changed_path))
             logger.debug(
-                "bridge.file_changed.remote_deferred",
+                "bridge.file_changed.remote_hot_cache",
                 project_id=str(project.id),
                 path=changed_path,
             )
@@ -227,7 +231,7 @@ class BridgeEventHandler:
         asyncio.create_task(self._trigger_fast_scan(project.id, project.root_path, host_root))
         return project.id
 
-    async def _on_generic(self, user_id: UUID, event: BridgeEventRequest) -> UUID | None:
+    async def _on_file_opened(self, user_id: UUID, event: BridgeEventRequest) -> UUID | None:
         if not event.project_root:
             return None
         container_root = path_mapper.to_container(event.project_root)
@@ -236,6 +240,50 @@ class BridgeEventHandler:
             project = await self._projects.get_by_path_for_user(user_id, event.project_root)
         if project is None:
             return None
+
+        file_path = event.payload.get("path", "")
+        if file_path:
+            rel = path_mapper.to_relative(event.project_root, file_path)
+            if project.root_path:
+                rel = path_mapper.to_relative(project.root_path, rel) or rel
+            rel = rel.replace("\\", "/").lstrip("/")
+            if rel:
+                asyncio.create_task(_record_file_opened_bg(project.id, rel))
+
+        await self._events.create(
+            project_id=project.id,
+            event_type=event.event_type,
+            payload=event.payload,
+        )
+        return project.id
+
+    async def _on_selection_shared(self, user_id: UUID, event: BridgeEventRequest) -> UUID | None:
+        if not event.project_root:
+            return None
+        container_root = path_mapper.to_container(event.project_root)
+        project = await self._projects.get_by_path_for_user(user_id, container_root)
+        if project is None:
+            project = await self._projects.get_by_path_for_user(user_id, event.project_root)
+        if project is None:
+            return None
+
+        payload = event.payload
+        sel_path = payload.get("path", "")
+        if sel_path:
+            rel = path_mapper.to_relative(event.project_root, sel_path)
+            if project.root_path:
+                rel = path_mapper.to_relative(project.root_path, rel) or rel
+            rel = rel.replace("\\", "/").lstrip("/")
+            asyncio.create_task(
+                _record_selection_bg(
+                    project.id,
+                    rel,
+                    payload.get("line_start", 0),
+                    payload.get("line_end", 0),
+                    payload.get("snippet", ""),
+                )
+            )
+
         await self._events.create(
             project_id=project.id,
             event_type=event.event_type,
@@ -257,24 +305,9 @@ class BridgeEventHandler:
         try:
             from app.indexer.service import get_indexer
             indexer = get_indexer()
-            await indexer.enqueue_fast_scan(project_id, root_path, host_root=host_root or root_path)
+            await indexer.enqueue_scan(project_id, root_path, host_root=host_root or root_path)
         except Exception as e:
             logger.error("bridge.trigger_fast_scan.error", project_id=str(project_id), error=str(e))
-
-    async def _trigger_file_deep_index(
-        self, project_id: UUID, rel_path: str, content: bytes, language: str | None
-    ) -> None:
-        try:
-            from app.indexer.service import get_indexer
-            indexer = get_indexer()
-            await indexer.enqueue_file_deep_index(project_id, rel_path, content, language)
-        except Exception as e:
-            logger.warning(
-                "bridge.trigger_file_deep_index.error",
-                project_id=str(project_id),
-                path=rel_path,
-                error=str(e),
-            )
 
 
 def _basename(path: str) -> str:
@@ -282,3 +315,35 @@ def _basename(path: str) -> str:
         return ""
     normalized = path.replace("\\", "/").rstrip("/")
     return normalized.rsplit("/", 1)[-1] if normalized else ""
+
+
+# ── Hot-cache fire-and-forget coroutines ──────────────────────────────────────
+
+async def _record_file_edited_bg(project_id, path: str) -> None:
+    try:
+        from app.sync.hot_cache import record_file_edited
+        await record_file_edited(project_id, path)
+    except Exception:
+        pass
+
+
+async def _record_file_opened_bg(project_id, path: str) -> None:
+    try:
+        from app.sync.hot_cache import record_file_opened
+        await record_file_opened(project_id, path)
+    except Exception:
+        pass
+
+
+async def _record_selection_bg(
+    project_id,
+    path: str,
+    line_start: int,
+    line_end: int,
+    snippet: str,
+) -> None:
+    try:
+        from app.sync.hot_cache import record_selection
+        await record_selection(project_id, path, line_start, line_end, snippet)
+    except Exception:
+        pass
