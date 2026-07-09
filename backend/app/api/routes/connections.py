@@ -153,6 +153,10 @@ async def get_active_workspace(
     if project is None:
         return ActiveWorkspaceResponse(connected=True)
 
+    from app.sync.hot_cache import get_hot_context
+
+    hot_ctx = await get_hot_context(project.id)
+
     return ActiveWorkspaceResponse(
         project_id=project.id,
         project_name=project.name,
@@ -164,6 +168,7 @@ async def get_active_workspace(
         deep_scan_progress=project.deep_scan_progress,
         last_synced_at=project.last_synced_at,
         connected=True,
+        hot_context=hot_ctx,
     )
 
 

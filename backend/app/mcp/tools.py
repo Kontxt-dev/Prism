@@ -79,6 +79,30 @@ TOOL_DEFINITIONS: list[ToolDefinition] = [
             required=["path"],
         ),
     ),
+    ToolDefinition(
+        name="prism_synthesize",
+        description=(
+            "Generate a scoped, paste-ready Cursor prompt for a task using the indexed codebase. "
+            "Returns the compiled prompt and file:line change targets."
+        ),
+        inputSchema=ToolInputSchema(
+            properties={
+                "task": ToolInputProperty(
+                    type="string",
+                    description="What you want to build or fix",
+                ),
+                "project_id": ToolInputProperty(
+                    type="string",
+                    description="Project UUID (uses active project if omitted)",
+                ),
+                "task_type": ToolInputProperty(
+                    type="string",
+                    description="fix | feature | refactor | explain (default feature)",
+                ),
+            },
+            required=["task"],
+        ),
+    ),
 ]
 
 TOOL_MAP = {t.name: t for t in TOOL_DEFINITIONS}
@@ -113,6 +137,8 @@ async def call_tool(
         elif name == "prism_sync_workspace":
             path = arguments.get("path", "")
             return await _sync_workspace(user_id, path, session), False
+        elif name == "prism_synthesize":
+            return await _synthesize(user_id, arguments, session), False
         else:
             return f"Unknown tool: {name}", True
     except Exception as exc:  # noqa: BLE001
@@ -233,6 +259,75 @@ async def _sync_workspace(user_id: UUID, path: str, session: AsyncSession) -> st
         "path": path,
         "message": "Workspace registered with Prism. Check the dashboard Active workspace card.",
     })
+
+
+async def _synthesize(user_id: UUID, arguments: dict[str, Any], session: AsyncSession) -> str:
+    import uuid as uuid_mod
+
+    from app.core.enums import is_index_ready
+    from app.db.session import get_db_session
+    from app.repositories.connection_repository import ConnectionRepository
+    from app.schemas.synthesis import SynthesizeRequest
+    from app.synthesis.engine import synthesize
+
+    task = (arguments.get("task") or "").strip()
+    if not task:
+        return json.dumps({"error": "task is required"})
+
+    project_id_str = arguments.get("project_id")
+    proj_repo = ProjectRepository(session)
+    conn_repo = ConnectionRepository(session)
+
+    project = None
+    if project_id_str:
+        try:
+            project = await proj_repo.get_by_id_for_user(UUID(project_id_str), user_id)
+        except ValueError:
+            return json.dumps({"error": "invalid project_id"})
+    else:
+        conn = await conn_repo.get_by_slug_for_user(user_id, "cursor")
+        if conn and conn.active_project_id:
+            project = await proj_repo.get_by_id_for_user(conn.active_project_id, user_id)
+
+    if project is None:
+        projects = await proj_repo.list_for_user(user_id, limit=1)
+        project = projects[0] if projects else None
+
+    if project is None:
+        return json.dumps({"error": "No project found — sync workspace first"})
+
+    if not is_index_ready(project.index_status):
+        return json.dumps({
+            "error": "Project is not indexed yet",
+            "index_status": project.index_status,
+            "project_id": str(project.id),
+        })
+
+    task_type = arguments.get("task_type") or "feature"
+    if task_type not in ("fix", "feature", "refactor", "explain"):
+        task_type = "feature"
+
+    request = SynthesizeRequest(task=task, task_type=task_type, output_format="cursor")
+    task_id = uuid_mod.uuid4()
+
+    async for synth_session in get_db_session():
+        result = await synthesize(
+            task_id=task_id,
+            project_id=project.id,
+            request=request,
+            session=synth_session,
+        )
+        return json.dumps({
+            "task_id": str(result.task_id),
+            "project_id": str(result.project_id),
+            "prompt": result.prompt,
+            "confidence": result.confidence,
+            "targets_count": result.targets_count,
+            "clarifying_questions": result.clarifying_questions,
+            "change_plan": result.change_plan.model_dump(),
+        })
+
+    return json.dumps({"error": "Synthesis failed"})
 
 
 async def _connection_status(user_id: UUID, session: AsyncSession) -> str:

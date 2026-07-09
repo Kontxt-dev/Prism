@@ -69,3 +69,5 @@ class ActiveWorkspaceResponse(BaseModel):
     deep_scan_progress: float | None = None
     last_synced_at: datetime | None = None
     connected: bool = False
+    hot_context: dict = Field(default_factory=dict)
+    bridge_paired: bool | None = None
