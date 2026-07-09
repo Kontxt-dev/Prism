@@ -10,7 +10,7 @@ See also: [CODEBASE_INDEXING.md](../docs/CODEBASE_INDEXING.md) (remote indexing)
 |------------|---------|
 | Pairing with web UI | `internal/pair` |
 | Local HTTP server `:3737` | `internal/localserver` |
-| Cursor hook notifications | `internal/daemon` |
+| Workspace sync (UI / MCP / watcher) | `internal/daemon` |
 | Event delivery to API | `internal/api` |
 | File watcher | `internal/watcher` |
 | Local codebase scan | `internal/codescan` |
@@ -40,7 +40,7 @@ Binary listens on `127.0.0.1:3737`. Installed to `~/.prism/bin/prism-bridge` by 
 
 | Event | Effect on backend |
 |-------|-------------------|
-| `workspace_opened` | Auto-register project, start fast scan |
+| `workspace_opened` | Register project path, start structural scan |
 | `file_changed` | Incremental index (local or remote push) |
 | `git_commit` | Full rescan |
 | `file_opened` / `selection_shared` | Logged to `project_events` |

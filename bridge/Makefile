@@ -1,6 +1,6 @@
 BINARY=prism-bridge
 CMD=./cmd/prism-bridge
-VERSION=0.1.0
+VERSION=0.3.0
 
 .PHONY: build build-all build-local run tidy install-dev
 
