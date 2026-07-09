@@ -9,9 +9,9 @@ const STATUS_MAP: Record<
   pending: { label: "Pending", color: "text-white/40" },
   indexing_fast: { label: "Scanning files…", color: "text-yellow-300/80", pulse: true },
   indexing: { label: "Indexing…", color: "text-yellow-300/80", pulse: true },
-  ready_fast: { label: "Fast indexed", color: "text-prism-cyan/80" },
-  indexing_deep: { label: "Deep indexing…", color: "text-yellow-300/80", pulse: true },
-  ready: { label: "Fully indexed", color: "text-emerald-400/90" },
+  ready_fast: { label: "Indexed", color: "text-prism-cyan/80" },
+  indexing_deep: { label: "Indexing…", color: "text-yellow-300/80", pulse: true },
+  ready: { label: "Indexed", color: "text-emerald-400/90" },
   failed: { label: "Index failed", color: "text-red-400/80" },
 };
 
@@ -41,7 +41,7 @@ export function IndexProgressBar({ progress }: { progress: number }) {
   return (
     <div className="mt-3 space-y-1">
       <div className="flex justify-between font-mono text-[10px] text-white/35">
-        <span>Deep scan progress</span>
+        <span>Index progress</span>
         <span>{pct}%</span>
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">

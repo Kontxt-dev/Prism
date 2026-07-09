@@ -168,6 +168,8 @@ export interface ActiveWorkspace {
   deep_scan_progress: number | null;
   last_synced_at: string | null;
   connected: boolean;
+  hot_context?: Record<string, unknown>;
+  bridge_paired?: boolean | null;
 }
 
 export interface ProjectList {

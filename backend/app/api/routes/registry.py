@@ -131,18 +131,11 @@ async def reindex_project(
 
     indexer = get_indexer()
     host_root = project.host_root_path or project.root_path
-    if deep:
-        background_tasks.add_task(
-            indexer.enqueue_deep_scan, project.id, project.root_path, host_root
-        )
-        msg = "Deep scan enqueued"
-    else:
-        background_tasks.add_task(
-            indexer.enqueue_fast_scan, project.id, project.root_path, host_root
-        )
-        msg = "Fast scan enqueued"
+    background_tasks.add_task(
+        indexer.enqueue_scan, project.id, project.root_path, host_root
+    )
+    msg = "Structural scan enqueued"
 
-    # Reset status immediately so the UI shows "indexing"
     project.index_status = IndexStatus.INDEXING_FAST
     logger.info("registry.reindex_enqueued", project_id=str(project_id), deep=deep)
 
