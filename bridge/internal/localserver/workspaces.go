@@ -16,7 +16,7 @@ import (
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
 	"github.com/prism-app/prism-bridge/internal/cursorrecent"
-	"github.com/prism-app/prism-bridge/internal/hooks"
+	"github.com/prism-app/prism-bridge/internal/daemonnotify"
 	"github.com/prism-app/prism-bridge/internal/picker"
 	"github.com/prism-app/prism-bridge/internal/remotindex"
 	"github.com/prism-app/prism-bridge/internal/workspace"
@@ -186,7 +186,7 @@ func syncWorkspacePath(ctx context.Context, path string) error {
 
 	// Route through the daemon notify handler when running (starts watcher + dedupes).
 	if IsRunning(DefaultPort) {
-		return hooks.NotifyWorkspace(DefaultPort, path, "workspace_opened", "")
+		return daemonnotify.Post(DefaultPort, path, "workspace_opened", "ui_sync")
 	}
 
 	client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)

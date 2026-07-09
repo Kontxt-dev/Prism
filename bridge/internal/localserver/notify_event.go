@@ -1,12 +1,10 @@
 package localserver
 
-// NotifyEvent describes an inbound workspace/file notification.
+// NotifyEvent describes an inbound workspace notification.
 type NotifyEvent struct {
 	Workspace string
-	Event     string // bridge-normalized or raw hook name
-	FilePath  string
-	Hook      string // original Cursor hook e.g. workspaceOpen, beforeReadFile
-	Source    string // cursor_live | bridge_sync | bridge_internal
+	Event     string
+	Source    string // sync-workspace | ui_sync | web_sync | mcp_sync
 }
 
 // NotifyHandler is called when /v1/notify receives an event.

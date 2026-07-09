@@ -75,6 +75,12 @@ func Flush(client *api.Client, deviceToken string) int {
 	sent := 0
 	var remaining []Item
 	for _, item := range items {
+		if item.EventType == "workspace_opened" {
+			source, _ := item.Payload["source"].(string)
+			if source != "" && !isAllowedSyncSource(source) {
+				continue
+			}
+		}
 		event := api.BridgeEvent{
 			EventType:   item.EventType,
 			DeviceToken: deviceToken,
@@ -195,4 +201,13 @@ func Clear() error {
 	mu.Lock()
 	defer mu.Unlock()
 	return os.Remove(mustPath())
+}
+
+func isAllowedSyncSource(source string) bool {
+	switch source {
+	case "sync-workspace", "ui_sync", "web_sync", "mcp_sync", "bridge_sync":
+		return true
+	default:
+		return false
+	}
 }

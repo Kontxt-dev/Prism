@@ -15,7 +15,6 @@ import (
 
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
-	"github.com/prism-app/prism-bridge/internal/hooks"
 	"github.com/prism-app/prism-bridge/internal/localserver"
 	"github.com/prism-app/prism-bridge/internal/logging"
 	"github.com/prism-app/prism-bridge/internal/mcp"
@@ -28,8 +27,16 @@ import (
 
 const (
 	workspaceDedupeWindow = 30 * time.Second
-	bridgeVersion         = "0.2.0"
+	bridgeVersion         = "0.3.0"
 )
+
+var allowedEventSources = map[string]bool{
+	"sync-workspace": true,
+	"ui_sync":        true,
+	"web_sync":       true,
+	"mcp_sync":       true,
+	"bridge_sync":    true,
+}
 
 // Run starts the background daemon.
 func Run(ctx context.Context) error {
@@ -42,7 +49,7 @@ func Run(ctx context.Context) error {
 	} else {
 		defer closeLogs()
 	}
-	logging.InitDiagnostics(bridgeVersion, logPath, logging.HookLogPath())
+	logging.InitDiagnostics(bridgeVersion, logPath)
 	logging.LogSessionStart(bridgeVersion, logPath)
 
 	wsMgr, err := workspace.New()
@@ -52,7 +59,7 @@ func Run(ctx context.Context) error {
 	}
 	if root := wsMgr.Active(); root != "" {
 		logging.SetActiveWorkspace(root)
-		log.Printf("daemon: persisted workspace=%s (local watcher only — not reporting to API until Cursor opens it)", root)
+		log.Printf("daemon: persisted workspace=%s (local watcher only until explicit sync)", root)
 	}
 
 	var lastWorkspaceEvent sync.Map
@@ -77,13 +84,12 @@ func Run(ctx context.Context) error {
 		cfg, _ := config.Load()
 		paired := cfg != nil && cfg.IsLoggedIn()
 		logging.SetPaired(paired)
-		logging.SetHooksInstalled(hooks.IsInstalled())
 		if paired {
 			mcpPath, mcpOK := mcp.PrimaryConfigStatus()
 			logging.SetMCPConfigured(mcpOK, mcpPath, fmt.Sprintf("%s/mcp", cfg.APIBase()))
-			log.Printf("integration: paired=%v hooks=%v mcp=%v path=%s", paired, hooks.IsInstalled(), mcpOK, mcpPath)
+			log.Printf("integration: paired=%v mcp=%v path=%s", paired, mcpOK, mcpPath)
 		} else {
-			log.Printf("integration: not paired — hooks=%v", hooks.IsInstalled())
+			log.Printf("integration: not paired")
 		}
 	}
 	refreshIntegrationStatus()
@@ -150,36 +156,6 @@ func Run(ctx context.Context) error {
 		return true
 	}
 
-	mapBridgeEvent := func(event string) string {
-		switch event {
-		case "file_changed", "afterFileSave", "afterFileEdit", "afterTabFileEdit":
-			return "file_changed"
-		case "file_opened", "beforeReadFile", "beforeTabFileRead":
-			return "file_opened"
-		case "workspace_opened", "workspaceOpen":
-			return "workspace_opened"
-		default:
-			if event == "" {
-				return "workspace_opened"
-			}
-			return event
-		}
-	}
-
-	shouldSendToBackend := func(bridgeEvent, source string) bool {
-		switch source {
-		case "cursor_live", "bridge_sync", "web_sync", "ui_sync", "sync-workspace":
-			return true
-		default:
-			// Never fake "Cursor is open" from daemon restart / pair restore.
-			if bridgeEvent == "workspace_opened" {
-				return false
-			}
-			// File events only from live Cursor hooks.
-			return source == "cursor_live"
-		}
-	}
-
 	var activeWatcher *watcher.Watcher
 	var watcherCancel context.CancelFunc
 
@@ -220,69 +196,47 @@ func Run(ctx context.Context) error {
 	}).
 		WithNotifyHandler(func(ev localserver.NotifyEvent) {
 			workspacePath := workspace.NormalizePath(ev.Workspace)
-			prevRoot := wsMgr.Active()
+			if workspacePath == "" {
+				return
+			}
 
+			source := ev.Source
+			if source == "" {
+				source = "sync-workspace"
+			}
+			if !allowedEventSources[source] {
+				log.Printf("notify: ignored source=%s event=%s workspace=%s", source, ev.Event, workspacePath)
+				return
+			}
+
+			prevRoot := wsMgr.Active()
 			if err := wsMgr.SetActive(workspacePath); err != nil {
 				log.Printf("workspace manager: SetActive: %v", err)
 			}
 			logging.SetActiveWorkspace(workspacePath)
 
-			bridgeEvent := mapBridgeEvent(ev.Event)
-			if ev.Hook != "" && bridgeEvent == "workspace_opened" && ev.Event != "workspace_opened" {
-				bridgeEvent = mapBridgeEvent(ev.Hook)
-			}
-
-			relPath := ""
-			if ev.FilePath != "" {
-				relPath = workspace.ToRelative(workspacePath, ev.FilePath)
-			}
-
 			if workspacePath != prevRoot {
 				startWatcher(workspacePath)
 			}
 
-			source := ev.Source
-			if source == "" {
-				if ev.Hook != "" {
-					source = "cursor_live"
-				} else {
-					source = "bridge_internal"
-				}
+			eventType := ev.Event
+			if eventType == "" {
+				eventType = "workspace_opened"
 			}
 
 			payload := map[string]interface{}{
 				"name":   lastSegment(workspacePath),
 				"source": source,
 			}
-			if relPath != "" {
-				payload["path"] = relPath
-			}
-			if ev.Hook != "" {
-				payload["hook"] = ev.Hook
-			}
 
-			if !shouldSendToBackend(bridgeEvent, source) {
-				log.Printf(
-					"notify: local-only source=%s hook=%s event=%s workspace=%s (not sent to API)",
-					source, ev.Hook, bridgeEvent, workspacePath,
-				)
-				return
-			}
-
-			if bridgeEvent == "workspace_opened" {
+			if eventType == "workspace_opened" {
 				if !shouldSendWorkspace(workspacePath) {
 					log.Printf("daemon: deduped workspace_opened for %s", workspacePath)
 					return
 				}
 			}
 
-			sendEvent(bridgeEvent, workspacePath, payload)
-
-			if bridgeEvent == "file_changed" && relPath != "" {
-				if client := buildClient(); client != nil {
-					remotindex.PushChangesForWorkspace(ctx, client, wsMgr, workspacePath, []string{relPath}, nil)
-				}
-			}
+			sendEvent(eventType, workspacePath, payload)
 		})
 
 	errCh := make(chan error, 1)
@@ -290,7 +244,6 @@ func Run(ctx context.Context) error {
 		errCh <- srv.ListenAndServe(ctx)
 	}()
 
-	// Restore local file watcher only — do NOT tell the API Cursor has this workspace open.
 	if root := wsMgr.Active(); root != "" {
 		log.Printf("daemon: restoring local watcher for %s", root)
 		startWatcher(root)

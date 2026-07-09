@@ -10,7 +10,7 @@ import (
 
 	"github.com/prism-app/prism-bridge/internal/api"
 	"github.com/prism-app/prism-bridge/internal/config"
-	"github.com/prism-app/prism-bridge/internal/hooks"
+	"github.com/prism-app/prism-bridge/internal/daemonnotify"
 	"github.com/prism-app/prism-bridge/internal/remotindex"
 )
 
@@ -34,7 +34,7 @@ func ReportOpened(ctx context.Context, workspacePath, source string) error {
 	}
 
 	if daemonRunning() {
-		return hooks.NotifyWorkspace(3737, workspacePath, "workspace_opened", "")
+		return daemonnotify.Post(daemonnotify.DefaultPort, workspacePath, "workspace_opened", source)
 	}
 
 	client := api.NewClient(cfg.APIBase()).WithToken(cfg.DeviceToken)
@@ -61,7 +61,6 @@ func NormalizePath(path string) string {
 		return ""
 	}
 	if strings.HasPrefix(path, "/") && len(path) >= 3 && path[2] == ':' {
-		// /C:/Users/... → C:/Users/...
 		path = path[1:]
 	}
 	return filepath.Clean(path)
