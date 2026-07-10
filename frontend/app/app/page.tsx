@@ -12,7 +12,7 @@ export default function DashboardPage() {
       <PageHeader
         eyebrow="Account"
         title={`Welcome${user?.full_name ? `, ${user.full_name.split(" ")[0]}` : ""}`}
-        description="You are signed in. Authentication and session management are active."
+        description="You are signed in. Connect a repository from Projects to start code intelligence indexing."
       />
 
       <div className="mt-10 glass-strong max-w-xl rounded-2xl p-6 sm:p-8">
