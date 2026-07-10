@@ -3,11 +3,12 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { ArrowLeft, Github, RefreshCw } from "lucide-react";
+import { ArrowLeft, RefreshCw } from "lucide-react";
 import { PageHeader } from "@/components/app/app-shell";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
+import { GithubIcon } from "@/components/ui/github-icon";
 import { Input } from "@/components/ui/input";
 import {
   connectGitHubProject,
@@ -124,7 +125,7 @@ export default function GitHubConnectionsPage() {
               className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 hover:bg-white/[0.02]"
             >
               <div className="flex items-start gap-3">
-                <Github className="mt-0.5 h-4 w-4 text-white/50" />
+                <GithubIcon className="mt-0.5 text-white/50" />
                 <div>
                   <p className="font-mono text-sm text-white">{repo.full_name}</p>
                   <p className="mt-0.5 font-mono text-[10px] text-white/35">

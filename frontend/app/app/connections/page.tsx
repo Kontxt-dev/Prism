@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { Github, Plug } from "lucide-react";
+import { Plug } from "lucide-react";
 import { PageHeader } from "@/components/app/app-shell";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
+import { GithubIcon } from "@/components/ui/github-icon";
 import {
   disconnectGitHub,
   formatApiError,
@@ -123,7 +124,7 @@ export default function ConnectionsPage() {
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3">
                     {isGitHub ? (
-                      <Github className="h-5 w-5 text-white/70" />
+                      <GithubIcon className="text-white/70" />
                     ) : (
                       <Plug className="h-5 w-5 text-white/40" />
                     )}
