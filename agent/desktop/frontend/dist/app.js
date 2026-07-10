@@ -15,6 +15,12 @@ function showError(msg) {
   el.classList.remove("hidden");
 }
 
+function showSaved(msg) {
+  const el = $("save-hint");
+  if (!el) return;
+  el.textContent = msg || "";
+}
+
 function setConnectedUI(connected) {
   $("pair-section").classList.toggle("hidden", connected);
   $("connected-section").classList.toggle("hidden", !connected);
@@ -31,7 +37,11 @@ async function refresh() {
   }
   try {
     const status = await api.GetStatus();
-    $("api-url").value = status.api_url || "";
+    const input = $("api-url");
+    // Don't clobber the field while the user is editing or before they save.
+    if (document.activeElement !== input) {
+      input.value = status.api_url || "";
+    }
     $("device-id").textContent = status.device_id ? `Device ${status.device_id}` : "";
     $("last-message").textContent = status.last_message || "";
     $("file-count").textContent = status.file_count ?? "—";
@@ -40,6 +50,26 @@ async function refresh() {
     if (status.indexing) {
       $("last-message").textContent = status.last_message || "Indexing…";
     }
+  } catch (err) {
+    showError(String(err));
+  }
+}
+
+async function saveURL() {
+  showError("");
+  const api = app();
+  if (!api) return;
+  const value = $("api-url").value.trim();
+  if (!value) {
+    showError("Enter your Prism API URL first.");
+    return;
+  }
+  try {
+    await api.SetAPIURL(value);
+    showSaved("Saved");
+    $("api-url").value = value.replace(/\/+$/, "");
+    await refresh();
+    setTimeout(() => showSaved(""), 2500);
   } catch (err) {
     showError(String(err));
   }
@@ -62,15 +92,12 @@ async function init() {
   }
 }
 
-$("save-url").addEventListener("click", async () => {
-  showError("");
-  const api = app();
-  if (!api) return;
-  try {
-    await api.SetAPIURL($("api-url").value.trim());
-    await refresh();
-  } catch (err) {
-    showError(String(err));
+$("save-url").addEventListener("click", () => void saveURL());
+
+$("api-url").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    void saveURL();
   }
 });
 
@@ -80,6 +107,7 @@ $("pair-btn").addEventListener("click", async () => {
   if (!api) return;
   $("pair-btn").disabled = true;
   try {
+    await saveURL();
     await api.PairWithCode($("pair-code").value.trim());
     $("pair-code").value = "";
     await refresh();
