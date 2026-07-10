@@ -27,13 +27,6 @@ services:
       timeout: 5s
       retries: 5
 
-  qdrant:
-    image: qdrant/qdrant:latest
-    ports:
-      - "6333:6333"
-    volumes:
-      - qdrant_data:/qdrant/storage
-
   backend:
     build:
       context: ./backend
@@ -46,13 +39,9 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-prism}:${POSTGRES_PASSWORD:-prism}@postgres:5432/${POSTGRES_DB:-prism}
       REDIS_URL: redis://redis:6379/0
-      QDRANT_URL: http://qdrant:6333
-      WORKSPACE_HOST_PATH: ${WORKSPACE_HOST_PATH:-}
-      WORKSPACE_CONTAINER_PATH: /workspace
     volumes:
       - ./backend/app:/app/app
-      - ./bridge/dist:/app/bridge/dist:ro
-      - ${WORKSPACE_HOST_PATH:-./workspace}:/workspace:ro
+      - ./backend/alembic:/app/alembic
     depends_on:
       postgres:
         condition: service_healthy
@@ -69,12 +58,16 @@ services:
       - ./backend/.env
     environment:
       TEST_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-prism}:${POSTGRES_PASSWORD:-prism}@postgres:5432/${POSTGRES_DB:-prism}
+      REDIS_URL: redis://redis:6379/0
     volumes:
       - ./backend/app:/app/app
+      - ./backend/alembic:/app/alembic
       - ./backend/tests:/app/tests
       - ./backend/pytest.ini:/app/pytest.ini
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     profiles:
       - test
@@ -92,4 +85,3 @@ services:
 
 volumes:
   postgres_data:
-  qdrant_data:
