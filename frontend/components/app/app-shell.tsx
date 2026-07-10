@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useState } from "react";
-import { ChevronLeft, ChevronRight, LayoutDashboard, Settings } from "lucide-react";
+import { ChevronLeft, ChevronRight, FolderGit2, LayoutDashboard, Plug, Settings } from "lucide-react";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { LogoMark } from "@/components/ui/logo";
@@ -11,6 +11,8 @@ import { cn } from "@/lib/utils";
 
 const navItems = [
   { href: "/app", label: "Dashboard", icon: LayoutDashboard, exact: true },
+  { href: "/app/projects", label: "Projects", icon: FolderGit2 },
+  { href: "/app/connections", label: "Connections", icon: Plug },
   { href: "/app/settings", label: "Settings", icon: Settings },
 ];
 
