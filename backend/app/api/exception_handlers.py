@@ -53,6 +53,16 @@ async def unhandled_error_handler(_request: Request, exc: Exception) -> JSONResp
     )
 
 
+def _sanitize_validation_details(value: object) -> object:
+    if isinstance(value, dict):
+        return {key: _sanitize_validation_details(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_validation_details(item) for item in value]
+    if isinstance(value, BaseException):
+        return str(value)
+    return value
+
+
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     errors = exc.errors()
     logger.warning(
@@ -66,7 +76,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
         content={
             "error": "validation_error",
             "message": "Request validation failed",
-            "details": errors,
+            "details": _sanitize_validation_details(errors),
             "correlation_id": get_correlation_id(),
         },
     )
