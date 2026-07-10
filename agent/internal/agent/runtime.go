@@ -81,14 +81,27 @@ func (r *Runtime) GetAPIURL() string {
 func (r *Runtime) SetAPIURL(url string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.cfg.APIURL = strings.TrimRight(url, "/")
+	r.cfg.APIURL = strings.TrimRight(strings.TrimSpace(url), "/")
 	r.status.APIURL = r.cfg.APIURL
 }
 
 func (r *Runtime) SaveAPIURL() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return store.SaveConfig(r.cfg)
+	if r.cfg.APIURL == "" {
+		return fmt.Errorf("enter your Prism API URL")
+	}
+	if !strings.HasPrefix(r.cfg.APIURL, "http://") && !strings.HasPrefix(r.cfg.APIURL, "https://") {
+		return fmt.Errorf("API URL must start with http:// or https://")
+	}
+	if err := store.SaveConfig(r.cfg); err != nil {
+		return err
+	}
+	token := r.cfg.DeviceToken
+	r.client = api.New(r.cfg.APIURL, token)
+	r.status.APIURL = r.cfg.APIURL
+	r.status.LastMessage = "API URL saved"
+	return nil
 }
 
 func (r *Runtime) Pair(code string) (string, error) {
