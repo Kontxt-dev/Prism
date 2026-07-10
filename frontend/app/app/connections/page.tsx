@@ -45,7 +45,11 @@ export default function ConnectionsPage() {
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
-    if (!accessToken) return;
+    if (!accessToken) {
+      setLoading(false);
+      setError("Sign in again to load connections.");
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -144,15 +148,25 @@ export default function ConnectionsPage() {
                 )}
 
                 <div className="mt-4 flex flex-wrap gap-2">
+                  {isGitHub && !connector.configured && (
+                    <p className="text-xs text-white/40">
+                      Add <span className="font-mono">GITHUB_CLIENT_ID</span> and{" "}
+                      <span className="font-mono">GITHUB_CLIENT_SECRET</span> to backend{" "}
+                      <span className="font-mono">.env</span>, then restart Docker.
+                    </p>
+                  )}
                   {isGitHub && connector.configured && !connector.connected && (
                     <Button onClick={() => void connectGitHub()} disabled={busy}>
                       Connect GitHub
                     </Button>
                   )}
                   {isGitHub && connector.connected && meta.href && (
-                    <Button asChild>
-                      <Link href={meta.href}>Browse repositories</Link>
-                    </Button>
+                    <Link
+                      href={meta.href}
+                      className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-white/[0.08] px-5 text-sm font-medium text-white transition hover:bg-white/[0.12]"
+                    >
+                      Browse repositories
+                    </Link>
                   )}
                   {isGitHub && connector.connected && (
                     <Button
