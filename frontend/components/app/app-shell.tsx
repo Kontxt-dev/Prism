@@ -3,15 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useState } from "react";
-import {
-  ChevronLeft,
-  ChevronRight,
-  FolderOpen,
-  LayoutDashboard,
-  ListTodo,
-  Plug,
-  Settings,
-} from "lucide-react";
+import { ChevronLeft, ChevronRight, LayoutDashboard, Settings } from "lucide-react";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { LogoMark } from "@/components/ui/logo";
@@ -19,9 +11,6 @@ import { cn } from "@/lib/utils";
 
 const navItems = [
   { href: "/app", label: "Dashboard", icon: LayoutDashboard, exact: true },
-  { href: "/app/connections", label: "Connections", icon: Plug },
-  { href: "/app/projects", label: "Projects", icon: FolderOpen },
-  { href: "/app/tasks/new", label: "Tasks", icon: ListTodo },
   { href: "/app/settings", label: "Settings", icon: Settings },
 ];
 
@@ -80,67 +69,29 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   )}
                 >
                   <Icon className="h-4 w-4 shrink-0" />
-                  {!collapsed && <span>{item.label}</span>}
+                  {!collapsed && item.label}
                 </Link>
               );
             })}
           </nav>
 
           <div className="border-t border-white/[0.06] p-3">
-            {!collapsed && (
-              <p className="mb-3 truncate px-3 font-mono text-[10px] text-white/35">
-                {user?.full_name ?? user?.email}
-              </p>
+            {!collapsed && user && (
+              <p className="mb-2 truncate px-3 font-mono text-[10px] text-white/35">{user.email}</p>
             )}
             <Button
               onClick={handleSignOut}
               className={cn(
-                "glass w-full text-xs text-white/70 hover:text-white",
+                "w-full text-white/50 hover:bg-white/[0.06] hover:text-white/80",
                 collapsed ? "px-0" : "",
               )}
             >
-              {collapsed ? "Out" : "Sign out"}
+              {collapsed ? "↩" : "Sign out"}
             </Button>
           </div>
         </aside>
 
-        <div className="flex min-w-0 flex-1 flex-col">
-          <header className="flex h-14 items-center justify-between border-b border-white/[0.06] px-4 md:hidden">
-            <Link href="/app" className="flex items-center gap-2">
-              <LogoMark size="sm" />
-              <span className="font-display text-sm font-bold">Prism</span>
-            </Link>
-            <Button onClick={handleSignOut} className="glass h-8 px-3 text-xs text-white/70">
-              Sign out
-            </Button>
-          </header>
-
-          <main className="relative flex-1 pb-20 md:pb-0">{children}</main>
-
-          <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.06] bg-void/95 backdrop-blur-xl md:hidden">
-            <div className="flex items-center justify-around px-1 py-2">
-              {navItems.map((item) => {
-                const active = item.exact
-                  ? pathname === item.href
-                  : pathname.startsWith(item.href);
-                const Icon = item.icon;
-                return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    className={cn(
-                      "flex flex-1 flex-col items-center gap-1 rounded-lg py-2 font-mono text-[9px] uppercase tracking-wider transition-colors",
-                      active ? "text-prism-cyan" : "text-white/35",
-                    )}
-                  >
-                    <Icon className="h-4 w-4" />
-                    {item.label}
-                  </Link>
-                );
-              })}
-            </div>
-          </nav>
-        </div>
+        <main className="min-w-0 flex-1">{children}</main>
       </div>
     </div>
   );
@@ -158,21 +109,25 @@ export function PageHeader({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col gap-6 sm:flex-row sm:items-end sm:justify-between">
-      <div className="max-w-2xl">
-        {eyebrow && <p className="eyebrow">{eyebrow}</p>}
-        <h1 className="heading-display mt-3 text-3xl sm:text-4xl">{title}</h1>
-        {description && <p className="body-lg mt-4">{description}</p>}
+    <div className="flex flex-wrap items-start justify-between gap-4">
+      <div>
+        {eyebrow && (
+          <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">{eyebrow}</p>
+        )}
+        <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+          {title}
+        </h1>
+        {description && <p className="mt-2 max-w-xl text-sm text-white/45">{description}</p>}
       </div>
       {action}
     </div>
   );
 }
 
-export function LoadingState({ message = "Loading…" }: { message?: string }) {
+export function LoadingState() {
   return (
-    <div className="flex min-h-[40vh] items-center justify-center">
-      <p className="font-mono text-sm text-white/40">{message}</p>
+    <div className="flex min-h-[50vh] items-center justify-center">
+      <p className="font-mono text-xs text-white/35">Loading…</p>
     </div>
   );
 }

@@ -19,7 +19,7 @@ export default function SettingsPage() {
       <PageHeader
         eyebrow="Settings"
         title="Account"
-        description="Manage your Prism account. Connector and workspace settings live on the Connections page."
+        description="Manage your Prism account and sign out."
       />
 
       <div className="mt-10 glass-strong max-w-xl rounded-2xl p-6 sm:p-8">
@@ -38,13 +38,7 @@ export default function SettingsPage() {
           </div>
         </dl>
 
-        <div className="mt-8 flex flex-wrap gap-3">
-          <Button
-            onClick={() => router.push("/app/connections")}
-            className="bg-white text-void hover:bg-white/90"
-          >
-            Manage connections
-          </Button>
+        <div className="mt-8">
           <Button onClick={handleSignOut} className="glass text-white/70 hover:text-white">
             Sign out
           </Button>
