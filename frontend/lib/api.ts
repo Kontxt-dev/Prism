@@ -149,10 +149,329 @@ export async function getCurrentUser(accessToken: string): Promise<User> {
   return parseResponse<User>(res);
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  root_path: string;
+  host_root_path?: string | null;
+  device_id?: string | null;
+  source: string;
+  index_mode?: string;
+  github_repo_full_name?: string | null;
+  github_default_branch?: string | null;
+  remote_head_sha?: string | null;
+  local_ahead_count?: number;
+  index_status: string;
+  index_error?: string | null;
+  merkle_root?: string | null;
+  index_generation: number;
+  file_count: number;
+  symbol_count: number;
+  last_synced_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectStatus {
+  project_id: string;
+  index_status: string;
+  merkle_root?: string | null;
+  index_generation: number;
+  file_count: number;
+  symbol_count: number;
+  last_synced_at?: string | null;
+}
+
+export interface AgentDevice {
+  id: string;
+  name: string;
+  token_prefix: string;
+  device_token?: string | null;
+  created_at: string;
+}
+
+export interface SearchHit {
+  symbol_id: string;
+  qualified_name: string;
+  file_path: string;
+  start_line: number;
+  end_line: number;
+  signature?: string | null;
+  summary?: string | null;
+  score?: number | null;
+  source: string;
+}
+
+export interface AgentDeviceDetail {
+  id: string;
+  name: string;
+  token_prefix: string;
+  hostname?: string | null;
+  agent_version?: string | null;
+  system_json?: Record<string, unknown> | null;
+  repos_json?: DiscoveredRepo[] | null;
+  is_online: boolean;
+  last_seen_at?: string | null;
+  created_at: string;
+}
+
+export interface DiscoveredRepo {
+  path: string;
+  name: string;
+  remote_url?: string | null;
+  branch?: string | null;
+}
+
+export interface PairingCode {
+  code: string;
+  expires_at: string;
+}
+
+export async function createPairingCode(accessToken: string): Promise<PairingCode> {
+  const res = await fetch(apiUrl("/api/v1/agent/pairing-code"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<PairingCode>(res);
+}
+
+export async function listAgentDevices(accessToken: string): Promise<AgentDeviceDetail[]> {
+  const res = await fetch(apiUrl("/api/v1/agent/devices"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<AgentDeviceDetail[]>(res);
+}
+
+export async function connectProjectFromDevice(
+  accessToken: string,
+  payload: { device_id: string; name: string; host_root_path: string },
+): Promise<Project> {
+  const res = await fetch(apiUrl("/api/v1/registry/projects/from-device"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<Project>(res);
+}
+
+export async function revokeAgentDevice(accessToken: string, deviceId: string): Promise<void> {
+  const res = await fetch(apiUrl(`/api/v1/agent/devices/${deviceId}`), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function deleteProject(accessToken: string, projectId: string): Promise<void> {
+  const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}`), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function listProjects(accessToken: string): Promise<Project[]> {
+  const res = await fetch(apiUrl("/api/v1/registry/projects"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<Project[]>(res);
+}
+
+export async function connectProject(
+  accessToken: string,
+  payload: { name: string; root_path: string; host_root_path?: string },
+): Promise<Project> {
+  const res = await fetch(apiUrl("/api/v1/registry/projects"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<Project>(res);
+}
+
+export async function getProjectStatus(
+  accessToken: string,
+  projectId: string,
+): Promise<ProjectStatus> {
+  const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/status`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ProjectStatus>(res);
+}
+
+export async function reindexProject(accessToken: string, projectId: string): Promise<Project> {
+  const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/reindex`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<Project>(res);
+}
+
+export async function pairAgent(
+  accessToken: string,
+  payload: { name?: string; host_info?: string } = {},
+): Promise<AgentDevice> {
+  const res = await fetch(apiUrl("/api/v1/agent/pair"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<AgentDevice>(res);
+}
+
+export async function searchSymbols(
+  accessToken: string,
+  projectId: string,
+  query: string,
+  mode: "lexical" | "semantic" | "hybrid" = "hybrid",
+): Promise<{ query: string; mode: string; hits: SearchHit[] }> {
+  const params = new URLSearchParams({ q: query, mode });
+  const res = await fetch(
+    apiUrl(`/api/v1/intelligence/projects/${projectId}/search?${params}`),
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    },
+  );
+  return parseResponse(res);
+}
+
+export interface GodNode {
+  symbol_id: string;
+  qualified_name: string;
+  file_path?: string | null;
+  kind?: string | null;
+  edge_count: number;
+  community_id?: number | null;
+}
+
+export interface SurprisingConnection {
+  from_symbol_id: string;
+  to_symbol_id: string;
+  from_name: string;
+  to_name: string;
+  from_file?: string | null;
+  to_file?: string | null;
+  edge_type?: string | null;
+  confidence_label?: string | null;
+  why?: string | null;
+}
+
+export interface SuggestedQuestion {
+  type: string;
+  question?: string | null;
+  why?: string | null;
+}
+
+export interface CommunitySummary {
+  community_id: number;
+  label: string;
+  symbol_count: number;
+  top_symbols: string[];
+}
+
+export interface GraphInsights {
+  god_nodes: GodNode[];
+  surprising_connections: SurprisingConnection[];
+  suggested_questions: SuggestedQuestion[];
+  communities: CommunitySummary[];
+  graph_diff?: {
+    summary: string;
+    new_symbols: { symbol_id: string; qualified_name: string }[];
+    removed_symbols: { symbol_id: string; qualified_name: string }[];
+  } | null;
+  updated_at?: string | null;
+}
+
+export async function getProjectInsights(
+  accessToken: string,
+  projectId: string,
+): Promise<GraphInsights> {
+  const res = await fetch(apiUrl(`/api/v1/intelligence/projects/${projectId}/insights`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<GraphInsights>(res);
+}
+
 export async function getSessionInfo(accessToken: string): Promise<SessionInfoResponse> {
   const res = await fetch(apiUrl("/api/v1/auth/session"), {
     headers: authHeaders(accessToken),
     cache: "no-store",
   });
   return parseResponse<SessionInfoResponse>(res);
+}
+
+export interface ConnectorStatus {
+  provider: string;
+  configured: boolean;
+  connected: boolean;
+  login?: string | null;
+  scopes?: string | null;
+}
+
+export interface GitHubRepo {
+  id: number;
+  full_name: string;
+  name: string;
+  owner: string;
+  private: boolean;
+  default_branch: string;
+  html_url?: string | null;
+  clone_url?: string | null;
+  updated_at?: string | null;
+}
+
+export async function listConnectors(accessToken: string): Promise<ConnectorStatus[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ConnectorStatus[]>(res);
+}
+
+export async function getGitHubAuthorizeUrl(accessToken: string): Promise<string> {
+  const res = await fetch(apiUrl("/api/v1/connectors/github/authorize"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  const body = await parseResponse<{ authorize_url: string }>(res);
+  return body.authorize_url;
+}
+
+export async function disconnectGitHub(accessToken: string): Promise<void> {
+  const res = await fetch(apiUrl("/api/v1/connectors/github"), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function listGitHubRepos(accessToken: string): Promise<GitHubRepo[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/github/repos"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<GitHubRepo[]>(res);
+}
+
+export async function connectGitHubProject(
+  accessToken: string,
+  payload: { repo_full_name: string; branch?: string; name?: string; device_id?: string },
+): Promise<Project> {
+  const res = await fetch(apiUrl("/api/v1/connectors/github/projects"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<Project>(res);
 }
