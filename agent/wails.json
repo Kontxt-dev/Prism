@@ -1,0 +1,20 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "Prism Agent",
+  "outputfilename": "PrismAgent",
+  "frontend:install": "",
+  "frontend:build": "",
+  "frontend:dev:watcher": "",
+  "frontend:dev:serverUrl": "",
+  "author": {
+    "name": "Prism",
+    "email": "hello@prism.app"
+  },
+  "info": {
+    "companyName": "Prism",
+    "productName": "Prism Agent",
+    "productVersion": "1.0.0",
+    "copyright": "Copyright 2026 Prism",
+    "comments": "Local code intelligence agent for Prism"
+  }
+}

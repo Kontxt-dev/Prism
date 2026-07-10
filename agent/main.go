@@ -1,0 +1,41 @@
+package main
+
+import (
+	"embed"
+
+	"github.com/prism-app/prism-agent/desktop"
+	"github.com/wailsapp/wails/v2"
+	"github.com/wailsapp/wails/v2/pkg/options"
+	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/windows"
+)
+
+//go:embed desktop/frontend/dist
+var assets embed.FS
+
+func main() {
+	app := desktop.NewApp()
+	err := wails.Run(&options.App{
+		Title:     "Prism Agent",
+		Width:     520,
+		Height:    720,
+		MinWidth:  420,
+		MinHeight: 600,
+		AssetServer: &assetserver.Options{
+			Assets: assets,
+		},
+		BackgroundColour: &options.RGBA{R: 5, G: 8, B: 16, A: 255},
+		OnStartup:        app.Startup,
+		OnShutdown:       app.Shutdown,
+		Bind: []interface{}{
+			app,
+		},
+		Windows: &windows.Options{
+			WebviewIsTransparent: false,
+			WindowIsTranslucent:  false,
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+}
