@@ -475,3 +475,31 @@ export async function connectGitHubProject(
   });
   return parseResponse<Project>(res);
 }
+
+export type AgentPlatform =
+  | "windows-amd64"
+  | "darwin-arm64"
+  | "darwin-amd64"
+  | "linux-amd64";
+
+export interface AgentReleaseArtifact {
+  platform: AgentPlatform | string;
+  arch?: string | null;
+  filename: string;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  download_url?: string | null;
+  available: boolean;
+}
+
+export interface AgentReleaseResponse {
+  version: string;
+  released_at?: string | null;
+  notes?: string | null;
+  artifacts: AgentReleaseArtifact[];
+}
+
+export async function getAgentReleases(): Promise<AgentReleaseResponse> {
+  const res = await fetch(apiUrl("/api/v1/agent/releases"), { cache: "no-store" });
+  return parseResponse<AgentReleaseResponse>(res);
+}

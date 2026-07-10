@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { PageHeader } from "@/components/app/app-shell";
+import { AgentDownload } from "@/components/app/agent-download";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
@@ -42,6 +43,16 @@ export default function SettingsPage() {
           <Button onClick={handleSignOut} className="glass text-white/70 hover:text-white">
             Sign out
           </Button>
+        </div>
+      </div>
+
+      <div className="mt-8 glass-strong max-w-xl rounded-2xl p-6 sm:p-8">
+        <h2 className="font-display text-lg font-semibold text-white">Prism Agent</h2>
+        <p className="mt-2 text-sm text-white/45">
+          Install the desktop app to index code on your computer and pair with this account.
+        </p>
+        <div className="mt-4">
+          <AgentDownload compact />
         </div>
       </div>
     </Container>

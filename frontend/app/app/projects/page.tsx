@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Download, FolderGit2, Monitor, RefreshCw, Search, Sparkles } from "lucide-react";
 import { PageHeader } from "@/components/app/app-shell";
+import { AgentDownload } from "@/components/app/agent-download";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
@@ -239,9 +240,9 @@ export default function ProjectsPage() {
           <p className="mt-2 text-sm text-white/45">
             Download the desktop app for Windows, macOS, or Linux. Open it like any other app — no commands needed.
           </p>
-          <p className="mt-3 font-mono text-[11px] text-white/35">
-            Build: <code className="text-cyan-200/70">scripts/build-agent.ps1</code> → PrismAgent.exe
-          </p>
+          <div className="mt-4">
+            <AgentDownload />
+          </div>
         </section>
 
         <section className="glass-strong rounded-2xl p-6">
