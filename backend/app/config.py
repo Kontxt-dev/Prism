@@ -21,24 +21,9 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://prism:prism@localhost:5432/prism"
     redis_url: str = "redis://localhost:6379/0"
-    qdrant_url: str = "http://qdrant:6333"
 
-    # Workspace path mapping (host ↔ container)
-    workspace_host_path: str = ""
-    workspace_container_path: str = "/workspace"
-
-    # LLM / Gemini via LiteLLM
-    google_api_key: str = ""
-    summarizer_model: str = "gemini/gemini-2.0-flash"        # Flash — locator simple tasks
-    locator_pro_model: str = "gemini/gemini-2.0-pro-exp"    # Pro — locator complex tasks
-    embedding_model: str = "gemini/gemini-embedding-001"
-    embedding_dimension: int = 3072
-
-    default_model: str = "gpt-4o-mini"
-    judge_model: str = "gpt-4o-mini"
     frontend_url: str = "http://localhost:3000"
     api_base_url: str = "http://localhost:8000"
-    mcp_server_url: str = "http://localhost:8000/mcp"
 
     jwt_secret: str = "change-me"
     jwt_access_expire_minutes: int = 60
@@ -57,20 +42,6 @@ class Settings(BaseSettings):
     rate_limit_auth_read_window_sec: int = 60
     rate_limit_auth_write_max: int = 30
     rate_limit_auth_write_window_sec: int = 60
-    rate_limit_task_create_max: int = 20
-    rate_limit_task_create_window_sec: int = 60
-    rate_limit_llm_max: int = 30
-    rate_limit_llm_window_sec: int = 60
-
-    # Indexer tunables
-    indexer_max_file_size_bytes: int = 512 * 1024  # 512 KB
-    indexer_chunk_size_chars: int = 2000
-    indexer_chunk_overlap_chars: int = 200
-    indexer_summary_batch_size: int = 8
-    indexer_max_concurrent_llm: int = 8
-    indexer_embedding_concurrency: int = 20
-    indexer_embedding_batch_size: int = 5
-    indexer_qdrant_upsert_batch: int = 100
 
 
 settings = Settings()

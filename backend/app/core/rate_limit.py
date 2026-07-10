@@ -32,14 +32,6 @@ class RateLimitPolicy:
     def auth_write(cls, *, max_requests: int, window_seconds: int) -> "RateLimitPolicy":
         return cls("auth_write", RateLimitScope.API_KEY, max_requests, window_seconds)
 
-    @classmethod
-    def task_create(cls, *, max_requests: int, window_seconds: int) -> "RateLimitPolicy":
-        return cls("task_create", RateLimitScope.USER, max_requests, window_seconds)
-
-    @classmethod
-    def llm_heavy(cls, *, max_requests: int, window_seconds: int) -> "RateLimitPolicy":
-        return cls("llm_heavy", RateLimitScope.USER, max_requests, window_seconds)
-
 
 @dataclass(frozen=True, slots=True)
 class RateLimitResult:

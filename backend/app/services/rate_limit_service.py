@@ -80,14 +80,6 @@ def build_rate_limit_policies() -> dict[str, RateLimitPolicy]:
             max_requests=settings.rate_limit_auth_write_max,
             window_seconds=settings.rate_limit_auth_write_window_sec,
         ),
-        "task_create": RateLimitPolicy.task_create(
-            max_requests=settings.rate_limit_task_create_max,
-            window_seconds=settings.rate_limit_task_create_window_sec,
-        ),
-        "llm_heavy": RateLimitPolicy.llm_heavy(
-            max_requests=settings.rate_limit_llm_max,
-            window_seconds=settings.rate_limit_llm_window_sec,
-        ),
     }
 
 
