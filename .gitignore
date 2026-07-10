@@ -53,3 +53,10 @@ data/
 # Bridge
 bridge/node_modules/
 bridge/dist/
+
+# Agent release binaries (manifest.json is tracked)
+releases/agent/*.zip
+releases/agent/*.exe
+releases/agent/*.app
+agent/build/
+agent/prism-agent*.exe

@@ -1,0 +1,170 @@
+name: Agent Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Agent version (matches agent/VERSION)
+        required: true
+        default: "1.0.0"
+  push:
+    tags:
+      - "agent-v*"
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-amd64
+            wails_platform: windows/amd64
+          - os: macos-latest
+            platform: darwin-arm64
+            wails_platform: darwin/arm64
+          - os: macos-13
+            platform: darwin-amd64
+            wails_platform: darwin/amd64
+          - os: ubuntu-latest
+            platform: linux-amd64
+            wails_platform: linux/amd64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: agent/go.sum
+
+      - name: Install Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev zip
+
+      - name: Install Wails
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          VERSION="${{ github.event.inputs.version }}"
+          if [[ -z "$VERSION" && "${{ github.ref_type }}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#agent-v}"
+          fi
+          if [[ -z "$VERSION" ]]; then
+            VERSION="$(tr -d '[:space:]' < agent/VERSION)"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build agent
+        working-directory: agent
+        run: |
+          go mod tidy
+          wails build -clean -platform ${{ matrix.wails_platform }}
+
+      - name: Package zip
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          ARCHIVE="PrismAgent-${VERSION}-${{ matrix.platform }}.zip"
+          mkdir -p dist
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            powershell -Command "Compress-Archive -Path agent/build/bin/* -DestinationPath dist/$ARCHIVE -Force"
+          else
+            (cd agent/build/bin && zip -r "../../../dist/$ARCHIVE" .)
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*.zip
+
+  publish:
+    name: Publish manifest and release
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        run: |
+          VERSION="${GITHUB_REF_NAME#agent-v}"
+          if [[ -z "$VERSION" ]]; then
+            VERSION="$(tr -d '[:space:]' < agent/VERSION)"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Update releases folder
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          mkdir -p releases/agent
+          python3 - <<'PY'
+          import json
+          from datetime import date
+          from pathlib import Path
+          import hashlib
+          import os
+
+          version = os.environ["VERSION"]
+          artifacts_dir = Path("artifacts")
+          releases_dir = Path("releases/agent")
+          entries = []
+          for zip_path in sorted(artifacts_dir.glob("*.zip")):
+              name = zip_path.name
+              prefix = f"PrismAgent-{version}-"
+              if not name.startswith(prefix) or not name.endswith(".zip"):
+                  continue
+              platform = name[len(prefix):-4]
+              dest = releases_dir / name
+              dest.write_bytes(zip_path.read_bytes())
+              digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+              entries.append({
+                  "platform": platform,
+                  "arch": platform.split("-")[-1],
+                  "filename": name,
+                  "size_bytes": dest.stat().st_size,
+                  "sha256": digest,
+              })
+          manifest = {
+              "version": version,
+              "released_at": date.today().isoformat(),
+              "notes": "Prism Agent desktop app for local code indexing.",
+              "artifacts": entries,
+          }
+          (releases_dir / "manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Prism Agent ${{ steps.meta.outputs.version }}
+          files: releases/agent/*.zip
+          generate_release_notes: true
+
+      - name: Commit manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add releases/agent/manifest.json
+          git diff --cached --quiet || git commit -m "chore(agent): update release manifest for ${{ steps.meta.outputs.version }}"
+          git push
