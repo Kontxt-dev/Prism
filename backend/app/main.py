@@ -12,12 +12,11 @@ from app.api.exception_handlers import (
 )
 from app.api.middleware.correlation import CorrelationIdMiddleware
 from app.api.middleware.logging import RequestLoggingMiddleware
-from app.api.router import api_router, mcp_standalone
+from app.api.router import api_router
 from app.config import settings
 from app.core.exceptions import DomainError
 from app.core.logging import configure_logging, get_logger
-from app.db.session import async_session_factory, close_db, init_db
-from app.indexer.service import init_indexer
+from app.db.session import close_db, init_db
 from app.infrastructure.redis_client import close_redis, init_redis
 from app.services.rate_limit_service import init_rate_limit_service, refresh_rate_limit_policies
 from app.services.session_service import init_session_service
@@ -26,7 +25,6 @@ logger = get_logger(__name__)
 
 
 def _cors_origins() -> list[str]:
-    """Allowed browser origins — FRONTEND_URL plus common local variants on the same port."""
     origins: set[str] = {
         settings.frontend_url,
         "http://localhost:3000",
@@ -56,16 +54,6 @@ async def lifespan(app: FastAPI):
     configure_logging()
     await init_redis()
     await init_db()
-    init_indexer(async_session_factory)
-
-    # Qdrant is optional — used only for semantic fallback in retrieval.
-    # Non-fatal if unavailable; synthesis still works via structural signals.
-    try:
-        from app.indexer.init_qdrant import ensure_collection
-        await ensure_collection()
-    except Exception as exc:
-        logger.warning("app.qdrant_unavailable", error=str(exc))
-
     logger.info("app.started", version=settings.app_version, debug=settings.debug)
     yield
     await close_db()
@@ -85,7 +73,7 @@ def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None)
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="Prompt orchestration API — plans, scopes, and optimizes prompts.",
+        description="Prism API — authentication and authorization.",
         lifespan=test_lifespan if testing else lifespan,
     )
 
@@ -104,7 +92,6 @@ def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None)
     app.add_exception_handler(RequestValidationError, validation_error_handler)
 
     app.include_router(api_router)
-    app.include_router(mcp_standalone)
     return app
 
 
