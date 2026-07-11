@@ -416,25 +416,206 @@
     @apply bg-gradient-to-r from-prism-cyan via-white to-prism-violet bg-clip-text text-transparent;
   }
 
+  .text-gradient-cyan {
+    @apply bg-gradient-to-r from-prism-cyan to-white/80 bg-clip-text text-transparent;
+  }
+
   .section-glow {
     @apply pointer-events-none absolute inset-0 bg-gradient-to-b from-transparent via-prism-violet/[0.03] to-transparent;
   }
 }
 
-@keyframes hero-live-pulse {
-  0%,
-  100% {
-    opacity: 0.55;
-    transform: scale(0.92);
+/* ── NEW DESIGN SYSTEM ─────────────────────────────────────────── */
+
+@layer components {
+  /* Status dots */
+  .dot-online {
+    @apply relative flex h-2 w-2;
   }
-  50% {
-    opacity: 1;
-    transform: scale(1);
+  .dot-online::before {
+    content: "";
+    @apply absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75;
+    animation: ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+  .dot-online::after {
+    content: "";
+    @apply relative inline-flex h-2 w-2 rounded-full bg-emerald-400;
+  }
+
+  .dot-offline {
+    @apply h-2 w-2 rounded-full bg-white/20;
+  }
+
+  .dot-indexing {
+    @apply relative flex h-2 w-2;
+  }
+  .dot-indexing::before {
+    content: "";
+    @apply absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75;
+    animation: ping 1s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+  .dot-indexing::after {
+    content: "";
+    @apply relative inline-flex h-2 w-2 rounded-full bg-cyan-400;
+  }
+
+  /* Badges */
+  .badge {
+    @apply inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-[9px] font-medium uppercase tracking-wider;
+  }
+  .badge-emerald {
+    @apply badge bg-emerald-400/10 text-emerald-300 ring-1 ring-inset ring-emerald-400/20;
+  }
+  .badge-cyan {
+    @apply badge bg-cyan-400/10 text-cyan-300 ring-1 ring-inset ring-cyan-400/20;
+  }
+  .badge-red {
+    @apply badge bg-red-400/10 text-red-300 ring-1 ring-inset ring-red-400/20;
+  }
+  .badge-amber {
+    @apply badge bg-amber-400/10 text-amber-300 ring-1 ring-inset ring-amber-400/20;
+  }
+  .badge-violet {
+    @apply badge bg-violet-400/10 text-violet-300 ring-1 ring-inset ring-violet-400/20;
+  }
+  .badge-muted {
+    @apply badge bg-white/[0.06] text-white/40 ring-1 ring-inset ring-white/10;
+  }
+
+  /* Skeleton loader */
+  .skeleton {
+    @apply relative overflow-hidden rounded-lg bg-white/[0.05];
+  }
+  .skeleton::after {
+    content: "";
+    @apply absolute inset-0 -translate-x-full;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(255, 255, 255, 0.04) 50%,
+      transparent 100%
+    );
+    animation: shimmer 1.8s ease infinite;
+  }
+
+  /* Elevated card — used for project cards, device cards */
+  .card-elevated {
+    @apply relative rounded-2xl border border-white/[0.08] backdrop-blur-xl transition-all duration-300 ease-premium;
+    background: linear-gradient(155deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%);
+    box-shadow: 0 4px 24px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.06);
+  }
+  .card-elevated:hover {
+    @apply border-white/[0.13];
+    box-shadow: 0 8px 40px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.08), 0 0 48px rgba(34,211,238,0.04);
+    transform: translateY(-1px);
+  }
+
+  /* Sidebar nav item — active */
+  .nav-item-active {
+    @apply relative text-white;
+    background: linear-gradient(90deg, rgba(34,211,238,0.1) 0%, rgba(34,211,238,0.02) 100%);
+    border-right: none;
+  }
+  .nav-item-active::before {
+    content: "";
+    @apply absolute left-0 inset-y-2 w-[3px] rounded-r-full bg-prism-cyan;
+    box-shadow: 0 0 12px rgba(34, 211, 238, 0.7), 0 0 4px rgba(34, 211, 238, 1);
+  }
+
+  /* Step number */
+  .step-number {
+    @apply flex h-7 w-7 shrink-0 items-center justify-center rounded-full font-mono text-xs font-bold;
+  }
+  .step-number-active {
+    @apply step-number bg-prism-cyan text-void;
+    box-shadow: 0 0 16px rgba(34, 211, 238, 0.5);
+  }
+  .step-number-done {
+    @apply step-number bg-emerald-400/20 text-emerald-300 ring-1 ring-emerald-400/30;
+  }
+  .step-number-pending {
+    @apply step-number bg-white/[0.06] text-white/30 ring-1 ring-white/10;
+  }
+
+  /* Divider with label */
+  .divider-label {
+    @apply flex items-center gap-3;
+  }
+  .divider-label::before,
+  .divider-label::after {
+    content: "";
+    @apply h-px flex-1 bg-white/[0.06];
+  }
+
+  /* Page fade-in */
+  .page-enter {
+    animation: slide-up 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  /* Insight bar */
+  .insight-bar {
+    @apply h-1 rounded-full bg-gradient-to-r from-prism-cyan to-prism-violet;
+    box-shadow: 0 0 8px rgba(34, 211, 238, 0.4);
+  }
+
+  /* Search input wrapper */
+  .search-wrapper {
+    @apply relative flex items-center;
+  }
+  .search-wrapper:focus-within {
+    filter: drop-shadow(0 0 12px rgba(34, 211, 238, 0.15));
+  }
+
+  /* Community chip */
+  .community-chip {
+    @apply rounded-xl border border-white/[0.08] px-3 py-2 transition-all duration-200 ease-premium;
+    background: linear-gradient(135deg, rgba(255,255,255,0.04), rgba(255,255,255,0.01));
+  }
+  .community-chip:hover {
+    @apply border-cyan-400/20;
+    background: linear-gradient(135deg, rgba(34,211,238,0.06), rgba(34,211,238,0.01));
+  }
+
+  /* Connection arrow */
+  .connection-arrow {
+    @apply rounded-xl border border-white/[0.07] p-4 transition-all duration-200;
+    background: linear-gradient(135deg, rgba(255,255,255,0.03), transparent);
+  }
+  .connection-arrow:hover {
+    @apply border-violet-400/20;
+    background: linear-gradient(135deg, rgba(167,139,250,0.06), transparent);
   }
 }
 
+@keyframes hero-live-pulse {
+  0%, 100% { opacity: 0.55; transform: scale(0.92); }
+  50% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes shimmer {
+  0% { transform: translateX(-150%); }
+  100% { transform: translateX(150%); }
+}
+
+@keyframes slide-up {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes ping {
+  75%, 100% { transform: scale(2); opacity: 0; }
+}
+
+@keyframes float {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-5px); }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .hero-live-dot {
+  .hero-live-dot,
+  .dot-online::before,
+  .dot-indexing::before,
+  .skeleton::after {
     animation: none;
   }
 }
