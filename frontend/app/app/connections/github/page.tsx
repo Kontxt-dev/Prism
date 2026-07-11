@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { ArrowLeft, Check, RefreshCw, Search } from "lucide-react";
@@ -87,6 +87,7 @@ export default function GitHubConnectionsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyRepo, setBusyRepo] = useState<string | null>(null);
+  const errorRef = useRef<HTMLDivElement | null>(null);
 
   const load = useCallback(async () => {
     if (!accessToken) return;
@@ -119,6 +120,9 @@ export default function GitHubConnectionsPage() {
     } catch (err) {
       setError(formatApiError(err, "Failed to connect repository"));
       setBusyRepo(null);
+      requestAnimationFrame(() => {
+        errorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
     }
   };
 
@@ -161,7 +165,11 @@ export default function GitHubConnectionsPage() {
       )}
 
       {error && (
-        <div className="mt-6 rounded-xl border border-red-400/20 bg-red-400/[0.06] px-4 py-3">
+        <div
+          ref={errorRef}
+          className="mt-6 rounded-xl border border-red-400/20 bg-red-400/[0.06] px-4 py-3"
+          role="alert"
+        >
           <p className="text-sm text-red-200/90">{error}</p>
         </div>
       )}
