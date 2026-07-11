@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { ArrowLeft, RefreshCw } from "lucide-react";
+import { ArrowLeft, Check, RefreshCw, Search } from "lucide-react";
 import { PageHeader } from "@/components/app/app-shell";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
@@ -17,6 +17,65 @@ import {
   type GitHubRepo,
 } from "@/lib/api";
 import { getStoredSession } from "@/lib/auth-storage";
+import { cn } from "@/lib/utils";
+
+function RepoRow({
+  repo,
+  onConnect,
+  connecting,
+}: {
+  repo: GitHubRepo;
+  onConnect: () => void;
+  connecting: boolean;
+}) {
+  return (
+    <li className="group flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.05] px-5 py-4 transition-colors hover:bg-white/[0.02] last:border-0">
+      <div className="flex items-center gap-3 min-w-0">
+        <GithubIcon
+          className={cn(
+            "mt-0.5 shrink-0 transition-colors",
+            connecting ? "text-cyan-300" : "text-white/40 group-hover:text-white/65",
+          )}
+        />
+        <div className="min-w-0">
+          <p className="font-mono text-sm text-white/85 truncate">{repo.full_name}</p>
+          <div className="mt-0.5 flex items-center gap-2">
+            <span
+              className={cn(
+                "badge",
+                repo.private ? "badge-muted" : "bg-violet-400/10 text-violet-300 ring-1 ring-violet-400/20",
+              )}
+            >
+              {repo.private ? "Private" : "Public"}
+            </span>
+            <span className="font-mono text-[10px] text-white/25">
+              default: {repo.default_branch}
+            </span>
+          </div>
+        </div>
+      </div>
+      <Button
+        variant="cyan"
+        size="sm"
+        onClick={onConnect}
+        disabled={connecting}
+        className="shrink-0"
+      >
+        {connecting ? (
+          <>
+            <div className="dot-indexing scale-75" />
+            Connecting…
+          </>
+        ) : (
+          <>
+            <Check className="h-3.5 w-3.5" />
+            Connect &amp; index
+          </>
+        )}
+      </Button>
+    </li>
+  );
+}
 
 export default function GitHubConnectionsPage() {
   const searchParams = useSearchParams();
@@ -28,7 +87,6 @@ export default function GitHubConnectionsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyRepo, setBusyRepo] = useState<string | null>(null);
-  const [connectedMsg, setConnectedMsg] = useState(justConnected);
 
   const load = useCallback(async () => {
     if (!accessToken) return;
@@ -72,83 +130,90 @@ export default function GitHubConnectionsPage() {
 
   return (
     <Container className="py-10">
-      <div className="mb-6">
-        <Link
-          href="/app/connections"
-          className="inline-flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider text-white/40 hover:text-white/70"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          Connections
-        </Link>
-      </div>
+      {/* Back link */}
+      <Link
+        href="/app/connections"
+        className="mb-8 inline-flex items-center gap-2 font-mono text-[10px] uppercase tracking-wider text-white/30 transition hover:text-white/60"
+      >
+        <ArrowLeft className="h-3.5 w-3.5" />
+        Connections
+      </Link>
 
       <PageHeader
         eyebrow="GitHub"
         title="Choose a repository"
         description="Prism clones and indexes committed code on the server. Pair the agent later for hybrid local WIP."
         action={
-          <Button onClick={() => void load()} disabled={loading} className="gap-2">
-            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+          <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
+            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
             Refresh
           </Button>
         }
       />
 
-      {connectedMsg && (
-        <p className="mt-6 rounded-xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
-          GitHub connected successfully. Pick a repository to index.
-        </p>
+      {justConnected && (
+        <div className="mt-6 flex items-center gap-3 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.06] px-4 py-3">
+          <div className="dot-online" />
+          <p className="text-sm text-emerald-200/90">
+            GitHub connected successfully — pick a repository to index.
+          </p>
+        </div>
       )}
 
       {error && (
-        <p className="mt-6 rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-          {error}
-        </p>
+        <div className="mt-6 rounded-xl border border-red-400/20 bg-red-400/[0.06] px-4 py-3">
+          <p className="text-sm text-red-200/90">{error}</p>
+        </div>
       )}
 
-      <div className="mt-6">
-        <Input
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          placeholder="Filter repositories…"
-          className="max-w-md"
-        />
+      {/* Filter */}
+      <div className="mt-6 flex items-center gap-3 max-w-md">
+        <div className="relative flex-1">
+          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-white/25" />
+          <Input
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Filter repositories…"
+            className="pl-10"
+          />
+        </div>
       </div>
 
+      {/* Repo list */}
       {loading ? (
-        <p className="mt-10 font-mono text-xs text-white/35">Loading repositories…</p>
-      ) : (
-        <ul className="mt-6 divide-y divide-white/[0.06] rounded-2xl border border-white/[0.08]">
-          {filtered.map((repo) => (
-            <li
-              key={repo.id}
-              className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 hover:bg-white/[0.02]"
-            >
-              <div className="flex items-start gap-3">
-                <GithubIcon className="mt-0.5 text-white/50" />
-                <div>
-                  <p className="font-mono text-sm text-white">{repo.full_name}</p>
-                  <p className="mt-0.5 font-mono text-[10px] text-white/35">
-                    {repo.private ? "Private" : "Public"} · default {repo.default_branch}
-                  </p>
-                </div>
-              </div>
-              <Button
-                onClick={() => void connectRepo(repo)}
-                disabled={busyRepo === repo.full_name}
-              >
-                {busyRepo === repo.full_name ? "Connecting…" : "Connect & index"}
-              </Button>
-            </li>
+        <div className="mt-6 space-y-2">
+          {[0, 1, 2, 3, 4].map((i) => (
+            <div key={i} className="skeleton h-16 rounded-xl" />
           ))}
-          {filtered.length === 0 && (
-            <li className="px-5 py-8 text-center text-sm text-white/40">No repositories match.</li>
-          )}
-        </ul>
+        </div>
+      ) : (
+        <div className="mt-6 overflow-hidden rounded-2xl border border-white/[0.08]">
+          <ul className="divide-y divide-white/[0.04]">
+            {filtered.length > 0 ? (
+              filtered.map((repo) => (
+                <RepoRow
+                  key={repo.id}
+                  repo={repo}
+                  onConnect={() => void connectRepo(repo)}
+                  connecting={busyRepo === repo.full_name}
+                />
+              ))
+            ) : (
+              <li className="py-12 text-center">
+                <p className="text-sm text-white/35">
+                  {filter ? "No repositories match your filter." : "No repositories found."}
+                </p>
+              </li>
+            )}
+          </ul>
+        </div>
       )}
 
-      {user && (
-        <p className="mt-8 font-mono text-[10px] text-white/30">Account: {user.email}</p>
+      {!loading && repos.length > 0 && (
+        <p className="mt-4 font-mono text-[10px] text-white/25">
+          {filtered.length} of {repos.length} repositories
+          {user ? ` · ${user.email}` : ""}
+        </p>
       )}
     </Container>
   );

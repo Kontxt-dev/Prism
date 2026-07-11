@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { Plug } from "lucide-react";
+import { Check, ExternalLink, Plug, RefreshCw } from "lucide-react";
 import { PageHeader } from "@/components/app/app-shell";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
@@ -16,26 +16,167 @@ import {
   type ConnectorStatus,
 } from "@/lib/api";
 import { getStoredSession } from "@/lib/auth-storage";
+import { cn } from "@/lib/utils";
 
-const PROVIDER_META: Record<string, { label: string; description: string; href?: string }> = {
+const PROVIDER_META: Record<
+  string,
+  { label: string; description: string; href?: string; color: string }
+> = {
   github: {
     label: "GitHub",
-    description: "Index committed code from repositories. Hybrid mode merges with your local agent.",
+    description:
+      "Index committed code from any repository. Hybrid mode merges remote commits with your local WIP.",
     href: "/app/connections/github",
+    color: "white",
   },
   sentry: {
     label: "Sentry",
-    description: "Surface production errors in Plane 3 prompts (coming soon).",
+    description: "Surface production errors inline with code symbols in Plane 3.",
+    color: "violet",
   },
   jira: {
     label: "Jira",
-    description: "Link issues to code symbols (coming soon).",
+    description: "Link issues and tickets directly to the code symbols they touch.",
+    color: "blue",
   },
   cursor: {
     label: "Cursor",
-    description: "Compile context-aware prompts for your IDE (coming soon).",
+    description: "Compile context-aware prompts scoped to your indexed codebase.",
+    color: "cyan",
   },
 };
+
+function ConnectorCard({
+  connector,
+  onConnect,
+  onDisconnect,
+  busy,
+}: {
+  connector: ConnectorStatus;
+  onConnect?: () => void;
+  onDisconnect?: () => void;
+  busy: boolean;
+}) {
+  const meta = PROVIDER_META[connector.provider] ?? {
+    label: connector.provider,
+    description: "Integration",
+    color: "default",
+  };
+  const isGitHub = connector.provider === "github";
+  const available = connector.configured || connector.connected;
+
+  return (
+    <div
+      className={cn(
+        "card-elevated flex flex-col gap-5 rounded-2xl p-5 transition-all duration-300",
+        connector.connected &&
+          "border-emerald-400/20 shadow-[0_0_30px_rgba(52,211,153,0.05)]",
+        !available && "opacity-60",
+      )}
+    >
+      {/* Header */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div
+            className={cn(
+              "flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border",
+              connector.connected
+                ? "border-emerald-400/20 bg-emerald-400/[0.08]"
+                : "border-white/[0.1] bg-white/[0.04]",
+            )}
+          >
+            {isGitHub ? (
+              <GithubIcon
+                className={cn(connector.connected ? "text-white" : "text-white/50")}
+              />
+            ) : (
+              <Plug
+                className={cn(
+                  "h-5 w-5",
+                  connector.connected ? "text-emerald-300" : "text-white/30",
+                )}
+              />
+            )}
+          </div>
+          <div>
+            <h2 className="font-display text-[15px] font-semibold text-white">{meta.label}</h2>
+            {connector.connected && connector.login && (
+              <p className="mt-0.5 font-mono text-[10px] text-white/40">@{connector.login}</p>
+            )}
+          </div>
+        </div>
+
+        <span
+          className={cn(
+            connector.connected
+              ? "badge-emerald"
+              : connector.configured
+                ? "badge-muted"
+                : "badge-muted opacity-50",
+          )}
+        >
+          {connector.connected ? (
+            <>
+              <Check className="mr-1 h-2.5 w-2.5" />
+              Connected
+            </>
+          ) : connector.configured ? (
+            "Available"
+          ) : (
+            "Coming soon"
+          )}
+        </span>
+      </div>
+
+      {/* Description */}
+      <p className="text-sm leading-relaxed text-white/45">{meta.description}</p>
+
+      {/* Actions */}
+      {isGitHub && (
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-white/[0.06] pt-4">
+          {!connector.configured && (
+            <p className="text-xs text-white/35">
+              Add{" "}
+              <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-white/50">
+                GITHUB_CLIENT_ID
+              </code>{" "}
+              +{" "}
+              <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-white/50">
+                GITHUB_CLIENT_SECRET
+              </code>{" "}
+              to backend <code className="font-mono text-white/40">.env</code>.
+            </p>
+          )}
+          {connector.configured && !connector.connected && (
+            <Button variant="cyan" size="sm" onClick={onConnect} disabled={busy}>
+              Connect GitHub
+            </Button>
+          )}
+          {connector.connected && meta.href && (
+            <Link
+              href={meta.href}
+              className="inline-flex h-9 items-center gap-2 rounded-xl border border-white/[0.1] bg-white/[0.06] px-4 text-sm font-medium text-white/80 transition hover:bg-white/[0.1] hover:text-white"
+            >
+              Browse repositories
+              <ExternalLink className="h-3.5 w-3.5 opacity-60" />
+            </Link>
+          )}
+          {connector.connected && (
+            <Button variant="ghost" size="sm" onClick={onDisconnect} disabled={busy}>
+              Disconnect
+            </Button>
+          )}
+        </div>
+      )}
+
+      {!isGitHub && !available && (
+        <div className="border-t border-white/[0.06] pt-4">
+          <p className="text-xs text-white/25">Coming in a future release</p>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function ConnectionsPage() {
   const { user } = useAuth();
@@ -95,98 +236,49 @@ export default function ConnectionsPage() {
   return (
     <Container className="py-10">
       <PageHeader
-        eyebrow="Plane 2"
+        eyebrow="Integrations"
         title="Connections"
         description="Connect GitHub for remote indexing, then pair the Prism Agent for local WIP deltas."
+        action={
+          <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
+            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+            Refresh
+          </Button>
+        }
       />
 
       {error && (
-        <p className="mt-6 rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-          {error}
-        </p>
+        <div className="mt-6 rounded-xl border border-red-400/20 bg-red-400/[0.06] px-4 py-3">
+          <p className="text-sm text-red-200/90">{error}</p>
+        </div>
       )}
 
       {loading ? (
-        <p className="mt-10 font-mono text-xs text-white/35">Loading connections…</p>
+        <div className="mt-8 grid gap-4 sm:grid-cols-2">
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="skeleton h-44 rounded-2xl" />
+          ))}
+        </div>
       ) : (
         <div className="mt-8 grid gap-4 sm:grid-cols-2">
-          {connectors.map((connector) => {
-            const meta = PROVIDER_META[connector.provider] ?? {
-              label: connector.provider,
-              description: "Integration",
-            };
-            const isGitHub = connector.provider === "github";
-            return (
-              <div
-                key={connector.provider}
-                className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-5"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    {isGitHub ? (
-                      <GithubIcon className="text-white/70" />
-                    ) : (
-                      <Plug className="h-5 w-5 text-white/40" />
-                    )}
-                    <div>
-                      <h2 className="font-display text-lg font-semibold text-white">{meta.label}</h2>
-                      <p className="mt-1 text-sm text-white/45">{meta.description}</p>
-                    </div>
-                  </div>
-                  <span
-                    className={
-                      connector.connected
-                        ? "rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300"
-                        : "rounded-full bg-white/[0.06] px-2 py-0.5 font-mono text-[10px] text-white/40"
-                    }
-                  >
-                    {connector.connected ? "Connected" : connector.configured ? "Available" : "Soon"}
-                  </span>
-                </div>
-
-                {connector.connected && connector.login && (
-                  <p className="mt-3 font-mono text-[11px] text-white/35">@{connector.login}</p>
-                )}
-
-                <div className="mt-4 flex flex-wrap gap-2">
-                  {isGitHub && !connector.configured && (
-                    <p className="text-xs text-white/40">
-                      Add <span className="font-mono">GITHUB_CLIENT_ID</span> and{" "}
-                      <span className="font-mono">GITHUB_CLIENT_SECRET</span> to backend{" "}
-                      <span className="font-mono">.env</span>, then restart Docker.
-                    </p>
-                  )}
-                  {isGitHub && connector.configured && !connector.connected && (
-                    <Button onClick={() => void connectGitHub()} disabled={busy}>
-                      Connect GitHub
-                    </Button>
-                  )}
-                  {isGitHub && connector.connected && meta.href && (
-                    <Link
-                      href={meta.href}
-                      className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-white/[0.08] px-5 text-sm font-medium text-white transition hover:bg-white/[0.12]"
-                    >
-                      Browse repositories
-                    </Link>
-                  )}
-                  {isGitHub && connector.connected && (
-                    <Button
-                      onClick={() => void disconnect()}
-                      disabled={busy}
-                      className="text-white/50 hover:text-white/80"
-                    >
-                      Disconnect
-                    </Button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+          {connectors.map((connector) => (
+            <ConnectorCard
+              key={connector.provider}
+              connector={connector}
+              onConnect={connector.provider === "github" ? () => void connectGitHub() : undefined}
+              onDisconnect={
+                connector.provider === "github" ? () => void disconnect() : undefined
+              }
+              busy={busy}
+            />
+          ))}
         </div>
       )}
 
       {!loading && user && (
-        <p className="mt-8 font-mono text-[10px] text-white/30">Signed in as {user.email}</p>
+        <p className="mt-10 font-mono text-[10px] text-white/20">
+          Signed in as {user.email}
+        </p>
       )}
     </Container>
   );
