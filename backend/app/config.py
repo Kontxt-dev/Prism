@@ -43,5 +43,25 @@ class Settings(BaseSettings):
     rate_limit_auth_write_max: int = 30
     rate_limit_auth_write_window_sec: int = 60
 
+    intelligence_db_path: str = "/data/intelligence.db"
+    workspace_mount_path: str = "/workspace"
+
+    qdrant_url: str = "http://qdrant:6333"
+    qdrant_api_key: str | None = None
+    qdrant_enabled: bool = True
+
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini/gemini-2.0-flash"
+    gemini_max_rpm: int = 30
+    gemini_summary_daily_cap: int = 500
+
+    github_client_id: str | None = None
+    github_client_secret: str | None = None
+    github_oauth_scopes: str = "repo read:user"
+    github_clone_root: str = "/data/github-clones"
+
+    agent_version: str = "1.0.0"
+    agent_releases_path: str = "/data/agent-releases"
+
 
 settings = Settings()
