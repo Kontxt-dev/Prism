@@ -1,0 +1,118 @@
+from __future__ import annotations
+
+from uuid import UUID
+
+from app.core.enums import IndexStatus, ProjectMode, ProjectSource
+from app.core.logging import get_logger
+from app.db.models.project import Project
+from app.repositories.project_repository import ProjectRepository
+from app.services.github_service import GitHubService
+logger = get_logger(__name__)
+
+
+class ConnectorService:
+    def __init__(
+        self,
+        *,
+        github_service: GitHubService,
+        project_repository: ProjectRepository,
+    ) -> None:
+        self._github = github_service
+        self._projects = project_repository
+
+    async def _loaded_project(self, project: Project) -> Project:
+        """Refresh ORM state so Pydantic can read server defaults (e.g. updated_at)."""
+        await self._projects.session.refresh(project)
+        return project
+
+    async def github_status(self, user_id: UUID) -> dict:
+        conn = await self._github.get_connection(user_id)
+        return {
+            "provider": "github",
+            "configured": self._github.is_configured(),
+            "connected": conn is not None,
+            "login": conn.external_login if conn else None,
+            "scopes": conn.scopes if conn else None,
+        }
+
+    async def list_connectors(self, user_id: UUID) -> list[dict]:
+        github = await self.github_status(user_id)
+        return [
+            github,
+            {"provider": "sentry", "configured": False, "connected": False},
+            {"provider": "jira", "configured": False, "connected": False},
+            {"provider": "cursor", "configured": False, "connected": False},
+        ]
+
+    async def create_github_project(
+        self,
+        *,
+        user_id: UUID,
+        repo_full_name: str,
+        branch: str | None = None,
+        name: str | None = None,
+        device_id: UUID | None = None,
+    ) -> Project:
+        await self._github.ensure_unique_repo(user_id, repo_full_name)
+        repos = await self._github.list_repos(user_id, per_page=100)
+        repo_meta = next((r for r in repos if r["full_name"] == repo_full_name), None)
+        if repo_meta is None:
+            from app.core.exceptions import NotFoundError
+
+            raise NotFoundError("GitHubRepository", repo_full_name)
+
+        default_branch = branch or repo_meta["default_branch"]
+        project = Project(
+            user_id=user_id,
+            device_id=device_id,
+            name=(name or repo_meta["name"]).strip(),
+            root_path="pending",
+            host_root_path=None,
+            source=ProjectSource.GITHUB.value,
+            index_mode=ProjectMode.HYBRID.value if device_id else ProjectMode.GITHUB_ONLY.value,
+            github_repo_full_name=repo_full_name,
+            github_default_branch=default_branch,
+            github_remote_url=repo_meta.get("clone_url"),
+            index_status=IndexStatus.INDEXING_STRUCTURAL.value,
+        )
+        project = await self._projects.add(project)
+        project.root_path = str(self._github.clone_path(user_id, project.id))
+        await self._projects.session.flush()
+
+        from app.intelligence.dependencies import get_intelligence_repository
+
+        get_intelligence_repository().ensure_project(str(project.id))
+        logger.info(
+            "project.created_from_github",
+            project_id=str(project.id),
+            repo=repo_full_name,
+            mode=project.index_mode,
+        )
+        return await self._loaded_project(project)
+
+    async def link_agent_to_github_project(
+        self,
+        *,
+        user_id: UUID,
+        project_id: UUID,
+        device_id: UUID,
+        host_root_path: str,
+    ) -> Project:
+        from pathlib import Path
+
+        project = await self._projects.get_by_id_for_user(project_id, user_id)
+        if project is None:
+            from app.core.exceptions import NotFoundError
+
+            raise NotFoundError("Project", str(project_id))
+        if not project.github_repo_full_name:
+            from app.core.exceptions import ValidationError
+
+            raise ValidationError("Project is not linked to a GitHub repository")
+
+        normalized = str(Path(host_root_path).resolve())
+        project.device_id = device_id
+        project.host_root_path = normalized
+        project.index_mode = ProjectMode.HYBRID.value
+        await self._projects.session.flush()
+        return await self._loaded_project(project)
