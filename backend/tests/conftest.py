@@ -5,8 +5,11 @@ if os.getenv("TEST_DATABASE_URL"):
     os.environ.setdefault("DATABASE_URL", os.environ["TEST_DATABASE_URL"])
 if os.getenv("TEST_REDIS_URL"):
     os.environ.setdefault("REDIS_URL", os.environ["TEST_REDIS_URL"])
+os.environ.setdefault("QDRANT_ENABLED", "false")
+os.environ.setdefault("PRISM_DISABLE_BACKGROUND_SCAN", "1")
 
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -16,6 +19,8 @@ from sqlalchemy.pool import NullPool
 
 from app.api.dependencies import get_db
 from app.config import settings
+from app.infrastructure.redis_client import close_redis, init_redis
+from app.intelligence.dependencies import init_intelligence_store
 from app.main import create_app
 
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", settings.database_url)
@@ -84,7 +89,11 @@ async def db_session(db_engine) -> AsyncGenerator[AsyncSession, None]:
 
 
 @pytest.fixture
-async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
+async def client(db_session: AsyncSession, tmp_path: Path) -> AsyncGenerator[AsyncClient, None]:
+    intelligence_db = tmp_path / "intelligence.db"
+    os.environ["INTELLIGENCE_DB_PATH"] = str(intelligence_db)
+    os.environ["QDRANT_ENABLED"] = "false"
+    init_intelligence_store(intelligence_db)
     app = create_app(testing=True)
 
     async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
@@ -92,8 +101,10 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
 
     app.dependency_overrides[get_db] = override_get_db
 
+    await init_redis()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
         yield ac
 
     app.dependency_overrides.clear()
+    await close_redis()
