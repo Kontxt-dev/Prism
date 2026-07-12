@@ -5,6 +5,7 @@ from uuid import UUID
 from app.core.enums import IndexStatus, ProjectMode, ProjectSource
 from app.core.logging import get_logger
 from app.db.models.project import Project
+from app.repositories.extension_device_repository import ExtensionDeviceRepository
 from app.repositories.project_repository import ProjectRepository
 from app.services.github_service import GitHubService
 logger = get_logger(__name__)
@@ -16,9 +17,11 @@ class ConnectorService:
         *,
         github_service: GitHubService,
         project_repository: ProjectRepository,
+        extension_device_repository: ExtensionDeviceRepository,
     ) -> None:
         self._github = github_service
         self._projects = project_repository
+        self._extension_devices = extension_device_repository
 
     async def _loaded_project(self, project: Project) -> Project:
         """Refresh ORM state so Pydantic can read server defaults (e.g. updated_at)."""
@@ -35,10 +38,23 @@ class ConnectorService:
             "scopes": conn.scopes if conn else None,
         }
 
+    async def chatgpt_status(self, user_id: UUID) -> dict:
+        devices = await self._extension_devices.list_for_user(user_id)
+        active = [d for d in devices if d.is_active]
+        return {
+            "provider": "chatgpt",
+            "configured": True,
+            "connected": len(active) > 0,
+            "login": active[0].name if active else None,
+            "scopes": None,
+        }
+
     async def list_connectors(self, user_id: UUID) -> list[dict]:
         github = await self.github_status(user_id)
+        chatgpt = await self.chatgpt_status(user_id)
         return [
             github,
+            chatgpt,
             {"provider": "sentry", "configured": False, "connected": False},
             {"provider": "jira", "configured": False, "connected": False},
             {"provider": "cursor", "configured": False, "connected": False},

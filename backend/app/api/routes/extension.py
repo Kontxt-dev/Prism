@@ -1,0 +1,111 @@
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, status
+
+from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, enforce_gpt_rate_limit, get_current_user
+from app.api.intelligence_dependencies import (
+    get_current_extension_device,
+    get_extension_device_service,
+    get_gpt_integration_service,
+)
+from app.db.models.extension_device import ExtensionDevice
+from app.db.models.user import User
+from app.schemas.extension import (
+    ExtensionClaimRequest,
+    ExtensionContextRequest,
+    ExtensionContextResponse,
+    ExtensionDeviceDetailResponse,
+    ExtensionDeviceResponse,
+)
+from app.schemas.gpt import GPTCompleteSessionRequest, GPTContextSymbol, GPTSessionResponse
+from app.services.extension_device_service import ExtensionDeviceService
+from app.services.gpt_integration_service import GPTIntegrationService
+
+router = APIRouter(prefix="/extension", tags=["extension"])
+
+
+def _device_detail(
+    device_service: ExtensionDeviceService, device: ExtensionDevice
+) -> ExtensionDeviceDetailResponse:
+    return ExtensionDeviceDetailResponse(
+        id=device.id,
+        name=device.name,
+        token_prefix=device.token_prefix,
+        browser=device.browser,
+        extension_version=device.extension_version,
+        is_online=device_service.is_online(device),
+        last_seen_at=device.last_seen_at,
+        created_at=device.created_at,
+    )
+
+
+@router.post("/pair/claim", response_model=ExtensionDeviceResponse, status_code=status.HTTP_201_CREATED)
+async def claim_extension_pairing_code(
+    body: ExtensionClaimRequest,
+    device_service: ExtensionDeviceService = Depends(get_extension_device_service),
+) -> ExtensionDeviceResponse:
+    device, token = await device_service.claim_pairing_code(
+        code=body.code,
+        browser=body.browser,
+        extension_version=body.extension_version,
+    )
+    response = ExtensionDeviceResponse.model_validate(device)
+    return response.model_copy(update={"device_token": token})
+
+
+@router.get("/devices", response_model=list[ExtensionDeviceDetailResponse])
+async def list_extension_devices(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    device_service: ExtensionDeviceService = Depends(get_extension_device_service),
+) -> list[ExtensionDeviceDetailResponse]:
+    devices = await device_service.list_for_user(current_user.id)
+    return [_device_detail(device_service, device) for device in devices]
+
+
+@router.delete("/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_extension_device(
+    device_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    device_service: ExtensionDeviceService = Depends(get_extension_device_service),
+) -> None:
+    await device_service.revoke_device(current_user.id, device_id)
+
+
+@router.post("/context", response_model=ExtensionContextResponse)
+async def get_extension_context(
+    body: ExtensionContextRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+) -> ExtensionContextResponse:
+    result = await gpt_service.get_context(
+        device.user_id,
+        project_id=body.project_id,
+        project_name=body.project_name,
+        query=body.query,
+        limit=body.limit,
+        external_conversation_id=body.external_conversation_id,
+    )
+    return ExtensionContextResponse(
+        session_id=result["session"].id,
+        project_id=result["project"].id,
+        project_name=result["project"].name,
+        query=body.query,
+        symbols=[GPTContextSymbol(**s) for s in result["symbols"]],
+    )
+
+
+@router.post("/sessions/{session_id}/complete", response_model=GPTSessionResponse)
+async def complete_extension_session(
+    session_id: UUID,
+    body: GPTCompleteSessionRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+) -> GPTSessionResponse:
+    session = await gpt_service.complete_session(device.user_id, session_id, body.response_summary)
+    return GPTSessionResponse(
+        session_id=session.id, status=session.status, completed_at=session.completed_at
+    )

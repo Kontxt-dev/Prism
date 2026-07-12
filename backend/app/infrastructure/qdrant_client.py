@@ -78,9 +78,9 @@ class VectorStore:
         query_vector: list[float],
         limit: int = 20,
     ) -> list[tuple[str, float]]:
-        results = self._client.search(
+        response = self._client.query_points(
             collection_name=COLLECTION,
-            query_vector=query_vector,
+            query=query_vector,
             limit=limit,
             query_filter=qmodels.Filter(
                 must=[
@@ -92,7 +92,7 @@ class VectorStore:
             ),
         )
         hits: list[tuple[str, float]] = []
-        for hit in results:
+        for hit in response.points:
             payload = hit.payload or {}
             symbol_id = payload.get("symbol_id")
             if symbol_id:

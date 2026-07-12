@@ -265,6 +265,35 @@ export async function revokeAgentDevice(accessToken: string, deviceId: string): 
   }
 }
 
+export interface ExtensionDeviceDetail {
+  id: string;
+  name: string;
+  token_prefix: string;
+  browser?: string | null;
+  extension_version?: string | null;
+  is_online: boolean;
+  last_seen_at?: string | null;
+  created_at: string;
+}
+
+export async function listExtensionDevices(accessToken: string): Promise<ExtensionDeviceDetail[]> {
+  const res = await fetch(apiUrl("/api/v1/extension/devices"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ExtensionDeviceDetail[]>(res);
+}
+
+export async function revokeExtensionDevice(accessToken: string, deviceId: string): Promise<void> {
+  const res = await fetch(apiUrl(`/api/v1/extension/devices/${deviceId}`), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
 export async function deleteProject(accessToken: string, projectId: string): Promise<void> {
   const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}`), {
     method: "DELETE",
@@ -417,6 +446,13 @@ export interface ConnectorStatus {
   scopes?: string | null;
 }
 
+export interface ApiKeyIssueResponse {
+  user_id: string;
+  api_key: string;
+  api_key_prefix: string;
+  message: string;
+}
+
 export interface GitHubRepo {
   id: number;
   full_name: string;
@@ -444,6 +480,17 @@ export async function getGitHubAuthorizeUrl(accessToken: string): Promise<string
   });
   const body = await parseResponse<{ authorize_url: string }>(res);
   return body.authorize_url;
+}
+
+export async function issueApiKey(
+  accessToken: string,
+  userId: string,
+): Promise<ApiKeyIssueResponse> {
+  const res = await fetch(apiUrl(`/api/v1/users/${userId}/api-key`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<ApiKeyIssueResponse>(res);
 }
 
 export async function disconnectGitHub(accessToken: string): Promise<void> {

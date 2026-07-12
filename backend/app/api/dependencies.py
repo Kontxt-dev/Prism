@@ -40,6 +40,13 @@ async def enforce_auth_write_rate_limit(
     await rate_limiter.enforce(request, get_rate_limit_policy("auth_write"))
 
 
+async def enforce_gpt_rate_limit(
+    request: Request,
+    rate_limiter: RateLimitService = Depends(get_rate_limit_service),
+) -> None:
+    await rate_limiter.enforce(request, get_rate_limit_policy("gpt_action"))
+
+
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     async for session in get_db_session():
         try:

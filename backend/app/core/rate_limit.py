@@ -32,6 +32,10 @@ class RateLimitPolicy:
     def auth_write(cls, *, max_requests: int, window_seconds: int) -> "RateLimitPolicy":
         return cls("auth_write", RateLimitScope.API_KEY, max_requests, window_seconds)
 
+    @classmethod
+    def gpt_action(cls, *, max_requests: int, window_seconds: int) -> "RateLimitPolicy":
+        return cls("gpt_action", RateLimitScope.API_KEY, max_requests, window_seconds)
+
 
 @dataclass(frozen=True, slots=True)
 class RateLimitResult:
