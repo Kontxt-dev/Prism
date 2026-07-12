@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+from fastapi import Depends
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from app.api.dependencies import get_db, get_user_service
+from app.core.exceptions import ForbiddenError, UnauthorizedError
+from app.db.models.agent_device import AgentDevice
+from app.db.models.user import User
+from app.intelligence.dependencies import get_intelligence_repository
+from app.intelligence.repository import IntelligenceRepository
+from app.intelligence.services import QueryService
+from app.repositories.agent_device_repository import AgentDeviceRepository
+from app.repositories.oauth_connection_repository import OAuthConnectionRepository
+from app.repositories.project_repository import ProjectRepository
+from app.services.agent_device_service import AgentDeviceService
+from app.services.connector_service import ConnectorService
+from app.services.github_service import GitHubService
+from app.services.project_service import ProjectService
+from app.services.user_service import UserService
+from sqlalchemy.ext.asyncio import AsyncSession
+
+_device_bearer = HTTPBearer(auto_error=False)
+
+
+def get_project_repository(session: AsyncSession = Depends(get_db)) -> ProjectRepository:
+    return ProjectRepository(session)
+
+
+def get_agent_device_repository(session: AsyncSession = Depends(get_db)) -> AgentDeviceRepository:
+    return AgentDeviceRepository(session)
+
+
+def get_oauth_connection_repository(session: AsyncSession = Depends(get_db)) -> OAuthConnectionRepository:
+    return OAuthConnectionRepository(session)
+
+
+def get_github_service(
+    oauth_repository: OAuthConnectionRepository = Depends(get_oauth_connection_repository),
+    project_repository: ProjectRepository = Depends(get_project_repository),
+) -> GitHubService:
+    return GitHubService(oauth_repository, project_repository)
+
+
+def get_connector_service(
+    github_service: GitHubService = Depends(get_github_service),
+    project_repository: ProjectRepository = Depends(get_project_repository),
+) -> ConnectorService:
+    return ConnectorService(github_service=github_service, project_repository=project_repository)
+
+
+def get_project_service(
+    project_repository: ProjectRepository = Depends(get_project_repository),
+) -> ProjectService:
+    return ProjectService(project_repository)
+
+
+def get_agent_device_service(
+    device_repository: AgentDeviceRepository = Depends(get_agent_device_repository),
+) -> AgentDeviceService:
+    return AgentDeviceService(device_repository)
+
+
+def get_query_service(
+    repository: IntelligenceRepository = Depends(get_intelligence_repository),
+) -> QueryService:
+    return QueryService(repository)
+
+
+async def get_current_agent_device(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_device_bearer),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> AgentDevice:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise UnauthorizedError("Device token required")
+    return await device_service.authenticate(credentials.credentials)
+
+
+async def get_agent_user(
+    device: AgentDevice = Depends(get_current_agent_device),
+    user_service: UserService = Depends(get_user_service),
+) -> User:
+    user = await user_service.get_by_id(str(device.user_id))
+    if user is None or not user.is_active:
+        raise ForbiddenError("Device owner account is inactive")
+    return user

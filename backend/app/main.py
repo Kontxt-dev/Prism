@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import FastAPI
@@ -17,7 +18,9 @@ from app.config import settings
 from app.core.exceptions import DomainError
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_db, init_db
+from app.infrastructure.qdrant_client import close_vector_store, init_vector_store
 from app.infrastructure.redis_client import close_redis, init_redis
+from app.intelligence.dependencies import init_intelligence_store
 from app.services.rate_limit_service import init_rate_limit_service, refresh_rate_limit_policies
 from app.services.session_service import init_session_service
 
@@ -46,7 +49,10 @@ def _cors_origins() -> list[str]:
 @asynccontextmanager
 async def test_lifespan(app: FastAPI):
     configure_logging()
+    await init_redis()
+    init_intelligence_store(Path(settings.intelligence_db_path))
     yield
+    await close_redis()
 
 
 @asynccontextmanager
@@ -54,8 +60,11 @@ async def lifespan(app: FastAPI):
     configure_logging()
     await init_redis()
     await init_db()
+    init_intelligence_store(Path(settings.intelligence_db_path))
+    init_vector_store()
     logger.info("app.started", version=settings.app_version, debug=settings.debug)
     yield
+    close_vector_store()
     await close_db()
     await close_redis()
     logger.info("app.stopped")
@@ -73,7 +82,7 @@ def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None)
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="Prism API — authentication and authorization.",
+        description="Prism API — authentication, codebase intelligence, and orchestration.",
         lifespan=test_lifespan if testing else lifespan,
     )
 

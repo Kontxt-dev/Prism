@@ -1,12 +1,17 @@
 from fastapi import APIRouter
 
-from app.api.routes import auth, health
+from app.api.routes import agent_releases, auth, connectors, health, intelligence
 from app.config import settings
 
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(health.router)
+api_router.include_router(agent_releases.router)
 api_router.include_router(auth.router)
 api_router.include_router(auth.users_router)
+api_router.include_router(connectors.router)
+api_router.include_router(intelligence.router)
+api_router.include_router(intelligence.agent_router)
+api_router.include_router(intelligence.intelligence_router)
 
 
 @api_router.get("/")
