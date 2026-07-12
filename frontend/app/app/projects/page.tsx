@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { EmptyState, PageHeader } from "@/components/app/app-shell";
 import { AgentDownload } from "@/components/app/agent-download";
+import { WorkContextPanel } from "@/components/app/work-context-panel";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import { Input } from "@/components/ui/input";
@@ -856,6 +857,10 @@ export default function ProjectsPage() {
           </div>
         )}
       </section>
+
+      {selected && accessToken && (
+        <WorkContextPanel accessToken={accessToken} projectId={selected.id} />
+      )}
 
       {/* ── SEARCH ──────────────────────────────────────────── */}
       {selected && selected.symbol_count > 0 && (
