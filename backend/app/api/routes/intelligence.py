@@ -1,0 +1,456 @@
+from uuid import UUID
+
+from fastapi import APIRouter, BackgroundTasks, Depends, status
+
+from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user
+from app.api.intelligence_dependencies import (
+    get_agent_device_service,
+    get_agent_user,
+    get_current_agent_device,
+    get_project_repository,
+    get_project_service,
+    get_query_service,
+)
+from app.repositories.project_repository import ProjectRepository
+from app.tasks.github_tasks import run_github_index
+from app.core.enums import ProjectSource
+from app.db.models.agent_device import AgentDevice
+from app.db.models.user import User
+from app.schemas.intelligence import (
+    AgentClaimRequest,
+    AgentDeviceDetailResponse,
+    AgentDeviceResponse,
+    AgentHeartbeatRequest,
+    AgentHeartbeatResponse,
+    AgentPairRequest,
+    IndexBatchRequest,
+    IndexBatchResponse,
+    PairingCodeResponse,
+    ProjectCreateRequest,
+    ProjectFromDeviceRequest,
+    ProjectResponse,
+    ProjectStatusResponse,
+    SearchHit,
+    SearchResponse,
+    SymbolContextResponse,
+    SymbolResponse,
+    GraphInsightsResponse,
+    GraphDiffResponse,
+    CommunitySummary,
+)
+from app.services.agent_device_service import AgentDeviceService
+from app.services.project_service import ProjectService
+from app.intelligence.services import QueryService
+
+router = APIRouter(prefix="/registry", tags=["registry"])
+agent_router = APIRouter(prefix="/agent", tags=["agent"])
+intelligence_router = APIRouter(prefix="/intelligence", tags=["intelligence"])
+
+
+@router.post("/projects", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
+async def connect_project(
+    body: ProjectCreateRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectResponse:
+    project = await project_service.create_project(
+        user_id=current_user.id,
+        name=body.name,
+        root_path=body.root_path,
+        host_root_path=body.host_root_path,
+        source=ProjectSource.MANUAL,
+    )
+    return ProjectResponse.model_validate(project)
+
+
+@router.get("/projects", response_model=list[ProjectResponse])
+async def list_projects(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> list[ProjectResponse]:
+    projects = await project_service.list_for_user(current_user.id)
+    return [ProjectResponse.model_validate(p) for p in projects]
+
+
+@router.get("/projects/{project_id}", response_model=ProjectResponse)
+async def get_project(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectResponse:
+    project = await project_service.get_for_user(current_user.id, project_id)
+    return ProjectResponse.model_validate(project)
+
+
+@router.get("/projects/{project_id}/status", response_model=ProjectStatusResponse)
+async def get_project_status(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> ProjectStatusResponse:
+    project = await project_service.get_for_user(current_user.id, project_id)
+    intel = query_service.get_status(project_id)
+    return ProjectStatusResponse(
+        project_id=project.id,
+        index_status=project.index_status,
+        merkle_root=project.merkle_root or (intel or {}).get("merkle_root"),
+        index_generation=project.index_generation,
+        file_count=project.file_count,
+        symbol_count=project.symbol_count,
+        last_synced_at=project.last_synced_at,
+    )
+
+
+@router.post("/projects/from-device", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
+async def connect_project_from_device(
+    body: ProjectFromDeviceRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> ProjectResponse:
+    device = await device_service.get_for_user(current_user.id, body.device_id)
+    project = await project_service.create_project_from_device(
+        user_id=current_user.id,
+        device_id=device.id,
+        name=body.name,
+        host_root_path=body.host_root_path,
+    )
+    await device_service.queue_index_command(
+        device_id=device.id,
+        project_id=project.id,
+        root_path=project.host_root_path or project.root_path,
+    )
+    device.last_project_id = project.id
+    return ProjectResponse.model_validate(project)
+
+
+@router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_project(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> None:
+    await project_service.delete_project(current_user.id, project_id)
+
+
+@router.post("/projects/{project_id}/reindex", response_model=ProjectResponse)
+async def reindex_project(
+    project_id: UUID,
+    background_tasks: BackgroundTasks,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    project_repository: ProjectRepository = Depends(get_project_repository),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> ProjectResponse:
+    project = await project_service.trigger_reindex(current_user.id, project_id)
+    await project_repository.session.commit()
+    if project.source == ProjectSource.GITHUB.value and project.github_repo_full_name:
+        background_tasks.add_task(
+            run_github_index,
+            project.id,
+            current_user.id,
+            project.github_repo_full_name,
+            project.github_default_branch or "main",
+        )
+    if project.source == ProjectSource.AGENT.value and project.device_id:
+        await device_service.queue_index_command(
+            device_id=project.device_id,
+            project_id=project.id,
+            root_path=project.host_root_path or project.root_path,
+        )
+    elif project.source == ProjectSource.GITHUB.value and project.device_id:
+        await device_service.queue_index_command(
+            device_id=project.device_id,
+            project_id=project.id,
+            root_path=project.host_root_path or project.root_path,
+        )
+    return ProjectResponse.model_validate(project)
+
+
+@agent_router.post("/pairing-code", response_model=PairingCodeResponse)
+async def create_pairing_code(
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> PairingCodeResponse:
+    code, expires_at = await device_service.create_pairing_code(current_user.id)
+    return PairingCodeResponse(code=code, expires_at=expires_at)
+
+
+@agent_router.post("/pair/claim", response_model=AgentDeviceResponse, status_code=status.HTTP_201_CREATED)
+async def claim_pairing_code(
+    body: AgentClaimRequest,
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> AgentDeviceResponse:
+    device, token = await device_service.claim_pairing_code(
+        code=body.code,
+        hostname=body.hostname,
+        agent_version=body.agent_version,
+        system_info=body.system_info,
+    )
+    response = AgentDeviceResponse.model_validate(device)
+    return response.model_copy(update={"device_token": token})
+
+
+@agent_router.get("/devices", response_model=list[AgentDeviceDetailResponse])
+async def list_agent_devices(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> list[AgentDeviceDetailResponse]:
+    devices = await device_service.list_for_user(current_user.id)
+    return [_device_detail(device_service, device) for device in devices]
+
+
+@agent_router.get("/devices/{device_id}", response_model=AgentDeviceDetailResponse)
+async def get_agent_device(
+    device_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> AgentDeviceDetailResponse:
+    device = await device_service.get_for_user(current_user.id, device_id)
+    return _device_detail(device_service, device)
+
+
+@agent_router.delete("/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_agent_device(
+    device_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> None:
+    await device_service.revoke_device(current_user.id, device_id)
+
+
+@agent_router.post("/heartbeat", response_model=AgentHeartbeatResponse)
+async def agent_heartbeat(
+    body: AgentHeartbeatRequest,
+    device: AgentDevice = Depends(get_current_agent_device),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+    project_service: ProjectService = Depends(get_project_service),
+) -> AgentHeartbeatResponse:
+    await device_service.heartbeat(
+        device,
+        system_info=body.system_info,
+        repos=body.repos,
+        agent_version=body.agent_version,
+    )
+    host_root = None
+    if body.repos:
+        for repo in body.repos:
+            if repo.get("path"):
+                host_root = repo["path"]
+                break
+    linked = await project_service.try_auto_link_device(
+        user_id=device.user_id,
+        device_id=device.id,
+        repos=body.repos,
+        host_root_path=host_root,
+    )
+    command = await device_service.pop_pending_command(device.id)
+    if command is None and linked is not None:
+        project = await project_service.get_for_user(device.user_id, linked)
+        command = {
+            "action": "index",
+            "project_id": str(linked),
+            "root_path": project.host_root_path or project.root_path,
+        }
+    return AgentHeartbeatResponse(device_id=device.id, online=True, command=command)
+
+
+@agent_router.get("/projects/{project_id}/remote-hashes")
+async def get_remote_hashes(
+    project_id: UUID,
+    device: AgentDevice = Depends(get_current_agent_device),
+    agent_user: User = Depends(get_agent_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> dict[str, str]:
+    await project_service.get_for_user(agent_user.id, project_id)
+    return project_service.get_remote_hashes(project_id)
+
+
+@agent_router.post("/pair", response_model=AgentDeviceResponse, status_code=status.HTTP_201_CREATED)
+async def pair_agent(
+    body: AgentPairRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> AgentDeviceResponse:
+    device, token = await device_service.pair_device(
+        user_id=current_user.id,
+        name=body.name,
+        host_info=body.host_info,
+    )
+    response = AgentDeviceResponse.model_validate(device)
+    return response.model_copy(update={"device_token": token})
+
+
+@agent_router.post("/index/batch", response_model=IndexBatchResponse)
+async def ingest_index_batch(
+    body: IndexBatchRequest,
+    device: AgentDevice = Depends(get_current_agent_device),
+    agent_user: User = Depends(get_agent_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> IndexBatchResponse:
+    project, file_count, symbol_count = await project_service.apply_agent_batch(
+        user_id=agent_user.id,
+        project_id=body.project_id,
+        batch=body.model_dump(),
+    )
+    device.last_project_id = project.id
+    return IndexBatchResponse(
+        project_id=project.id,
+        applied=True,
+        index_generation=project.index_generation,
+        file_count=file_count,
+        symbol_count=symbol_count,
+        index_status=project.index_status,
+    )
+
+
+@intelligence_router.get("/projects/{project_id}/symbols/resolve", response_model=SymbolResponse)
+async def resolve_symbol(
+    project_id: UUID,
+    path: str,
+    line: int,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> SymbolResponse:
+    await project_service.get_for_user(current_user.id, project_id)
+    row = query_service.resolve_symbol(project_id, path, line)
+    if row is None:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Symbol", f"{path}:{line}")
+    return SymbolResponse(
+        symbol_id=row["symbol_id"],
+        qualified_name=row["qualified_name"],
+        file_path=row["file_path"],
+        kind=row["kind"],
+        name=row["name"],
+        start_line=row["start_line"],
+        end_line=row["end_line"],
+        signature=row.get("signature"),
+        summary=row.get("summary"),
+    )
+
+
+@intelligence_router.get("/projects/{project_id}/symbols/{symbol_id}/context", response_model=SymbolContextResponse)
+async def get_symbol_context(
+    project_id: UUID,
+    symbol_id: str,
+    hops: int = 2,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> SymbolContextResponse:
+    await project_service.get_for_user(current_user.id, project_id)
+    ctx = query_service.get_context(project_id, symbol_id, hops=hops)
+    symbol = ctx.get("symbol")
+    return SymbolContextResponse(
+        symbol=_to_symbol(symbol) if symbol else None,
+        callers=[_to_symbol(row) for row in ctx.get("callers", [])],
+        callees=[_to_symbol(row) for row in ctx.get("callees", [])],
+        unresolved_edges=ctx.get("unresolved_edges", []),
+    )
+
+
+@intelligence_router.get("/projects/{project_id}/insights", response_model=GraphInsightsResponse)
+async def get_project_insights(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> GraphInsightsResponse:
+    await project_service.get_for_user(current_user.id, project_id)
+    raw = query_service.get_insights(project_id)
+    return GraphInsightsResponse(**raw)
+
+
+@intelligence_router.get("/projects/{project_id}/graph-diff", response_model=GraphDiffResponse)
+async def get_graph_diff(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> GraphDiffResponse:
+    await project_service.get_for_user(current_user.id, project_id)
+    diff = query_service.get_graph_diff(project_id)
+    if diff is None:
+        return GraphDiffResponse()
+    return GraphDiffResponse(**diff)
+
+
+@intelligence_router.get("/projects/{project_id}/communities", response_model=list[CommunitySummary])
+async def get_communities(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> list[CommunitySummary]:
+    await project_service.get_for_user(current_user.id, project_id)
+    return [CommunitySummary(**c) for c in query_service.get_communities(project_id)]
+
+
+@intelligence_router.get("/projects/{project_id}/search", response_model=SearchResponse)
+async def search_symbols(
+    project_id: UUID,
+    q: str,
+    mode: str = "hybrid",
+    limit: int = 20,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> SearchResponse:
+    await project_service.get_for_user(current_user.id, project_id)
+    hits = await query_service.search(project_id, q, limit=limit, mode=mode)
+    return SearchResponse(
+        query=q,
+        mode=mode,
+        hits=[SearchHit(**hit) for hit in hits],
+    )
+
+
+def _to_symbol(row: dict) -> SymbolResponse:
+    return SymbolResponse(
+        symbol_id=row["symbol_id"],
+        qualified_name=row["qualified_name"],
+        file_path=row["file_path"],
+        kind=row["kind"],
+        name=row["name"],
+        start_line=row["start_line"],
+        end_line=row["end_line"],
+        signature=row.get("signature"),
+        summary=row.get("summary"),
+    )
+
+
+def _device_detail(device_service: AgentDeviceService, device: AgentDevice) -> AgentDeviceDetailResponse:
+    return AgentDeviceDetailResponse(
+        id=device.id,
+        name=device.name,
+        token_prefix=device.token_prefix,
+        hostname=device.hostname,
+        agent_version=device.agent_version,
+        system_json=device.system_json,
+        repos_json=device.repos_json,
+        is_online=device_service.is_online(device),
+        last_seen_at=device.last_seen_at,
+        created_at=device.created_at,
+    )
