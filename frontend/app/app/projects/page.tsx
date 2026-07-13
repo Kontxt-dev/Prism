@@ -120,62 +120,82 @@ function DeviceCard({
   device,
   selected,
   onClick,
+  onRemove,
+  busy,
 }: {
   device: AgentDeviceDetail;
   selected: boolean;
   onClick: () => void;
+  onRemove?: () => void;
+  busy?: boolean;
 }) {
   const os = device.system_json?.os as string | undefined;
   const arch = device.system_json?.arch as string | undefined;
+  const repoCount = device.repos_json?.length ?? 0;
 
   return (
-    <button
-      type="button"
-      onClick={onClick}
+    <div
       className={cn(
-        "w-full rounded-2xl border p-4 text-left transition-all duration-200 ease-premium",
+        "relative w-full rounded-2xl border p-4 text-left transition-all duration-200 ease-premium",
         selected
           ? "border-cyan-400/30 bg-cyan-400/[0.06] shadow-[0_0_24px_rgba(34,211,238,0.08)]"
           : "border-white/[0.08] bg-white/[0.02] hover:border-white/[0.13] hover:bg-white/[0.04]",
       )}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div
-            className={cn(
-              "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border",
-              selected ? "border-cyan-400/20 bg-cyan-400/10" : "border-white/[0.08] bg-white/[0.04]",
-            )}
-          >
-            <Monitor className={cn("h-4 w-4", selected ? "text-cyan-300" : "text-white/40")} />
-          </div>
-          <div>
-            <p className="font-medium text-sm text-white leading-tight">
-              {device.hostname || device.name}
-            </p>
-            {(os || arch) && (
-              <p className="mt-0.5 font-mono text-[10px] text-white/35">
-                {[os, arch].filter(Boolean).join(" · ")}
-                {device.agent_version && ` · v${device.agent_version}`}
+      <button type="button" onClick={onClick} className="w-full text-left">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div
+              className={cn(
+                "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border",
+                selected ? "border-cyan-400/20 bg-cyan-400/10" : "border-white/[0.08] bg-white/[0.04]",
+              )}
+            >
+              <Monitor className={cn("h-4 w-4", selected ? "text-cyan-300" : "text-white/40")} />
+            </div>
+            <div>
+              <p className="font-medium text-sm text-white leading-tight">
+                {device.hostname || device.name}
               </p>
+              {(os || arch) && (
+                <p className="mt-0.5 font-mono text-[10px] text-white/35">
+                  {[os, arch].filter(Boolean).join(" · ")}
+                  {device.agent_version && ` · v${device.agent_version}`}
+                  {repoCount > 0 && ` · ${repoCount} repos`}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+            {device.is_online ? (
+              <>
+                <div className="dot-online" />
+                <span className="font-mono text-[10px] text-emerald-300">Online</span>
+              </>
+            ) : (
+              <>
+                <div className="dot-offline" />
+                <span className="font-mono text-[10px] text-white/30">Offline</span>
+              </>
             )}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
-          {device.is_online ? (
-            <>
-              <div className="dot-online" />
-              <span className="font-mono text-[10px] text-emerald-300">Online</span>
-            </>
-          ) : (
-            <>
-              <div className="dot-offline" />
-              <span className="font-mono text-[10px] text-white/30">Offline</span>
-            </>
-          )}
-        </div>
-      </div>
-    </button>
+      </button>
+      {!device.is_online && onRemove && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemove();
+          }}
+          className="absolute bottom-3 right-3 flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2 py-1 font-mono text-[9px] uppercase tracking-wider text-white/40 transition-colors hover:border-red-400/30 hover:bg-red-400/[0.06] hover:text-red-200 disabled:opacity-50"
+        >
+          <Trash2 className="h-3 w-3" />
+          Remove
+        </button>
+      )}
+    </div>
   );
 }
 
