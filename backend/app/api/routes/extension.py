@@ -7,9 +7,11 @@ from app.api.intelligence_dependencies import (
     get_current_extension_device,
     get_extension_device_service,
     get_gpt_integration_service,
+    get_project_repository,
 )
 from app.db.models.extension_device import ExtensionDevice
 from app.db.models.user import User
+from app.repositories.project_repository import ProjectRepository
 from app.schemas.extension import (
     ExtensionClaimRequest,
     ExtensionContextRequest,
@@ -17,7 +19,7 @@ from app.schemas.extension import (
     ExtensionDeviceDetailResponse,
     ExtensionDeviceResponse,
 )
-from app.schemas.gpt import GPTCompleteSessionRequest, GPTContextSymbol, GPTSessionResponse
+from app.schemas.gpt import GPTCompleteSessionRequest, GPTContextSymbol, GPTProjectSummary, GPTSessionResponse
 from app.services.extension_device_service import ExtensionDeviceService
 from app.services.gpt_integration_service import GPTIntegrationService
 
@@ -71,6 +73,16 @@ async def revoke_extension_device(
     device_service: ExtensionDeviceService = Depends(get_extension_device_service),
 ) -> None:
     await device_service.revoke_device(current_user.id, device_id)
+
+
+@router.get("/projects", response_model=list[GPTProjectSummary])
+async def list_extension_projects(
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    project_repository: ProjectRepository = Depends(get_project_repository),
+) -> list[GPTProjectSummary]:
+    projects = await project_repository.list_for_user(device.user_id, limit=200)
+    return [GPTProjectSummary.model_validate(p) for p in projects]
 
 
 @router.post("/context", response_model=ExtensionContextResponse)

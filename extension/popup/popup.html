@@ -18,7 +18,17 @@
 
       <div id="paired" class="state hidden">
         <p class="ok">Connected as <span id="deviceName"></span></p>
-        <p class="muted">Open chatgpt.com — the Prism button will appear near the compose box.</p>
+
+        <label class="label" for="projectSelect">Active project</label>
+        <select id="projectSelect"></select>
+        <p id="projectHint" class="muted"></p>
+
+        <label class="toggle-row">
+          <input type="checkbox" id="autoAttachToggle" checked />
+          <span>Auto-attach context to every message</span>
+        </label>
+
+        <p class="muted">On chatgpt.com, just type and send as normal — context attaches automatically. Click the Prism pill to toggle this on/off anytime.</p>
         <button id="unpairBtn" class="secondary">Disconnect</button>
       </div>
 

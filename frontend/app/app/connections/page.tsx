@@ -15,6 +15,7 @@ import {
   getGitHubAuthorizeUrl,
   listConnectors,
   listExtensionDevices,
+  revokeExtensionDevice,
   type ConnectorStatus,
   type ExtensionDeviceDetail,
 } from "@/lib/api";
@@ -88,6 +89,20 @@ function ChatGPTExtensionPanel({ accessToken }: { accessToken: string }) {
     }
   };
 
+  const disconnect = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await Promise.all(devices.map((d) => revokeExtensionDevice(accessToken, d.id)));
+      setCode(null);
+      await refreshDevices();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const paired = devices.length > 0;
 
   return (
@@ -95,12 +110,17 @@ function ChatGPTExtensionPanel({ accessToken }: { accessToken: string }) {
       {error && <p className="text-xs text-red-300/90">{error}</p>}
 
       {paired ? (
-        <div className="rounded-lg border border-emerald-400/20 bg-emerald-400/[0.05] px-3 py-2">
-          <p className="text-[11px] text-emerald-300/90">
-            Extension paired — {devices[0].name}
-            {devices[0].is_online ? " (online)" : ""}. Ask ChatGPT anything on a connected
-            project; Prism context is injected automatically.
-          </p>
+        <div className="space-y-2">
+          <div className="rounded-lg border border-emerald-400/20 bg-emerald-400/[0.05] px-3 py-2">
+            <p className="text-[11px] text-emerald-300/90">
+              Extension paired — {devices[0].name}
+              {devices[0].is_online ? " (online)" : ""}. Ask ChatGPT anything on a connected
+              project; Prism context is injected automatically.
+            </p>
+          </div>
+          <Button variant="ghost" size="sm" onClick={() => void disconnect()} disabled={busy}>
+            Disconnect
+          </Button>
         </div>
       ) : code ? (
         <div className="space-y-2">

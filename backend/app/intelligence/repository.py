@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -8,9 +9,27 @@ from app.core.enums import RecordStatus
 from app.intelligence.hashing import edge_id, file_id, symbol_id
 from app.intelligence.store import IntelligenceStore
 
+_FTS_TOKEN_RE = re.compile(r"\w+")
+
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _sanitize_fts_query(query: str) -> str:
+    """Build a safe FTS5 MATCH expression from free-text user input.
+
+    Raw natural-language text (punctuation, quotes, operators like AND/NOT)
+    is not valid FTS5 query syntax and raises sqlite3.OperationalError.
+    Each token is double-quoted so FTS5 treats it as a literal string
+    rather than a keyword (AND/OR/NOT/NEAR) or column-filter syntax, then
+    OR-joined for broad recall on natural-language questions.
+    """
+    tokens = _FTS_TOKEN_RE.findall(query)
+    if not tokens:
+        return '""'
+    quoted = ['"{}"'.format(t.replace('"', '""')) for t in tokens]
+    return " OR ".join(quoted)
 
 
 class IntelligenceRepository:
@@ -461,6 +480,7 @@ class IntelligenceRepository:
         return dict(row) if row else None
 
     def search_fts(self, project_id: str, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        safe_query = _sanitize_fts_query(query)
         rows = self._store.fetchall(
             """
             SELECT s.*, bm25(symbols_fts) AS score
@@ -470,7 +490,7 @@ class IntelligenceRepository:
             ORDER BY score
             LIMIT ?
             """,
-            (query, project_id, limit),
+            (safe_query, project_id, limit),
         )
         return [dict(r) for r in rows]
 

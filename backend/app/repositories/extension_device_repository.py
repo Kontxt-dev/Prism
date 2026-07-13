@@ -21,7 +21,7 @@ class ExtensionDeviceRepository(BaseRepository[ExtensionDevice]):
     async def list_for_user(self, user_id: UUID) -> list[ExtensionDevice]:
         stmt = (
             select(ExtensionDevice)
-            .where(ExtensionDevice.user_id == user_id)
+            .where(ExtensionDevice.user_id == user_id, ExtensionDevice.is_active.is_(True))
             .order_by(ExtensionDevice.created_at.desc())
         )
         result = await self._session.execute(stmt)

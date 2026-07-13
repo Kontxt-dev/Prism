@@ -31,6 +31,19 @@ async function claimCode(code) {
   return data;
 }
 
+async function listProjects() {
+  const token = await getDeviceToken();
+  if (!token) throw new Error("not_paired");
+  const res = await fetch(`${API_BASE}/api/v1/extension/projects`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(errBody || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
 async function fetchContext(body) {
   const token = await getDeviceToken();
   if (!token) throw new Error("not_paired");
@@ -79,7 +92,44 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           break;
         }
         case "UNPAIR": {
-          await chrome.storage.local.remove(["deviceToken", "deviceName"]);
+          await chrome.storage.local.remove([
+            "deviceToken",
+            "deviceName",
+            "selectedProjectId",
+            "selectedProjectName",
+          ]);
+          sendResponse({ ok: true });
+          break;
+        }
+        case "LIST_PROJECTS": {
+          const data = await listProjects();
+          sendResponse({ ok: true, data });
+          break;
+        }
+        case "SET_SELECTED_PROJECT": {
+          await chrome.storage.local.set({
+            selectedProjectId: msg.projectId,
+            selectedProjectName: msg.projectName,
+          });
+          sendResponse({ ok: true });
+          break;
+        }
+        case "GET_SELECTED_PROJECT": {
+          const { selectedProjectId, selectedProjectName } = await chrome.storage.local.get([
+            "selectedProjectId",
+            "selectedProjectName",
+          ]);
+          sendResponse({ ok: true, projectId: selectedProjectId || null, projectName: selectedProjectName || null });
+          break;
+        }
+        case "GET_AUTO_ATTACH": {
+          const { autoAttachEnabled } = await chrome.storage.local.get("autoAttachEnabled");
+          // Default to enabled — undefined only happens before the user has ever toggled it.
+          sendResponse({ ok: true, enabled: autoAttachEnabled !== false });
+          break;
+        }
+        case "SET_AUTO_ATTACH": {
+          await chrome.storage.local.set({ autoAttachEnabled: !!msg.enabled });
           sendResponse({ ok: true });
           break;
         }
