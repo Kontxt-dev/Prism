@@ -32,6 +32,7 @@ import {
   listAgentDevices,
   listProjects,
   reindexProject,
+  revokeAgentDevice,
   searchSymbols,
   type AgentDeviceDetail,
   type DiscoveredRepo,
@@ -616,6 +617,23 @@ export default function ProjectsPage() {
     }
   };
 
+  const handleDeleteDevice = async (deviceId: string) => {
+    if (!accessToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await revokeAgentDevice(accessToken, deviceId);
+      setDevices((prev) => prev.filter((d) => d.id !== deviceId));
+      if (selectedDeviceId === deviceId) {
+        setSelectedDeviceId(null);
+      }
+    } catch (err) {
+      setError(formatApiError(err, "Failed to remove computer"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDelete = async (projectId: string) => {
     if (!accessToken) return;
     setBusy(true);
@@ -818,6 +836,12 @@ export default function ProjectsPage() {
                 device={device}
                 selected={selectedDeviceId === device.id}
                 onClick={() => setSelectedDeviceId(device.id)}
+                onRemove={
+                  !device.is_online
+                    ? () => void handleDeleteDevice(device.id)
+                    : undefined
+                }
+                busy={busy}
               />
             ))}
           </div>
@@ -836,29 +860,40 @@ export default function ProjectsPage() {
             </div>
           </div>
 
-          {!selectedDevice.is_online ? (
+          {!selectedDevice.is_online && repos.length === 0 ? (
             <div className="rounded-xl border border-amber-400/20 bg-amber-400/[0.06] px-4 py-3">
               <p className="text-sm text-amber-200/80">
-                Computer is offline — open Prism Agent to bring it online.
+                Computer is offline — open Prism Agent to bring it online. If heartbeats fail,
+                check that the API URL in the agent matches your tunnel and that cloudflared is
+                running.
               </p>
             </div>
           ) : repos.length === 0 ? (
             <EmptyState
               icon={FolderGit2}
               title="No repositories found"
-              description="Prism Agent scans your home directory. Heartbeat refreshes every 30 seconds."
+              description="Prism Agent scans common project folders. Heartbeat refreshes every 15 seconds."
             />
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {repos.map((repo) => (
-                <RepoCard
-                  key={repo.path}
-                  repo={repo}
-                  onIndex={() => void handleIndexRepo(repo)}
-                  busy={busy}
-                  alreadyIndexed={indexedPaths.has(repo.path)}
-                />
-              ))}
+            <div className="space-y-4">
+              {!selectedDevice.is_online && (
+                <div className="rounded-xl border border-amber-400/20 bg-amber-400/[0.06] px-4 py-3">
+                  <p className="text-sm text-amber-200/80">
+                    Showing last known repositories — bring the agent online to index.
+                  </p>
+                </div>
+              )}
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {repos.map((repo) => (
+                  <RepoCard
+                    key={repo.path}
+                    repo={repo}
+                    onIndex={() => void handleIndexRepo(repo)}
+                    busy={busy || !selectedDevice.is_online}
+                    alreadyIndexed={indexedPaths.has(repo.path)}
+                  />
+                ))}
+              </div>
             </div>
           )}
         </section>
