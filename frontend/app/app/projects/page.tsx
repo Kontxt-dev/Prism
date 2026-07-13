@@ -506,7 +506,17 @@ export default function ProjectsPage() {
       ]);
       setProjects(projectData);
       setDevices(deviceData);
-      if (!selectedDeviceId && deviceData.length > 0) setSelectedDeviceId(deviceData[0].id);
+      const onlineDevice = deviceData.find((d) => d.is_online);
+      if (onlineDevice) {
+        setSelectedDeviceId(onlineDevice.id);
+      } else if (!selectedDeviceId && deviceData.length > 0) {
+        setSelectedDeviceId(deviceData[0].id);
+      } else if (
+        selectedDeviceId &&
+        !deviceData.some((d) => d.id === selectedDeviceId)
+      ) {
+        setSelectedDeviceId(deviceData[0]?.id ?? null);
+      }
       if (!selectedId && projectData.length > 0) setSelectedId(projectData[0].id);
     } catch (err) {
       setError(formatApiError(err, "Failed to load"));
@@ -529,7 +539,19 @@ export default function ProjectsPage() {
   useEffect(() => {
     if (!accessToken) return;
     const interval = setInterval(() => {
-      void listAgentDevices(accessToken).then(setDevices).catch(() => undefined);
+      void listAgentDevices(accessToken)
+        .then((deviceData) => {
+          setDevices(deviceData);
+          const online = deviceData.find((d) => d.is_online);
+          if (online) {
+            setSelectedDeviceId((current) => {
+              const currentDevice = deviceData.find((d) => d.id === current);
+              if (!current || !currentDevice?.is_online) return online.id;
+              return current;
+            });
+          }
+        })
+        .catch(() => undefined);
       if (selectedId) {
         void getProjectStatus(accessToken, selectedId)
           .then((status) =>
