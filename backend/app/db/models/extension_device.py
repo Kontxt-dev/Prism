@@ -19,6 +19,9 @@ class ExtensionDevice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
     name: Mapped[str] = mapped_column(String(120), nullable=False)
+    provider: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text("'chatgpt'"), index=True
+    )
     token_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     token_prefix: Mapped[str] = mapped_column(String(12), nullable=False, index=True)
     browser: Mapped[str | None] = mapped_column(String(32), nullable=True)

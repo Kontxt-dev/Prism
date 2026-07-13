@@ -268,6 +268,7 @@ export async function revokeAgentDevice(accessToken: string, deviceId: string): 
 export interface ExtensionDeviceDetail {
   id: string;
   name: string;
+  provider: string;
   token_prefix: string;
   browser?: string | null;
   extension_version?: string | null;

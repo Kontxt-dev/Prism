@@ -15,6 +15,7 @@ async function claimCode(code) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       code,
+      provider: "chatgpt",
       browser: "chrome",
       extension_version: chrome.runtime.getManifest().version,
     }),

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { Check, ExternalLink, MessageSquare, Plug, RefreshCw } from "lucide-react";
+import { Check, ExternalLink, MessageSquare, Plug, RefreshCw, Sparkles } from "lucide-react";
 import { PageHeader } from "@/components/app/app-shell";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
@@ -39,6 +39,12 @@ const PROVIDER_META: Record<
       "Install the Prism browser extension to get project-aware ChatGPT answers, automatically logged back into Prism.",
     color: "emerald",
   },
+  claude: {
+    label: "Claude",
+    description:
+      "Install the Prism browser extension to get project-aware Claude answers, automatically logged back into Prism.",
+    color: "emerald",
+  },
   sentry: {
     label: "Sentry",
     description: "Surface production errors inline with code symbols in Plane 3.",
@@ -56,7 +62,15 @@ const PROVIDER_META: Record<
   },
 };
 
-function ChatGPTExtensionPanel({ accessToken }: { accessToken: string }) {
+function ExtensionConnectorPanel({
+  provider,
+  label,
+  accessToken,
+}: {
+  provider: "chatgpt" | "claude";
+  label: string;
+  accessToken: string;
+}) {
   const [code, setCode] = useState<string | null>(null);
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const [devices, setDevices] = useState<ExtensionDeviceDetail[]>([]);
@@ -65,11 +79,12 @@ function ChatGPTExtensionPanel({ accessToken }: { accessToken: string }) {
 
   const refreshDevices = useCallback(async () => {
     try {
-      setDevices(await listExtensionDevices(accessToken));
+      const all = await listExtensionDevices(accessToken);
+      setDevices(all.filter((d) => d.provider === provider));
     } catch {
       // ignore — panel falls back to the "not paired" state
     }
-  }, [accessToken]);
+  }, [accessToken, provider]);
 
   useEffect(() => {
     void refreshDevices();
@@ -114,7 +129,7 @@ function ChatGPTExtensionPanel({ accessToken }: { accessToken: string }) {
           <div className="rounded-lg border border-emerald-400/20 bg-emerald-400/[0.05] px-3 py-2">
             <p className="text-[11px] text-emerald-300/90">
               Extension paired — {devices[0].name}
-              {devices[0].is_online ? " (online)" : ""}. Ask ChatGPT anything on a connected
+              {devices[0].is_online ? " (online)" : ""}. Ask {label} anything on a connected
               project; Prism context is injected automatically.
             </p>
           </div>
@@ -136,11 +151,11 @@ function ChatGPTExtensionPanel({ accessToken }: { accessToken: string }) {
       ) : (
         <div className="space-y-2">
           <p className="text-xs text-white/35">
-            Install the Prism browser extension, then click below to get a pairing code — no
-            ChatGPT subscription or manual setup required.
+            Install the Prism browser extension for {label}, then click below to get a pairing
+            code — no subscription or manual setup required.
           </p>
           <Button variant="cyan" size="sm" onClick={() => void generateCode()} disabled={busy}>
-            {busy ? "Generating…" : "Connect ChatGPT"}
+            {busy ? "Generating…" : `Connect ${label}`}
           </Button>
         </div>
       )}
@@ -168,6 +183,8 @@ function ConnectorCard({
   };
   const isGitHub = connector.provider === "github";
   const isChatGPT = connector.provider === "chatgpt";
+  const isClaude = connector.provider === "claude";
+  const isExtensionConnector = isChatGPT || isClaude;
   const available = connector.configured || connector.connected;
 
   return (
@@ -196,6 +213,13 @@ function ConnectorCard({
               />
             ) : isChatGPT ? (
               <MessageSquare
+                className={cn(
+                  "h-5 w-5",
+                  connector.connected ? "text-emerald-300" : "text-white/50",
+                )}
+              />
+            ) : isClaude ? (
+              <Sparkles
                 className={cn(
                   "h-5 w-5",
                   connector.connected ? "text-emerald-300" : "text-white/50",
@@ -281,9 +305,15 @@ function ConnectorCard({
         </div>
       )}
 
-      {isChatGPT && accessToken && <ChatGPTExtensionPanel accessToken={accessToken} />}
+      {isExtensionConnector && accessToken && (
+        <ExtensionConnectorPanel
+          provider={isChatGPT ? "chatgpt" : "claude"}
+          label={meta.label}
+          accessToken={accessToken}
+        />
+      )}
 
-      {!isGitHub && !isChatGPT && !available && (
+      {!isGitHub && !isExtensionConnector && !available && (
         <div className="border-t border-white/[0.06] pt-4">
           <p className="text-xs text-white/25">Coming in a future release</p>
         </div>

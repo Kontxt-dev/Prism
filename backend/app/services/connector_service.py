@@ -38,23 +38,30 @@ class ConnectorService:
             "scopes": conn.scopes if conn else None,
         }
 
-    async def chatgpt_status(self, user_id: UUID) -> dict:
-        devices = await self._extension_devices.list_for_user(user_id)
-        active = [d for d in devices if d.is_active]
+    async def _extension_status(self, user_id: UUID, provider: str) -> dict:
+        active = await self._extension_devices.list_for_user_and_provider(user_id, provider)
         return {
-            "provider": "chatgpt",
+            "provider": provider,
             "configured": True,
             "connected": len(active) > 0,
             "login": active[0].name if active else None,
             "scopes": None,
         }
 
+    async def chatgpt_status(self, user_id: UUID) -> dict:
+        return await self._extension_status(user_id, "chatgpt")
+
+    async def claude_status(self, user_id: UUID) -> dict:
+        return await self._extension_status(user_id, "claude")
+
     async def list_connectors(self, user_id: UUID) -> list[dict]:
         github = await self.github_status(user_id)
         chatgpt = await self.chatgpt_status(user_id)
+        claude = await self.claude_status(user_id)
         return [
             github,
             chatgpt,
+            claude,
             {"provider": "sentry", "configured": False, "connected": False},
             {"provider": "jira", "configured": False, "connected": False},
             {"provider": "cursor", "configured": False, "connected": False},

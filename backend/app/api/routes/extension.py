@@ -32,6 +32,7 @@ def _device_detail(
     return ExtensionDeviceDetailResponse(
         id=device.id,
         name=device.name,
+        provider=device.provider,
         token_prefix=device.token_prefix,
         browser=device.browser,
         extension_version=device.extension_version,
@@ -48,6 +49,7 @@ async def claim_extension_pairing_code(
 ) -> ExtensionDeviceResponse:
     device, token = await device_service.claim_pairing_code(
         code=body.code,
+        provider=body.provider,
         browser=body.browser,
         extension_version=body.extension_version,
     )

@@ -8,6 +8,7 @@ from app.schemas.gpt import GPTContextSymbol
 
 class ExtensionClaimRequest(BaseModel):
     code: str = Field(..., min_length=5, max_length=16)
+    provider: str = Field(default="chatgpt", max_length=32)
     browser: str | None = Field(default=None, max_length=32)
     extension_version: str | None = Field(default=None, max_length=32)
 
@@ -17,6 +18,7 @@ class ExtensionDeviceResponse(BaseModel):
 
     id: UUID
     name: str
+    provider: str
     token_prefix: str
     device_token: str | None = None
     created_at: datetime
@@ -27,6 +29,7 @@ class ExtensionDeviceDetailResponse(BaseModel):
 
     id: UUID
     name: str
+    provider: str
     token_prefix: str
     browser: str | None = None
     extension_version: str | None = None

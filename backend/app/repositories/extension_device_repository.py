@@ -27,6 +27,19 @@ class ExtensionDeviceRepository(BaseRepository[ExtensionDevice]):
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def list_for_user_and_provider(self, user_id: UUID, provider: str) -> list[ExtensionDevice]:
+        stmt = (
+            select(ExtensionDevice)
+            .where(
+                ExtensionDevice.user_id == user_id,
+                ExtensionDevice.provider == provider,
+                ExtensionDevice.is_active.is_(True),
+            )
+            .order_by(ExtensionDevice.created_at.desc())
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
     async def get_by_id_for_user(self, device_id: UUID, user_id: UUID) -> ExtensionDevice | None:
         stmt = select(ExtensionDevice).where(
             ExtensionDevice.id == device_id,

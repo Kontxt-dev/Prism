@@ -30,16 +30,19 @@ class ExtensionDeviceService:
         self,
         *,
         code: str,
+        provider: str,
         browser: str | None,
         extension_version: str | None,
     ) -> tuple[ExtensionDevice, str]:
         user_id = await self._pairing.consume_pairing_code(code)
         token = f"{EXTENSION_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
         prefix = extract_stored_prefix(token)
-        display_name = f"{(browser or 'Browser').capitalize()} Extension"
+        provider_label = {"chatgpt": "ChatGPT", "claude": "Claude"}.get(provider, provider.capitalize())
+        display_name = f"{provider_label} ({(browser or 'browser').capitalize()})"
         device = ExtensionDevice(
             user_id=user_id,
             name=display_name,
+            provider=provider,
             token_hash=hash_api_key(token),
             token_prefix=prefix,
             browser=browser,
@@ -47,7 +50,12 @@ class ExtensionDeviceService:
             last_seen_at=datetime.now(UTC),
         )
         device = await self._devices.add(device)
-        logger.info("extension.paired_via_code", device_id=str(device.id), user_id=str(user_id))
+        logger.info(
+            "extension.paired_via_code",
+            device_id=str(device.id),
+            user_id=str(user_id),
+            provider=provider,
+        )
         return device, token
 
     async def authenticate(self, token: str) -> ExtensionDevice:
