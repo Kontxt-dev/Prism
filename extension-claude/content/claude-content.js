@@ -55,7 +55,13 @@ const SELECTORS = {
   // inside an assistant message (contains .font-claude-response-body
   // paragraphs). Claude does not render the user's own message through this
   // class, so it is safely assistant-only without needing a role filter.
-  assistantTurn: [".standard-markdown", ".font-claude-message"],
+  // Confirmed live via outerHTML dump: Claude renders each message as
+  // role="article" aria-label="Message N of M" — a stable, semantic,
+  // accessibility-driven wrapper, present regardless of virtualized-list
+  // internals or utility-class renaming. This wraps BOTH user and
+  // assistant messages though, so text extraction must still avoid the
+  // user's own bubble (data-user-message-bubble) — see extractAnswerText.
+  assistantTurn: ['[role="article"][aria-label*="Message"]', ".standard-markdown", ".font-claude-message"],
   // Same selector as assistantTurn — .standard-markdown is the per-block
   // content wrapper (a single answer renders as MULTIPLE sibling
   // .standard-markdown blocks, one per structural section), not a whole-
@@ -146,7 +152,12 @@ function extractAnswerText(el) {
 }
 
 function queryAllTurns() {
-  return document.querySelectorAll(SELECTORS.assistantTurn.join(","));
+  const all = document.querySelectorAll(SELECTORS.assistantTurn.join(","));
+  // [role="article"] matches BOTH user and assistant message wrappers —
+  // exclude any that contain the user's own message bubble (confirmed live:
+  // data-testid="user-message" / data-user-message-bubble on that bubble),
+  // so only assistant turns are ever anchored on.
+  return [...all].filter((el) => !el.querySelector('[data-testid="user-message"], [data-user-message-bubble]'));
 }
 
 function matchesAny(el, selectors) {
@@ -251,6 +262,19 @@ function triggerNativeSend(box) {
 
 // --- Completion detection -------------------------------------------------
 
+function isLikelyHidden(el) {
+  // className can be a string or (rarely, on SVG elements) an SVGAnimatedString.
+  const className = typeof el.className === "string" ? el.className : "";
+  if (/\bprint:hidden\b|\bhidden\b|\bsr-only\b/.test(className)) return true;
+  if (el.getAttribute?.("aria-hidden") === "true") return true;
+  if (el.hidden) return true;
+  // offsetParent is null for display:none elements (and fixed-position ones,
+  // but those are rare for content containers) — a cheap, reliable-enough
+  // visibility check without forcing a full getComputedStyle recalculation.
+  if ("offsetParent" in el && el.offsetParent === null && el !== document.body) return true;
+  return false;
+}
+
 function findLongestTextBlock(root) {
   // Broadest-possible fallback: no assumption about class names — walk every
   // element under root and return whichever has the most direct text
@@ -272,6 +296,7 @@ function findLongestTextBlock(root) {
     if ([...excludedLandmarks].some((landmark) => landmark === el || landmark.contains(el))) {
       continue;
     }
+    if (isLikelyHidden(el)) continue;
     const len = (el.innerText || "").length;
     if (len > bestLen) {
       bestLen = len;
@@ -308,12 +333,43 @@ function resolveAnchorForSession(tracked) {
 
   if (tracked.anchorTurnEl && tracked.anchorTurnEl.isConnected) return tracked.anchorTurnEl; // keep prior fallback until a real match appears
 
+  // CONFIRMED BUG: Claude's message list is virtualized (data-index="0" /
+  // aria-setsize="2" aria-posinset="1" in the live DOM) — while the
+  // assistant is still "Thinking..." (extended thinking, before any answer
+  // text exists), only the USER's role="article" is mounted at all. If the
+  // fallback below is allowed to run at this point, it anchors on the whole
+  // feed container (which only contains the user's own message so far),
+  // and stability trivially triggers on that static, answer-free snapshot
+  // seconds after send — completing with the question, not the answer.
+  // Block all fallback paths until an assistant article actually exists
+  // (i.e. an unfiltered article whose aria-posinset is beyond every
+  // article that contains the user's own message bubble).
+  const allArticles = [...document.querySelectorAll('[role="article"][aria-label*="Message"]')];
+  const hasAssistantArticle = allArticles.some(
+    (a) => !a.querySelector('[data-testid="user-message"], [data-user-message-bubble]')
+  );
+  if (allArticles.length > 0 && !hasAssistantArticle) {
+    return null; // only the user's own turn exists so far — not ready
+  }
+
   // Structural fallback #1: none of the assistantTurn selectors matched
   // anything new since this session's send. Try the chat container's
   // current last child — works if messages are simple siblings.
+  //
+  // CONFIRMED BUG: on Claude, <main>'s actual last DOM child was a hidden
+  // print-layout / sidebar-clone div (class "shrink-0 print:hidden",
+  // isConnected but not visually rendered) containing the ENTIRE chat
+  // history sidebar text — not the answer. It passed the length check and
+  // got captured wholesale. isLikelyHidden() below rejects any candidate
+  // that isn't actually visible, which this and any similar off-screen
+  // duplicate content would fail.
   const container = queryFirst(SELECTORS.chatContainer);
   const lastChild = container?.lastElementChild;
-  if (lastChild && (lastChild.innerText || "").trim().length >= MIN_ANSWER_TEXT_LEN) {
+  if (
+    lastChild &&
+    !isLikelyHidden(lastChild) &&
+    (lastChild.innerText || "").trim().length >= MIN_ANSWER_TEXT_LEN
+  ) {
     tracked.anchorTurnEl = lastChild;
     tracked.anchorIsFallback = true;
     return lastChild;
@@ -433,6 +489,37 @@ async function maybeCompleteSession(tracked, reason) {
   // cached node never gets used to extract text here.
   const anchorEl = resolveAnchorForSession(tracked);
   const summary = extractAnswerText(anchorEl);
+  // TEMP DIAGNOSTIC — remove once the sidebar-capture root cause is
+  // confirmed against real DOM structure (the excludedLandmarks filter in
+  // findLongestTextBlock isn't matching Claude's actual sidebar markup).
+  console.info(
+    "[PRISM-SYNC-DIAG] anchorIsFallback:",
+    tracked.anchorIsFallback,
+    "| anchor tag/class:",
+    anchorEl?.tagName,
+    anchorEl?.className,
+    "| anchor.innerText.length:",
+    (anchorEl?.innerText || "").length
+  );
+  console.info("[PRISM-SYNC-DIAG] anchor outerHTML (first 1500 chars):", (anchorEl?.outerHTML || "").slice(0, 1500));
+  if (anchorEl) {
+    let ancestor = anchorEl.parentElement;
+    let depth = 0;
+    while (ancestor && depth < 6) {
+      console.info(
+        `[PRISM-SYNC-DIAG] ancestor[${depth}]:`,
+        ancestor.tagName,
+        "| class:",
+        ancestor.className,
+        "| role:",
+        ancestor.getAttribute?.("role"),
+        "| innerText.length:",
+        (ancestor.innerText || "").length
+      );
+      ancestor = ancestor.parentElement;
+      depth++;
+    }
+  }
   if (!summary && !isForceCeiling) {
     tracked.completing = false; // nothing to sync yet — retry on a later tick
     return;
