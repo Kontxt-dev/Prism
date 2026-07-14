@@ -42,7 +42,7 @@ class GPTContextResponse(BaseModel):
 
 
 class GPTCompleteSessionRequest(BaseModel):
-    response_summary: str = Field(..., min_length=1, max_length=4000)
+    response_summary: str = Field(..., min_length=1)
 
 
 class GPTSessionResponse(BaseModel):
@@ -76,4 +76,4 @@ class GPTManualCompleteRequest(BaseModel):
     session_id: UUID | None = None
     project_id: UUID | None = None
     query_text: str | None = Field(default=None, max_length=1000)
-    response_summary: str = Field(..., min_length=1, max_length=4000)
+    response_summary: str = Field(..., min_length=1)

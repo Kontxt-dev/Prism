@@ -15,6 +15,12 @@
   "content_scripts": [
     {
       "matches": ["https://claude.ai/*"],
+      "js": ["network/network-watcher.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://claude.ai/*"],
       "js": ["content/claude-content.js"],
       "css": ["content/claude-content.css"],
       "run_at": "document_idle"

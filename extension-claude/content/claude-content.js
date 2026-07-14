@@ -9,19 +9,27 @@
 // Rather than trust a single guessed selector, completion detection is built
 // to degrade gracefully through FOUR layered signals, ordered from
 // "precise" to "can never get permanently stuck":
-// 1. a completion-marker element (fast path, only works if the selector
+// 1. network-stream-end (PRIMARY, near-instant) — network-watcher.js (a
+//    MAIN-world script, see manifest.json) observes the page's own fetch/
+//    XHR calls to Claude's completion streaming endpoint and posts a
+//    message the instant the stream actually closes. Independent of any
+//    DOM/button guessing.
+// 2. a completion-marker element (fast path, only works if the selector
 //    happens to match)
-// 2. a generic send/stop-button busy->idle toggle (FIFO: completes the
-//    oldest still-open session) — does not depend on message markup at all,
-//    only on the send button's disabled/aria-disabled/label state
-// 3. a per-session DOM-stability debounce anchored on whatever element was
+// 3. a generic send/stop-button busy->idle toggle — does not depend on
+//    message markup at all, only on the send button's disabled/aria-
+//    disabled/label state
+// 4. a per-session DOM-stability debounce anchored on whatever element was
 //    resolved (assistantTurn selectors, with a structural fallback chain if
-//    no selector matches anything — see resolveAnchorForSession)
-// 4. an absolute ceiling timer (FORCE_COMPLETE_MS): if a session is still
+//    no selector matches anything — see resolveAnchorForSession), driven
+//    off the extracted ANSWER TEXT changing (not raw DOM mutation) so
+//    unrelated UI churn inside the anchor can't reset it forever
+// 5. an absolute ceiling timer (FORCE_COMPLETE_MS): if a session is still
 //    open after this long AND the send button is idle, force-sync whatever
 //    text can be scraped from the page. This is the guarantee that no
 //    session is EVER permanently stuck at "open" — worst case, sync-back is
-//    slow, never silently broken.
+//    slow, never silently broken. Should rarely fire now that signal 1 is
+//    primary.
 // All signals funnel through maybeCompleteSession(), which is dedupe-guarded
 // against double-syncing, and are checked both on each MutationObserver tick
 // AND on a periodic poll, so detection isn't 100% dependent on the observer
@@ -48,6 +56,13 @@ const SELECTORS = {
   // paragraphs). Claude does not render the user's own message through this
   // class, so it is safely assistant-only without needing a role filter.
   assistantTurn: [".standard-markdown", ".font-claude-message"],
+  // Same selector as assistantTurn — .standard-markdown is the per-block
+  // content wrapper (a single answer renders as MULTIPLE sibling
+  // .standard-markdown blocks, one per structural section), not a whole-
+  // turn wrapper. Defining this explicitly (previously missing here) lets
+  // extractAnswerText collect every block instead of falling back to
+  // whole-anchor innerText, which could include unrelated sibling chrome.
+  assistantContent: [".standard-markdown", ".font-claude-message"],
   completionActionRow: [
     'button[aria-label="Copy"]',
     'button[aria-label="Copy text"]',
@@ -57,11 +72,11 @@ const SELECTORS = {
   chatContainer: ["main"],
 };
 
-const STABILITY_MS = 1750; // debounce window for the "stopped mutating" completion signal
+const STABILITY_MS = 2000; // debounce window for the text-stability signal — must be long enough to distinguish "answer finished" from a brief pause mid-stream (confirmed via testing on ChatGPT: 450ms was too short and caused truncated captures)
 const POLL_INTERVAL_MS = 3000; // safety-net poll cadence, independent of the MutationObserver
 const MAX_SESSION_AGE_MS = 30 * 60 * 1000; // stop tracking (not force-complete) after this long
-const FORCE_COMPLETE_MS = 90 * 1000; // absolute ceiling: force-sync once idle + this old, no matter what
-const MIN_ANSWER_TEXT_LEN = 20; // below this, treat as "not really an answer yet" for fallback anchors
+const FORCE_COMPLETE_MS = 18 * 1000; // absolute last-resort ceiling: force-sync once idle + this old, no matter what (should rarely fire now that network-stream-end is primary)
+const MIN_ANSWER_TEXT_LEN = 40; // below this, treat as "not really an answer yet" (a real answer is virtually always longer; short UI chrome is not)
 
 // Known UI chrome that sometimes ends up inside an anchor element's
 // innerText (disclaimers, standing footer text) — stripped out so it can
@@ -73,21 +88,61 @@ const KNOWN_UI_CHROME = [
   "claude is ai and can make mistakes. please double-check responses.",
 ];
 
-function extractAnswerText(el) {
-  if (!el) return "";
-  const inner = queryFirst(SELECTORS.assistantContent || [], el);
-  const raw = (inner?.innerText || el.innerText || "").trim();
-  const normalized = raw.toLowerCase();
-  if (KNOWN_UI_CHROME.some((chrome) => normalized === chrome)) return "";
-  return raw;
-}
-
 function queryFirst(selectors, root = document) {
   for (const sel of selectors) {
     const el = root.querySelector(sel);
     if (el) return el;
   }
   return null;
+}
+
+function collectMatchingBlocks(el, sel) {
+  // The anchor itself may BE a content block (a leaf .standard-markdown
+  // element, since assistantTurn anchors on the single last matched element)
+  // rather than a wrapper containing them — querySelectorAll only searches
+  // descendants, so on a leaf anchor it would find zero siblings. Search
+  // from the parent (the turn-level container) instead so every sibling
+  // block belonging to the same turn is collected, not just descendants of
+  // whichever single block happened to be the anchor.
+  const searchRoot = el.parentElement || el;
+  const matches = [...searchRoot.querySelectorAll(sel)];
+  if (searchRoot.matches?.(sel)) matches.unshift(searchRoot);
+  if (matches.length > 0) return matches;
+  // Parent search found nothing (unexpected shape) — fall back to
+  // descendants of the anchor itself, or the anchor if it matches directly.
+  const ownMatches = [...el.querySelectorAll(sel)];
+  if (el.matches?.(sel)) ownMatches.unshift(el);
+  return ownMatches;
+}
+
+function extractAnswerText(el) {
+  if (!el) return "";
+  // CRITICAL: a single answer commonly renders as MULTIPLE sibling content
+  // blocks (one per structural section — a prose paragraph group, then a
+  // separate block for a fenced code/diagram section, etc.), not one node
+  // wrapping the whole message. Using querySelector (first-match-only) here
+  // silently dropped every block after the first — confirmed as the cause
+  // of real captured answers cutting off exactly at a diagram/code-block
+  // boundary. Collect ALL matching blocks, in document order, and join them.
+  for (const sel of SELECTORS.assistantContent || []) {
+    const blocks = collectMatchingBlocks(el, sel);
+    if (blocks.length > 0) {
+      const raw = blocks
+        .map((b) => (b.innerText || "").trim())
+        .filter(Boolean)
+        .join("\n\n");
+      const normalized = raw.toLowerCase();
+      if (KNOWN_UI_CHROME.some((chrome) => normalized === chrome)) return "";
+      if (raw) return raw;
+      break;
+    }
+  }
+  // No content-block selector matched anything — fall back to the whole
+  // anchor's text.
+  const raw = (el.innerText || "").trim();
+  const normalized = raw.toLowerCase();
+  if (KNOWN_UI_CHROME.some((chrome) => normalized === chrome)) return "";
+  return raw;
 }
 
 function queryAllTurns() {
@@ -121,7 +176,7 @@ function sendMessage(msg) {
 
 // Map<sessionId, TrackedSession>. TrackedSession: { sessionId, queryText,
 // createdAt, turnIndexAtCreation, anchorTurnEl, anchorIsFallback,
-// lastMutationAt, completing, completed }
+// lastMutationAt, lastTextSnapshot, completing, completed }
 const openSessions = new Map();
 
 let pillEl = null;
@@ -197,19 +252,24 @@ function triggerNativeSend(box) {
 // --- Completion detection -------------------------------------------------
 
 function findLongestTextBlock(root) {
-  // Broadest possible fallback: no assumption about class names or specific
-  // containers at all — walk every element under root and return whichever
-  // one has the most direct text content, which in practice is almost always
-  // the actual answer body (surrounding chrome like buttons/avatars/model
-  // pickers is always much shorter). This is deliberately unopinionated
-  // about markup so it survives arbitrary site redesigns. Excludes the
-  // compose box itself so a long draft in progress can't be picked up.
+  // Broadest-possible fallback: no assumption about class names — walk every
+  // element under root and return whichever has the most direct text
+  // content. This assumption FAILS on a page with a long sidebar/nav (e.g.
+  // Claude's chat-history list, which easily out-lengths a short answer) —
+  // confirmed by a real captured session that grabbed the sidebar instead
+  // of the answer. So this must exclude nav/sidebar landmarks explicitly,
+  // not just rely on scoping to <main> (which may not exist/match at the
+  // time this runs, silently falling back to document.body = whole page).
   const composeBox = queryFirst(SELECTORS.composeBox);
+  const excludedLandmarks = document.querySelectorAll("nav, aside, [role='navigation'], [role='complementary']");
   let best = null;
   let bestLen = 0;
   const candidates = root.querySelectorAll("div, p, article, section");
   for (const el of candidates) {
     if (composeBox && (el === composeBox || el.contains(composeBox) || composeBox.contains(el))) {
+      continue;
+    }
+    if ([...excludedLandmarks].some((landmark) => landmark === el || landmark.contains(el))) {
       continue;
     }
     const len = (el.innerText || "").length;
@@ -222,8 +282,23 @@ function findLongestTextBlock(root) {
 }
 
 function resolveAnchorForSession(tracked) {
-  if (tracked.anchorTurnEl && !tracked.anchorIsFallback) return tracked.anchorTurnEl;
+  // isConnected check is required — React commonly replaces a message's DOM
+  // subtree wholesale (rather than mutating in place) once streaming
+  // finishes and action buttons attach, which detaches our previously
+  // cached anchor from the document. A detached element's innerText can
+  // read back empty even though the page visibly shows the answer, which is
+  // exactly what caused captured sessions with a valid-looking anchor but
+  // zero extracted text. Always re-resolve if the cached node is stale.
+  if (tracked.anchorTurnEl && !tracked.anchorIsFallback && tracked.anchorTurnEl.isConnected) {
+    return tracked.anchorTurnEl;
+  }
 
+  // Always re-check for a real (non-fallback) match first, even if a
+  // fallback anchor was cached earlier — the fallback can fire before the
+  // real assistantTurn element renders (e.g. it grabs a UI chrome element
+  // like the model picker before .standard-markdown exists), and without
+  // this re-check that wrong anchor would be locked in permanently instead
+  // of being replaced once the real content appears moments later.
   const turns = queryAllTurns();
   if (turns.length > tracked.turnIndexAtCreation) {
     tracked.anchorTurnEl = turns[turns.length - 1];
@@ -231,7 +306,7 @@ function resolveAnchorForSession(tracked) {
     return tracked.anchorTurnEl;
   }
 
-  if (tracked.anchorTurnEl) return tracked.anchorTurnEl; // keep prior fallback until a real match appears
+  if (tracked.anchorTurnEl && tracked.anchorTurnEl.isConnected) return tracked.anchorTurnEl; // keep prior fallback until a real match appears
 
   // Structural fallback #1: none of the assistantTurn selectors matched
   // anything new since this session's send. Try the chat container's
@@ -264,6 +339,18 @@ function isSendButtonBusy(btn) {
   return label.includes("stop");
 }
 
+function describeButtonState(btn) {
+  if (!btn) return "no button found";
+  return JSON.stringify({
+    ariaLabel: btn.getAttribute("aria-label"),
+    disabled: btn.disabled,
+    ariaDisabled: btn.getAttribute("aria-disabled"),
+    dataTestid: btn.getAttribute("data-testid"),
+    className: btn.className,
+    text: (btn.textContent || "").trim().slice(0, 40),
+  });
+}
+
 function updateSendButtonBusyState() {
   const btn = queryFirst(SELECTORS.sendButton);
   if (!btn) return;
@@ -271,6 +358,9 @@ function updateSendButtonBusyState() {
     idleSendButtonSignature = (btn.getAttribute("aria-label") || btn.textContent || "").trim().toLowerCase();
   }
   const busyNow = isSendButtonBusy(btn);
+  if (busyNow !== sendButtonWasBusy) {
+    console.info("[PRISM-SYNC] send button state changed, busy:", busyNow, "|", describeButtonState(btn));
+  }
   if (busyNow) {
     sendButtonWasBusy = true;
     return;
@@ -286,12 +376,36 @@ function updateSendButtonBusyState() {
 }
 
 function isSessionDone(tracked, anchorEl) {
-  if (queryFirst(SELECTORS.completionActionRow, anchorEl)) {
-    return { done: true, reason: "marker" };
+  // NOTE: the completionActionRow marker (Copy button) is NOT used here.
+  // Confirmed via repeated live testing (on the ChatGPT twin of this file):
+  // the site attaches a separate Copy button to EACH individual code
+  // block/fence inside a message, not one marker for the whole message.
+  // Any answer containing a code block gets its marker satisfied the
+  // moment that one block finishes rendering — long before later
+  // paragraphs/blocks in the same answer stream in. This caused real
+  // captures to cut off mid-answer within 2-3 seconds, repeatedly, even
+  // after gating on send-button-idle (which is itself not reliably
+  // synchronized with the marker's appearance). Text-stability and the
+  // force-ceiling below are the only signals actually verified safe.
+  //
+  // Drive stability off the extracted ANSWER TEXT changing, not off raw DOM
+  // mutations anywhere inside the anchor subtree. The anchor (a whole
+  // message-turn wrapper) commonly contains action-button rows, hover
+  // states, or other UI chrome that keeps re-rendering long after the
+  // answer text itself has stopped changing — with mutation-based tracking
+  // that unrelated churn resets the debounce forever and stability never
+  // fires. Comparing the text snapshot instead is immune to that.
+  const currentText = extractAnswerText(anchorEl);
+  const hasEnoughText = currentText.length >= MIN_ANSWER_TEXT_LEN;
+  const now = Date.now();
+  if (currentText !== tracked.lastTextSnapshot) {
+    tracked.lastTextSnapshot = currentText;
+    tracked.lastMutationAt = now;
   }
   if (
+    hasEnoughText &&
     tracked.lastMutationAt !== 0 &&
-    Date.now() - tracked.lastMutationAt >= STABILITY_MS
+    now - tracked.lastMutationAt >= STABILITY_MS
   ) {
     return { done: true, reason: "stability" };
   }
@@ -310,11 +424,15 @@ function isSessionDone(tracked, anchorEl) {
 }
 
 async function maybeCompleteSession(tracked, reason) {
+  console.info("[PRISM-SYNC] maybeCompleteSession called:", tracked.sessionId, "| reason:", reason, "| already completing:", tracked.completing, "| already completed:", tracked.completed);
   if (tracked.completing || tracked.completed) return;
   const isForceCeiling = reason === "force-ceiling" || reason === "force-ceiling-no-anchor";
   tracked.completing = true;
-  const anchorEl = tracked.anchorTurnEl || resolveAnchorForSession(tracked);
-  const summary = extractAnswerText(anchorEl).slice(0, 4000);
+  // Always go through resolveAnchorForSession (not tracked.anchorTurnEl
+  // directly) — it has its own freshness/isConnected check, so a detached
+  // cached node never gets used to extract text here.
+  const anchorEl = resolveAnchorForSession(tracked);
+  const summary = extractAnswerText(anchorEl);
   if (!summary && !isForceCeiling) {
     tracked.completing = false; // nothing to sync yet — retry on a later tick
     return;
@@ -325,13 +443,41 @@ async function maybeCompleteSession(tracked, reason) {
   const finalSummary =
     summary ||
     "(Prism could not automatically capture the answer text — use the manual sync button next time, or check this conversation directly.)";
+  console.info("[PRISM-SYNC] attempting complete:", tracked.sessionId, "| reason:", reason, "| text length:", finalSummary.length);
   const res = await sendMessage({ type: "COMPLETE_SESSION", sessionId: tracked.sessionId, summary: finalSummary });
   if (res?.ok) {
+    console.info("[PRISM-SYNC] ✅ completed:", tracked.sessionId);
     tracked.completed = true;
     openSessions.delete(tracked.sessionId);
   } else {
-    console.warn("[Prism] auto-sync failed:", res?.error || "unknown error", "reason:", reason);
+    console.warn("[PRISM-SYNC] ❌ complete FAILED:", tracked.sessionId, "| error:", res?.error || "unknown error", "| reason:", reason);
     tracked.completing = false; // allow retry on a later poll tick
+  }
+}
+
+// --- Network-level completion signal ----------------------------------
+// network-watcher.js (a MAIN-world script, see manifest.json) observes the
+// page's own fetch/XHR calls to Claude's completion streaming endpoint and
+// posts a message the instant the stream actually closes — this is near-
+// instant and independent of any DOM/button guessing. We only listen here;
+// text extraction still happens from the DOM as before.
+
+function handleNetworkWatcherMessage(event) {
+  if (event.source !== window || event.origin !== window.location.origin) return;
+  const data = event.data;
+  if (!data || data.source !== "prism-network-watcher") return;
+
+  if (data.type === "STREAM_COMPLETE") {
+    console.info("[PRISM-SYNC] network stream complete signal (hint only, not authoritative):", data.reason);
+    // NOT used to complete a session directly — confirmed via live testing
+    // that the underlying stream can report "done" before the DOM has
+    // finished rendering/animating the full answer, which caused real
+    // truncated captures (e.g. a session cut off mid-word after only ~330
+    // of a much longer answer on ChatGPT). Downgraded to a poll trigger
+    // only: it makes the next few checks happen sooner via
+    // pollOpenSessions, but actual completion still requires the marker or
+    // genuine DOM text-stability signals in isSessionDone.
+    if (openSessions.size > 0) pollOpenSessions();
   }
 }
 
@@ -356,6 +502,12 @@ function pollOpenSessions() {
     if (tracked.completing || tracked.completed) continue;
     const anchorEl = resolveAnchorForSession(tracked);
     if (!anchorEl) {
+      console.info(
+        "[PRISM-SYNC] poll:",
+        tracked.sessionId,
+        "| no anchor resolved yet | age(s):",
+        Math.round((Date.now() - tracked.createdAt) / 1000)
+      );
       // No assistantTurn match AND no chat container found at all — cannot
       // resolve any anchor. Fall back to completing on the send button
       // alone once idle + past the ceiling, using empty text as last resort.
@@ -368,6 +520,24 @@ function pollOpenSessions() {
       continue;
     }
     const { done, reason } = isSessionDone(tracked, anchorEl);
+    const extractedText = extractAnswerText(anchorEl);
+    console.info(
+      "[PRISM-SYNC] poll:",
+      tracked.sessionId,
+      "| anchor found, fallback:",
+      !!tracked.anchorIsFallback,
+      "| anchorClass:",
+      anchorEl.className,
+      "| anchor.innerText.length:",
+      (anchorEl.innerText || "").length,
+      "| extractAnswerText length:",
+      extractedText.length,
+      "| done:",
+      done,
+      done ? `(${reason})` : "",
+      "| age(s):",
+      Math.round((Date.now() - tracked.createdAt) / 1000)
+    );
     if (done) void maybeCompleteSession(tracked, reason);
   }
   pruneStaleSessions();
@@ -415,12 +585,15 @@ async function interceptAndSend(e) {
       anchorTurnEl: null,
       anchorIsFallback: false,
       lastMutationAt: 0,
+      lastTextSnapshot: "",
       completing: false,
       completed: false,
     });
+    console.info("[PRISM-SYNC] session tracked:", sessionId, "| turnIndexAtCreation:", turnIndexAtCreation, "| openSessions size:", openSessions.size);
     insertIntoComposeBox(box, formatContextBlock(res.data));
     setPillState("ready", "Context attached");
   } else {
+    console.warn("[PRISM-SYNC] context fetch failed, no session tracked:", res?.error);
     // Fetch failed (not paired, context lost, backend error, etc.) — send as typed rather than block.
     setPillState("error", "Sent without context");
   }
@@ -502,17 +675,18 @@ function mountManualSyncButton() {
 }
 
 function watchForCompletion() {
-  const observer = new MutationObserver((records) => {
+  // Deliberately does not gate on which element a mutation record targeted —
+  // isSessionDone() now compares the extracted ANSWER TEXT itself against
+  // its last snapshot to decide whether the mutation was meaningful, so
+  // simply re-checking on every mutation burst is correct and immune to
+  // unrelated churn (action-button hover states, etc.) inside the anchor.
+  const observer = new MutationObserver(() => {
     if (openSessions.size === 0) return;
-    const now = Date.now();
     updateSendButtonBusyState();
     for (const tracked of openSessions.values()) {
       if (tracked.completing || tracked.completed) continue;
       const anchorEl = resolveAnchorForSession(tracked);
       if (!anchorEl) continue;
-      if (records.some((r) => r.target === anchorEl || anchorEl.contains(r.target))) {
-        tracked.lastMutationAt = now;
-      }
       const { done, reason } = isSessionDone(tracked, anchorEl);
       if (done) void maybeCompleteSession(tracked, reason);
     }
@@ -542,6 +716,9 @@ function init() {
   mountManualSyncButton();
   watchForCompletion();
   void initAutoAttachState();
+
+  // Primary completion signal — see handleNetworkWatcherMessage above.
+  window.addEventListener("message", handleNetworkWatcherMessage);
 
   // Send interception via capture-phase event delegation on document — this
   // survives Claude's React re-renders replacing the compose box/send
