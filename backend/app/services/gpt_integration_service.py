@@ -62,6 +62,7 @@ class GPTIntegrationService:
         query: str,
         limit: int = 8,
         external_conversation_id: str | None = None,
+        provider: str = "chatgpt",
     ) -> dict[str, Any]:
         project = await self.resolve_project(
             user_id, project_id=project_id, project_name=project_name
@@ -73,6 +74,7 @@ class GPTIntegrationService:
             ChatGPTSession(
                 user_id=user_id,
                 project_id=project.id,
+                provider=provider,
                 external_conversation_id=external_conversation_id,
                 query_text=query,
                 retrieved_context={"symbols": symbols},
@@ -122,6 +124,31 @@ class GPTIntegrationService:
         limit: int = 20,
     ) -> list[ChatGPTSession]:
         return await self._sessions.list_by_status_for_user(user_id, status=status, limit=limit)
+
+    async def search_sessions(
+        self,
+        user_id: UUID,
+        *,
+        status: str | None = None,
+        provider: str | None = None,
+        project_id: UUID | None = None,
+        q: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[ChatGPTSession], int]:
+        items = await self._sessions.search_for_user(
+            user_id,
+            status=status,
+            provider=provider,
+            project_id=project_id,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
+        total = await self._sessions.count_for_user(
+            user_id, status=status, provider=provider, project_id=project_id, q=q
+        )
+        return items, total
 
     async def manual_complete(
         self,

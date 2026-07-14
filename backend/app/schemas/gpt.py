@@ -56,12 +56,20 @@ class GPTSessionListItem(BaseModel):
 
     id: UUID
     project_id: UUID
+    provider: str
     query_text: str
     response_summary: str | None
     status: str
     sync_method: str | None
     created_at: datetime
     completed_at: datetime | None
+
+
+class GPTSessionListResponse(BaseModel):
+    items: list[GPTSessionListItem]
+    total: int
+    limit: int
+    offset: int
 
 
 class GPTManualCompleteRequest(BaseModel):

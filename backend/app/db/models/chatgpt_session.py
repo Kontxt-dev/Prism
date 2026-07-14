@@ -28,6 +28,9 @@ class ChatGPTSession(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     external_conversation_id: Mapped[str | None] = mapped_column(
         String(128), nullable=True, index=True
     )
+    provider: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text("'chatgpt'"), index=True
+    )
     query_text: Mapped[str] = mapped_column(Text, nullable=False)
     retrieved_context: Mapped[dict] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")

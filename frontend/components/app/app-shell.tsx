@@ -9,6 +9,7 @@ import {
   FolderGit2,
   LayoutDashboard,
   LogOut,
+  MessageSquare,
   Plug,
   Settings,
 } from "lucide-react";
@@ -20,6 +21,7 @@ const navItems = [
   { href: "/app", label: "Dashboard", icon: LayoutDashboard, exact: true },
   { href: "/app/projects", label: "Projects", icon: FolderGit2 },
   { href: "/app/connections", label: "Connections", icon: Plug },
+  { href: "/app/sessions", label: "Sessions", icon: MessageSquare },
   { href: "/app/settings", label: "Settings", icon: Settings },
 ];
 

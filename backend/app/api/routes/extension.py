@@ -101,6 +101,7 @@ async def get_extension_context(
         query=body.query,
         limit=body.limit,
         external_conversation_id=body.external_conversation_id,
+        provider=device.provider,
     )
     return ExtensionContextResponse(
         session_id=result["session"].id,

@@ -551,3 +551,62 @@ export async function getAgentReleases(): Promise<AgentReleaseResponse> {
   const res = await fetch(apiUrl("/api/v1/agent/releases"), { cache: "no-store" });
   return parseResponse<AgentReleaseResponse>(res);
 }
+
+export interface GptSessionItem {
+  id: string;
+  project_id: string;
+  provider: string;
+  query_text: string;
+  response_summary?: string | null;
+  status: string;
+  sync_method?: string | null;
+  created_at: string;
+  completed_at?: string | null;
+}
+
+export interface GptSessionListResponse {
+  items: GptSessionItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface GptSessionFilters {
+  status?: string;
+  provider?: string;
+  project_id?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function listGptSessions(
+  accessToken: string,
+  filters: GptSessionFilters = {},
+): Promise<GptSessionListResponse> {
+  const params = new URLSearchParams();
+  if (filters.status) params.set("status", filters.status);
+  if (filters.provider) params.set("provider", filters.provider);
+  if (filters.project_id) params.set("project_id", filters.project_id);
+  if (filters.q) params.set("q", filters.q);
+  params.set("limit", String(filters.limit ?? 20));
+  params.set("offset", String(filters.offset ?? 0));
+
+  const res = await fetch(apiUrl(`/api/v1/gpt/sessions?${params.toString()}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<GptSessionListResponse>(res);
+}
+
+export async function manualCompleteGptSession(
+  accessToken: string,
+  body: { session_id?: string; project_id?: string; query_text?: string; response_summary: string },
+): Promise<{ session_id: string; status: string; completed_at: string | null }> {
+  const res = await fetch(apiUrl("/api/v1/gpt/sessions/manual-complete"), {
+    method: "POST",
+    headers: { ...authHeaders(accessToken), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse(res);
+}

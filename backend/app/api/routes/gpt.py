@@ -14,6 +14,7 @@ from app.schemas.gpt import (
     GPTManualCompleteRequest,
     GPTProjectSummary,
     GPTSessionListItem,
+    GPTSessionListResponse,
     GPTSessionResponse,
 )
 from app.services.gpt_integration_service import GPTIntegrationService
@@ -69,15 +70,33 @@ async def complete_session(
     )
 
 
-@router.get("/sessions", response_model=list[GPTSessionListItem])
+@router.get("/sessions", response_model=GPTSessionListResponse)
 async def list_my_sessions(
     status_filter: str | None = Query(default=None, alias="status"),
+    provider: str | None = Query(default=None),
+    project_id: UUID | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     _rate_limit: None = Depends(enforce_auth_write_rate_limit),
     current_user: User = Depends(get_current_user),
     gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
-) -> list[GPTSessionListItem]:
-    sessions = await gpt_service.list_sessions(current_user.id, status=status_filter)
-    return [GPTSessionListItem.model_validate(s) for s in sessions]
+) -> GPTSessionListResponse:
+    sessions, total = await gpt_service.search_sessions(
+        current_user.id,
+        status=status_filter,
+        provider=provider,
+        project_id=project_id,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+    return GPTSessionListResponse(
+        items=[GPTSessionListItem.model_validate(s) for s in sessions],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.post(
