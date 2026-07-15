@@ -47,7 +47,12 @@ async def github_client(
     app = create_app(testing=True)
 
     async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
-        yield db_session
+        try:
+            yield db_session
+            await db_session.commit()
+        except Exception:
+            await db_session.rollback()
+            raise
 
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_github_service] = lambda: mock_github
@@ -68,7 +73,7 @@ async def test_create_github_project_returns_201_with_timestamps(
 ) -> None:
     client, _mock_github = github_client
     monkeypatch.setattr(
-        "app.api.routes.connectors.run_github_index",
+        "app.api.routes.connectors.schedule_github_index",
         AsyncMock(),
     )
 
@@ -89,16 +94,13 @@ async def test_create_github_project_returns_201_with_timestamps(
 
 
 @pytest.mark.asyncio
-async def test_create_github_project_commits_before_scheduling_index(
+async def test_create_github_project_schedules_index_task(
     github_client: tuple[AsyncClient, MagicMock],
-    db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, _mock_github = github_client
-    commit_spy = AsyncMock(wraps=db_session.commit)
-    db_session.commit = commit_spy
-    run_index = AsyncMock()
-    monkeypatch.setattr("app.api.routes.connectors.run_github_index", run_index)
+    schedule_index = AsyncMock()
+    monkeypatch.setattr("app.api.routes.connectors.schedule_github_index", schedule_index)
 
     _, token, _, _ = await register_user(client)
     created = await client.post(
@@ -108,4 +110,123 @@ async def test_create_github_project_commits_before_scheduling_index(
     )
 
     assert created.status_code == 201, created.text
-    commit_spy.assert_awaited()
+    schedule_index.assert_awaited_once()
+    args = schedule_index.await_args.args
+    assert args[1]  # user_id
+    assert args[2] == "owner/test-repo"
+    assert args[3] == "main"
+
+
+@pytest.mark.asyncio
+async def test_create_github_project_commits_before_index_schedule(
+    github_client: tuple[AsyncClient, MagicMock],
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: index must not start against an uncommitted project row."""
+    client, _mock_github = github_client
+    commit_before_schedule = {"ok": False}
+    original_commit = db_session.commit
+
+    async def tracking_commit():
+        commit_before_schedule["ok"] = True
+        await original_commit()
+
+    schedule_index = AsyncMock()
+
+    async def schedule_after_commit(*args, **kwargs):
+        assert commit_before_schedule["ok"], "schedule_github_index ran before session.commit"
+        return await schedule_index(*args, **kwargs)
+
+    monkeypatch.setattr(db_session, "commit", tracking_commit)
+    monkeypatch.setattr(
+        "app.api.routes.connectors.schedule_github_index",
+        schedule_after_commit,
+    )
+
+    _, token, _, _ = await register_user(client)
+    created = await client.post(
+        "/api/v1/connectors/github/projects",
+        headers=auth_headers(token),
+        json={"repo_full_name": "owner/test-repo", "name": "test-repo"},
+    )
+
+    assert created.status_code == 201, created.text
+    schedule_index.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_schedule_github_index_awaits_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import uuid4
+
+    from app.tasks import github_tasks
+
+    enqueue = AsyncMock()
+    monkeypatch.setattr(github_tasks, "enqueue_github_index", enqueue)
+    monkeypatch.delenv("PRISM_DISABLE_BACKGROUND_SCAN", raising=False)
+
+    project_id = uuid4()
+    user_id = uuid4()
+    await github_tasks.schedule_github_index(project_id, user_id, "owner/repo", "main")
+    enqueue.assert_awaited_once_with(
+        project_id=project_id,
+        user_id=user_id,
+        repo_full_name="owner/repo",
+        branch="main",
+        force=False,
+        target_sha=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_spawn_github_index_uses_running_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from uuid import uuid4
+
+    from app.tasks import github_tasks
+
+    started = asyncio.Event()
+
+    async def fake_enqueue(**_kwargs):
+        started.set()
+        return uuid4()
+
+    monkeypatch.setattr(github_tasks, "enqueue_github_index", fake_enqueue)
+    monkeypatch.delenv("PRISM_DISABLE_BACKGROUND_SCAN", raising=False)
+
+    github_tasks.spawn_github_index(uuid4(), uuid4(), "owner/repo", "main")
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_spawn_github_index_no_loop_logs_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+
+    from app.tasks import github_tasks
+
+    errors: list[str] = []
+
+    def capture_error(event, **kwargs):
+        errors.append(event)
+
+    monkeypatch.setattr(github_tasks.logger, "error", capture_error)
+    monkeypatch.delenv("PRISM_DISABLE_BACKGROUND_SCAN", raising=False)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            github_tasks.spawn_github_index,
+            uuid4(),
+            uuid4(),
+            "owner/repo",
+            "main",
+        )
+        future.result(timeout=5)
+
+    assert "github.index_spawn_no_loop" in errors
