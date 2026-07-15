@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -50,18 +51,57 @@ class Settings(BaseSettings):
     qdrant_api_key: str | None = None
     qdrant_enabled: bool = True
 
+    llm_api_key: str | None = None
+    llm_model: str = "groq/llama-3.3-70b-versatile"
+    llm_max_rpm: int = 60
+    llm_max_concurrent: int = 12
+    llm_retry_max: int = 3
+    llm_timeout_sec: int = 90
+    llm_summary_batch_size: int = 20
+
+    enrich_watchdog_interval_sec: int = 30
+    enrich_stale_after_sec: int = 180
+    enrich_lock_ttl_sec: int = 300
+    # Symbols / code-chunks processed per enrichment job (resumable).
+    enrich_embedding_chunk_size: int = 32
+    # Max texts passed to FastEmbed in one call (limits peak RAM).
+    enrich_embed_micro_batch: int = 16
+    # Concurrent queue consumers in the dedicated index-worker process.
+    enrich_worker_concurrency: int = 4
+    embedding_cache_max_entries: int = 250_000
+    summary_cache_max_entries: int = 100_000
+
+    run_enrichment_worker: bool = True
+
     gemini_api_key: str | None = None
     gemini_model: str = "gemini/gemini-2.0-flash"
     gemini_max_rpm: int = 30
     gemini_summary_daily_cap: int = 500
 
+    embed_model: str = "jinaai/jina-embeddings-v2-base-code"
+
     github_client_id: str | None = None
     github_client_secret: str | None = None
     github_oauth_scopes: str = "repo read:user"
     github_clone_root: str = "/data/github-clones"
+    github_webhook_secret: str | None = None
+
+    jira_client_id: str | None = None
+    jira_client_secret: str | None = None
+    jira_oauth_scopes: str = (
+        "read:jira-work read:jira-user read:confluence-content.all offline_access"
+    )
+    jira_webhook_secret: str | None = None
 
     agent_version: str = "1.0.0"
     agent_releases_path: str = "/data/agent-releases"
+
+    @field_validator("api_base_url", "frontend_url", "qdrant_url", "redis_url", mode="before")
+    @classmethod
+    def _strip_urls(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 settings = Settings()

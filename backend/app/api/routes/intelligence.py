@@ -2,18 +2,16 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, status
 
-from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user
+from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
+from app.core.enums import IndexStatus, ProjectSource
+from app.core.paths import normalize_agent_host_path
 from app.api.intelligence_dependencies import (
     get_agent_device_service,
     get_agent_user,
     get_current_agent_device,
-    get_project_repository,
     get_project_service,
     get_query_service,
 )
-from app.repositories.project_repository import ProjectRepository
-from app.tasks.github_tasks import run_github_index
-from app.core.enums import ProjectSource
 from app.db.models.agent_device import AgentDevice
 from app.db.models.user import User
 from app.schemas.intelligence import (
@@ -22,6 +20,8 @@ from app.schemas.intelligence import (
     AgentDeviceResponse,
     AgentHeartbeatRequest,
     AgentHeartbeatResponse,
+    AgentIndexCompleteRequest,
+    AgentIndexFailureRequest,
     AgentPairRequest,
     IndexBatchRequest,
     IndexBatchResponse,
@@ -40,7 +40,9 @@ from app.schemas.intelligence import (
 )
 from app.services.agent_device_service import AgentDeviceService
 from app.services.project_service import ProjectService
+from app.index.structural_queue import enqueue_structural_batch, mark_structural_upload_complete
 from app.intelligence.services import QueryService
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/registry", tags=["registry"])
 agent_router = APIRouter(prefix="/agent", tags=["agent"])
@@ -102,6 +104,14 @@ async def get_project_status(
         index_generation=project.index_generation,
         file_count=project.file_count,
         symbol_count=project.symbol_count,
+        enrichment_total=project.enrichment_total,
+        enrichment_completed=project.enrichment_completed,
+        enrichment_stage=project.enrichment_stage,
+        enrichment_heartbeat_at=project.enrichment_heartbeat_at,
+        enrichment_offset=project.enrichment_offset,
+        semantic_lag=project.semantic_lag,
+        index_cancelled_at=project.index_cancelled_at,
+        index_cancel_reason=project.index_cancel_reason,
         last_synced_at=project.last_synced_at,
     )
 
@@ -124,7 +134,7 @@ async def connect_project_from_device(
     await device_service.queue_index_command(
         device_id=device.id,
         project_id=project.id,
-        root_path=project.host_root_path or project.root_path,
+        root_path=normalize_agent_host_path(project.host_root_path or project.root_path),
     )
     device.last_project_id = project.id
     return ProjectResponse.model_validate(project)
@@ -147,32 +157,29 @@ async def reindex_project(
     _rate_limit: None = Depends(enforce_auth_write_rate_limit),
     current_user: User = Depends(get_current_user),
     project_service: ProjectService = Depends(get_project_service),
-    project_repository: ProjectRepository = Depends(get_project_repository),
     device_service: AgentDeviceService = Depends(get_agent_device_service),
 ) -> ProjectResponse:
-    project = await project_service.trigger_reindex(current_user.id, project_id)
-    await project_repository.session.commit()
-    if project.source == ProjectSource.GITHUB.value and project.github_repo_full_name:
-        background_tasks.add_task(
-            run_github_index,
-            project.id,
-            current_user.id,
-            project.github_repo_full_name,
-            project.github_default_branch or "main",
-        )
-    if project.source == ProjectSource.AGENT.value and project.device_id:
-        await device_service.queue_index_command(
-            device_id=project.device_id,
-            project_id=project.id,
-            root_path=project.host_root_path or project.root_path,
-        )
-    elif project.source == ProjectSource.GITHUB.value and project.device_id:
-        await device_service.queue_index_command(
-            device_id=project.device_id,
-            project_id=project.id,
-            root_path=project.host_root_path or project.root_path,
-        )
-    return ProjectResponse.model_validate(project)
+    return await project_service.reindex_for_user(
+        current_user.id,
+        project_id,
+        device_service=device_service,
+        background_tasks=background_tasks,
+    )
+
+
+@router.post("/projects/{project_id}/cancel", response_model=ProjectResponse)
+async def cancel_project_index(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> ProjectResponse:
+    return await project_service.cancel_indexing(
+        user_id=current_user.id,
+        project_id=project_id,
+        device_service=device_service,
+    )
 
 
 @agent_router.post("/pairing-code", response_model=PairingCodeResponse)
@@ -237,6 +244,7 @@ async def agent_heartbeat(
     device: AgentDevice = Depends(get_current_agent_device),
     device_service: AgentDeviceService = Depends(get_agent_device_service),
     project_service: ProjectService = Depends(get_project_service),
+    _db: AsyncSession = Depends(get_db),
 ) -> AgentHeartbeatResponse:
     await device_service.heartbeat(
         device,
@@ -262,7 +270,7 @@ async def agent_heartbeat(
         command = {
             "action": "index",
             "project_id": str(linked),
-            "root_path": project.host_root_path or project.root_path,
+            "root_path": normalize_agent_host_path(project.host_root_path or project.root_path),
         }
     return AgentHeartbeatResponse(device_id=device.id, online=True, command=command)
 
@@ -294,26 +302,102 @@ async def pair_agent(
     return response.model_copy(update={"device_token": token})
 
 
-@agent_router.post("/index/batch", response_model=IndexBatchResponse)
+@agent_router.post("/index/batch", response_model=IndexBatchResponse, status_code=status.HTTP_202_ACCEPTED)
 async def ingest_index_batch(
     body: IndexBatchRequest,
     device: AgentDevice = Depends(get_current_agent_device),
     agent_user: User = Depends(get_agent_user),
     project_service: ProjectService = Depends(get_project_service),
 ) -> IndexBatchResponse:
-    project, file_count, symbol_count = await project_service.apply_agent_batch(
+    project = await project_service.mark_agent_batch_queued(
         user_id=agent_user.id,
         project_id=body.project_id,
-        batch=body.model_dump(),
+        index_generation=body.index_generation,
+        merkle_root=body.merkle_root,
     )
+    if project.index_status != IndexStatus.CANCELLED.value:
+        await enqueue_structural_batch(
+            user_id=agent_user.id,
+            project_id=body.project_id,
+            batch=body.model_dump(mode="json"),
+        )
     device.last_project_id = project.id
     return IndexBatchResponse(
         project_id=project.id,
-        applied=True,
-        index_generation=project.index_generation,
-        file_count=file_count,
-        symbol_count=symbol_count,
+        applied=project.index_status != IndexStatus.CANCELLED.value,
+        index_generation=body.index_generation,
+        file_count=project.file_count,
+        symbol_count=project.symbol_count,
         index_status=project.index_status,
+    )
+
+
+@agent_router.post("/index/failure", response_model=ProjectStatusResponse)
+async def report_agent_index_failure(
+    body: AgentIndexFailureRequest,
+    device: AgentDevice = Depends(get_current_agent_device),
+    agent_user: User = Depends(get_agent_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectStatusResponse:
+    project = await project_service.report_agent_index_failure(
+        user_id=agent_user.id,
+        project_id=body.project_id,
+        error=body.error,
+    )
+    device.last_project_id = project.id
+    return ProjectStatusResponse(
+        project_id=project.id,
+        index_status=project.index_status,
+        merkle_root=project.merkle_root,
+        index_generation=project.index_generation,
+        file_count=project.file_count,
+        symbol_count=project.symbol_count,
+        enrichment_total=project.enrichment_total,
+        enrichment_completed=project.enrichment_completed,
+        enrichment_stage=project.enrichment_stage,
+        enrichment_heartbeat_at=project.enrichment_heartbeat_at,
+        enrichment_offset=project.enrichment_offset,
+        semantic_lag=project.semantic_lag,
+        index_cancelled_at=project.index_cancelled_at,
+        index_cancel_reason=project.index_cancel_reason,
+        last_synced_at=project.last_synced_at,
+    )
+
+
+@agent_router.post("/index/complete", response_model=ProjectStatusResponse)
+async def complete_agent_index(
+    body: AgentIndexCompleteRequest,
+    device: AgentDevice = Depends(get_current_agent_device),
+    agent_user: User = Depends(get_agent_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectStatusResponse:
+    project = await project_service.get_for_user(agent_user.id, body.project_id)
+    if body.merkle_root:
+        project.merkle_root = body.merkle_root
+        await project_service._projects.session.flush()
+    await mark_structural_upload_complete(
+        project.id,
+        body.index_generation,
+        batch_seq=body.batch_seq,
+    )
+    project = await project_service.get_for_user(agent_user.id, body.project_id)
+    device.last_project_id = project.id
+    return ProjectStatusResponse(
+        project_id=project.id,
+        index_status=project.index_status,
+        merkle_root=project.merkle_root,
+        index_generation=project.index_generation,
+        file_count=project.file_count,
+        symbol_count=project.symbol_count,
+        enrichment_total=project.enrichment_total,
+        enrichment_completed=project.enrichment_completed,
+        enrichment_stage=project.enrichment_stage,
+        enrichment_heartbeat_at=project.enrichment_heartbeat_at,
+        enrichment_offset=project.enrichment_offset,
+        semantic_lag=project.semantic_lag,
+        index_cancelled_at=project.index_cancelled_at,
+        index_cancel_reason=project.index_cancel_reason,
+        last_synced_at=project.last_synced_at,
     )
 
 
@@ -420,9 +504,11 @@ async def search_symbols(
 ) -> SearchResponse:
     await project_service.get_for_user(current_user.id, project_id)
     hits = await query_service.search(project_id, q, limit=limit, mode=mode)
+    query_class = hits[0].get("query_class") if hits else None
     return SearchResponse(
         query=q,
         mode=mode,
+        query_class=query_class,
         hits=[SearchHit(**hit) for hit in hits],
     )
 

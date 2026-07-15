@@ -17,9 +17,25 @@ class AgentDeviceRepository(BaseRepository[AgentDevice]):
         return result.scalar_one_or_none()
 
     async def list_for_user(self, user_id: UUID) -> list[AgentDevice]:
-        stmt = select(AgentDevice).where(AgentDevice.user_id == user_id).order_by(AgentDevice.created_at.desc())
+        stmt = (
+            select(AgentDevice)
+            .where(AgentDevice.user_id == user_id, AgentDevice.is_active.is_(True))
+            .order_by(AgentDevice.created_at.desc())
+        )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
+
+    async def get_active_by_hostname_for_user(self, user_id: UUID, hostname: str) -> AgentDevice | None:
+        normalized = hostname.strip()
+        if not normalized:
+            return None
+        stmt = select(AgentDevice).where(
+            AgentDevice.user_id == user_id,
+            AgentDevice.is_active.is_(True),
+            AgentDevice.hostname == normalized,
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
 
     async def get_by_id_for_user(self, device_id: UUID, user_id: UUID) -> AgentDevice | None:
         stmt = select(AgentDevice).where(
