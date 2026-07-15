@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prism-app/prism-agent/internal/api"
+	"github.com/prism-app/prism-agent/internal/hashutil"
 	"github.com/prism-app/prism-agent/internal/indexdb"
 	"github.com/prism-app/prism-agent/internal/merkle"
 	"github.com/prism-app/prism-agent/internal/parsecache"
@@ -20,8 +22,12 @@ import (
 	"github.com/prism-app/prism-agent/internal/watcher"
 )
 
+var ErrIndexCancelled = errors.New("index cancelled")
+var ErrIndexNoop = errors.New("index noop")
+
 type Status struct {
 	Connected   bool   `json:"connected"`
+	Online      bool   `json:"online"`
 	APIURL      string `json:"api_url"`
 	DeviceID    string `json:"device_id,omitempty"`
 	ProjectID   string `json:"project_id,omitempty"`
@@ -35,12 +41,15 @@ type Status struct {
 
 type Runtime struct {
 	mu          sync.RWMutex
+	indexMu     sync.Mutex
 	cfg         store.Config
 	client      *api.Client
 	indexDB     *indexdb.Store
 	parseCache  *parsecache.Dir
 	fileWatcher *watcher.Watcher
 	status      Status
+	cancelID    string
+	canceling   bool
 	stopCh      chan struct{}
 	running     bool
 }
@@ -76,6 +85,31 @@ func (r *Runtime) GetAPIURL() string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.cfg.APIURL
+}
+
+func (r *Runtime) requestCancel(projectID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.status.Indexing && r.cfg.ProjectID == projectID {
+		r.cancelID = projectID
+		r.canceling = true
+		r.status.LastMessage = "Cancelling index…"
+	}
+}
+
+func (r *Runtime) isCancelRequested(projectID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.canceling && r.cancelID == projectID
+}
+
+func (r *Runtime) clearCancel(projectID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cancelID == projectID {
+		r.canceling = false
+		r.cancelID = ""
+	}
 }
 
 func (r *Runtime) SetAPIURL(url string) {
@@ -117,15 +151,20 @@ func (r *Runtime) Pair(code string) (string, error) {
 		return "", err
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.cfg.DeviceToken = claim.DeviceToken
 	r.cfg.DeviceID = claim.ID
 	r.client.SetToken(claim.DeviceToken)
 	r.status.Connected = true
+	r.status.Online = false
 	r.status.DeviceID = claim.ID
 	r.status.LastMessage = "Connected to Prism"
+	deviceID := claim.ID
 	_ = store.SaveConfig(r.cfg)
-	return claim.ID, nil
+	r.mu.Unlock()
+
+	repos.InvalidateCache()
+	r.StartDaemon()
+	return deviceID, nil
 }
 
 func (r *Runtime) IsConnected() bool {
@@ -136,6 +175,7 @@ func (r *Runtime) IsConnected() bool {
 
 func (r *Runtime) Disconnect() error {
 	r.StopDaemon()
+	repos.InvalidateCache()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cfg.DeviceToken = ""
@@ -147,7 +187,7 @@ func (r *Runtime) Disconnect() error {
 }
 
 func (r *Runtime) DiscoverRepos() []repos.Repo {
-	return repos.Discover()
+	return repos.DiscoverFresh()
 }
 
 func (r *Runtime) StartDaemon() {
@@ -218,9 +258,15 @@ func (r *Runtime) heartbeatOnce() {
 		AgentVersion: api.Version, SystemInfo: sysMap, Repos: repoPayload,
 	})
 	if err != nil {
+		r.mu.Lock()
+		r.status.Online = false
+		r.mu.Unlock()
 		r.setMessage(fmt.Sprintf("Heartbeat error: %v", err))
 		return
 	}
+	r.mu.Lock()
+	r.status.Online = true
+	r.mu.Unlock()
 	r.setMessage("Online — waiting for commands")
 	if resp.Command != nil {
 		if action, _ := resp.Command["action"].(string); action == "index" {
@@ -229,12 +275,20 @@ func (r *Runtime) heartbeatOnce() {
 			if projectID != "" && rootPath != "" {
 				go r.IndexProject(projectID, rootPath)
 			}
+		} else if action == "cancel_index" {
+			projectID, _ := resp.Command["project_id"].(string)
+			if projectID != "" {
+				r.requestCancel(projectID)
+			}
 		}
 	}
 	_ = apiURL
 }
 
 func (r *Runtime) IndexProject(projectID, rootPath string) error {
+	r.indexMu.Lock()
+	defer r.indexMu.Unlock()
+
 	r.mu.Lock()
 	r.cfg.ProjectID = projectID
 	r.cfg.RootPath = rootPath
@@ -242,55 +296,97 @@ func (r *Runtime) IndexProject(projectID, rootPath string) error {
 	r.status.RootPath = rootPath
 	r.status.Indexing = true
 	r.status.LastMessage = "Indexing repository…"
+	r.cancelID = projectID
+	r.canceling = false
 	_ = store.SaveConfig(r.cfg)
 	r.mu.Unlock()
 
-	err := r.syncProject(projectID, rootPath, "ready_structural")
+	generation, merkleRoot, batchSeq, err := r.syncProject(projectID, rootPath, "ready_structural")
 	if err != nil {
+		if err == ErrIndexNoop {
+			r.startFileWatcher(projectID, rootPath)
+			r.mu.Lock()
+			r.status.Indexing = false
+			r.status.LastMessage = "No changes detected"
+			r.status.LastSync = time.Now().Format(time.RFC3339)
+			r.mu.Unlock()
+			r.clearCancel(projectID)
+			return nil
+		}
+		if err == ErrIndexCancelled {
+			r.mu.Lock()
+			r.status.Indexing = false
+			r.status.LastMessage = "Indexing cancelled"
+			r.mu.Unlock()
+			r.clearCancel(projectID)
+			return nil
+		}
+		_ = r.client.ReportIndexFailure(projectID, err.Error())
 		r.mu.Lock()
 		r.status.Indexing = false
 		r.status.LastMessage = fmt.Sprintf("Index failed: %v", err)
 		r.mu.Unlock()
+		r.clearCancel(projectID)
 		return err
 	}
-	err = r.syncProject(projectID, rootPath, "ready_semantic")
+	if err := r.client.ReportIndexComplete(projectID, generation, merkleRoot, batchSeq); err != nil {
+		_ = r.client.ReportIndexFailure(projectID, err.Error())
+		r.mu.Lock()
+		r.status.Indexing = false
+		r.status.LastMessage = fmt.Sprintf("Index complete failed: %v", err)
+		r.mu.Unlock()
+		r.clearCancel(projectID)
+		return err
+	}
 	r.mu.Lock()
 	r.status.Indexing = false
-	if err != nil {
-		r.status.LastMessage = fmt.Sprintf("Semantic pass failed: %v", err)
-	} else {
-		r.status.LastMessage = "Indexing complete"
-		r.status.LastSync = time.Now().Format(time.RFC3339)
-	}
+	r.status.LastMessage = "Upload complete — enriching on server"
+	r.status.LastSync = time.Now().Format(time.RFC3339)
 	r.mu.Unlock()
-	return err
+	r.clearCancel(projectID)
+	return nil
 }
 
-func (r *Runtime) syncProject(projectID, rootPath, status string) error {
+func (r *Runtime) syncProject(projectID, rootPath, status string) (int, string, int, error) {
 	scan, err := scanner.Scan(rootPath)
 	if err != nil {
-		return err
+		return 0, "", 0, err
 	}
 	current := make(map[string]string, len(scan.Files))
 	fileUpserts := make([]map[string]any, 0, len(scan.Files))
 	fileContents := make([]map[string]any, 0, len(scan.Files))
+	contentByPath := make(map[string]map[string]any, len(scan.Files))
 
 	var prevGen, prevSeq int
+	var prevMerkle string
 	prevHashes := map[string]string{}
 	if r.indexDB != nil {
-		prevGen, prevSeq, prevHashes, _ = r.indexDB.LoadSyncState(projectID)
+		prevGen, prevSeq, prevMerkle, prevHashes, _ = r.indexDB.LoadSyncState(projectID)
 	} else {
 		prev, _ := r.loadState(rootPath)
-		prevGen, prevSeq, prevHashes = prev.Generation, prev.BatchSeq, prev.Hashes
+		prevGen, prevSeq, prevMerkle, prevHashes = prev.Generation, prev.BatchSeq, prev.MerkleRoot, prev.Hashes
 	}
 
 	remoteHashes, _ := r.client.GetRemoteHashes(projectID)
 	hybrid := len(remoteHashes) > 0
 
 	for _, file := range scan.Files {
+		if r.isCancelRequested(projectID) {
+			return 0, "", 0, ErrIndexCancelled
+		}
 		current[file.Path] = file.ContentHash
 		prevHash, existed := prevHashes[file.Path]
 		changed := !existed || prevHash != file.ContentHash
+
+		if !changed {
+			continue
+		}
+		if hybrid {
+			remoteHash := remoteHashes[file.Path]
+			if !existed && remoteHash != "" && remoteHash == file.ContentHash {
+				continue
+			}
+		}
 
 		fileUpserts = append(fileUpserts, map[string]any{
 			"path": file.Path, "content_hash": file.ContentHash, "language": file.Language,
@@ -299,24 +395,21 @@ func (r *Runtime) syncProject(projectID, rootPath, status string) error {
 		if file.Language == "" {
 			continue
 		}
-		if hybrid {
-			remoteHash := remoteHashes[file.Path]
-			if remoteHash != "" && remoteHash == file.ContentHash && !changed {
-				continue
-			}
-		} else if !changed && status != "ready_structural" {
-			continue
-		}
 
 		absPath := filepath.Join(rootPath, filepath.FromSlash(file.Path))
 		source, err := os.ReadFile(absPath)
 		if err != nil {
 			continue
 		}
+		normalized := hashutil.NormalizeNewlines(source)
 		fileContents = append(fileContents, map[string]any{
 			"path": file.Path, "content_hash": file.ContentHash,
-			"language": file.Language, "content": string(source),
+			"language": file.Language, "content": string(normalized),
 		})
+		contentByPath[file.Path] = map[string]any{
+			"path": file.Path, "content_hash": file.ContentHash,
+			"language": file.Language, "content": string(normalized),
+		}
 		if r.indexDB != nil {
 			_ = r.indexDB.UpsertFileHash(projectID, file.Path, file.ContentHash)
 		}
@@ -324,9 +417,35 @@ func (r *Runtime) syncProject(projectID, rootPath, status string) error {
 
 	deleted := make([]string, 0)
 	for path := range prevHashes {
+		if r.isCancelRequested(projectID) {
+			return 0, "", 0, ErrIndexCancelled
+		}
 		if _, ok := current[path]; !ok {
 			deleted = append(deleted, path)
 		}
+	}
+
+	const maxBatchFiles = 50
+	const maxBatchBytes = 5 * 1024 * 1024
+	merkleRoot := merkle.BuildRoot(current)
+	unchanged := prevMerkle != "" && prevMerkle == merkleRoot && len(deleted) == 0
+	matchesRemoteBaseline := hybrid && prevMerkle == "" && len(fileUpserts) == 0 && len(deleted) == 0
+	if unchanged || matchesRemoteBaseline {
+		if r.indexDB != nil {
+			_ = r.indexDB.SaveSyncState(projectID, rootPath, prevGen, prevSeq, merkleRoot)
+			for path, hash := range current {
+				_ = r.indexDB.UpsertFileHash(projectID, path, hash)
+			}
+		} else {
+			prev := projectState{
+				Generation: prevGen,
+				BatchSeq:   prevSeq,
+				MerkleRoot: merkleRoot,
+				Hashes:     current,
+			}
+			_ = r.saveState(rootPath, prev)
+		}
+		return prevGen, merkleRoot, prevSeq, ErrIndexNoop
 	}
 
 	generation := prevGen + 1
@@ -338,35 +457,84 @@ func (r *Runtime) syncProject(projectID, rootPath, status string) error {
 		batchSeq = 1
 	}
 
-	upserts := map[string]any{"files": fileUpserts, "file_contents": fileContents}
-	resp, err := r.client.SendBatch(api.BatchRequest{
-		ProjectID: projectID, MerkleRoot: merkle.BuildRoot(current),
-		IndexGeneration: generation, BatchSeq: batchSeq, Status: status,
-		Upserts: upserts,
-		Deletes: map[string]any{"paths": deleted, "symbol_ids": []any{}},
-		Renames: []any{}, Vectors: []any{},
-	})
-	if err != nil {
-		return err
+	type batchChunk struct {
+		files       []map[string]any
+		contents    []map[string]any
+		contentSize int
 	}
 
+	chunks := make([]batchChunk, 0)
+	cur := batchChunk{}
+	for _, upsert := range fileUpserts {
+		path, _ := upsert["path"].(string)
+		content := contentByPath[path]
+		contentSize := 0
+		if content != nil {
+			if raw, ok := content["content"].(string); ok {
+				contentSize = len(raw)
+			}
+		}
+		if len(cur.files) >= maxBatchFiles || (cur.contentSize+contentSize > maxBatchBytes && len(cur.files) > 0) {
+			chunks = append(chunks, cur)
+			cur = batchChunk{}
+		}
+		cur.files = append(cur.files, upsert)
+		if content != nil {
+			cur.contents = append(cur.contents, content)
+			cur.contentSize += contentSize
+		}
+	}
+	if len(cur.files) > 0 {
+		chunks = append(chunks, cur)
+	}
+	if len(chunks) == 0 {
+		chunks = append(chunks, batchChunk{files: fileUpserts, contents: fileContents})
+	}
+
+	lastSeq := batchSeq
+	var lastResp *api.BatchResponse
+	for i, chunk := range chunks {
+		if r.isCancelRequested(projectID) {
+			return 0, "", 0, ErrIndexCancelled
+		}
+		hasMore := i < len(chunks)-1
+		upserts := map[string]any{"files": chunk.files, "file_contents": chunk.contents}
+		req := api.BatchRequest{
+			ProjectID: projectID, MerkleRoot: merkleRoot,
+			IndexGeneration: generation, BatchSeq: lastSeq, Status: status,
+			HasMore: hasMore,
+			Upserts: upserts,
+			Deletes: map[string]any{"paths": deleted, "symbol_ids": []any{}},
+			Renames: []any{}, Vectors: []any{},
+		}
+		resp, err := r.client.SendBatch(req)
+		if err != nil {
+			return 0, "", 0, err
+		}
+		lastResp = resp
+		lastSeq++
+	}
+	lastSeq--
+
 	if r.indexDB != nil {
-		_ = r.indexDB.SaveSyncState(projectID, rootPath, generation, batchSeq, merkle.BuildRoot(current))
+		_ = r.indexDB.SaveSyncState(projectID, rootPath, generation, lastSeq, merkleRoot)
 		_ = r.indexDB.DeleteFileHashes(projectID, deleted)
 		for path, hash := range current {
 			_ = r.indexDB.UpsertFileHash(projectID, path, hash)
 		}
 	} else {
-		prev := projectState{Generation: generation, BatchSeq: batchSeq, Hashes: current}
+		prev := projectState{Generation: generation, BatchSeq: lastSeq, MerkleRoot: merkleRoot, Hashes: current}
 		_ = r.saveState(rootPath, prev)
 	}
 
-	r.mu.Lock()
-	r.status.FileCount = resp.FileCount
-	r.status.SymbolCount = resp.SymbolCount
-	r.mu.Unlock()
+	if lastResp != nil {
+		r.mu.Lock()
+		r.status.FileCount = lastResp.FileCount
+		r.status.SymbolCount = lastResp.SymbolCount
+		r.mu.Unlock()
+	}
 	r.startFileWatcher(projectID, rootPath)
-	return nil
+	return generation, merkleRoot, lastSeq, nil
 }
 
 func (r *Runtime) startFileWatcher(projectID, rootPath string) {
@@ -376,7 +544,21 @@ func (r *Runtime) startFileWatcher(projectID, rootPath string) {
 	}
 	r.mu.Unlock()
 	fw, err := watcher.New(rootPath, func(root string) {
-		_ = r.syncProject(projectID, root, "ready_semantic")
+		if !r.indexMu.TryLock() {
+			return
+		}
+		defer r.indexMu.Unlock()
+		gen, merkle, batchSeq, syncErr := r.syncProject(projectID, root, "ready_structural")
+		if syncErr != nil {
+			if syncErr == ErrIndexNoop {
+				return
+			}
+			if syncErr != ErrIndexCancelled {
+				_ = r.client.ReportIndexFailure(projectID, syncErr.Error())
+			}
+			return
+		}
+		_ = r.client.ReportIndexComplete(projectID, gen, merkle, batchSeq)
 	})
 	if err != nil {
 		return
@@ -396,6 +578,7 @@ func (r *Runtime) setMessage(msg string) {
 type projectState struct {
 	Generation int               `json:"generation"`
 	BatchSeq   int               `json:"batch_seq"`
+	MerkleRoot string            `json:"merkle_root,omitempty"`
 	Hashes     map[string]string `json:"hashes"`
 }
 
