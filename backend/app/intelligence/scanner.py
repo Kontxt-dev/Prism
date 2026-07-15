@@ -29,6 +29,7 @@ DEFAULT_IGNORE_DIRS = {
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_FILES = 50_000
 
+# Canonical language map shared with the Go agent scanner.
 LANGUAGE_EXTENSIONS: dict[str, str] = {
     ".py": "python",
     ".js": "javascript",
@@ -49,7 +50,6 @@ LANGUAGE_EXTENSIONS: dict[str, str] = {
     ".kt": "kotlin",
     ".kts": "kotlin",
     ".scala": "scala",
-    ".swift": "swift",
 }
 
 
@@ -69,15 +69,37 @@ class ScanResult:
     skipped: int = 0
 
 
-def _load_gitignore(root: Path) -> pathspec.PathSpec | None:
-    gitignore = root / ".gitignore"
-    if not gitignore.is_file():
-        return None
-    try:
-        lines = gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()
-        return pathspec.PathSpec.from_lines("gitwildmatch", lines)
-    except OSError:
-        return None
+def _load_gitignore_patterns(root: Path) -> list[tuple[str, pathspec.PathSpec]]:
+    """Load root and nested .gitignore files as (directory_prefix, PathSpec)."""
+    specs: list[tuple[str, pathspec.PathSpec]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in DEFAULT_IGNORE_DIRS]
+        if ".gitignore" not in filenames:
+            continue
+        gitignore = Path(dirpath) / ".gitignore"
+        try:
+            lines = gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()
+            spec = pathspec.PathSpec.from_lines("gitwildmatch", lines)
+        except OSError:
+            continue
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        prefix = "" if rel_dir == "." else rel_dir
+        specs.append((prefix, spec))
+    return specs
+
+
+def _is_ignored(rel_path: str, specs: list[tuple[str, pathspec.PathSpec]]) -> bool:
+    for prefix, spec in specs:
+        if prefix:
+            if rel_path == prefix or rel_path.startswith(prefix + "/"):
+                local = rel_path[len(prefix) :].lstrip("/")
+            else:
+                continue
+        else:
+            local = rel_path
+        if spec.match_file(local) or spec.match_file(rel_path):
+            return True
+    return False
 
 
 def detect_language(path: str) -> str | None:
@@ -90,7 +112,17 @@ def scan_directory(root_path: str | Path, *, content_hasher) -> ScanResult:
         msg = f"Not a directory: {root}"
         raise ValueError(msg)
 
-    spec = _load_gitignore(root)
+    specs = _load_gitignore_patterns(root)
+    # Also honor .cursorignore / .prismignore at root when present.
+    for extra in (".cursorignore", ".prismignore"):
+        ignore_file = root / extra
+        if ignore_file.is_file():
+            try:
+                lines = ignore_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                specs.append(("", pathspec.PathSpec.from_lines("gitwildmatch", lines)))
+            except OSError:
+                pass
+
     files: list[ScannedFile] = []
     skipped = 0
 
@@ -101,13 +133,25 @@ def scan_directory(root_path: str | Path, *, content_hasher) -> ScanResult:
         if rel_dir == ".":
             rel_dir = ""
 
+        # Prune ignored directories early.
+        kept: list[str] = []
+        for d in dirnames:
+            rel = f"{rel_dir}/{d}" if rel_dir else d
+            if _is_ignored(rel + "/", specs) or _is_ignored(rel, specs):
+                skipped += 1
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+
         for filename in filenames:
+            if filename in {".gitignore", ".cursorignore", ".prismignore"}:
+                continue
             if len(files) >= MAX_FILES:
                 skipped += 1
                 continue
 
             rel_path = f"{rel_dir}/{filename}" if rel_dir else filename
-            if spec and spec.match_file(rel_path):
+            if _is_ignored(rel_path, specs):
                 skipped += 1
                 continue
 
