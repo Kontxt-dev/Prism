@@ -6,6 +6,7 @@ from uuid import UUID
 
 from app.intelligence.repository import IntelligenceRepository
 from app.intelligence.store import IntelligenceStore
+from app.work.work_intelligence_repository import WorkIntelligenceRepository
 
 _store: IntelligenceStore | None = None
 
@@ -25,3 +26,7 @@ def get_intelligence_store() -> IntelligenceStore:
 
 def get_intelligence_repository() -> IntelligenceRepository:
     return IntelligenceRepository(get_intelligence_store())
+
+
+def get_work_intelligence_repository() -> WorkIntelligenceRepository:
+    return WorkIntelligenceRepository(get_intelligence_store())
