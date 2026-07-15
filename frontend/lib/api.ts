@@ -167,6 +167,14 @@ export interface Project {
   index_generation: number;
   file_count: number;
   symbol_count: number;
+  enrichment_total?: number;
+  enrichment_completed?: number;
+  enrichment_stage?: string | null;
+  enrichment_heartbeat_at?: string | null;
+  enrichment_offset?: number;
+  semantic_lag?: number;
+  index_cancelled_at?: string | null;
+  index_cancel_reason?: string | null;
   last_synced_at?: string | null;
   created_at: string;
   updated_at: string;
@@ -179,6 +187,14 @@ export interface ProjectStatus {
   index_generation: number;
   file_count: number;
   symbol_count: number;
+  enrichment_total?: number;
+  enrichment_completed?: number;
+  enrichment_stage?: string | null;
+  enrichment_heartbeat_at?: string | null;
+  enrichment_offset?: number;
+  semantic_lag?: number;
+  index_cancelled_at?: string | null;
+  index_cancel_reason?: string | null;
   last_synced_at?: string | null;
 }
 
@@ -308,6 +324,14 @@ export async function getProjectStatus(
 
 export async function reindexProject(accessToken: string, projectId: string): Promise<Project> {
   const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/reindex`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<Project>(res);
+}
+
+export async function cancelProjectIndex(accessToken: string, projectId: string): Promise<Project> {
+  const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/cancel`), {
     method: "POST",
     headers: authHeaders(accessToken),
   });

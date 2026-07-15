@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import {
   connectProjectFromDevice,
   createPairingCode,
+  cancelProjectIndex,
   deleteProject,
   formatApiError,
   getProjectInsights,
@@ -48,16 +49,35 @@ import { cn } from "@/lib/utils";
 const STATUS_LABELS: Record<string, string> = {
   pending: "Pending",
   indexing_structural: "Indexing structure…",
-  ready_structural: "Structure ready",
-  indexing_semantic: "Indexing semantics…",
+  ready_structural: "Searchable",
+  indexing_semantic: "Enhancing…",
   ready_semantic: "Fully indexed",
   failed: "Failed",
+  cancelled: "Cancelled",
 };
+
+const ENRICHMENT_STAGE_LABELS: Record<string, string> = {
+  queued: "Queued",
+  summaries: "Summarizing symbols",
+  embeddings: "Embedding symbols",
+  chunk_embeddings: "Embedding code",
+  graph: "Building graph",
+  finalize: "Finalizing",
+  done: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+function enrichmentLabel(stage: string | null | undefined): string {
+  if (!stage) return "Enriching";
+  return ENRICHMENT_STAGE_LABELS[stage] ?? stage;
+}
 
 function statusBadgeClass(status: string) {
   if (status === "ready_semantic") return "badge-emerald";
   if (status === "ready_structural") return "badge-cyan";
   if (status === "failed") return "badge-red";
+  if (status === "cancelled") return "badge-muted";
   if (status.startsWith("indexing")) return "badge-amber";
   return "badge-muted";
 }
@@ -255,6 +275,7 @@ function ProjectCard({
   selected,
   onClick,
   onReindex,
+  onCancel,
   onDelete,
   busy,
 }: {
@@ -262,6 +283,7 @@ function ProjectCard({
   selected: boolean;
   onClick: () => void;
   onReindex: () => void;
+  onCancel: () => void;
   onDelete: () => void;
   busy: boolean;
 }) {
@@ -331,11 +353,51 @@ function ProjectCard({
               <span className="text-amber-300/70">{project.local_ahead_count} local ahead</span>
             </>
           )}
+          {(project.semantic_lag ?? 0) > 0 && (
+            <>
+              <span className="h-px w-4 bg-white/10" />
+              <span className="text-white/40">{project.semantic_lag} semantic lag</span>
+            </>
+          )}
         </div>
+
+        {project.index_status === "indexing_semantic" && (project.enrichment_total ?? 0) > 0 && (
+          <div className="mt-3 px-0.5">
+            <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-cyan-400 transition-all duration-500"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round(
+                      ((project.enrichment_completed ?? 0) / (project.enrichment_total ?? 1)) * 100,
+                    ),
+                  )}%`,
+                }}
+              />
+            </div>
+            <p className="mt-1.5 font-mono text-[9px] uppercase tracking-wider text-white/35">
+              {enrichmentLabel(project.enrichment_stage)} — {project.enrichment_completed ?? 0}/
+              {project.enrichment_total}
+              {(project.enrichment_stage === "embeddings" ||
+                project.enrichment_stage === "chunk_embeddings" ||
+                project.enrichment_stage === "summaries") &&
+                (project.enrichment_offset ?? 0) > 0 && (
+                  <span className="text-white/25"> · offset {project.enrichment_offset}</span>
+                )}
+            </p>
+          </div>
+        )}
       </button>
 
       {selected && (
         <div className="flex items-center gap-2 border-t border-white/[0.06] px-4 py-3">
+          {indexing && (
+            <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
+              <RotateCcw className="h-3.5 w-3.5" />
+              Stop indexing
+            </Button>
+          )}
           <Button variant="ghost" size="sm" onClick={onReindex} disabled={busy}>
             <RotateCcw className="h-3.5 w-3.5" />
             Reindex
@@ -559,7 +621,20 @@ export default function ProjectsPage() {
             setProjects((prev) =>
               prev.map((p) =>
                 p.id === selectedId
-                  ? { ...p, index_status: status.index_status, file_count: status.file_count, symbol_count: status.symbol_count }
+                  ? {
+                      ...p,
+                      index_status: status.index_status,
+                      file_count: status.file_count,
+                      symbol_count: status.symbol_count,
+                      enrichment_total: status.enrichment_total,
+                      enrichment_completed: status.enrichment_completed,
+                      enrichment_stage: status.enrichment_stage,
+                      enrichment_heartbeat_at: status.enrichment_heartbeat_at,
+                      enrichment_offset: status.enrichment_offset,
+                      semantic_lag: status.semantic_lag,
+                      index_cancelled_at: status.index_cancelled_at,
+                      index_cancel_reason: status.index_cancel_reason,
+                    }
                   : p,
               ),
             ),
@@ -612,6 +687,19 @@ export default function ProjectsPage() {
       setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));
     } catch (err) {
       setError(formatApiError(err, "Failed to reindex"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancel = async (projectId: string) => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      const updated = await cancelProjectIndex(accessToken, projectId);
+      setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));
+    } catch (err) {
+      setError(formatApiError(err, "Failed to stop indexing"));
     } finally {
       setBusy(false);
     }
@@ -927,6 +1015,7 @@ export default function ProjectsPage() {
                 selected={selectedId === project.id}
                 onClick={() => setSelectedId(project.id)}
                 onReindex={() => void handleReindex(project.id)}
+                onCancel={() => void handleCancel(project.id)}
                 onDelete={() => void handleDelete(project.id)}
                 busy={busy}
               />
