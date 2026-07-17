@@ -25,6 +25,11 @@ const mono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: `${siteConfig.name} — The continuum beneath every intelligence`,
   description: siteConfig.description,
+  icons: {
+    icon: [{ url: "/logo.png", type: "image/png" }],
+    apple: [{ url: "/logo.png", type: "image/png" }],
+    shortcut: "/logo.png",
+  },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
