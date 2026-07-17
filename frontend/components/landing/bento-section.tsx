@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { motion } from "framer-motion";
 import { ArrowRight, Check, Sparkles } from "lucide-react";
@@ -62,12 +62,12 @@ function MemoryTile() {
               className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-3 transition-colors duration-300 group-hover:border-white/[0.09] group-hover:bg-white/[0.03]"
             >
               <p className="font-mono text-[10px] uppercase tracking-wider text-kontxt-blue/80">{source.label}</p>
-              <p className="mt-1 text-xs leading-relaxed text-white/45">{source.detail}</p>
+              <p className="mt-1 text-xs leading-relaxed text-white/65">{source.detail}</p>
             </div>
           ))}
         </div>
 
-        <p className="mt-5 text-sm leading-relaxed text-white/40">
+        <p className="mt-5 text-sm leading-relaxed text-white/60">
           No more tab-hopping. Kontxt listens across your stack and keeps context connected.
         </p>
       </div>
@@ -79,7 +79,7 @@ function StatTile({ value, label }: { value: string; label: string }) {
   return (
     <BentoShell>
       <div className="flex h-full min-h-[140px] flex-col justify-between p-6">
-        <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-white/35">{label}</p>
+        <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-white/60">{label}</p>
         <p className="font-display text-4xl font-bold tracking-tight text-gradient">{value}</p>
       </div>
     </BentoShell>
@@ -87,7 +87,7 @@ function StatTile({ value, label }: { value: string; label: string }) {
 }
 
 function ScopeTile() {
-  const constraints = ["≤ 3 files", "No rewrites", "Existing patterns", "Add tests"];
+  const constraints = ["â‰¤ 3 files", "No rewrites", "Existing patterns", "Add tests"];
 
   return (
     <BentoShell>
@@ -124,7 +124,7 @@ function FlowTile() {
                 <div className={cn("h-1.5 w-1.5 rounded-full", index === bentoFlow.length - 1 ? "bg-kontxt-blue" : "bg-kontxt-blue/50")} />
               </div>
               <div className="min-w-0 flex-1">
-                <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">{step.label}</p>
+                <p className="font-mono text-[10px] uppercase tracking-wider text-white/60">{step.label}</p>
                 <p className="mt-1 text-sm text-white/70">{step.value}</p>
               </div>
             </div>
@@ -153,7 +153,7 @@ function PromptTile() {
         <div className="mt-5 flex-1 rounded-xl border border-white/[0.08] bg-black/30 p-4">
           <div className="mb-3 flex items-center gap-2">
             <Sparkles size={12} className="text-kontxt-blue/70" />
-            <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-white/30">Generated prompt</span>
+            <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-white/55">Generated prompt</span>
           </div>
           <p className="font-mono text-[12px] leading-[1.85] text-white/65">{bentoPromptPreview}</p>
         </div>
@@ -172,7 +172,7 @@ function PromptTile() {
               {tool}
             </span>
           ))}
-          <span className="ml-auto inline-flex items-center gap-1 font-mono text-[10px] text-white/35">
+          <span className="ml-auto inline-flex items-center gap-1 font-mono text-[10px] text-white/60">
             Export
             <ArrowRight size={12} />
           </span>

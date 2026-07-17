@@ -74,7 +74,7 @@ export function HeroSection() {
               ))}
             </motion.h1>
 
-            <motion.p variants={fadeUp} className="mt-7 max-w-xl text-lg leading-relaxed text-white/50 lg:text-xl">
+            <motion.p variants={fadeUp} className="mt-7 max-w-xl text-lg leading-relaxed text-white/65 lg:text-xl">
               {heroContent.subheadline}
             </motion.p>
 
@@ -99,7 +99,7 @@ export function HeroSection() {
                   <p className="font-display text-xl font-semibold tracking-tight text-white sm:text-2xl">
                     {stat.value}
                   </p>
-                  <p className="mt-1.5 font-mono text-[10px] uppercase tracking-[0.16em] text-white/32">
+                  <p className="mt-1.5 font-mono text-[10px] uppercase tracking-[0.16em] text-white/55">
                     {stat.label}
                   </p>
                 </div>
@@ -123,7 +123,7 @@ export function HeroSection() {
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ delay: 0.9, duration: 1 }}
-          className="mt-12 flex items-center justify-center gap-2 font-mono text-[10px] uppercase tracking-[0.22em] text-white/25"
+          className="mt-12 flex items-center justify-center gap-2 font-mono text-[10px] uppercase tracking-[0.22em] text-white/55"
         >
           <Sparkles size={11} className="text-kontxt-blue/50" />
           The continuum beneath every intelligence

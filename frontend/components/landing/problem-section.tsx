@@ -85,7 +85,7 @@ export function ProblemSection() {
           transition={{ delay: 0.3 }}
           className="mt-12 text-center"
         >
-          <p className="text-sm text-white/40">
+          <p className="text-sm text-white/60">
             These problems compound daily. <span className="text-kontxt-blue">Kontxt solves all of them.</span>
           </p>
         </motion.div>

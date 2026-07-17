@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { motion } from "framer-motion";
 import { useState } from "react";
@@ -49,8 +49,8 @@ export function PipelineSection() {
             })}
           </div>
 
-          <motion.p variants={fadeUp} className="mt-8 text-center font-mono text-[11px] text-white/30">
-            {String(activeStep + 1).padStart(2, "0")} / {String(pipelineSteps.length).padStart(2, "0")} ·{" "}
+          <motion.p variants={fadeUp} className="mt-8 text-center font-mono text-[11px] text-white/55">
+            {String(activeStep + 1).padStart(2, "0")} / {String(pipelineSteps.length).padStart(2, "0")} Â·{" "}
             {pipelineSteps[activeStep]?.title}
           </motion.p>
         </motion.div>

@@ -62,7 +62,7 @@ export function UseCasesSection() {
                 onClick={() => setActiveCase(index)}
                 className={cn(
                   "relative pb-3 font-display text-sm tracking-tight transition-colors duration-300",
-                  activeCase === index ? "text-white" : "text-white/35 hover:text-white/60",
+                  activeCase === index ? "text-white" : "text-white/55 hover:text-white/80",
                 )}
               >
                 {useCase.category}
@@ -89,7 +89,7 @@ export function UseCasesSection() {
               <div className="h-px bg-gradient-to-r from-transparent via-white/14 to-transparent" />
 
               <div className="px-6 py-10 sm:px-10 sm:py-12">
-                <p className="text-center font-mono text-[10px] uppercase tracking-[0.22em] text-white/30">
+                <p className="text-center font-mono text-[10px] uppercase tracking-[0.22em] text-white/55">
                   Scenario
                 </p>
                 <p className="mx-auto mt-3 max-w-2xl text-center font-display text-xl font-medium tracking-tight text-white sm:text-2xl">
@@ -98,7 +98,7 @@ export function UseCasesSection() {
 
                 <div className="mt-12 grid gap-10 border-t border-white/[0.06] pt-12 lg:grid-cols-2 lg:gap-8">
                   <div className="lg:pr-4">
-                    <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-white/30">
+                    <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-white/55">
                       Without
                     </p>
                     <ul className="mt-6 space-y-4">
@@ -108,14 +108,14 @@ export function UseCasesSection() {
                           initial={{ opacity: 0, y: 6 }}
                           animate={{ opacity: 1, y: 0 }}
                           transition={{ delay: 0.04 * index, duration: 0.35 }}
-                          className="text-[15px] leading-relaxed text-white/38"
+                          className="text-[15px] leading-relaxed text-white/60"
                         >
                           {step}
                         </motion.li>
                       ))}
                     </ul>
                     {without.total && (
-                      <p className="mt-8 border-t border-white/[0.06] pt-5 font-display text-[14px] text-white/45">
+                      <p className="mt-8 border-t border-white/[0.06] pt-5 font-display text-[14px] text-white/65">
                         {without.total}
                       </p>
                     )}
@@ -154,7 +154,7 @@ export function UseCasesSection() {
                       <p className="font-display text-3xl font-semibold tracking-tight text-gradient sm:text-4xl">
                         {part.value}
                       </p>
-                      <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.18em] text-white/35">
+                      <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.18em] text-white/55">
                         {part.label}
                       </p>
                     </div>

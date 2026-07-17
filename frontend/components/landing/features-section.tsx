@@ -29,7 +29,7 @@ export function FeaturesSection() {
             <motion.div key={feature.title} variants={fadeUp}>
               <GlassCard accent={feature.accent} className="h-full">
                 <h3 className="font-display text-lg font-semibold text-white">{feature.title}</h3>
-                <p className="mt-2.5 text-sm leading-relaxed text-white/45">{feature.description}</p>
+                <p className="mt-2.5 text-sm leading-relaxed text-white/60">{feature.description}</p>
               </GlassCard>
             </motion.div>
           ))}

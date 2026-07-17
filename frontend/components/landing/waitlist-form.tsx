@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import Link from "next/link";
 import { useState } from "react";
@@ -66,7 +66,7 @@ export function WaitlistForm() {
       <div className="relative w-full max-w-[480px]">
         <Link
           href="/"
-          className="mb-6 inline-flex items-center gap-2 text-sm text-white/45 transition-colors hover:text-white/70"
+          className="mb-6 inline-flex items-center gap-2 text-sm text-white/65 transition-colors hover:text-white/70"
         >
           <ArrowLeft size={15} />
           Back to home
@@ -93,11 +93,11 @@ export function WaitlistForm() {
 
               <span className="eyebrow">Early access</span>
               <h1 className="heading-display mt-3 text-3xl">{waitlistContent.title}</h1>
-              <p className="mt-3 text-sm leading-relaxed text-white/45">{waitlistContent.subtitle}</p>
+              <p className="mt-3 text-sm leading-relaxed text-white/65">{waitlistContent.subtitle}</p>
 
               <form onSubmit={handleSubmit} className="mt-8 space-y-4">
                 <div>
-                  <label htmlFor="wl-name" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/35">
+                  <label htmlFor="wl-name" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/60">
                     {waitlistContent.fields.name}
                   </label>
                   <Input
@@ -111,7 +111,7 @@ export function WaitlistForm() {
                 </div>
 
                 <div>
-                  <label htmlFor="wl-email" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/35">
+                  <label htmlFor="wl-email" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/60">
                     {waitlistContent.fields.email}
                   </label>
                   <Input
@@ -126,7 +126,7 @@ export function WaitlistForm() {
                 </div>
 
                 <div>
-                  <label htmlFor="wl-company" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/35">
+                  <label htmlFor="wl-company" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/60">
                     {waitlistContent.fields.company}
                   </label>
                   <Input
@@ -140,7 +140,7 @@ export function WaitlistForm() {
 
                 <div className="grid gap-4 sm:grid-cols-2">
                   <div>
-                    <label htmlFor="wl-team" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/35">
+                    <label htmlFor="wl-team" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/60">
                       {waitlistContent.fields.teamSize}
                     </label>
                     <Select id="wl-team" value={teamSize} onChange={(event) => setTeamSize(event.target.value)}>
@@ -153,7 +153,7 @@ export function WaitlistForm() {
                   </div>
 
                   <div>
-                    <label htmlFor="wl-tool" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/35">
+                    <label htmlFor="wl-tool" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/60">
                       {waitlistContent.fields.aiTool}
                     </label>
                     <Select id="wl-tool" value={aiTool} onChange={(event) => setAiTool(event.target.value)}>
@@ -167,7 +167,7 @@ export function WaitlistForm() {
                 </div>
 
                 <div>
-                  <label htmlFor="wl-challenge" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/35">
+                  <label htmlFor="wl-challenge" className="mb-2 block font-mono text-[10px] uppercase tracking-wider text-white/60">
                     {waitlistContent.fields.challenge}
                   </label>
                   <Textarea
@@ -202,13 +202,13 @@ export function WaitlistForm() {
                   disabled={submitting}
                   className="group mt-2 h-12 w-full bg-white text-void hover:bg-white/90"
                 >
-                  {submitting ? "Submitting…" : waitlistContent.submit}
+                  {submitting ? "Submittingâ€¦" : waitlistContent.submit}
                   {!submitting && (
                     <ArrowRight size={16} className="transition-transform group-hover:translate-x-0.5" />
                   )}
                 </Button>
 
-                <p className="text-center text-xs leading-relaxed text-white/30">
+                <p className="text-center text-xs leading-relaxed text-white/55">
                   {waitlistContent.privacyNote}
                 </p>
               </form>

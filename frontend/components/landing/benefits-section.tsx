@@ -34,7 +34,7 @@ export function BenefitsSection() {
               <h3 className="font-display text-sm font-semibold uppercase tracking-wider text-white/90">
                 {benefit.label}
               </h3>
-              <p className="mt-3 text-sm leading-relaxed text-white/45">{benefit.description}</p>
+              <p className="mt-3 text-sm leading-relaxed text-white/60">{benefit.description}</p>
             </motion.div>
           ))}
         </motion.div>
@@ -46,7 +46,7 @@ export function BenefitsSection() {
           viewport={{ once: true }}
           className="mt-12 text-center"
         >
-          <p className="mx-auto max-w-2xl text-sm leading-relaxed text-white/40">
+          <p className="mx-auto max-w-2xl text-sm leading-relaxed text-white/60">
             Average engineering team of 10 saves <span className="text-white/70">$50K-150K annually</span> in
             token costs and developer productivity. ROI realized in the first 30 days.
           </p>
