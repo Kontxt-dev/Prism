@@ -66,11 +66,11 @@
   }
 
   .body-lg {
-    @apply text-[17px] leading-[1.75] tracking-[-0.01em] text-white/55;
+    @apply text-[17px] leading-[1.75] tracking-[-0.01em] text-white/65;
   }
 
   .hero-eyebrow {
-    @apply inline-flex items-center gap-2.5 rounded-full border border-white/[0.08] bg-white/[0.03] px-4 py-2 font-mono text-[11px] uppercase tracking-[0.18em] text-white/45 backdrop-blur-xl;
+    @apply inline-flex items-center gap-2.5 rounded-full border border-white/[0.08] bg-white/[0.03] px-4 py-2 font-mono text-[11px] uppercase tracking-[0.18em] text-white/60 backdrop-blur-xl;
   }
 
   .hero-eyebrow-dot {
@@ -248,7 +248,7 @@
   }
 
   .pipeline-step-index {
-    @apply font-mono text-[11px] text-white/30 transition-colors duration-300;
+    @apply font-mono text-[11px] text-white/55 transition-colors duration-300;
   }
 
   .pipeline-step-active .pipeline-step-index,
@@ -261,7 +261,7 @@
   }
 
   .pipeline-step-detail {
-    @apply mt-2 text-xs leading-relaxed text-white/40;
+    @apply mt-2 text-xs leading-relaxed text-white/60;
   }
 
   .pipeline-step-active .pipeline-step-detail,
@@ -327,7 +327,7 @@
   }
 
   .integrations-hub-flow-item {
-    @apply inline-flex flex-1 items-center justify-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.14em] text-white/35;
+    @apply inline-flex flex-1 items-center justify-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.14em] text-white/55;
   }
 
   .integrations-hub-flow-divider {
@@ -363,7 +363,7 @@
   }
 
   .integrations-panel-label {
-    @apply font-mono text-[10px] uppercase tracking-[0.18em] text-white/35;
+    @apply font-mono text-[10px] uppercase tracking-[0.18em] text-white/55;
   }
 
   .integrations-panel-title {
@@ -391,7 +391,7 @@
   }
 
   .integrations-panel-row-detail {
-    @apply mt-1 block text-xs leading-relaxed text-white/40;
+    @apply mt-1 block text-xs leading-relaxed text-white/60;
   }
 
   .integrations-panel-status {
@@ -407,7 +407,7 @@
   }
 
   .integrations-footnote {
-    @apply mx-auto mt-10 max-w-2xl text-center text-sm leading-relaxed text-white/40;
+    @apply mx-auto mt-10 max-w-2xl text-center text-sm leading-relaxed text-white/60;
   }
 }
 
@@ -479,7 +479,7 @@
     @apply badge bg-violet-400/10 text-violet-300 ring-1 ring-inset ring-violet-400/20;
   }
   .badge-muted {
-    @apply badge bg-white/[0.06] text-white/40 ring-1 ring-inset ring-white/10;
+    @apply badge bg-white/[0.06] text-white/60 ring-1 ring-inset ring-white/10;
   }
 
   /* Skeleton loader */
@@ -534,7 +534,7 @@
     @apply step-number bg-emerald-400/20 text-emerald-300 ring-1 ring-emerald-400/30;
   }
   .step-number-pending {
-    @apply step-number bg-white/[0.06] text-white/30 ring-1 ring-white/10;
+    @apply step-number bg-white/[0.06] text-white/55 ring-1 ring-white/10;
   }
 
   /* Divider with label */
