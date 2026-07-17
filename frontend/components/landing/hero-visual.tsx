@@ -118,13 +118,13 @@ export function HeroVisual() {
               Live
             </span>
           </div>
-          <span className="font-mono text-[10px] tracking-[0.14em] text-white/30">prism · prompt studio</span>
+          <span className="font-mono text-[10px] tracking-[0.14em] text-white/30">kontxt · prompt studio</span>
         </div>
 
         <div className="hero-visual-body">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-prism-cyan/75">
+              <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-kontxt-blue/75">
                 Scoped output
               </p>
               <p className="mt-2 font-display text-xl font-semibold tracking-tight text-white/95">
@@ -207,7 +207,7 @@ export function HeroVisual() {
 
           <div className="hero-prompt mt-5">
             <div className="mb-3 flex items-center gap-2">
-              <Sparkles size={12} className="text-prism-cyan/70" />
+              <Sparkles size={12} className="text-kontxt-blue/70" />
               <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-white/30">Generated prompt</span>
               <span className="h-px flex-1 bg-white/[0.06]" />
               <span className="hero-scoped-badge">
@@ -228,10 +228,10 @@ export function HeroVisual() {
                 <span className={cn("transition-colors duration-300", highlight === "intent" ? "text-white/90" : "text-white/45")}>
                   {promptParts.lead}{" "}
                 </span>
-                <span className={cn("transition-colors duration-300", highlight === "intent" ? "text-prism-cyan/90" : "text-white/45")}>
+                <span className={cn("transition-colors duration-300", highlight === "intent" ? "text-kontxt-blue/90" : "text-white/45")}>
                   {promptParts.inspect}{" "}
                 </span>
-                <span className={cn("transition-colors duration-300", highlight === "scope" ? "text-prism-violet/90" : "text-white/45")}>
+                <span className={cn("transition-colors duration-300", highlight === "scope" ? "text-kontxt-lightBlue/90" : "text-white/45")}>
                   {promptParts.scope}{" "}
                 </span>
                 <span className={cn("transition-colors duration-300", highlight === "optimize" ? "text-emerald-300/90" : "text-white/45")}>
@@ -244,7 +244,7 @@ export function HeroVisual() {
           <div className="mt-4 flex flex-wrap gap-1.5">
             {sources.map(({ icon: Icon, label }) => (
               <span key={label} className="hero-source-chip group">
-                <Icon size={11} className="text-prism-cyan/70 transition-colors group-hover:text-prism-cyan" />
+                <Icon size={11} className="text-kontxt-blue/70 transition-colors group-hover:text-kontxt-blue" />
                 {label}
               </span>
             ))}

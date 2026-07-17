@@ -12,7 +12,7 @@ import { fadeUp, staggerContainer } from "@/lib/motion";
 
 export function HeroSection() {
   return (
-    <section className="relative min-h-[calc(100vh-4rem)] overflow-hidden pt-28 pb-24 lg:pt-36 lg:pb-32">
+    <section className="relative overflow-hidden pt-24 pb-12 lg:pt-32 lg:pb-16">
       <HeroBackground />
 
       <Container className="relative">
@@ -63,17 +63,14 @@ export function HeroSection() {
             </motion.div>
 
             <motion.div variants={fadeUp} className="hero-stats mt-14">
-              {stats.map((stat, i) => (
+              {stats.map((stat) => (
                 <div key={stat.label} className="hero-stat">
-                  {i > 0 && <div className="hero-stat-divider hidden sm:block" />}
-                  <div className="min-w-0">
-                    <p className="font-display text-xl font-semibold tracking-tight text-white sm:text-2xl">
-                      {stat.value}
-                    </p>
-                    <p className="mt-1.5 font-mono text-[10px] uppercase tracking-[0.16em] text-white/32">
-                      {stat.label}
-                    </p>
-                  </div>
+                  <p className="font-display text-xl font-semibold tracking-tight text-white sm:text-2xl">
+                    {stat.value}
+                  </p>
+                  <p className="mt-1.5 font-mono text-[10px] uppercase tracking-[0.16em] text-white/32">
+                    {stat.label}
+                  </p>
                 </div>
               ))}
             </motion.div>
@@ -81,7 +78,7 @@ export function HeroSection() {
 
           <div className="relative flex justify-center lg:justify-end">
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <div className="h-[420px] w-[420px] rounded-full bg-[radial-gradient(circle,rgba(34,211,238,0.08)_0%,transparent_68%)] blur-2xl" />
+              <div className="h-[420px] w-[420px] rounded-full bg-[radial-gradient(circle,rgba(59,130,246,0.08)_0%,transparent_68%)] blur-2xl" />
             </div>
             <HeroVisual />
           </div>
@@ -91,10 +88,10 @@ export function HeroSection() {
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ delay: 0.9, duration: 1 }}
-          className="mt-20 flex items-center justify-center gap-2 font-mono text-[10px] uppercase tracking-[0.22em] text-white/25"
+          className="mt-12 flex items-center justify-center gap-2 font-mono text-[10px] uppercase tracking-[0.22em] text-white/25"
         >
-          <Sparkles size={11} className="text-prism-cyan/50" />
-          Orchestration layer for modern engineering teams
+          <Sparkles size={11} className="text-kontxt-blue/50" />
+          The continuum beneath every intelligence
         </motion.div>
       </Container>
     </section>

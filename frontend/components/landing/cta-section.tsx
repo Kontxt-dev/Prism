@@ -10,7 +10,7 @@ import { fadeUp } from "@/lib/motion";
 
 export function CTASection() {
   return (
-    <section className="relative py-24 lg:py-32">
+    <section className="relative py-16 lg:py-20">
       <Container>
         <motion.div
           variants={fadeUp}
@@ -19,8 +19,8 @@ export function CTASection() {
           viewport={{ once: true, margin: "-60px" }}
           className="glass-strong relative overflow-hidden rounded-3xl px-8 py-16 text-center sm:px-16 lg:py-20"
         >
-          <div className="pointer-events-none absolute -left-20 top-0 h-56 w-56 rounded-full bg-prism-cyan/10 blur-[90px]" />
-          <div className="pointer-events-none absolute -right-20 bottom-0 h-56 w-56 rounded-full bg-prism-violet/10 blur-[90px]" />
+          <div className="pointer-events-none absolute -left-20 top-0 h-56 w-56 rounded-full bg-kontxt-blue/10 blur-[90px]" />
+          <div className="pointer-events-none absolute -right-20 bottom-0 h-56 w-56 rounded-full bg-kontxt-lightBlue/10 blur-[90px]" />
           <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/10 to-transparent" />
 
           <div className="relative">
