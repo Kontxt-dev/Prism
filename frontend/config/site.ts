@@ -284,7 +284,7 @@ export const problemPoints = [
     title: "Too many tools, scattered context",
     description:
       "Jira for tickets, Sentry for errors, Slack for discussions, Grafana for metrics. You spend hours jumping between tools just to understand what needs to be done.",
-    impact: "3-5 hours/week lost per developer",
+    impact: "8–10 hours/week · 2–3 hours/day per developer",
   },
   {
     title: "Token waste on research prompts",

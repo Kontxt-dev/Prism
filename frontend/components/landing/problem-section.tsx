@@ -64,8 +64,8 @@ export function ProblemSection() {
                     </p>
 
                     {/* Clean impact label */}
-                    <div className="inline-flex items-center gap-2 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2 backdrop-blur-xl">
-                      <div className="h-1 w-1 rounded-full bg-kontxt-blue/70" />
+                    <div className="inline-flex max-w-full items-center gap-2.5 rounded-xl border border-white/[0.08] bg-white/[0.02] px-3.5 py-2.5 backdrop-blur-xl">
+                      <div className="h-1.5 w-1.5 shrink-0 rounded-full bg-kontxt-blue/70" />
                       <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-white/60">
                         {problem.impact}
                       </span>
