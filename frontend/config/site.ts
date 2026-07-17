@@ -1,132 +1,171 @@
 export const siteConfig = {
-  name: "Prism",
-  tagline: "The orchestration layer between your stack and any AI assistant",
+  name: "Kontxt",
+  tagline: "Nothing starts from zero.",
   description:
-    "Connect your codebase and dev tools to any AI assistant. Prism turns raw context into scoped, ready-to-run prompts.",
+    "The continuum beneath every intelligence. Kontxt remembers everything across your entire dev stack—Jira, Sentry, Slack, logs, codebase, and more. Get one perfect prompt. Save 70% of your tokens. Ship faster.",
   url: "http://localhost:3000",
 } as const;
 
 export const navLinks = [
   { label: "Features", href: "#features" },
+  { label: "Platform", href: "#platform" },
   { label: "Pipeline", href: "#pipeline" },
   { label: "Integrations", href: "#integrations" },
 ] as const;
 
 export const heroContent = {
   eyebrow: "Prompt orchestration platform",
-  headline: ["Plan smarter.", "Scope safer.", "Run anywhere."],
+  headline: ["Nothing starts", "from zero."],
   subheadline:
-    "One orchestration layer between your stack and every AI assistant. Gather context once, scope every change, export prompts that actually ship.",
+    "The continuum beneath every intelligence. Kontxt is the brain that remembers everything—your codebase, Jira tickets, Sentry errors, Slack threads, logs, and every dev tool you use. Stop wasting tokens digging around. Get one perfect prompt. Ship faster.",
   primaryCta: "Get early access",
   secondaryCta: "See how it works",
 } as const;
 
 export const heroWorkflow = {
-  contextLabel: "Context from your stack",
+  contextLabel: "Sources monitored 24/7",
   contextSources: [
-    { label: "Codebase", detail: "Files & structure" },
-    { label: "Logs & errors", detail: "Runtime signals" },
-    { label: "Issues & PRs", detail: "Work tracking" },
-    { label: "Your input", detail: "Tasks & ideas" },
+    { label: "Codebase", detail: "Structure & history" },
+    { label: "Jira & Linear", detail: "Tickets & sprints" },
+    { label: "Sentry", detail: "Errors & traces" },
+    { label: "Slack", detail: "Team context" },
   ],
-  taskExample: "Add refresh token support — minimal changes, max 3 files",
-  processLabel: "Prism orchestrates",
-  processSteps: ["Parse intent", "Scope guard", "Optimize"],
+  taskExample: "Fix auth timeout error from Sentry — user impact: 50+ sessions",
+  processLabel: "Kontxt connects the dots",
+  processSteps: ["Find error", "Link code", "Scope fix"],
   promptExample:
-    "Add refresh token support to existing JWT auth. Inspect auth/router.py first. Max 3 files, no architecture changes, follow existing patterns.",
-  exportLabel: "Export to any AI tool",
-  exportTargets: ["Cursor", "Claude", "GPT", "Copilot", "+ more"],
+    "Fix auth token timeout in auth/session.py causing 50+ failed sessions. Error occurs after 15min idle. Related PR #847 changed timeout logic. Scope: single file, maintain existing refresh flow, add tests.",
+  exportLabel: "One prompt → Cursor, Claude, GPT",
+  exportTargets: ["Cursor", "Claude", "GPT", "Copilot"],
 } as const;
 
 export const stats = [
-  { value: "Any AI", label: "Tool-agnostic export" },
-  { value: "30–50%", label: "Fewer wasted tokens" },
-  { value: "<60s", label: "To first prompt" },
-  { value: "100%", label: "Local-first ready" },
+  { value: "70%", label: "Fewer tokens wasted" },
+  { value: "10x", label: "Faster context gathering" },
+  { value: "1 prompt", label: "Instead of dozens" },
+  { value: "Any AI", label: "Cursor, Claude, GPT" },
 ] as const;
 
 export const features = [
   {
-    title: "Intent parsing",
+    title: "Universal memory",
     description:
-      "Extracts goals, complexity, and missing info from tasks, tickets, logs, or plain-language input.",
+      "Remembers everything across your entire dev stack—codebase, Jira, Sentry, Slack, logs, metrics. The brain behind your AI assistants.",
     accent: "cyan",
   },
   {
-    title: "Scope guard",
+    title: "Token savings",
     description:
-      "Enforces change budgets so AI assistants don't rewrite your entire codebase on a small fix.",
+      "Stop wasting tokens on research prompts. Kontxt gathers context from all your tools and delivers one optimized prompt. Save 70% on AI costs.",
     accent: "violet",
   },
   {
-    title: "Execution graphs",
+    title: "Time savings",
     description:
-      "Breaks work into ordered prompt nodes — inspect, implement, verify — with clear dependencies.",
+      "No more jumping between Jira, Sentry, Slack, Prometheus, Grafana. No more asking AI dozens of questions to understand. One prompt. Done.",
     accent: "magenta",
   },
   {
-    title: "Prompt optimization",
+    title: "Scope intelligence",
     description:
-      "Adds constraints, verification steps, and learned patterns from your past runs and feedback.",
+      "Understands your requirement, pulls relevant context, and sets boundaries. AI assistants stay focused—no unnecessary rewrites.",
     accent: "blue",
   },
   {
-    title: "Stack awareness",
+    title: "Cross-tool context",
     description:
-      "Pulls context from your codebase and connected dev tools — not one vendor, your whole workflow.",
+      "Connects the dots across your entire stack. Links errors to code changes, tickets to PRs, logs to metrics. The full picture, instantly.",
     accent: "cyan",
   },
   {
     title: "Universal export",
     description:
-      "Copy-ready prompts for any AI assistant. Prism plans and scopes — your tool of choice executes.",
+      "One perfect prompt for any AI tool. Paste into Cursor, Claude, GPT, or Copilot. Kontxt does the thinking—your AI does the coding.",
     accent: "violet",
   },
 ] as const;
 
+export const bentoContent = {
+  eyebrow: "Platform",
+  title: "One brain. Your entire engineering context.",
+  description:
+    "Kontxt connects your tools, remembers what matters, and turns scattered signals into one scoped prompt for any AI assistant.",
+} as const;
+
+export const bentoSources = [
+  { label: "Jira", detail: "Tickets & sprints" },
+  { label: "Sentry", detail: "Errors & traces" },
+  { label: "Slack", detail: "Team decisions" },
+  { label: "GitHub", detail: "PRs & diffs" },
+  { label: "Grafana", detail: "Metrics & alerts" },
+  { label: "Logs", detail: "Runtime signals" },
+] as const;
+
+export const bentoFlow = [
+  { label: "Sentry alert", value: "500 errors in checkout flow" },
+  { label: "Linked PR", value: "#847 — auth timeout regression" },
+  { label: "Scoped files", value: "auth/session.py" },
+  { label: "Output", value: "One prompt, ready to paste" },
+] as const;
+
+export const bentoPromptPreview =
+  "Fix auth token timeout in auth/session.py. Error after 15min idle, 50+ failed sessions. Related PR #847. Scope: single file, maintain refresh flow, add tests." as const;
+
+export const bentoStats = [
+  { value: "70%", label: "Fewer tokens" },
+  { value: "10x", label: "Faster context" },
+] as const;
+
+export const bentoExportTargets = ["Cursor", "Claude", "GPT", "Copilot"] as const;
+
 export const pipelineSteps = [
-  { step: "01", title: "Gather context", detail: "Codebase, tools, user input" },
-  { step: "02", title: "Parse intent", detail: "Goal, complexity, gaps" },
-  { step: "03", title: "Scope guard", detail: "Change budget & policy" },
-  { step: "04", title: "Build graph", detail: "Ordered prompt nodes" },
-  { step: "05", title: "Optimize", detail: "Constraints + memory" },
-  { step: "06", title: "Export", detail: "Any AI tool you use" },
+  { step: "01", title: "Listen everywhere", detail: "Jira, Sentry, Slack, logs, codebase" },
+  { step: "02", title: "Connect the dots", detail: "Links errors, tickets, changes" },
+  { step: "03", title: "Understand intent", detail: "What needs to be done, why" },
+  { step: "04", title: "Gather context", detail: "Relevant code, history, patterns" },
+  { step: "05", title: "Set boundaries", detail: "Scope limits, no over-engineering" },
+  { step: "06", title: "One prompt", detail: "Ready for Cursor, Claude, GPT" },
 ] as const;
 
 export const integrationGroups = [
   {
     label: "Export to",
     title: "AI assistants",
-    lead: "Scoped, copy-ready prompts for whatever assistant your team already uses — no rewrites when you switch tools.",
+    lead: "One optimized prompt for any AI tool you use. Stop rewriting context. Stop wasting tokens. Paste and ship.",
     items: [
       {
         name: "Cursor",
-        detail: "Agent prompts with file scope, change budgets, and verification steps",
+        detail: "Perfect prompts with file scope, context, and boundaries. Ready for agents or chat.",
         status: "ready" as const,
       },
       {
         name: "Claude",
-        detail: "Structured context blocks for reasoning, review, and long-form tasks",
+        detail: "Structured context for reasoning and review. All the details, zero fluff.",
         status: "ready" as const,
       },
       {
         name: "ChatGPT",
-        detail: "Constrained prompts with acceptance criteria and explicit boundaries",
+        detail: "Rich context for research and problem-solving. Better answers with full stack visibility.",
         status: "ready" as const,
       },
       {
-        name: "Copilot",
-        detail: "Inline instructions scoped to relevant files and existing patterns",
+        name: "GitHub Copilot",
+        detail: "File-scoped instructions that fit your patterns. Context-aware completions.",
         status: "ready" as const,
       },
       {
-        name: "Ollama",
-        detail: "Local models with the same orchestration and scope guardrails",
+        name: "OpenAI Codex",
+        detail: "Code generation with full context. Understands your architecture and patterns.",
+        status: "ready" as const,
+      },
+      {
+        name: "Ollama & Local",
+        detail: "Same orchestration for local models. Privacy-first, context-rich prompts.",
         status: "ready" as const,
       },
       {
         name: "More coming",
-        detail: "OpenAI-compatible endpoints and internal model gateways",
+        detail: "Any OpenAI-compatible endpoint. Your internal model gateways.",
         status: "soon" as const,
       },
     ],
@@ -134,36 +173,36 @@ export const integrationGroups = [
   {
     label: "Context from",
     title: "Dev tool sources",
-    lead: "Pull signals from wherever your work lives — expandable by design, not tied to a single vendor.",
+    lead: "Kontxt connects to your entire stack. No more jumping between tools. No more digging around. Everything in one place.",
     items: [
       {
-        name: "Codebase index",
-        detail: "Files, structure, dependencies, and patterns across your repository",
-        status: "ready" as const,
-      },
-      {
-        name: "Git & PRs",
-        detail: "Branches, diffs, review threads, and merge history",
+        name: "Codebase & Git",
+        detail: "Structure, dependencies, history, PRs, diffs. Understands what changed and why.",
         status: "ready" as const,
       },
       {
         name: "Error monitoring",
-        detail: "Stack traces, frequency trends, and production regressions",
+        detail: "Sentry, Datadog, Rollbar. Stack traces, trends, user impact. Linked to code.",
         status: "ready" as const,
       },
       {
-        name: "CI / CD",
-        detail: "Pipeline failures, test output, and deployment context",
-        status: "soon" as const,
-      },
-      {
         name: "Issue trackers",
-        detail: "Tickets, sprint scope, and acceptance criteria",
+        detail: "Jira, Linear, GitHub Issues. Requirements, acceptance criteria, sprint context.",
         status: "soon" as const,
       },
       {
-        name: "Custom MCP",
-        detail: "Your own data sources via the Model Context Protocol",
+        name: "Team chat",
+        detail: "Slack, Teams, Discord. Conversations, decisions, context from discussions.",
+        status: "soon" as const,
+      },
+      {
+        name: "Metrics & logs",
+        detail: "Prometheus, Grafana, Elasticsearch. Performance data, anomalies, patterns.",
+        status: "soon" as const,
+      },
+      {
+        name: "CI/CD & Custom",
+        detail: "Build failures, test output, deployments. Plus any custom tool via MCP.",
         status: "soon" as const,
       },
     ],
@@ -174,26 +213,26 @@ export const integrationsContent = {
   eyebrow: "Integrations",
   title: "Built to connect — not lock you in",
   description:
-    "Plug into the AI assistants and dev tools you already use. More integrations ship continuously — the architecture is built for it.",
-  centerMotto: "Prism plans. Your AI tool executes.",
+    "Connects to your entire dev stack. Remembers everything. Exports to any AI tool. Stop wasting time and tokens jumping between platforms.",
+  centerMotto: "Kontxt remembers. Your AI executes.",
 } as const;
 
 export const ctaContent = {
-  eyebrow: "Built for how you actually work",
-  title: "One layer. Every tool. Safer AI development.",
+  eyebrow: "Stop wasting tokens. Stop wasting time.",
+  title: "Nothing starts from zero.",
   description:
-    "Stop rewriting prompts for every assistant. Connect your stack once, scope every change, and ship with whatever AI tool fits the task.",
+    "The continuum beneath every intelligence. Kontxt remembers everything across your stack. One perfect prompt. 70% fewer tokens. 10x faster. Ship with any AI tool you choose.",
   primary: "Get early access",
   secondary: "Sign in",
 } as const;
 
 export const authContent = {
   termsVersion: "2025-06-21",
-  termsTitle: "Prism Terms of Service & Privacy Consent",
+  termsTitle: "Kontxt Terms of Service & Privacy Consent",
   termsSections: [
     {
       title: "1. Service description",
-      body: "Prism is a prompt orchestration platform that helps you gather context, scope changes, and export structured prompts to AI assistants you choose.",
+      body: "Kontxt is a prompt orchestration platform that helps you gather context, scope changes, and export structured prompts to AI assistants you choose.",
     },
     {
       title: "2. Account & security",
@@ -201,7 +240,7 @@ export const authContent = {
     },
     {
       title: "3. Acceptable use",
-      body: "You agree not to misuse the service, attempt unauthorized access, upload malicious content, or use Prism in ways that violate applicable law or third-party rights.",
+      body: "You agree not to misuse the service, attempt unauthorized access, upload malicious content, or use Kontxt in ways that violate applicable law or third-party rights.",
     },
     {
       title: "4. Data & privacy",
@@ -209,7 +248,7 @@ export const authContent = {
     },
     {
       title: "5. Early access",
-      body: "Prism is in early access. Features may change, and availability is not guaranteed. We may suspend accounts that violate these terms.",
+      body: "Kontxt is in early access. Features may change, and availability is not guaranteed. We may suspend accounts that violate these terms.",
     },
     {
       title: "6. Consent",
@@ -217,3 +256,116 @@ export const authContent = {
     },
   ],
 } as const;
+
+export const problemPoints = [
+  {
+    title: "Too many tools, scattered context",
+    description:
+      "Jira for tickets, Sentry for errors, Slack for discussions, Grafana for metrics. You spend hours jumping between tools just to understand what needs to be done.",
+    impact: "3-5 hours/week lost per developer",
+  },
+  {
+    title: "Token waste on research prompts",
+    description:
+      "Ask AI to find the error. Ask it to check related code. Ask it to review PRs. Ask it to understand requirements. Dozens of prompts before you even start building.",
+    impact: "70% of tokens wasted on context gathering",
+  },
+  {
+    title: "AI lacks full picture",
+    description:
+      "Your AI assistant doesn't know about the Sentry error, the Jira ticket discussion, the Slack decision, or the related PR. You have to explain everything manually.",
+    impact: "Incomplete context = wrong solutions",
+  },
+  {
+    title: "Context switching kills flow",
+    description:
+      "Get requirement from Jira, check error in Sentry, discuss in Slack, review code in GitHub, check logs in Grafana. By the time you're ready, you've lost your focus.",
+    impact: "Average 23 minutes to regain deep focus",
+  },
+] as const;
+
+export const useCases = [
+  {
+    category: "Bug Fixes",
+    scenario: "Sentry alert: 500 errors in checkout",
+    withoutKontxt: [
+      "Check Sentry for stack trace (5 min)",
+      "Find related code in repo (10 min)",
+      "Check recent PRs that might have caused it (10 min)",
+      "Ask AI multiple questions to understand (15 min)",
+      "Finally get a prompt to fix (5 min)",
+      "Total: 45 minutes + 30+ AI prompts",
+    ],
+    withKontxt: [
+      "Kontxt sees Sentry alert",
+      "Links to code and recent PR #847",
+      "Generates one prompt with full context",
+      "Total: 2 minutes + 1 AI prompt",
+    ],
+    savings: "43 minutes saved, 95% fewer prompts",
+  },
+  {
+    category: "New Features",
+    scenario: "Jira: Add OAuth login support",
+    withoutKontxt: [
+      "Read Jira ticket and comments (10 min)",
+      "Review existing auth code (15 min)",
+      "Check Slack discussions about auth (10 min)",
+      "Ask AI about architecture (10 prompts)",
+      "Ask AI about best practices (8 prompts)",
+      "Finally get implementation plan (10 min)",
+      "Total: 55 minutes + 20+ AI prompts",
+    ],
+    withKontxt: [
+      "Kontxt reads Jira ticket + comments",
+      "Analyzes existing auth code",
+      "Pulls relevant Slack context",
+      "Generates scoped implementation prompt",
+      "Total: 3 minutes + 1 AI prompt",
+    ],
+    savings: "52 minutes saved, 95% fewer prompts",
+  },
+  {
+    category: "Performance Issues",
+    scenario: "API response time degraded",
+    withoutKontxt: [
+      "Check Grafana for metrics (8 min)",
+      "Review recent deployments (10 min)",
+      "Check logs for patterns (15 min)",
+      "Review related code (15 min)",
+      "Ask AI to analyze (12 prompts)",
+      "Total: 48 minutes + 15+ AI prompts",
+    ],
+    withKontxt: [
+      "Kontxt monitors Grafana alerts",
+      "Correlates with recent deployment",
+      "Links to code changes and logs",
+      "Generates optimization prompt",
+      "Total: 2 minutes + 1 AI prompt",
+    ],
+    savings: "46 minutes saved, 93% fewer prompts",
+  },
+] as const;
+
+export const benefits = [
+  {
+    stat: "70%",
+    label: "Fewer tokens wasted",
+    description: "No more dozens of research prompts. One optimized prompt with all context.",
+  },
+  {
+    stat: "10x",
+    label: "Faster context gathering",
+    description: "2-3 minutes instead of 45+ minutes jumping between tools and asking AI questions.",
+  },
+  {
+    stat: "$5K-15K",
+    label: "Saved per developer/year",
+    description: "Token costs + developer time savings. ROI in the first month.",
+  },
+  {
+    stat: "Any AI",
+    label: "Works with your tools",
+    description: "Cursor, Claude, GPT, Copilot, Codex, or any AI tool. Switch anytime.",
+  },
+] as const;

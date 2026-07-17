@@ -1,5 +1,6 @@
 "use client";
 
+import { usePathname } from "next/navigation";
 import {
   createContext,
   useCallback,
@@ -43,6 +44,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 const REFRESH_BUFFER_MS = 60_000;
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -146,11 +148,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [resolveActiveSession, scheduleRefresh]);
 
   useEffect(() => {
+    if (pathname === "/") {
+      setLoading(false);
+      const runBootstrap = () => void bootstrap();
+      const idleWindow = window as Window & {
+        requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      };
+      const idleId = idleWindow.requestIdleCallback
+        ? idleWindow.requestIdleCallback(runBootstrap, { timeout: 2500 })
+        : window.setTimeout(runBootstrap, 1500);
+
+      return () => {
+        clearRefreshTimer();
+        if (idleWindow.cancelIdleCallback) {
+          idleWindow.cancelIdleCallback(idleId);
+        } else {
+          window.clearTimeout(idleId);
+        }
+      };
+    }
+
     void bootstrap();
     return () => {
       clearRefreshTimer();
     };
-  }, [bootstrap, clearRefreshTimer]);
+  }, [bootstrap, clearRefreshTimer, pathname]);
 
   const login = useCallback(
     async (email: string, password: string) => {

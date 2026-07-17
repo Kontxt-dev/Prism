@@ -23,7 +23,7 @@ const mono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: `${siteConfig.name} — Prompt Orchestration`,
+  title: `${siteConfig.name} — The continuum beneath every intelligence`,
   description: siteConfig.description,
 };
 

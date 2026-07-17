@@ -9,13 +9,13 @@ import { fadeUp, staggerContainer } from "@/lib/motion";
 
 export function FeaturesSection() {
   return (
-    <section id="features" className="relative py-24 lg:py-32">
+    <section id="features" className="relative py-16 lg:py-20">
       <div className="section-glow" />
       <Container className="relative">
         <SectionHeading
           eyebrow="Capabilities"
-          title="Everything between your stack and your AI tools"
-          description="Not a chatbot. Not tied to one editor. A planning layer that makes every AI assistant safer and sharper."
+          title="The brain behind every AI assistant"
+          description="Stop digging. Stop wasting tokens. Kontxt remembers everything across your dev stack and delivers one perfect prompt."
         />
 
         <motion.div

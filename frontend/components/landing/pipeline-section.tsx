@@ -12,12 +12,12 @@ export function PipelineSection() {
   const [activeStep, setActiveStep] = useState(0);
 
   return (
-    <section id="pipeline" className="border-t border-white/[0.06] py-24 lg:py-32">
+    <section id="pipeline" className="border-t border-white/[0.06] py-16 lg:py-20">
       <Container>
         <SectionHeading
           eyebrow="How it works"
-          title="From context to copy-ready prompt"
-          description="Every task flows through a structured pipeline — gathering context from your stack, scoping safely, and exporting to any AI tool."
+          title="One prompt instead of dozens"
+          description="Kontxt monitors your entire dev stack, understands what needs to be done, gathers all relevant context, and delivers one perfect prompt. No digging. No token waste."
         />
 
         <motion.div
