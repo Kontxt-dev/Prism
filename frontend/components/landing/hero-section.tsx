@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import { motion } from "framer-motion";
 import { ArrowRight, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
-import { heroContent, stats } from "@/config/site";
+import { heroContent, siteConfig, stats } from "@/config/site";
 import { HeroBackground } from "@/components/landing/hero-background";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
@@ -79,7 +79,7 @@ export function HeroSection() {
             </motion.p>
 
             <motion.div variants={fadeUp} className="mt-10 flex flex-wrap items-center gap-4">
-              <Link href="/signup">
+              <Link href={siteConfig.waitlistPath}>
                 <Button className="hero-cta-primary group h-12 px-6 text-[15px]">
                   {heroContent.primaryCta}
                   <ArrowRight

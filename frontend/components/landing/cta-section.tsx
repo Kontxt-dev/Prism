@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { motion } from "framer-motion";
 import { ArrowRight } from "lucide-react";
-import { ctaContent } from "@/config/site";
+import { ctaContent, siteConfig } from "@/config/site";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import { fadeUp } from "@/lib/motion";
@@ -29,16 +29,11 @@ export function CTASection() {
               {ctaContent.title}
             </h2>
             <p className="body-lg mx-auto mt-4 max-w-xl">{ctaContent.description}</p>
-            <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
-              <Link href="/signup">
-                <Button className="group min-w-[180px] bg-white text-void hover:bg-white/90">
+            <div className="mt-8 flex justify-center">
+              <Link href={siteConfig.waitlistPath}>
+                <Button className="group min-w-[200px] bg-white text-void hover:bg-white/90">
                   {ctaContent.primary}
                   <ArrowRight size={16} className="transition-transform group-hover:translate-x-0.5" />
-                </Button>
-              </Link>
-              <Link href="/login">
-                <Button className="glass min-w-[180px] text-white/80 hover:text-white">
-                  {ctaContent.secondary}
                 </Button>
               </Link>
             </div>
