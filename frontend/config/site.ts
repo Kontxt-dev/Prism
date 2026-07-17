@@ -8,6 +8,7 @@ export const siteConfig = {
 
 export const navLinks = [
   { label: "Features", href: "#features" },
+  { label: "Platform", href: "#platform" },
   { label: "Pipeline", href: "#pipeline" },
   { label: "Integrations", href: "#integrations" },
 ] as const;
@@ -83,6 +84,39 @@ export const features = [
     accent: "violet",
   },
 ] as const;
+
+export const bentoContent = {
+  eyebrow: "Platform",
+  title: "One brain. Your entire engineering context.",
+  description:
+    "Kontxt connects your tools, remembers what matters, and turns scattered signals into one scoped prompt for any AI assistant.",
+} as const;
+
+export const bentoSources = [
+  { label: "Jira", detail: "Tickets & sprints" },
+  { label: "Sentry", detail: "Errors & traces" },
+  { label: "Slack", detail: "Team decisions" },
+  { label: "GitHub", detail: "PRs & diffs" },
+  { label: "Grafana", detail: "Metrics & alerts" },
+  { label: "Logs", detail: "Runtime signals" },
+] as const;
+
+export const bentoFlow = [
+  { label: "Sentry alert", value: "500 errors in checkout flow" },
+  { label: "Linked PR", value: "#847 — auth timeout regression" },
+  { label: "Scoped files", value: "auth/session.py" },
+  { label: "Output", value: "One prompt, ready to paste" },
+] as const;
+
+export const bentoPromptPreview =
+  "Fix auth token timeout in auth/session.py. Error after 15min idle, 50+ failed sessions. Related PR #847. Scope: single file, maintain refresh flow, add tests." as const;
+
+export const bentoStats = [
+  { value: "70%", label: "Fewer tokens" },
+  { value: "10x", label: "Faster context" },
+] as const;
+
+export const bentoExportTargets = ["Cursor", "Claude", "GPT", "Copilot"] as const;
 
 export const pipelineSteps = [
   { step: "01", title: "Listen everywhere", detail: "Jira, Sentry, Slack, logs, codebase" },
