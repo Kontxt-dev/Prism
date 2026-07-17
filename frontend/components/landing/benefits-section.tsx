@@ -28,13 +28,13 @@ export function BenefitsSection() {
             <motion.div
               key={benefit.label}
               variants={fadeUp}
-              className="glass-card group text-center"
+              className="glass-card group px-7 py-8 text-center sm:px-8 sm:py-10"
             >
               <div className="mb-4 font-display text-4xl font-bold text-gradient">{benefit.stat}</div>
               <h3 className="font-display text-sm font-semibold uppercase tracking-wider text-white/90">
                 {benefit.label}
               </h3>
-              <p className="mt-2 text-sm leading-relaxed text-white/45">{benefit.description}</p>
+              <p className="mt-3 text-sm leading-relaxed text-white/45">{benefit.description}</p>
             </motion.div>
           ))}
         </motion.div>

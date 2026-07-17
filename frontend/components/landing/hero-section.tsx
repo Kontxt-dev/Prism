@@ -1,16 +1,47 @@
 "use client";
 
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { motion } from "framer-motion";
 import { ArrowRight, Sparkles } from "lucide-react";
+import { useEffect, useState } from "react";
 import { heroContent, stats } from "@/config/site";
 import { HeroBackground } from "@/components/landing/hero-background";
-import { HeroVisual } from "@/components/landing/hero-visual";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import { fadeUp, staggerContainer } from "@/lib/motion";
 
+const HeroVisual = dynamic(
+  () => import("@/components/landing/hero-visual").then((mod) => mod.HeroVisual),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="h-[520px] w-[420px] rounded-[28px] border border-white/[0.08] bg-white/[0.02]" />
+    ),
+  },
+);
+
 export function HeroSection() {
+  const [showVisual, setShowVisual] = useState(false);
+
+  useEffect(() => {
+    const idleWindow = window as Window & {
+      requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const idleId = typeof idleWindow.requestIdleCallback === "function"
+      ? idleWindow.requestIdleCallback(() => setShowVisual(true), { timeout: 1200 })
+      : window.setTimeout(() => setShowVisual(true), 600);
+
+    return () => {
+      if (typeof idleWindow.cancelIdleCallback === "function") {
+        idleWindow.cancelIdleCallback(idleId);
+      } else {
+        window.clearTimeout(idleId);
+      }
+    };
+  }, []);
+
   return (
     <section className="relative overflow-hidden pt-24 pb-12 lg:pt-32 lg:pb-16">
       <HeroBackground />
@@ -80,7 +111,11 @@ export function HeroSection() {
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
               <div className="h-[420px] w-[420px] rounded-full bg-[radial-gradient(circle,rgba(59,130,246,0.08)_0%,transparent_68%)] blur-2xl" />
             </div>
-            <HeroVisual />
+            {showVisual ? (
+              <HeroVisual />
+            ) : (
+              <div className="h-[520px] w-[420px] rounded-[28px] border border-white/[0.08] bg-white/[0.02]" />
+            )}
           </div>
         </div>
 
