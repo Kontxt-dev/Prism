@@ -3,7 +3,7 @@ export const siteConfig = {
   tagline: "Nothing starts from zero.",
   description:
     "The continuum beneath every intelligence. Kontxt remembers everything across your entire dev stack—Jira, Sentry, Slack, logs, codebase, and more. Get one perfect prompt. Save 70% of your tokens. Ship faster.",
-  url: "https://kontxt.co.in",
+  url: "https://www.kontxt.co.in",
   contactEmail: "contact@kontxt.co.in",
   waitlistPath: "/waitlist",
 } as const;
