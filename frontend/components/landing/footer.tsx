@@ -31,15 +31,24 @@ export function Footer() {
           </div>
 
           <div>
-            <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Resources</p>
+            <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Company</p>
             <ul className="mt-4 space-y-2.5">
-              {["Documentation", "API Reference", "GitHub"].map((item) => (
-                <li key={item}>
-                  <a href="#" className="text-sm text-white/40 transition-colors hover:text-white/70">
-                    {item}
-                  </a>
-                </li>
-              ))}
+              <li>
+                <Link
+                  href={siteConfig.waitlistPath}
+                  className="text-sm text-white/40 transition-colors hover:text-white/70"
+                >
+                  Join the waitlist
+                </Link>
+              </li>
+              <li>
+                <a
+                  href={`mailto:${siteConfig.contactEmail}`}
+                  className="text-sm text-white/40 transition-colors hover:text-white/70"
+                >
+                  {siteConfig.contactEmail}
+                </a>
+              </li>
             </ul>
           </div>
         </div>
@@ -48,7 +57,7 @@ export function Footer() {
           <p className="font-mono text-[11px] text-white/28">
             © {new Date().getFullYear()} {siteConfig.name}. All rights reserved.
           </p>
-          <p className="font-mono text-[11px] text-white/28">Prism plans. Your AI tool executes.</p>
+          <p className="font-mono text-[11px] text-white/28">Kontxt remembers. Your AI executes.</p>
         </div>
       </Container>
     </footer>

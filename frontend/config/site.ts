@@ -3,7 +3,9 @@ export const siteConfig = {
   tagline: "Nothing starts from zero.",
   description:
     "The continuum beneath every intelligence. Kontxt remembers everything across your entire dev stack—Jira, Sentry, Slack, logs, codebase, and more. Get one perfect prompt. Save 70% of your tokens. Ship faster.",
-  url: "http://localhost:3000",
+  url: "https://kontxt.co.in",
+  contactEmail: "contact@kontxt.co.in",
+  waitlistPath: "/waitlist",
 } as const;
 
 export const navLinks = [
@@ -222,8 +224,28 @@ export const ctaContent = {
   title: "Nothing starts from zero.",
   description:
     "The continuum beneath every intelligence. Kontxt remembers everything across your stack. One perfect prompt. 70% fewer tokens. 10x faster. Ship with any AI tool you choose.",
-  primary: "Get early access",
-  secondary: "Sign in",
+  primary: "Join the waitlist",
+} as const;
+
+export const waitlistContent = {
+  title: "Join the waitlist",
+  subtitle:
+    "Kontxt is in private development. Leave your details and we'll reach out when early access opens.",
+  successTitle: "You're on the list",
+  successMessage:
+    "Thanks for your interest. We'll email you at the address you provided when early access is ready.",
+  fields: {
+    name: "Full name",
+    email: "Work email",
+    company: "Company",
+    teamSize: "Team size",
+    aiTool: "Primary AI coding tool",
+    challenge: "Biggest context problem today",
+  },
+  teamSizeOptions: ["Just me", "2–10", "11–50", "51–200", "200+"],
+  aiToolOptions: ["Cursor", "Claude", "GitHub Copilot", "ChatGPT", "Codex", "Other"],
+  submit: "Join the waitlist",
+  privacyNote: "We'll only use your email to contact you about Kontxt early access.",
 } as const;
 
 export const authContent = {
