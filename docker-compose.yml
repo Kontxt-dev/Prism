@@ -40,6 +40,34 @@ services:
       retries: 10
       start_period: 10s
 
+  zoekt-webserver:
+    image: ghcr.io/sourcegraph/zoekt:latest
+    ports:
+      - "6070:6070"
+    volumes:
+      - zoekt_index:/data/index
+    command:
+      - zoekt-webserver
+      - -rpc
+      - -index
+      - /data/index
+    profiles:
+      - zoekt
+
+  zoekt-indexer:
+    image: ghcr.io/sourcegraph/zoekt:latest
+    volumes:
+      - zoekt_index:/data/index
+      - github_clones:/data/github-clones
+      - .:/workspace:ro
+      - ./zoekt/zoekt-indexer.sh:/scripts/zoekt-indexer.sh:ro
+    command:
+      - sh
+      - -c
+      - sed 's/\r$//' /scripts/zoekt-indexer.sh > /tmp/zoekt-indexer.sh && exec sh /tmp/zoekt-indexer.sh
+    profiles:
+      - zoekt
+
   backend:
     build:
       context: ./backend
@@ -54,6 +82,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       QDRANT_URL: http://qdrant:6333
       QDRANT_ENABLED: "true"
+      ZOEKT_URL: http://zoekt-webserver:6070
+      ZOEKT_ENABLED: ${ZOEKT_ENABLED:-false}
       INTELLIGENCE_DB_PATH: /data/intelligence.db
       WORKSPACE_MOUNT_PATH: /workspace
       GITHUB_CLONE_ROOT: /data/github-clones
@@ -183,3 +213,4 @@ volumes:
   qdrant_data:
   intelligence_data:
   github_clones:
+  zoekt_index:

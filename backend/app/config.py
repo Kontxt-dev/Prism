@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     qdrant_api_key: str | None = None
     qdrant_enabled: bool = True
 
+    zoekt_url: str = "http://zoekt-webserver:6070"
+    zoekt_enabled: bool = False
+    zoekt_timeout_sec: int = 5
+    zoekt_num_context_lines: int = 0
+
     llm_api_key: str | None = None
     llm_model: str = "groq/llama-3.3-70b-versatile"
     llm_max_rpm: int = 60
