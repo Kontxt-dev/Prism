@@ -10,6 +10,7 @@ from app.core.enums import IndexStatus
 from app.core.logging import get_logger
 from app.db.session import async_session_factory
 from app.infrastructure.redis_client import get_redis
+from app.intelligence.dependencies import get_intelligence_repository
 from app.repositories.project_repository import ProjectRepository
 from app.services.project_service import ProjectService
 
@@ -17,10 +18,13 @@ logger = get_logger(__name__)
 
 STRUCTURAL_QUEUE = "index:structural:queue"
 STRUCTURAL_DLQ = "index:structural:dlq"
+STRUCTURAL_GROUP = "index:structural:group"
+STRUCTURAL_CONSUMER_PREFIX = "index:structural:consumer"
 STRUCTURAL_PENDING_PREFIX = "index:structural:pending"
 STRUCTURAL_UPLOAD_DONE_PREFIX = "index:structural:upload_done"
 MAX_RETRIES = 3
 RETRY_DELAYS_SEC = (5, 30, 120)
+RECOVER_IDLE_MS = 60_000
 
 
 def _pending_key(project_id: UUID, index_generation: int) -> str:
@@ -29,6 +33,32 @@ def _pending_key(project_id: UUID, index_generation: int) -> str:
 
 def _upload_done_key(project_id: UUID, index_generation: int) -> str:
     return f"{STRUCTURAL_UPLOAD_DONE_PREFIX}:{project_id}:{index_generation}"
+
+
+def _consumer_name() -> str:
+    import os
+    import socket
+
+    return f"{STRUCTURAL_CONSUMER_PREFIX}:{socket.gethostname()}:{os.getpid()}"
+
+
+async def _ensure_structural_group() -> None:
+    redis = get_redis()
+    try:
+        await redis.xgroup_create(
+            STRUCTURAL_QUEUE, STRUCTURAL_GROUP, id="0-0", mkstream=True
+        )
+    except Exception as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+
+
+def _normalize_redis_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return value.decode()
+    return str(value)
 
 
 async def _incr_pending(project_id: UUID, index_generation: int) -> None:
@@ -111,7 +141,8 @@ async def enqueue_structural_batch(
     redis = get_redis()
     index_generation = int(batch.get("index_generation", 0))
     await _incr_pending(project_id, index_generation)
-    await redis.rpush(STRUCTURAL_QUEUE, json.dumps(payload))
+    await _ensure_structural_group()
+    await redis.xadd(STRUCTURAL_QUEUE, {"payload": json.dumps(payload)})
 
 
 async def _mark_structural_failed(project_id: UUID, error: str) -> None:
@@ -148,14 +179,20 @@ async def _process_structural_job(payload: dict[str, Any]) -> tuple[bool, int | 
                     project_user_id=str(project.user_id),
                 )
                 return False, batch_seq
-            if batch_generation and project.index_generation > batch_generation:
-                logger.info(
-                    "index.structural.stale_job",
-                    project_id=str(project_id),
-                    job_generation=batch_generation,
-                    project_generation=project.index_generation,
+            if batch_generation:
+                intel_repo = get_intelligence_repository()
+                last_generation = intel_repo.get_last_index_generation(
+                    str(project_id), source_stream="agent"
                 )
-                return False, batch_seq
+                if last_generation > batch_generation:
+                    logger.info(
+                        "index.structural.stale_job",
+                        project_id=str(project_id),
+                        job_generation=batch_generation,
+                        project_generation=last_generation,
+                        source_stream="agent",
+                    )
+                    return False, batch_seq
             if project.index_status == IndexStatus.CANCELLED.value:
                 logger.info("index.structural.cancelled", project_id=str(project_id))
                 return False, batch_seq
@@ -172,11 +209,23 @@ async def _process_structural_job(payload: dict[str, Any]) -> tuple[bool, int | 
 
 async def process_structural_queue_once() -> bool:
     redis = get_redis()
-    item = await redis.blpop(STRUCTURAL_QUEUE, timeout=1)
+    await _ensure_structural_group()
+    consumer = _consumer_name()
+    item = await redis.xreadgroup(
+        STRUCTURAL_GROUP,
+        consumer,
+        streams={STRUCTURAL_QUEUE: ">"},
+        count=1,
+        block=1000,
+    )
     if not item:
         return False
-
-    _, payload_raw = item
+    _, entries = item[0]
+    message_id, fields = entries[0]
+    payload_raw = _normalize_redis_value(fields.get("payload"))
+    if not payload_raw:
+        await redis.xack(STRUCTURAL_QUEUE, STRUCTURAL_GROUP, message_id)
+        return True
     payload = json.loads(payload_raw)
     retry_count = int(payload.get("retry_count", 0))
     project_id = payload.get("project_id")
@@ -198,7 +247,7 @@ async def process_structural_queue_once() -> bool:
             payload["retry_count"] = retry_count + 1
             if project_id:
                 await _incr_pending(UUID(project_id), index_generation)
-            await redis.rpush(STRUCTURAL_QUEUE, json.dumps(payload))
+            await redis.xadd(STRUCTURAL_QUEUE, {"payload": json.dumps(payload)})
             logger.info(
                 "index.structural.requeued",
                 project_id=project_id,
@@ -206,7 +255,7 @@ async def process_structural_queue_once() -> bool:
             )
         else:
             payload["final_error"] = str(exc)[:2000]
-            await redis.rpush(STRUCTURAL_DLQ, json.dumps(payload))
+            await redis.xadd(STRUCTURAL_DLQ, {"payload": json.dumps(payload)})
             if project_id:
                 await _mark_structural_failed(UUID(project_id), str(exc))
                 await maybe_schedule_enrichment_after_structural(
@@ -216,6 +265,7 @@ async def process_structural_queue_once() -> bool:
                     last_batch=False,
                 )
             logger.error("index.structural.dlq", project_id=project_id)
+        await redis.xack(STRUCTURAL_QUEUE, STRUCTURAL_GROUP, message_id)
         return True
 
     if project_id:
@@ -225,16 +275,53 @@ async def process_structural_queue_once() -> bool:
             batch_seq=batch_seq,
             last_batch=last_batch,
         )
+    await redis.xack(STRUCTURAL_QUEUE, STRUCTURAL_GROUP, message_id)
     return True
+
+
+async def _recover_stuck_messages() -> int:
+    redis = get_redis()
+    await _ensure_structural_group()
+    consumer = _consumer_name()
+    recovered = 0
+    try:
+        stream, entries, _ = await redis.xautoclaim(
+            STRUCTURAL_QUEUE,
+            STRUCTURAL_GROUP,
+            consumer,
+            min_idle_time=RECOVER_IDLE_MS,
+            start_id="0-0",
+            count=10,
+        )
+    except Exception:
+        return 0
+    for message_id, fields in entries:
+        payload_raw = _normalize_redis_value(fields.get("payload"))
+        if not payload_raw:
+            await redis.xack(STRUCTURAL_QUEUE, STRUCTURAL_GROUP, message_id)
+            continue
+        await redis.xadd(STRUCTURAL_QUEUE, {"payload": payload_raw})
+        await redis.xack(STRUCTURAL_QUEUE, STRUCTURAL_GROUP, message_id)
+        recovered += 1
+    if recovered:
+        logger.warning("index.structural.recovered", count=recovered)
+    return recovered
 
 
 async def structural_worker_loop() -> None:
     logger.info("index.structural.worker_started")
+    idle_loops = 0
     while True:
         try:
             processed = await process_structural_queue_once()
             if not processed:
+                idle_loops += 1
+                if idle_loops >= 30:
+                    await _recover_stuck_messages()
+                    idle_loops = 0
                 await asyncio.sleep(1)
+            else:
+                idle_loops = 0
         except asyncio.CancelledError:
             raise
         except Exception as exc:

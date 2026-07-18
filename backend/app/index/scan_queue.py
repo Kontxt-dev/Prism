@@ -19,15 +19,39 @@ logger = get_logger(__name__)
 
 SCAN_QUEUE = "index:scan:queue"
 SCAN_DLQ = "index:scan:dlq"
+SCAN_GROUP = "index:scan:group"
+SCAN_CONSUMER_PREFIX = "index:scan:consumer"
 SCAN_LOCK_PREFIX = "index:scan:lock"
 MAX_RETRIES = 3
 RETRY_DELAYS_SEC = (5, 30, 120)
 LEASE_SECONDS = 7200
 RECOVER_EVERY_IDLE_LOOPS = 30
+RECOVER_IDLE_MS = 60_000
 
 
 def _worker_id() -> str:
     return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def _consumer_name() -> str:
+    return f"{SCAN_CONSUMER_PREFIX}:{_worker_id()}"
+
+
+async def _ensure_scan_group() -> None:
+    redis = get_redis()
+    try:
+        await redis.xgroup_create(SCAN_QUEUE, SCAN_GROUP, id="0-0", mkstream=True)
+    except Exception as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+
+
+def _normalize_redis_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return value.decode()
+    return str(value)
 
 
 def _lock_key(project_id: UUID, job_type: str) -> str:
@@ -86,21 +110,24 @@ async def enqueue_github_index(
         job_id = job.id
 
     redis = get_redis()
-    await redis.rpush(
+    await _ensure_scan_group()
+    await redis.xadd(
         SCAN_QUEUE,
-        json.dumps(
-            {
-                "job_id": str(job_id),
-                "job_type": IndexJobType.GITHUB_INDEX.value,
-                "project_id": str(project_id),
-                "user_id": str(user_id),
-                "repo_full_name": repo_full_name,
-                "branch": branch,
-                "force": force,
-                "target_sha": target_sha,
-                "retry_count": 0,
-            }
-        ),
+        {
+            "payload": json.dumps(
+                {
+                    "job_id": str(job_id),
+                    "job_type": IndexJobType.GITHUB_INDEX.value,
+                    "project_id": str(project_id),
+                    "user_id": str(user_id),
+                    "repo_full_name": repo_full_name,
+                    "branch": branch,
+                    "force": force,
+                    "target_sha": target_sha,
+                    "retry_count": 0,
+                }
+            )
+        },
     )
     logger.info(
         "index.scan.enqueued",
@@ -153,18 +180,21 @@ async def enqueue_local_scan(
         job_id = job.id
 
     redis = get_redis()
-    await redis.rpush(
+    await _ensure_scan_group()
+    await redis.xadd(
         SCAN_QUEUE,
-        json.dumps(
-            {
-                "job_id": str(job_id),
-                "job_type": IndexJobType.LOCAL_SCAN.value,
-                "project_id": str(project_id),
-                "root_path": root_path,
-                "force": force,
-                "retry_count": 0,
-            }
-        ),
+        {
+            "payload": json.dumps(
+                {
+                    "job_id": str(job_id),
+                    "job_type": IndexJobType.LOCAL_SCAN.value,
+                    "project_id": str(project_id),
+                    "root_path": root_path,
+                    "force": force,
+                    "retry_count": 0,
+                }
+            )
+        },
     )
     logger.info(
         "index.scan.enqueued",
@@ -199,7 +229,7 @@ async def _release_project_lock(project_id: UUID, job_type: str) -> None:
         await redis.delete(key)
 
 
-async def _run_job(payload: dict[str, Any]) -> None:
+async def _run_job(payload: dict[str, Any]) -> str:
     from app.tasks.github_tasks import run_github_index
     from app.tasks.index_tasks import run_initial_scan
 
@@ -244,13 +274,13 @@ async def _run_job(payload: dict[str, Any]) -> None:
                 await session.commit()
         await asyncio.sleep(2)
         redis = get_redis()
-        await redis.rpush(SCAN_QUEUE, json.dumps(payload))
+        await redis.xadd(SCAN_QUEUE, {"payload": json.dumps(payload)})
         logger.info(
             "index.scan.lock_busy_requeue",
             project_id=str(project_id),
             job_id=str(job_id),
         )
-        return
+        return "requeued"
 
     outcome = "failed"
     try:
@@ -285,15 +315,10 @@ async def _run_job(payload: dict[str, Any]) -> None:
                     await jobs.mark_failed(job_id, f"Scan ended with {outcome}")
             await session.commit()
     except Exception:
-        async with async_session_factory() as session:
-            jobs = IndexJobRepository(session)
-            job = await jobs.get_by_id(job_id)
-            if job and job.status == IndexJobStatus.RUNNING.value:
-                await jobs.mark_failed(job_id, "Scan worker exception")
-            await session.commit()
         raise
     finally:
         await _release_project_lock(project_id, job_type)
+    return outcome
 
 
 async def recover_stuck_scan_jobs() -> int:
@@ -302,6 +327,7 @@ async def recover_stuck_scan_jobs() -> int:
         jobs = IndexJobRepository(session)
         expired = await jobs.list_expired_leases(limit=50)
         redis = get_redis()
+        await _ensure_scan_group()
         for job in expired:
             await jobs.requeue_expired(job)
             payload: dict[str, Any]
@@ -317,7 +343,7 @@ async def recover_stuck_scan_jobs() -> int:
                     "retry_count": int(payload.get("retry_count", 0)),
                 }
             )
-            await redis.rpush(SCAN_QUEUE, json.dumps(payload))
+            await redis.xadd(SCAN_QUEUE, {"payload": json.dumps(payload)})
             recovered += 1
             logger.warning(
                 "index.scan.lease_recovered",
@@ -330,18 +356,31 @@ async def recover_stuck_scan_jobs() -> int:
 
 async def process_scan_queue_once() -> bool:
     redis = get_redis()
-    item = await redis.blpop(SCAN_QUEUE, timeout=1)
+    await _ensure_scan_group()
+    consumer = _consumer_name()
+    item = await redis.xreadgroup(
+        SCAN_GROUP,
+        consumer,
+        streams={SCAN_QUEUE: ">"},
+        count=1,
+        block=1000,
+    )
     if not item:
         return False
-
-    _, payload_raw = item
+    _, entries = item[0]
+    message_id, fields = entries[0]
+    payload_raw = _normalize_redis_value(fields.get("payload"))
+    if not payload_raw:
+        await redis.xack(SCAN_QUEUE, SCAN_GROUP, message_id)
+        return True
     payload = json.loads(payload_raw)
     retry_count = int(payload.get("retry_count", 0))
     job_id = payload.get("job_id")
 
     try:
-        await _run_job(payload)
-        logger.info("index.scan.completed", job_id=job_id, job_type=payload.get("job_type"))
+        outcome = await _run_job(payload)
+        if outcome not in {"requeued"}:
+            logger.info("index.scan.completed", job_id=job_id, job_type=payload.get("job_type"))
     except Exception as exc:
         logger.warning(
             "index.scan.failed",
@@ -353,17 +392,18 @@ async def process_scan_queue_once() -> bool:
             delay = RETRY_DELAYS_SEC[min(retry_count, len(RETRY_DELAYS_SEC) - 1)]
             await asyncio.sleep(delay)
             payload["retry_count"] = retry_count + 1
-            await redis.rpush(SCAN_QUEUE, json.dumps(payload))
+            await redis.xadd(SCAN_QUEUE, {"payload": json.dumps(payload)})
             logger.info("index.scan.requeued", job_id=job_id, retry_count=payload["retry_count"])
         else:
             payload["final_error"] = str(exc)[:2000]
-            await redis.rpush(SCAN_DLQ, json.dumps(payload))
+            await redis.xadd(SCAN_DLQ, {"payload": json.dumps(payload)})
             if job_id:
                 async with async_session_factory() as session:
                     jobs = IndexJobRepository(session)
                     await jobs.mark_failed(UUID(job_id), str(exc)[:2000])
                     await session.commit()
             logger.error("index.scan.dlq", job_id=job_id)
+    await redis.xack(SCAN_QUEUE, SCAN_GROUP, message_id)
     return True
 
 
@@ -377,6 +417,7 @@ async def scan_worker_loop() -> None:
                 idle_loops += 1
                 if idle_loops >= RECOVER_EVERY_IDLE_LOOPS:
                     await recover_stuck_scan_jobs()
+                    await _recover_stuck_messages()
                     idle_loops = 0
                 await asyncio.sleep(1)
             else:
@@ -386,6 +427,35 @@ async def scan_worker_loop() -> None:
         except Exception as exc:
             logger.warning("index.scan.worker_error", error=str(exc))
             await asyncio.sleep(2)
+
+
+async def _recover_stuck_messages() -> int:
+    redis = get_redis()
+    await _ensure_scan_group()
+    consumer = _consumer_name()
+    recovered = 0
+    try:
+        stream, entries, _ = await redis.xautoclaim(
+            SCAN_QUEUE,
+            SCAN_GROUP,
+            consumer,
+            min_idle_time=RECOVER_IDLE_MS,
+            start_id="0-0",
+            count=10,
+        )
+    except Exception:
+        return 0
+    for message_id, fields in entries:
+        payload_raw = _normalize_redis_value(fields.get("payload"))
+        if not payload_raw:
+            await redis.xack(SCAN_QUEUE, SCAN_GROUP, message_id)
+            continue
+        await redis.xadd(SCAN_QUEUE, {"payload": payload_raw})
+        await redis.xack(SCAN_QUEUE, SCAN_GROUP, message_id)
+        recovered += 1
+    if recovered:
+        logger.warning("index.scan.recovered", count=recovered)
+    return recovered
 
 
 async def mark_job_skipped(job_id: UUID, reason: str) -> None:

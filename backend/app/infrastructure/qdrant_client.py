@@ -8,7 +8,7 @@ from qdrant_client.http import models as qmodels
 
 from app.config import settings
 from app.core.logging import get_logger
-from app.intelligence.embedder import get_embed_dimension
+from app.intelligence.embedder import EmbeddingUnavailable, get_effective_embed_dimension
 
 logger = get_logger(__name__)
 
@@ -22,11 +22,11 @@ class VectorStore:
         self._ensure_collection()
 
     def _resolve_collection_name(self) -> str:
-        dim = get_embed_dimension()
+        dim = get_effective_embed_dimension()
         return f"{COLLECTION}_d{dim}"
 
     def _ensure_collection(self) -> None:
-        dim = get_embed_dimension()
+        dim = get_effective_embed_dimension()
         # Prefer versioned collection; fall back to legacy name if present and dim matches.
         preferred = self._collection
         legacy = COLLECTION
@@ -93,6 +93,24 @@ class VectorStore:
             ),
         )
 
+    def find_missing_points(self, point_ids: list[str], *, batch_size: int = 128) -> list[str]:
+        if not point_ids:
+            return []
+        missing: list[str] = []
+        for offset in range(0, len(point_ids), batch_size):
+            batch = point_ids[offset : offset + batch_size]
+            existing = self._client.retrieve(
+                collection_name=self._collection,
+                ids=batch,
+                with_payload=False,
+                with_vectors=False,
+            )
+            existing_ids = {str(point.id) for point in existing}
+            for point_id in batch:
+                if point_id not in existing_ids:
+                    missing.append(point_id)
+        return missing
+
     def search(
         self,
         *,
@@ -124,6 +142,9 @@ class VectorStore:
         for hit in results:
             payload = hit.payload or {}
             point_id = str(hit.id)
+            if payload.get("doc_type") == "code_chunk" and payload.get("chunk_id"):
+                hits.append((str(payload["chunk_id"]), float(hit.score)))
+                continue
             symbol_id = payload.get("symbol_id")
             if symbol_id:
                 hits.append((str(symbol_id), float(hit.score)))
@@ -140,9 +161,14 @@ def init_vector_store() -> VectorStore | None:
     if not settings.qdrant_enabled:
         _vector_store = None
         return None
-    client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key or None)
-    _vector_store = VectorStore(client)
-    return _vector_store
+    try:
+        client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key or None)
+        _vector_store = VectorStore(client)
+        return _vector_store
+    except EmbeddingUnavailable as exc:
+        logger.error("qdrant.embedder_unavailable", error=str(exc))
+        _vector_store = None
+        return None
 
 
 def get_vector_store() -> VectorStore | None:

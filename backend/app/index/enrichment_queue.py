@@ -33,8 +33,11 @@ ENRICH_CHUNK_QUEUE = "index:enrich:chunks"
 ENRICH_SUMMARY_QUEUE = "index:enrich:summaries"
 ENRICH_GRAPH_QUEUE = "index:enrich:graph"
 ENRICH_PENDING_PREFIX = "index:enrich:pending"
+ENRICH_GROUP_PREFIX = "index:enrich:group"
+ENRICH_CONSUMER_PREFIX = "index:enrich:consumer"
 MAX_RETRIES = 3
 RETRY_DELAYS_SEC = (5, 30, 120)
+RECOVER_IDLE_MS = 60_000
 
 VALID_STEPS = frozenset({"summaries", "embeddings", "chunk_embeddings", "graph", "finalize"})
 
@@ -73,12 +76,56 @@ def _lock_key(project_id: UUID) -> str:
     return f"{ENRICH_LOCK_PREFIX}:{project_id}"
 
 
+def _consumer_name() -> str:
+    import os
+    import socket
+
+    return f"{ENRICH_CONSUMER_PREFIX}:{socket.gethostname()}:{os.getpid()}"
+
+
+def _group_name(queue: str) -> str:
+    return f"{ENRICH_GROUP_PREFIX}:{queue}"
+
+
+async def _ensure_group(queue: str) -> None:
+    redis = get_redis()
+    group = _group_name(queue)
+    try:
+        await redis.xgroup_create(queue, group, id="0-0", mkstream=True)
+    except Exception as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+
+
 def _normalize_redis_value(value: Any) -> str | None:
     if value is None:
         return None
     if isinstance(value, bytes):
         return value.decode()
     return str(value)
+
+
+async def _read_stream(queue: str) -> tuple[str, dict[str, Any]] | None:
+    redis = get_redis()
+    await _ensure_group(queue)
+    group = _group_name(queue)
+    consumer = _consumer_name()
+    item = await redis.xreadgroup(
+        group,
+        consumer,
+        streams={queue: ">"},
+        count=1,
+        block=1000,
+    )
+    if not item:
+        return None
+    _, entries = item[0]
+    message_id, fields = entries[0]
+    payload_raw = _normalize_redis_value(fields.get("payload"))
+    if not payload_raw:
+        await redis.xack(queue, group, message_id)
+        return None
+    return message_id, json.loads(payload_raw)
 
 
 def _normalize_resume_step(stage: str | None) -> str:
@@ -116,7 +163,8 @@ async def enqueue_enrichment(
         "offset": offset,
         "retry_count": 0,
     }
-    await redis.rpush(ENRICH_QUEUE, json.dumps(payload))
+    await _ensure_group(ENRICH_QUEUE)
+    await redis.xadd(ENRICH_QUEUE, {"payload": json.dumps(payload)})
     logger.info(
         "index.enrich.enqueued",
         project_id=str(project_id),
@@ -159,7 +207,8 @@ async def _enqueue_entity_batches(
     await redis.expire(pending_key, 86400)
     for batch in _batch_ids(added, size=batch_size):
         payload = {"project_id": str(project_id), field: batch, "retry_count": 0}
-        await redis.rpush(queue, json.dumps(payload))
+        await _ensure_group(queue)
+        await redis.xadd(queue, {"payload": json.dumps(payload)})
 
 
 async def enqueue_symbol_embeddings(project_id: UUID, symbol_ids: list[str]) -> None:
@@ -206,7 +255,8 @@ async def enqueue_graph(
         "batch_seq": batch_seq,
         "retry_count": 0,
     }
-    await redis.rpush(ENRICH_GRAPH_QUEUE, json.dumps(payload))
+    await _ensure_group(ENRICH_GRAPH_QUEUE)
+    await redis.xadd(ENRICH_GRAPH_QUEUE, {"payload": json.dumps(payload)})
 
 
 async def _clear_pending_project(project_id: UUID) -> None:
@@ -563,6 +613,26 @@ async def _finalize_enrichment(
             return False
         if expected_generation is not None and project.index_generation != expected_generation:
             return False
+        from app.intelligence.services import IngestService
+
+        ingest = IngestService(get_intelligence_repository())
+        missing_vectors = ingest.reconcile_vector_integrity(project_id)
+        if missing_vectors:
+            logger.warning(
+                "index.enrich.vector_reconcile_pending",
+                project_id=str(project_id),
+                missing_vectors=missing_vectors,
+            )
+            return False
+        from app.intelligence.integrity_reconciler import reconcile_index_integrity
+
+        integrity = reconcile_index_integrity(get_intelligence_repository(), str(project_id))
+        if not integrity.get("ok"):
+            logger.warning(
+                "index.enrich.integrity_issues",
+                project_id=str(project_id),
+                issues=integrity.get("issues"),
+            )
         if get_intelligence_repository().count_semantic_lag(str(project_id)) > 0:
             return False
         project.index_status = IndexStatus.READY_SEMANTIC.value
@@ -769,12 +839,10 @@ async def _process_enrichment_job(payload: dict) -> None:
 
 async def process_enrichment_queue_once() -> bool:
     redis = get_redis()
-    item = await redis.blpop(ENRICH_QUEUE, timeout=1)
+    item = await _read_stream(ENRICH_QUEUE)
     if not item:
         return False
-
-    _, payload_raw = item
-    payload = json.loads(payload_raw)
+    message_id, payload = item
     retry_count = int(payload.get("retry_count", 0))
     project_id = payload.get("project_id")
     index_generation = int(payload.get("index_generation", 0))
@@ -793,7 +861,7 @@ async def process_enrichment_queue_once() -> bool:
             delay = RETRY_DELAYS_SEC[min(retry_count, len(RETRY_DELAYS_SEC) - 1)]
             await asyncio.sleep(delay)
             payload["retry_count"] = retry_count + 1
-            await redis.rpush(ENRICH_QUEUE, json.dumps(payload))
+            await redis.xadd(ENRICH_QUEUE, {"payload": json.dumps(payload)})
             logger.info(
                 "index.enrich.requeued",
                 project_id=project_id,
@@ -803,10 +871,11 @@ async def process_enrichment_queue_once() -> bool:
             )
         else:
             payload["final_error"] = str(exc)[:2000]
-            await redis.rpush(ENRICH_DLQ, json.dumps(payload))
+            await redis.xadd(ENRICH_DLQ, {"payload": json.dumps(payload)})
             if project_id:
                 await _mark_enrichment_failed(UUID(project_id), str(exc), index_generation)
             logger.error("index.enrich.dlq", project_id=project_id)
+    await redis.xack(ENRICH_QUEUE, _group_name(ENRICH_QUEUE), message_id)
     return True
 
 
@@ -914,7 +983,7 @@ async def _process_graph_job(payload: dict) -> None:
     intel_repo = get_intelligence_repository()
     if intel_repo.count_semantic_lag(str(project_id)) > 0:
         await asyncio.sleep(2)
-        await get_redis().rpush(ENRICH_GRAPH_QUEUE, json.dumps(payload))
+        await get_redis().xadd(ENRICH_GRAPH_QUEUE, {"payload": json.dumps(payload)})
         return
     ingest = IngestService(intel_repo)
     ingest.run_graph_analysis(project_id, batch_seq=batch_seq)
@@ -958,16 +1027,17 @@ async def process_enrichment_queues_once(queues: list[str] | None = None) -> boo
         ENRICH_GRAPH_QUEUE,
         ENRICH_QUEUE,
     ]
-    item = await redis.blpop(
-        active_queues,
-        timeout=1,
-    )
-    if not item:
+    queue = None
+    message_id = None
+    payload: dict[str, Any] | None = None
+    for candidate in active_queues:
+        item = await _read_stream(candidate)
+        if item:
+            message_id, payload = item
+            queue = candidate
+            break
+    if not payload or not queue or not message_id:
         return False
-    queue, payload_raw = item
-    if isinstance(queue, bytes):
-        queue = queue.decode()
-    payload = json.loads(payload_raw)
     retry_count = int(payload.get("retry_count", 0))
     project_id = payload.get("project_id")
     try:
@@ -993,7 +1063,7 @@ async def process_enrichment_queues_once(queues: list[str] | None = None) -> boo
             delay = RETRY_DELAYS_SEC[min(retry_count, len(RETRY_DELAYS_SEC) - 1)]
             await asyncio.sleep(delay)
             payload["retry_count"] = retry_count + 1
-            await redis.rpush(queue, json.dumps(payload))
+            await redis.xadd(queue, {"payload": json.dumps(payload)})
             logger.info(
                 "index.enrich.requeued",
                 project_id=project_id,
@@ -1001,11 +1071,12 @@ async def process_enrichment_queues_once(queues: list[str] | None = None) -> boo
             )
         else:
             payload["final_error"] = str(exc)[:2000]
-            await redis.rpush(ENRICH_DLQ, json.dumps(payload))
+            await redis.xadd(ENRICH_DLQ, {"payload": json.dumps(payload)})
             await _release_pending_payload(queue, payload)
             if project_id:
                 await _mark_enrichment_failed(UUID(project_id), str(exc), payload.get("index_generation", 0))
             logger.error("index.enrich.dlq", project_id=project_id)
+    await redis.xack(queue, _group_name(queue), message_id)
     return True
 
 
@@ -1060,9 +1131,9 @@ async def enrichment_worker_loop(
     logger.info("index.enrich.worker_started", recovery=run_recovery, queues=queues)
     # Warm embedder at boot so HF download / OOM happens before accepting jobs.
     try:
-        from app.intelligence.embedder import get_embedder
+        from app.intelligence.embedder import get_embedder_state
 
-        get_embedder()
+        get_embedder_state()
         logger.info("index.enrich.embedder_warm")
     except Exception as exc:
         logger.warning("index.enrich.embedder_warm_failed", error=str(exc))
@@ -1076,6 +1147,7 @@ async def enrichment_worker_loop(
             logger.warning("index.enrich.startup_resume_failed", error=str(exc))
 
     last_watchdog = datetime.now(UTC)
+    idle_loops = 0
     while True:
         try:
             processed = await process_enrichment_queues_once(queues)
@@ -1088,12 +1160,56 @@ async def enrichment_worker_loop(
                 await reconcile_stale_enrichment()
                 last_watchdog = now
             if not processed:
+                idle_loops += 1
+                if idle_loops >= 30:
+                    await _recover_stuck_messages(queues)
+                    idle_loops = 0
                 await asyncio.sleep(1)
+            else:
+                idle_loops = 0
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("index.enrich.worker_error", error=str(exc))
             await asyncio.sleep(2)
+
+
+async def _recover_stuck_messages(queues: list[str] | None = None) -> int:
+    redis = get_redis()
+    active_queues = queues or [
+        ENRICH_SYMBOL_QUEUE,
+        ENRICH_CHUNK_QUEUE,
+        ENRICH_SUMMARY_QUEUE,
+        ENRICH_GRAPH_QUEUE,
+        ENRICH_QUEUE,
+    ]
+    recovered = 0
+    for queue in active_queues:
+        await _ensure_group(queue)
+        group = _group_name(queue)
+        consumer = _consumer_name()
+        try:
+            stream, entries, _ = await redis.xautoclaim(
+                queue,
+                group,
+                consumer,
+                min_idle_time=RECOVER_IDLE_MS,
+                start_id="0-0",
+                count=10,
+            )
+        except Exception:
+            continue
+        for message_id, fields in entries:
+            payload_raw = _normalize_redis_value(fields.get("payload"))
+            if not payload_raw:
+                await redis.xack(queue, group, message_id)
+                continue
+            await redis.xadd(queue, {"payload": payload_raw})
+            await redis.xack(queue, group, message_id)
+            recovered += 1
+    if recovered:
+        logger.warning("index.enrich.recovered", count=recovered)
+    return recovered
 
 
 async def resume_abandoned_enrichment() -> int:

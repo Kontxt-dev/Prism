@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Protocol
 
@@ -62,26 +63,36 @@ class NullEmbedder:
         return [[0.0] * self._dimension for _ in texts]
 
 
+class EmbeddingUnavailable(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class EmbedderState:
+    embedder: EmbedderProtocol
+    model_name: str
+    dimension: int
+
+
 @lru_cache(maxsize=1)
-def get_embedder() -> EmbedderProtocol:
+def get_embedder_state() -> EmbedderState:
     model_name = get_embed_model()
     dimension = get_embed_dimension(model_name)
     try:
         embedder = FastEmbedder(model_name)
         logger.info("embedder.initialized", model=model_name, dimension=dimension)
-        return embedder
+        return EmbedderState(embedder=embedder, model_name=model_name, dimension=dimension)
     except Exception as exc:
-        if model_name != LEGACY_EMBED_MODEL:
-            logger.warning("embedder.fallback_legacy", model=model_name, error=str(exc))
-            try:
-                embedder = FastEmbedder(LEGACY_EMBED_MODEL)
-                logger.info("embedder.initialized", model=LEGACY_EMBED_MODEL, dimension=384)
-                return embedder
-            except Exception as legacy_exc:
-                logger.warning("embedder.fallback_null", error=str(legacy_exc))
-        else:
-            logger.warning("embedder.fallback_null", error=str(exc))
-        return NullEmbedder(dimension)
+        logger.error("embedder.unavailable", model=model_name, error=str(exc))
+        raise EmbeddingUnavailable(f"Embedding model unavailable: {model_name}") from exc
+
+
+def get_effective_embed_model() -> str:
+    return get_embedder_state().model_name
+
+
+def get_effective_embed_dimension() -> int:
+    return get_embedder_state().dimension
 
 
 async def embed_texts_async(
@@ -92,7 +103,7 @@ async def embed_texts_async(
     """Embed texts in small micro-batches to bound peak memory."""
     if not texts:
         return []
-    embedder = get_embedder()
+    embedder = get_embedder_state().embedder
     size = max(1, batch_size or settings.enrich_embed_micro_batch)
     if len(texts) <= size:
         return await asyncio.to_thread(embedder.embed_texts, texts)
