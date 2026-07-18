@@ -38,6 +38,7 @@ class EvalReport:
     suite_name: str
     suite_version: str
     mode: str
+    disabled_channels: list[str] = field(default_factory=list)
     case_count: int
     avg_symbol_precision: float
     avg_symbol_recall: float
@@ -52,6 +53,7 @@ class EvalReport:
             "suite_name": self.suite_name,
             "suite_version": self.suite_version,
             "mode": self.mode,
+            "disabled_channels": self.disabled_channels,
             "case_count": self.case_count,
             "avg_symbol_precision": self.avg_symbol_precision,
             "avg_symbol_recall": self.avg_symbol_recall,
@@ -90,6 +92,8 @@ class EvalRunner:
             project_id=project_id,
             symbols=payload["symbols"],
             language_by_path={f["path"]: f.get("language") for f in payload["files"]},
+            file_sources=payload.get("file_sources"),
+            source_stream_by_path={f["path"]: f.get("source_stream") for f in payload["files"]},
         )
         repo.apply_batch(
             project_id=project_id,
@@ -108,13 +112,22 @@ class EvalRunner:
         )
         return project_id, repo
 
-    async def evaluate_case(self, case: EvalCase, *, mode: str = "lexical") -> CaseResult:
+    async def evaluate_case(
+        self,
+        case: EvalCase,
+        *,
+        mode: str = "lexical",
+        disabled_channels: set[str] | None = None,
+        channel_weights: dict[str, float] | None = None,
+    ) -> CaseResult:
         predicted = classify_query(case.query)
         hits = await self._query.search(
             UUID(self._project_id),
             case.query,
             limit=case.k,
             mode=mode,
+            disabled_channels=disabled_channels,
+            channel_weights=channel_weights,
         )
         symbols = [h["qualified_name"] for h in hits]
         paths = [h["file_path"] for h in hits]
@@ -153,14 +166,34 @@ class EvalRunner:
             retrieved_paths=paths,
         )
 
-    async def evaluate_suite(self, suite: EvalSuite, *, mode: str = "lexical") -> EvalReport:
+    async def evaluate_suite(
+        self,
+        suite: EvalSuite,
+        *,
+        mode: str = "lexical",
+        disabled_channels: set[str] | None = None,
+        channel_weights: dict[str, float] | None = None,
+    ) -> EvalReport:
         results: list[CaseResult] = []
         for case in suite.cases:
-            results.append(await self.evaluate_case(case, mode=mode))
-        return _aggregate(suite, mode, results)
+            results.append(
+                await self.evaluate_case(
+                    case,
+                    mode=mode,
+                    disabled_channels=disabled_channels,
+                    channel_weights=channel_weights,
+                )
+            )
+        return _aggregate(suite, mode, results, disabled_channels=disabled_channels)
 
 
-def _aggregate(suite: EvalSuite, mode: str, results: list[CaseResult]) -> EvalReport:
+def _aggregate(
+    suite: EvalSuite,
+    mode: str,
+    results: list[CaseResult],
+    *,
+    disabled_channels: set[str] | None = None,
+) -> EvalReport:
     if not results:
         return EvalReport(
             suite_name=suite.name,
@@ -193,6 +226,7 @@ def _aggregate(suite: EvalSuite, mode: str, results: list[CaseResult]) -> EvalRe
         suite_name=suite.name,
         suite_version=suite.version,
         mode=mode,
+        disabled_channels=sorted(disabled_channels or []),
         case_count=len(results),
         avg_symbol_precision=avg("symbol_precision"),
         avg_symbol_recall=avg("symbol_recall"),
@@ -209,11 +243,18 @@ async def run_eval_suite(
     *,
     db_path: Path,
     mode: str = "lexical",
+    disabled_channels: set[str] | None = None,
+    channel_weights: dict[str, float] | None = None,
 ) -> EvalReport:
     suite = load_eval_suite(suite_dir)
     project_id, repo = EvalRunner.index_suite_src(suite=suite, db_path=db_path)
     runner = EvalRunner(repo, project_id)
-    return await runner.evaluate_suite(suite, mode=mode)
+    return await runner.evaluate_suite(
+        suite,
+        mode=mode,
+        disabled_channels=disabled_channels,
+        channel_weights=channel_weights,
+    )
 
 
 def run_eval_suite_sync(
@@ -221,5 +262,15 @@ def run_eval_suite_sync(
     *,
     db_path: Path,
     mode: str = "lexical",
+    disabled_channels: set[str] | None = None,
+    channel_weights: dict[str, float] | None = None,
 ) -> EvalReport:
-    return asyncio.run(run_eval_suite(suite_dir, db_path=db_path, mode=mode))
+    return asyncio.run(
+        run_eval_suite(
+            suite_dir,
+            db_path=db_path,
+            mode=mode,
+            disabled_channels=disabled_channels,
+            channel_weights=channel_weights,
+        )
+    )
