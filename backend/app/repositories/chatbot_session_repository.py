@@ -3,21 +3,21 @@ from uuid import UUID
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models.chatgpt_session import ChatGPTSession
+from app.db.models.chatbot_session import ChatbotSession
 from app.repositories.base import UserScopedRepository
 
 
-class ChatGPTSessionRepository(UserScopedRepository[ChatGPTSession]):
+class ChatbotSessionRepository(UserScopedRepository[ChatbotSession]):
     def __init__(self, session: AsyncSession) -> None:
-        super().__init__(session, ChatGPTSession)
+        super().__init__(session, ChatbotSession)
 
     async def get_open_by_id_for_user(
         self, session_id: UUID, user_id: UUID
-    ) -> ChatGPTSession | None:
-        stmt = select(ChatGPTSession).where(
-            ChatGPTSession.id == session_id,
-            ChatGPTSession.user_id == user_id,
-            ChatGPTSession.status == "open",
+    ) -> ChatbotSession | None:
+        stmt = select(ChatbotSession).where(
+            ChatbotSession.id == session_id,
+            ChatbotSession.user_id == user_id,
+            ChatbotSession.status == "open",
         )
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
@@ -29,12 +29,12 @@ class ChatGPTSessionRepository(UserScopedRepository[ChatGPTSession]):
         status: str | None = None,
         limit: int = 20,
         offset: int = 0,
-    ) -> list[ChatGPTSession]:
-        stmt = select(ChatGPTSession).where(ChatGPTSession.user_id == user_id)
+    ) -> list[ChatbotSession]:
+        stmt = select(ChatbotSession).where(ChatbotSession.user_id == user_id)
         if status is not None:
-            stmt = stmt.where(ChatGPTSession.status == status)
+            stmt = stmt.where(ChatbotSession.status == status)
         stmt = (
-            stmt.order_by(ChatGPTSession.created_at.desc())
+            stmt.order_by(ChatbotSession.created_at.desc())
             .limit(limit)
             .offset(offset)
         )
@@ -50,19 +50,19 @@ class ChatGPTSessionRepository(UserScopedRepository[ChatGPTSession]):
         project_id: UUID | None,
         q: str | None,
     ) -> list:
-        filters = [ChatGPTSession.user_id == user_id]
+        filters = [ChatbotSession.user_id == user_id]
         if status is not None:
-            filters.append(ChatGPTSession.status == status)
+            filters.append(ChatbotSession.status == status)
         if provider is not None:
-            filters.append(ChatGPTSession.provider == provider)
+            filters.append(ChatbotSession.provider == provider)
         if project_id is not None:
-            filters.append(ChatGPTSession.project_id == project_id)
+            filters.append(ChatbotSession.project_id == project_id)
         if q:
             pattern = f"%{q}%"
             filters.append(
                 or_(
-                    ChatGPTSession.query_text.ilike(pattern),
-                    ChatGPTSession.response_summary.ilike(pattern),
+                    ChatbotSession.query_text.ilike(pattern),
+                    ChatbotSession.response_summary.ilike(pattern),
                 )
             )
         return filters
@@ -77,14 +77,14 @@ class ChatGPTSessionRepository(UserScopedRepository[ChatGPTSession]):
         q: str | None = None,
         limit: int = 20,
         offset: int = 0,
-    ) -> list[ChatGPTSession]:
+    ) -> list[ChatbotSession]:
         filters = self._search_filters(
             user_id, status=status, provider=provider, project_id=project_id, q=q
         )
         stmt = (
-            select(ChatGPTSession)
+            select(ChatbotSession)
             .where(*filters)
-            .order_by(ChatGPTSession.created_at.desc())
+            .order_by(ChatbotSession.created_at.desc())
             .limit(limit)
             .offset(offset)
         )
@@ -103,6 +103,6 @@ class ChatGPTSessionRepository(UserScopedRepository[ChatGPTSession]):
         filters = self._search_filters(
             user_id, status=status, provider=provider, project_id=project_id, q=q
         )
-        stmt = select(func.count()).select_from(ChatGPTSession).where(*filters)
+        stmt = select(func.count()).select_from(ChatbotSession).where(*filters)
         result = await self._session.execute(stmt)
         return int(result.scalar_one())

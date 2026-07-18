@@ -7,10 +7,10 @@ from uuid import UUID
 
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.logging import get_logger
-from app.db.models.chatgpt_session import ChatGPTSession
+from app.db.models.chatbot_session import ChatbotSession
 from app.db.models.project import Project
 from app.intelligence.services import QueryService
-from app.repositories.chatgpt_session_repository import ChatGPTSessionRepository
+from app.repositories.chatbot_session_repository import ChatbotSessionRepository
 from app.repositories.project_repository import ProjectRepository
 from app.schemas.gpt import GPTManualCompleteRequest
 
@@ -24,7 +24,7 @@ class GPTIntegrationService:
         self,
         *,
         project_repository: ProjectRepository,
-        session_repository: ChatGPTSessionRepository,
+        session_repository: ChatbotSessionRepository,
         query_service: QueryService,
     ) -> None:
         self._projects = project_repository
@@ -71,7 +71,7 @@ class GPTIntegrationService:
         symbols = [_compact_symbol(hit) for hit in hits]
 
         session = await self._sessions.add(
-            ChatGPTSession(
+            ChatbotSession(
                 user_id=user_id,
                 project_id=project.id,
                 provider=provider,
@@ -99,10 +99,10 @@ class GPTIntegrationService:
         user_id: UUID,
         session_id: UUID,
         response_summary: str,
-    ) -> ChatGPTSession:
+    ) -> ChatbotSession:
         session = await self._sessions.get_by_id_for_user(session_id, user_id)
         if session is None:
-            raise NotFoundError("ChatGPTSession", str(session_id))
+            raise NotFoundError("ChatbotSession", str(session_id))
         session.response_summary = response_summary
         session.status = "completed"
         session.completed_at = datetime.now(UTC)
@@ -122,7 +122,7 @@ class GPTIntegrationService:
         *,
         status: str | None = None,
         limit: int = 20,
-    ) -> list[ChatGPTSession]:
+    ) -> list[ChatbotSession]:
         return await self._sessions.list_by_status_for_user(user_id, status=status, limit=limit)
 
     async def search_sessions(
@@ -135,7 +135,7 @@ class GPTIntegrationService:
         q: str | None = None,
         limit: int = 20,
         offset: int = 0,
-    ) -> tuple[list[ChatGPTSession], int]:
+    ) -> tuple[list[ChatbotSession], int]:
         items = await self._sessions.search_for_user(
             user_id,
             status=status,
@@ -154,11 +154,11 @@ class GPTIntegrationService:
         self,
         user_id: UUID,
         body: GPTManualCompleteRequest,
-    ) -> ChatGPTSession:
+    ) -> ChatbotSession:
         if body.session_id is not None:
             session = await self._sessions.get_by_id_for_user(body.session_id, user_id)
             if session is None:
-                raise NotFoundError("ChatGPTSession", str(body.session_id))
+                raise NotFoundError("ChatbotSession", str(body.session_id))
             session.response_summary = body.response_summary
             session.status = "completed"
             session.completed_at = datetime.now(UTC)
@@ -180,7 +180,7 @@ class GPTIntegrationService:
 
         now = datetime.now(UTC)
         session = await self._sessions.add(
-            ChatGPTSession(
+            ChatbotSession(
                 user_id=user_id,
                 project_id=project.id,
                 query_text=body.query_text or "",

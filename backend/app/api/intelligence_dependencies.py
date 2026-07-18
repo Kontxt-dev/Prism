@@ -12,7 +12,7 @@ from app.intelligence.dependencies import get_intelligence_repository
 from app.intelligence.repository import IntelligenceRepository
 from app.intelligence.services import QueryService
 from app.repositories.agent_device_repository import AgentDeviceRepository
-from app.repositories.chatgpt_session_repository import ChatGPTSessionRepository
+from app.repositories.chatbot_session_repository import ChatbotSessionRepository
 from app.repositories.extension_device_repository import ExtensionDeviceRepository
 from app.repositories.oauth_connection_repository import OAuthConnectionRepository
 from app.repositories.project_repository import ProjectRepository
@@ -89,15 +89,15 @@ def get_query_service(
     return QueryService(repository)
 
 
-def get_chatgpt_session_repository(
+def get_chatbot_session_repository(
     session: AsyncSession = Depends(get_db),
-) -> ChatGPTSessionRepository:
-    return ChatGPTSessionRepository(session)
+) -> ChatbotSessionRepository:
+    return ChatbotSessionRepository(session)
 
 
 def get_gpt_integration_service(
     project_repository: ProjectRepository = Depends(get_project_repository),
-    session_repository: ChatGPTSessionRepository = Depends(get_chatgpt_session_repository),
+    session_repository: ChatbotSessionRepository = Depends(get_chatbot_session_repository),
     query_service: QueryService = Depends(get_query_service),
 ) -> GPTIntegrationService:
     return GPTIntegrationService(

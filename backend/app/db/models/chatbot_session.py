@@ -10,8 +10,8 @@ from app.db.base import Base
 from app.db.mixins import TimestampMixin, UUIDPrimaryKeyMixin
 
 
-class ChatGPTSession(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    __tablename__ = "chatgpt_sessions"
+class ChatbotSession(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "chatbot_sessions"
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
