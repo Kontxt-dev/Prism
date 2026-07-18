@@ -213,7 +213,8 @@ async def test_github_webhook_skips_unchanged_sha(monkeypatch: pytest.MonkeyPatc
 async def test_enqueue_dedupes_active_job(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PRISM_DISABLE_BACKGROUND_SCAN", raising=False)
     redis = AsyncMock()
-    redis.rpush = AsyncMock()
+    redis.xadd = AsyncMock()
+    redis.xgroup_create = AsyncMock()
     monkeypatch.setattr(scan_queue, "get_redis", lambda: redis)
 
     project_id = uuid4()
@@ -275,4 +276,4 @@ async def test_recover_stuck_scan_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
             recovered = await scan_queue.recover_stuck_scan_jobs()
 
     assert recovered == 1
-    redis.rpush.assert_awaited_once()
+    redis.xadd.assert_awaited_once()

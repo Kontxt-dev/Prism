@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from app.intelligence.chunks import build_chunks_for_symbols
 from app.intelligence.file_class import classify_file
 from app.intelligence.graph_build import build_file_payload, build_test_edges
 from app.intelligence.parser import parse_file
-from app.intelligence.scip import build_precise_edges
+from app.intelligence.scip import build_precise_edges, load_precise_references
+from app.intelligence.scip_pb2_loader import load_scip_pb2
 from app.intelligence.test_paths import production_symbol_candidates
 
 
@@ -137,3 +139,46 @@ def test_precise_scip_json_edges(tmp_path: Path):
     assert len(edges) == 1
     assert edges[0]["to_symbol_id"] == "b1"
     assert edges[0]["confidence_label"] == "extracted"
+
+
+def test_precise_scip_index_json_conversion(tmp_path: Path):
+    scip_data = {
+        "documents": [
+            {
+                "relative_path": "a.py",
+                "occurrences": [
+                    {"symbol": "local foo", "symbol_roles": 1, "range": [0, 0, 10, 0]},
+                    {"symbol": "local bar", "symbol_roles": 1, "range": [5, 0, 5, 3]},
+                    {"symbol": "local bar", "symbol_roles": 8, "range": [1, 0, 1, 3]},
+                ],
+            }
+        ]
+    }
+    path = tmp_path / "index.scip.json"
+    path.write_text(json.dumps(scip_data), encoding="utf-8")
+    refs = load_precise_references(path)
+    assert len(refs) == 1
+    assert refs[0]["from_symbol"] == "foo"
+    assert refs[0]["to_symbol"] == "bar"
+
+
+def test_precise_scip_binary_conversion(tmp_path: Path):
+    scip_pb2 = load_scip_pb2()
+    index = scip_pb2.Index()
+    doc = index.documents.add()
+    doc.relative_path = "a.py"
+    def_occ = doc.occurrences.add()
+    def_occ.symbol = "local foo"
+    def_occ.symbol_roles = 1
+    def_occ.range.extend([0, 0, 10, 0])
+    ref_occ = doc.occurrences.add()
+    ref_occ.symbol = "local bar"
+    ref_occ.symbol_roles = 8
+    ref_occ.range.extend([1, 0, 1, 3])
+    payload = index.SerializeToString()
+    path = tmp_path / "index.scip"
+    path.write_bytes(payload)
+    refs = load_precise_references(path)
+    assert len(refs) == 1
+    assert refs[0]["from_symbol"] == "foo"
+    assert refs[0]["to_symbol"] == "bar"

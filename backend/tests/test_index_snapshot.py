@@ -193,10 +193,21 @@ def test_body_snippet_and_chunks_persist(tmp_path: Path):
             "docstring": None,
         }
     ]
-    chunks = build_chunks_for_symbols(project_id=pid, symbols=symbols, language_by_path={"pay.py": "python"})
+    full_source = (
+        "def retry_payment(order_id):\n"
+        "    charge(order_id)\n"
+        "    return True\n"
+    )
+    chunks = build_chunks_for_symbols(
+        project_id=pid,
+        symbols=symbols,
+        language_by_path={"pay.py": "python"},
+        file_sources={"pay.py": full_source},
+    )
     assert chunks
     assert "retry_payment" in chunks[0]["text"]
     assert "charge(order_id)" in chunks[0]["text"]
+    assert "return True" in chunks[0]["text"]
 
     repo.ensure_project(pid)
     repo.apply_batch(
@@ -237,18 +248,20 @@ def test_js_relative_import_flags_relative_before_strip():
     assert ref.module_stem == "foo"
 
 
-def test_scanner_skips_unknown_extensions(tmp_path: Path):
+def test_scanner_indexes_documents_skips_unknown(tmp_path: Path):
     root = tmp_path / "src"
     root.mkdir()
     (root / "a.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
     (root / "readme.md").write_text("# hi\n", encoding="utf-8")
     (root / "data.json").write_text("{}\n", encoding="utf-8")
+    (root / "blob.bin").write_bytes(b"\x00\x01\x02")
 
     result = scan_directory(root, content_hasher=lambda p: sha256_hex(p.read_bytes()))
     paths = {f.path for f in result.files}
-    assert paths == {"a.py"}
+    assert paths == {"a.py", "readme.md", "data.json"}
     assert "python" in LANGUAGE_EXTENSIONS.values()
-
+    assert "markdown" in LANGUAGE_EXTENSIONS.values()
+    assert result.skipped >= 1
 
 def test_full_scan_reindex_applies_second_generation(tmp_path: Path):
     root = tmp_path / "repo"

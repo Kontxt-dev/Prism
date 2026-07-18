@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from httpx import AsyncClient
 
+from app.config import settings
 from app.core.enums import IndexStatus
 from app.index.enrichment_queue import (
     _lock_key,
@@ -107,8 +108,11 @@ async def test_structural_batch_schedules_semantic_enrichment(client: AsyncClien
         f"/api/v1/registry/projects/{project_id}/status",
         headers=auth_headers(token),
     )
-    assert status_after.json()["index_status"] == "ready_semantic"
-    assert status_after.json()["enrichment_stage"] == "done"
+    if settings.qdrant_enabled:
+        assert status_after.json()["index_status"] == "ready_semantic"
+        assert status_after.json()["enrichment_stage"] == "done"
+    else:
+        assert status_after.json()["index_status"] == "indexing_semantic"
 
 
 @pytest.mark.asyncio
