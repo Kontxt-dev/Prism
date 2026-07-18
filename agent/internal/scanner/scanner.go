@@ -27,6 +27,35 @@ var languageExtensions = map[string]string{
 	".rs": "rust", ".java": "java", ".rb": "ruby", ".php": "php",
 	".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".hpp": "cpp",
 	".cs": "csharp", ".kt": "kotlin", ".kts": "kotlin", ".scala": "scala",
+	".md": "markdown", ".rst": "restructuredtext", ".txt": "text",
+	".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml",
+	".xml": "xml", ".sql": "sql", ".sh": "shell", ".bash": "shell", ".zsh": "shell",
+	".tf": "terraform", ".proto": "protobuf", ".graphql": "graphql", ".gql": "graphql",
+	".env": "dotenv",
+}
+
+var documentBasenames = map[string]string{
+	"dockerfile": "dockerfile", "makefile": "makefile", "cmakelists.txt": "cmake",
+	"docker-compose.yml": "yaml", "docker-compose.yaml": "yaml",
+	"compose.yml": "yaml", "compose.yaml": "yaml",
+	".env": "dotenv", ".env.local": "dotenv", ".env.example": "dotenv",
+	"pyproject.toml": "toml", "cargo.toml": "toml",
+	"package.json": "json", "tsconfig.json": "json",
+}
+
+func detectLanguage(rel string) string {
+	base := strings.ToLower(filepath.Base(rel))
+	if lang, ok := documentBasenames[base]; ok {
+		return lang
+	}
+	if strings.HasPrefix(base, ".env.") {
+		return "dotenv"
+	}
+	if strings.HasPrefix(base, "dockerfile") {
+		return "dockerfile"
+	}
+	ext := strings.ToLower(filepath.Ext(rel))
+	return languageExtensions[ext]
 }
 
 type FileRecord struct {
@@ -93,9 +122,8 @@ func Scan(root string) (ScanResult, error) {
 			return nil
 		}
 
-		ext := strings.ToLower(filepath.Ext(rel))
-		lang, ok := languageExtensions[ext]
-		if !ok || lang == "" {
+		lang := detectLanguage(rel)
+		if lang == "" {
 			result.Skip++
 			return nil
 		}
