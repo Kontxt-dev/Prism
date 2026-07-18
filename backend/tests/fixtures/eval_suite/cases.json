@@ -1,0 +1,111 @@
+{
+  "name": "prism-phase-e",
+  "version": "1",
+  "description": "Offline localization + classification eval suite (synthetic + issue-style cases)",
+  "cases": [
+    {
+      "id": "feature-login",
+      "query": "user login authentication",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": ["UserService.login", "login", "UserService", "authenticate", "handle_login"],
+      "expected_paths": ["app/service.py", "app/models/user.py", "app/api.py"],
+      "k": 5,
+      "notes": "Feature ticket style: implement login flow"
+    },
+    {
+      "id": "feature-payment-retry",
+      "query": "payment retry charge order",
+      "query_class": "feature",
+      "source_type": "issue_pr",
+      "expected_qualified_names": ["retry_payment", "process_charge", "handle_retry_charge"],
+      "expected_paths": ["app/payments/client.py", "app/api.py"],
+      "k": 5,
+      "notes": "Historical issue→PR style: files changed to fix payment retry"
+    },
+    {
+      "id": "ident-retry-payment",
+      "query": "retry_payment",
+      "query_class": "identifier",
+      "source_type": "synthetic",
+      "expected_qualified_names": ["retry_payment"],
+      "expected_paths": ["app/payments/client.py"],
+      "k": 3
+    },
+    {
+      "id": "ident-userservice-login",
+      "query": "UserService.login",
+      "query_class": "identifier",
+      "source_type": "synthetic",
+      "expected_qualified_names": ["UserService.login", "UserService", "login"],
+      "expected_paths": ["app/service.py"],
+      "k": 3
+    },
+    {
+      "id": "stack-login",
+      "query": "File \"app/service.py\", line 8, in login\n    return user.authenticate(password)\nAttributeError: authenticate",
+      "query_class": "stack_trace",
+      "source_type": "stack_trace",
+      "expected_qualified_names": ["UserService.login", "login", "authenticate", "User.authenticate"],
+      "expected_paths": ["app/service.py", "app/models/user.py"],
+      "k": 5,
+      "notes": "Stack trace → fixing symbols/files"
+    },
+    {
+      "id": "stack-api-login",
+      "query": "File \"app/api.py\", line 8, in handle_login",
+      "query_class": "stack_trace",
+      "source_type": "stack_trace",
+      "expected_qualified_names": ["handle_login", "UserService.login"],
+      "expected_paths": ["app/api.py", "app/service.py"],
+      "k": 5
+    },
+    {
+      "id": "config-settings",
+      "query": "SESSION_TTL_SECONDS env config settings",
+      "query_class": "config",
+      "source_type": "synthetic",
+      "expected_qualified_names": ["get_session_ttl", "settings", "is_payment_retry_enabled"],
+      "expected_paths": ["app/config/settings.py"],
+      "k": 5
+    },
+    {
+      "id": "arch-modules",
+      "query": "module dependency architecture overview",
+      "query_class": "architecture",
+      "source_type": "synthetic",
+      "expected_qualified_names": ["UserService", "handle_login", "retry_payment"],
+      "expected_paths": ["app/service.py", "app/api.py", "app/payments/client.py"],
+      "k": 10,
+      "notes": "Loose architectural query — file recall emphasized"
+    },
+    {
+      "id": "issue-auth-password",
+      "query": "User model authenticate password",
+      "query_class": "feature",
+      "source_type": "issue_pr",
+      "expected_qualified_names": ["authenticate", "User.authenticate", "User"],
+      "expected_paths": ["app/models/user.py"],
+      "k": 5
+    },
+    {
+      "id": "refactor-checkout",
+      "query": "CheckoutService retry loadCheckoutConfig",
+      "query_class": "identifier",
+      "source_type": "refactor",
+      "expected_qualified_names": ["CheckoutService", "CheckoutService.retry", "loadCheckoutConfig"],
+      "expected_paths": ["app/frontend_checkout.ts"],
+      "k": 5,
+      "notes": "Refactor/reference change localization"
+    },
+    {
+      "id": "go-charge",
+      "query": "Client.Charge payment orderID",
+      "query_class": "feature",
+      "source_type": "synthetic",
+      "expected_qualified_names": ["Client.Charge", "Charge", "Retry"],
+      "expected_paths": ["app/payments/charge.go"],
+      "k": 5
+    }
+  ]
+}

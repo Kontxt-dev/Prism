@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import secrets
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -183,6 +185,36 @@ class GitHubService:
             timeout=GIT_COMMAND_TIMEOUT_SEC,
         )
 
+    async def resolve_remote_head(
+        self,
+        *,
+        user_id: UUID,
+        repo_full_name: str,
+        branch: str,
+    ) -> str | None:
+        """Resolve remote branch HEAD via GitHub API without cloning."""
+        token = await self._access_token(user_id)
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        }
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.get(
+                f"{GITHUB_API}/repos/{repo_full_name}/commits/{branch}",
+                headers=headers,
+            )
+            if resp.status_code >= 300:
+                logger.warning(
+                    "github.resolve_head_failed",
+                    repo=repo_full_name,
+                    branch=branch,
+                    status=resp.status_code,
+                )
+                return None
+            data = resp.json()
+            sha = data.get("sha")
+            return str(sha) if sha else None
+
     async def clone_or_pull(
         self,
         *,
@@ -221,9 +253,125 @@ class GitHubService:
         head = await self._run_git(["git", "-C", str(dest), "rev-parse", "HEAD"])
         return dest, head.stdout.strip()
 
+    async def diff_paths(
+        self, *, repo_path: Path, base_sha: str, head_sha: str
+    ) -> tuple[set[str] | None, list[str], list[dict[str, str]]]:
+        """Return changed paths, deleted paths, and renames, or None for a full-scan fallback."""
+        changed: set[str] = set()
+        deleted: list[str] = []
+        renames: list[dict[str, str]] = []
+        try:
+            await self._run_git(["git", "-C", str(repo_path), "cat-file", "-e", f"{base_sha}^{{commit}}"])
+        except subprocess.CalledProcessError:
+            try:
+                await self._run_git(
+                    ["git", "-C", str(repo_path), "fetch", "origin", base_sha, "--depth", "1"]
+                )
+            except subprocess.CalledProcessError:
+                logger.warning(
+                    "github.diff_base_unavailable",
+                    repo_path=str(repo_path),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                )
+                return None, [], []
+        try:
+            diff = await self._run_git(
+                [
+                    "git",
+                    "-C",
+                    str(repo_path),
+                    "diff",
+                    "--name-status",
+                    "-M",
+                    base_sha,
+                    head_sha,
+                ]
+            )
+        except subprocess.CalledProcessError as exc:
+            logger.warning(
+                "github.diff_failed",
+                repo_path=str(repo_path),
+                base_sha=base_sha,
+                head_sha=head_sha,
+                error=exc.stderr,
+            )
+            return None, [], []
+        for line in diff.stdout.splitlines():
+            parts = line.split("\t")
+            if not parts:
+                continue
+            status = parts[0]
+            if status.startswith("R") and len(parts) >= 3:
+                from_path = parts[1]
+                to_path = parts[2]
+                renames.append({"from_path": from_path, "to_path": to_path})
+                changed.add(to_path)
+                deleted.append(from_path)
+                continue
+            if len(parts) < 2:
+                continue
+            path = parts[1]
+            if status == "D":
+                deleted.append(path)
+            else:
+                changed.add(path)
+        return changed, deleted, renames
+
     async def ensure_unique_repo(self, user_id: UUID, repo_full_name: str) -> None:
         if self._projects is None:
             return
         existing = await self._projects.get_by_github_repo(user_id, repo_full_name)
         if existing is not None:
             raise ConflictError(f"Repository {repo_full_name} is already connected")
+
+    async def list_recent_commits_with_files(
+        self,
+        user_id: UUID,
+        *,
+        repo_full_name: str,
+        branch: str,
+        limit: int = 20,
+    ) -> list[dict]:
+        token = await self._access_token(user_id)
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        }
+        commits_out: list[dict] = []
+        async with httpx.AsyncClient(timeout=30) as client:
+            list_resp = await client.get(
+                f"{GITHUB_API}/repos/{repo_full_name}/commits",
+                params={"sha": branch, "per_page": limit},
+                headers=headers,
+            )
+            if list_resp.status_code >= 300:
+                logger.warning("github.commits_list_failed", repo=repo_full_name)
+                return []
+
+            for row in list_resp.json():
+                sha = row.get("sha")
+                if not sha:
+                    continue
+                detail_resp = await client.get(
+                    f"{GITHUB_API}/repos/{repo_full_name}/commits/{sha}",
+                    headers=headers,
+                )
+                if detail_resp.status_code >= 300:
+                    continue
+                detail = detail_resp.json()
+                message = (detail.get("commit") or {}).get("message") or ""
+                changed_files = [
+                    f.get("filename")
+                    for f in (detail.get("files") or [])
+                    if f.get("filename")
+                ]
+                commits_out.append(
+                    {
+                        "sha": sha,
+                        "message": message,
+                        "branch": branch,
+                        "changed_files": changed_files,
+                    }
+                )
+        return commits_out

@@ -34,6 +34,29 @@ def build_networkx_graph(
     return g, meta
 
 
+def build_digraph(
+    symbols: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+) -> nx.DiGraph:
+    """Directed graph for personalized PageRank (call/import direction preserved)."""
+    g = nx.DiGraph()
+    for sym in symbols:
+        sid = sym.get("symbol_id")
+        if sid:
+            g.add_node(sid)
+    for edge in edges:
+        src = edge.get("from_symbol_id")
+        tgt = edge.get("to_symbol_id")
+        if not src or not tgt:
+            continue
+        if src not in g:
+            g.add_node(src)
+        if tgt not in g:
+            g.add_node(tgt)
+        g.add_edge(src, tgt, edge_type=edge.get("edge_type"))
+    return g
+
+
 def god_nodes(g: nx.Graph, meta: dict[str, dict], top_n: int = 10) -> list[dict[str, Any]]:
     degree = dict(g.degree())
     ranked = sorted(degree.items(), key=lambda x: x[1], reverse=True)

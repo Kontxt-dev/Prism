@@ -1,0 +1,177 @@
+"""Token-budgeted evidence context packing for grounded answers."""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+def _estimate_tokens(text: str | None) -> int:
+    if not text:
+        return 0
+    # Cheap approximation: ~4 chars/token for code-ish text.
+    return max(1, (len(text) + 3) // 4)
+
+
+def _hit_key(hit: dict[str, Any]) -> str:
+    return str(
+        hit.get("hit_id")
+        or hit.get("chunk_id")
+        or hit.get("symbol_id")
+        or f"{hit.get('file_path')}:{hit.get('start_line')}"
+    )
+
+
+def _hit_text(hit: dict[str, Any]) -> str:
+    parts = [
+        hit.get("qualified_name"),
+        hit.get("signature"),
+        hit.get("chunk_text"),
+        hit.get("summary"),
+        hit.get("file_path"),
+    ]
+    return "\n".join(str(p) for p in parts if p)
+
+
+def pack_evidence_context(
+    *,
+    query: str,
+    hits: list[dict[str, Any]],
+    repo_map: dict[str, Any] | None = None,
+    query_class: str | None = None,
+    token_budget: int = 6000,
+    max_primary: int = 12,
+    max_related: int = 8,
+) -> dict[str, Any]:
+    """
+    Build a structured evidence pack:
+
+    - task header
+    - compact repository map
+    - primary passages (exact spans preferred)
+    - related symbols/files
+    - unresolved ambiguities / coverage warnings
+    """
+    budget = max(800, token_budget)
+    used = 0
+    warnings: list[str] = []
+    seen_keys: set[str] = set()
+    seen_text_hashes: set[str] = set()
+
+    header = {
+        "query": query,
+        "query_class": query_class,
+        "hit_count": len(hits),
+    }
+    used += _estimate_tokens(query) + 40
+
+    map_section: dict[str, Any] = {"files": [], "symbols": []}
+    if repo_map:
+        for item in (repo_map.get("files") or [])[:8]:
+            cost = 12
+            if used + cost > budget * 0.25:
+                break
+            map_section["files"].append(item)
+            used += cost
+        for item in (repo_map.get("symbols") or [])[:12]:
+            cost = 16
+            if used + cost > budget * 0.35:
+                break
+            map_section["symbols"].append(item)
+            used += cost
+
+    primary: list[dict[str, Any]] = []
+    related: list[dict[str, Any]] = []
+    path_counts: dict[str, int] = {}
+
+    for hit in hits:
+        key = _hit_key(hit)
+        if key in seen_keys:
+            continue
+        text = _hit_text(hit)
+        text_key = text[:240].strip().lower()
+        if text_key and text_key in seen_text_hashes:
+            continue
+        cost = _estimate_tokens(text) + 24
+        path = hit.get("file_path") or ""
+        # Diversity: avoid packing too many rows from one file early.
+        if path_counts.get(path, 0) >= 3 and len(primary) < max_primary:
+            # Still allow later if budget remains for related.
+            if len(related) >= max_related:
+                continue
+
+        entry = {
+            "symbol_id": hit.get("symbol_id"),
+            "qualified_name": hit.get("qualified_name"),
+            "file_path": hit.get("file_path"),
+            "start_line": hit.get("chunk_start_line") or hit.get("start_line"),
+            "end_line": hit.get("chunk_end_line") or hit.get("end_line"),
+            "chunk_id": hit.get("chunk_id"),
+            "chunk_kind": hit.get("chunk_kind"),
+            "chunk_text": (hit.get("chunk_text") or "")[:1200] or None,
+            "signature": hit.get("signature"),
+            "evidence_id": hit.get("evidence_id"),
+            "score": hit.get("score"),
+            "match_channels": hit.get("match_channels"),
+            "tokens": cost,
+        }
+
+        if len(primary) < max_primary and used + cost <= budget:
+            primary.append(entry)
+            used += cost
+            seen_keys.add(key)
+            if text_key:
+                seen_text_hashes.add(text_key)
+            if path:
+                path_counts[path] = path_counts.get(path, 0) + 1
+        elif len(related) < max_related and used + min(cost, 80) <= budget:
+            slim = {
+                "symbol_id": entry["symbol_id"],
+                "qualified_name": entry["qualified_name"],
+                "file_path": entry["file_path"],
+                "start_line": entry["start_line"],
+                "end_line": entry["end_line"],
+                "evidence_id": entry["evidence_id"],
+                "score": entry["score"],
+                "tokens": min(cost, 80),
+            }
+            related.append(slim)
+            used += slim["tokens"]
+            seen_keys.add(key)
+            if path:
+                path_counts[path] = path_counts.get(path, 0) + 1
+        else:
+            break
+
+    if not primary:
+        warnings.append("No primary evidence passages packed; index may be incomplete for this query")
+    if len({p.get("file_path") for p in primary if p.get("file_path")}) < 2 and len(hits) > 4:
+        warnings.append("Low file diversity in packed evidence")
+    ambiguous = [
+        h for h in hits[:10]
+        if h.get("qualified_name")
+        and sum(1 for x in hits if x.get("qualified_name") == h.get("qualified_name")) > 1
+    ]
+    if ambiguous:
+        warnings.append("Ambiguous symbol names present; cite exact file spans")
+
+    duplicate_ratio = 0.0
+    if hits:
+        unique = len({_hit_key(h) for h in hits})
+        duplicate_ratio = max(0.0, 1.0 - (unique / max(1, len(hits))))
+
+    return {
+        "header": header,
+        "repository_map": map_section,
+        "primary_evidence": primary,
+        "related_evidence": related,
+        "warnings": warnings,
+        "token_estimate": used,
+        "token_budget": budget,
+        "coverage": {
+            "packed_primary": len(primary),
+            "packed_related": len(related),
+            "input_hits": len(hits),
+            "duplicate_hit_ratio": round(duplicate_ratio, 3),
+            "unique_files": len({p.get("file_path") for p in primary if p.get("file_path")}),
+        },
+    }

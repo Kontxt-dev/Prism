@@ -59,7 +59,11 @@ func (a *App) PairWithCode(code string) (string, error) {
 	if len(normalized) < 5 {
 		return "", fmt.Errorf("enter the pairing code from prism.app")
 	}
-	return a.rt.Pair(normalized)
+	id, err := a.rt.Pair(normalized)
+	if err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 func (a *App) Disconnect() error {

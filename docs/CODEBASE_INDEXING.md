@@ -1,184 +1,135 @@
-# Codebase Indexing — Design & Implementation
+# Codebase Indexing — Current Architecture
 
-> **Status:** Shipped (fast scan + graph + retriever); deep scan optional via `GOOGLE_API_KEY`  
-> **Last updated:** 2026-07-09  
-> **Maps to:** F17 (registry), F18 (indexer), F19 (retriever), F20 (bridge sync)
-
----
+> **Status:** Production-hardening Phase E (evaluation & continuous quality)
+> **Last updated:** 2026-07-15
 
 ## Overview
 
-Prism indexes connected codebases so tasks can target **real files** instead of guessing paths. Indexing runs as **asyncio background tasks** in the FastAPI process (no Celery required for the indexer itself).
+Prism indexes connected codebases so tasks can target **real files, symbols, and line spans**.
 
-Two physical paths feed the same pipeline:
+Three ingest paths converge on the same structural + semantic pipeline:
 
-| Mode | When | Who reads files |
-|------|------|-----------------|
-| **Local** | Backend can read project root (Docker mount or native dev) | Python `scanner.scan_directory` |
-| **Remote** | Backend cannot read host path (ngrok, cross-device) | Go Bridge `codescan.ScanDirectory` → `POST /api/v1/bridge/index/push` |
+| Mode | Who reads files | `source_stream` |
+|------|-----------------|-----------------|
+| **Agent** | Go desktop agent uploads content hashes + file bytes | `agent` |
+| **GitHub** | Backend clones/pulls repo and scans on disk | `github` |
+| **Local/manual** | Backend scans a mounted workspace path | `local` |
 
----
-
-## Pipeline stages
-
-```text
-Stage 1 — Fast inventory     scanner.py / bridge codescan
-         Walk tree, .gitignore, SHA-256 hash, language by extension
-
-Stage 2 — Structural parse   structural_parser.py, symbol_extractor.py
-         tree-sitter (when grammars available) + regex fallback
-         Symbols, imports, path-based domain tags
-
-Stage 2b — Dependency graph  graph_builder.py, import_resolver.py, graph_rebuild.py
-         Import edges → project_edges table
-
-Stage 2c — Stack detection   stack_detector.py
-         Languages, frameworks, DB hints, monorepo flag → stack_json
-
-         ↓ index_status = ready_fast
-
-Stage 3 — LLM summaries      summarizer.py (optional, GOOGLE_API_KEY)
-Stage 4 — Embeddings         chunker.py, embedder.py → Qdrant (optional)
-         ↓ index_status = ready
-```
-
-**Design choices:**
-
-- Stages 1–2 always run (no external API required).
-- Stages 3–4 are **best-effort** when `GOOGLE_API_KEY` is set; failures are logged, not fatal.
-- Incremental updates compare **content hash** — unchanged files are skipped for enrichment.
-- Graph is rebuilt on full scan finalize; per-file updates patch edges for changed paths only.
-
----
-
-## Index status lifecycle
-
-| Status | Meaning |
-|--------|---------|
-| `pending` | Project registered, scan not started |
-| `indexing_fast` | Stage 1–2 in progress |
-| `ready_fast` | File inventory + symbols + graph ready |
-| `indexing_deep` | Summaries / embeddings in progress |
-| `ready` | Deep index complete |
-| `failed` | Scan error stored in `index_error` |
-
-Frontend polls active workspace / project list every ~5–8s for live updates.
-
----
-
-## Local indexing flow
+## Pipeline
 
 ```text
-Cursor opens workspace
-  → Bridge hook → POST /api/v1/bridge/events (workspace_opened)
-  → BridgeEventHandler auto-creates project (source=bridge)
-  → path_mapper.to_container(host_root) → container root_path
-  → IndexerService.enqueue_fast_scan(project_id, root_path, host_root)
-
-If path_mapper.needs_remote_index(host, container) is False:
-  → _fast_scan: scan_directory → parse → upsert → ready_fast
+Inventory (canonical scanner)
+  → tree-sitter parse → symbols / edges / AST code chunks
+  → versioned apply_batch (ledger per stream)
+  → optional replace_snapshot (retire stale rows)
+  → Redis enrichment: summaries → embeddings (symbols) → chunk_embeddings → graph
+  → multi-channel retrieval (exact/path/sparse/lexical/dense/graph)
+  → ready_semantic
 ```
 
-Manual connect: `POST /api/v1/registry/projects` with `name` + `root_path`.
+### Status lifecycle
 
-Reindex: `POST /api/v1/registry/projects/{id}/reindex?deep=false`.
+`pending` → `indexing_structural` → `ready_structural` (brief) → `indexing_semantic` → `ready_semantic`
 
----
+Also: `failed`, `cancelled`.
 
-## Remote indexing flow
+## Phase A–D (summary)
 
-```text
-needs_remote_index(host_root, container_root) == True
-  → _await_remote_index: stack_json.pending_remote_scan = true
-  → Bridge receives index_request in event response or heartbeat
-  → remotindex.Run: scan host → batch push (max 150 files / 2MB per batch)
-  → POST /api/v1/bridge/index/push (device_token auth)
-  → IndexerService.ingest_remote_batch → same _upsert_scanned_files path
+- **A:** Versioned snapshots, body/chunks, scanner parity, Qdrant safety
+- **B:** Durable `IndexJob` + Redis scan queue + commit-delta + GitHub webhook
+- **C:** `file_class`, receiver/scope, implements/exports, precise JSON refs
+- **D:** Query classification + weighted RRF + hierarchy + rerank + diversity
 
-Incremental remote updates (file save):
-  → Bridge daemon: remotindex.PushChangesForWorkspace (done=false)
-  → Status stays ready_fast (does not flip back to indexing_fast)
-```
+## Phase E — evaluation & continuous quality
 
----
+Offline localization harness under `app/intelligence/eval`:
 
-## Incremental updates
+| Piece | Role |
+|-------|------|
+| `dataset.py` | Load typed cases (`feature`, `stack_trace`, `identifier`, `config`, `architecture`, `issue_pr`, `refactor`) |
+| `runner.py` | Index suite `src/`, run multi-channel search, aggregate P/R/MRR/file-recall + class accuracy |
+| `compare.py` | Diff against committed `baseline.json`; fail on regressions |
+| `parity.py` | Go↔Python language map + ignore-dir policy parity |
+| CLI | `python -m app.intelligence.eval --suite … [--baseline …] [--write-baseline …]` |
 
-| Event | Local path | Remote path |
-|-------|------------|-------------|
-| File saved | `file_changed` → `index_changed_file` | Bridge `PushFileChanges` |
-| File deleted | `remove_indexed_paths` | Bridge `PushDeletedPaths` |
-| Git commit | Full `enqueue_fast_scan` | Full remote scan via heartbeat |
+### Suite location
 
----
+`backend/tests/fixtures/eval_suite/` — cases + source tree + `baseline.json`.
 
-## Retrieval (F19)
+### Gates (absolute floors)
 
-`POST /api/v1/registry/projects/{id}/relevant-files` with `{ "task": "..." }`.
+- Symbol recall@k ≥ 0.55
+- File recall@k ≥ 0.70
+- MRR ≥ 0.50
+- Query-class accuracy ≥ 0.70
+- Stack-trace file recall ≥ 0.85
+- Baseline non-regression (≤ 0.03 absolute drop)
 
-Hybrid **RRF** (Reciprocal Rank Fusion):
-
-1. Keyword score — path tokens, symbols, summary, domain
-2. Qdrant semantic search (when API key + vectors exist)
-3. Graph expansion — 2-hop neighbors from `project_edges`
-
-Falls back to keyword-only when Qdrant unavailable.
-
----
-
-## Key files
-
-| File | Role |
-|------|------|
-| `backend/app/indexer/service.py` | Orchestrator |
-| `backend/app/indexer/scanner.py` | Stage 1 (Python) |
-| `backend/app/indexer/structural_parser.py` | Stage 2 parse |
-| `backend/app/indexer/graph_builder.py` | Edge construction |
-| `backend/app/indexer/retriever.py` | F19 hybrid search |
-| `backend/app/bridge/event_handler.py` | F20 event → scan triggers |
-| `backend/app/api/routes/registry.py` | F17 project API |
-| `backend/app/api/routes/bridge_index.py` | Remote batch ingest |
-| `backend/app/services/path_mapper.py` | Host ↔ container paths |
-| `bridge/internal/codescan/` | Stage 1 (Go) |
-| `bridge/internal/remotindex/push.go` | Remote batch upload |
-
----
-
-## Configuration
-
-| Variable | Purpose |
-|----------|---------|
-| `WORKSPACE_HOST_PATH` | Host path mounted into Docker |
-| `WORKSPACE_CONTAINER_PATH` | Container mount point (default `/workspace`) |
-| `GOOGLE_API_KEY` | Enables stages 3–4 |
-| `QDRANT_URL` | Vector storage for embeddings |
-| `SUMMARIZER_MODEL` / `EMBEDDING_MODEL` | LiteLLM model strings |
-
----
-
-## Testing
+### How to run
 
 ```bash
-# From repo root — requires Postgres on localhost:5432 (docker compose)
-TEST_DATABASE_URL='postgresql+asyncpg://prism:prism@localhost:5432/prism' \
-  ./scripts/test.sh
+# Prefer docker test image
+docker compose --profile test run --rm backend-test \
+  sh -c "python -m app.intelligence.eval --suite /app/tests/fixtures/eval_suite --baseline /app/tests/fixtures/eval_suite/baseline.json"
 
-# Or unit tests only (no DB):
-cd backend && .venv/bin/pytest tests/test_scanner.py tests/test_import_resolver.py \
-  tests/test_graph_builder.py tests/test_structural_parser.py \
-  tests/test_stack_detector.py tests/test_retriever.py tests/test_path_mapper.py -q
+# Or helper
+./scripts/run-eval.sh
 ```
 
-Coverage targets: `app/indexer/*`, `app/services/path_mapper.py`, registry + bridge index routes.
+Refresh baseline only after intentional retrieval improvements:
 
-**Current baseline (2026-07-09):** ~58% line coverage on `app/indexer/*` with optional stages (embedder, summarizer) lower until `GOOGLE_API_KEY` integration tests are added.
+```bash
+python -m app.intelligence.eval --suite tests/fixtures/eval_suite --write-baseline tests/fixtures/eval_suite/baseline.json
+```
 
----
+## Workers
 
-## Known limitations
+| Service | Role |
+|---------|------|
+| `backend` | API; enqueues GitHub/local scans |
+| `structural-worker` | Structural batch queue + `index:scan:queue` |
+| `index-worker` | Concurrent semantic queues (`restart: unless-stopped`) |
 
-- Root `.gitignore` only (not nested per-directory rules).
-- 2 MB max file size; 50k file soft cap in list queries.
-- Import resolution is heuristic (no tsconfig/webpack alias support yet).
-- F19.4 recency boost from bridge events not implemented.
-- Dedicated `GET /bridge/status` not shipped — use connections heartbeat + active workspace API.
+### Enrichment reliability
+
+Semantic enrichment is **entity-scoped, content-addressed, and resumable**:
+
+1. `index:enrich:summaries` — only symbols whose summaries are pending
+2. `index:enrich:symbols` — only symbols whose embed text changed
+3. `index:enrich:chunks` — only new/changed AST chunks
+4. `index:enrich:graph` — waits for `semantic_lag == 0`, then finalizes
+
+Redis pending sets coalesce duplicate entity jobs. Qdrant point IDs and cache keys are
+stable, so retries are idempotent. Worker startup and the stale-heartbeat watchdog
+reconstruct pending jobs from SQLite entity state after a crash.
+
+Embeddings are cached by `(model, embed_text_hash)` and summaries by a
+model/prompt-aware context hash. Re-indexing unchanged code therefore performs no
+model inference. A changed summary marks only its symbol vector stale. Cache growth
+is bounded by `EMBEDDING_CACHE_MAX_ENTRIES` and `SUMMARY_CACHE_MAX_ENTRIES`.
+
+FastEmbed calls are micro-batched (`ENRICH_EMBED_MICRO_BATCH`, default 16) to bound RAM. Stale heartbeats are requeued by the enrichment watchdog. The embedding model is baked into the production image so workers do not block on Hugging Face mid-job.
+
+The dedicated worker runs `ENRICH_WORKER_CONCURRENCY` queue consumers (default 4)
+inside one container. This shares one model instance and avoids unsafe multi-container
+access to the SQLite intelligence store. SQLite uses WAL plus a 30-second busy timeout.
+
+Progress (`enrichment_completed` / `enrichment_total`) increments as symbols/chunks are processed. `semantic_lag` is the correctness gate: the project becomes `ready_semantic` only when no required summary or vector remains.
+
+### Delta behavior
+
+- Agent: normalized LF hashes + Merkle root; unchanged trees send no batch and do
+  not increment generation. Watch events coalesce for 30 seconds.
+- GitHub: unchanged HEAD is skipped. Changed HEADs use `git diff --name-status`;
+  if the prior shallow commit cannot be fetched, indexing safely falls back to a
+  full snapshot.
+- Hybrid: normalized hashes prevent Windows CRLF/Linux LF false differences.
+  Local-ahead paths remain authoritative while remote deltas update other paths.
+
+## Known remaining work
+
+- Learned sparse models (SPLADE) / Zoekt for huge monorepos
+- Cross-encoder reranker
+- Full SCIP protobuf ingest
+- Postgres migration of intelligence store
+- Grow eval suite with real org issue→PR traces

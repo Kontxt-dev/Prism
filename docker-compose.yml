@@ -40,6 +40,34 @@ services:
       retries: 10
       start_period: 10s
 
+  zoekt-webserver:
+    image: ghcr.io/sourcegraph/zoekt:latest
+    ports:
+      - "6070:6070"
+    volumes:
+      - zoekt_index:/data/index
+    command:
+      - zoekt-webserver
+      - -rpc
+      - -index
+      - /data/index
+    profiles:
+      - zoekt
+
+  zoekt-indexer:
+    image: ghcr.io/sourcegraph/zoekt:latest
+    volumes:
+      - zoekt_index:/data/index
+      - github_clones:/data/github-clones
+      - .:/workspace:ro
+      - ./zoekt/zoekt-indexer.sh:/scripts/zoekt-indexer.sh:ro
+    command:
+      - sh
+      - -c
+      - sed 's/\r$//' /scripts/zoekt-indexer.sh > /tmp/zoekt-indexer.sh && exec sh /tmp/zoekt-indexer.sh
+    profiles:
+      - zoekt
+
   backend:
     build:
       context: ./backend
@@ -54,11 +82,14 @@ services:
       REDIS_URL: redis://redis:6379/0
       QDRANT_URL: http://qdrant:6333
       QDRANT_ENABLED: "true"
+      ZOEKT_URL: http://zoekt-webserver:6070
+      ZOEKT_ENABLED: ${ZOEKT_ENABLED:-false}
       INTELLIGENCE_DB_PATH: /data/intelligence.db
       WORKSPACE_MOUNT_PATH: /workspace
       GITHUB_CLONE_ROOT: /data/github-clones
       AGENT_RELEASES_PATH: /data/agent-releases
       AGENT_VERSION: "1.0.0"
+      RUN_ENRICHMENT_WORKER: "false"
     volumes:
       - ./backend/app:/app/app
       - ./backend/alembic:/app/alembic
@@ -75,6 +106,70 @@ services:
         condition: service_started
     command: ./entrypoint.sh
 
+  index-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: production
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-prism}:${POSTGRES_PASSWORD:-prism}@postgres:5432/${POSTGRES_DB:-prism}
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_ENABLED: "true"
+      INTELLIGENCE_DB_PATH: /data/intelligence.db
+      WORKSPACE_MOUNT_PATH: /workspace
+      GITHUB_CLONE_ROOT: /data/github-clones
+      RUN_ENRICHMENT_WORKER: "true"
+      ENRICH_WORKER_CONCURRENCY: ${ENRICH_WORKER_CONCURRENCY:-4}
+    volumes:
+      - ./backend/app:/app/app
+      - ./backend/alembic:/app/alembic
+      - intelligence_data:/data
+      - github_clones:/data/github-clones
+      - .:/workspace:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    command: ./worker-entrypoint.sh
+
+  structural-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: production
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-prism}:${POSTGRES_PASSWORD:-prism}@postgres:5432/${POSTGRES_DB:-prism}
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_ENABLED: "true"
+      INTELLIGENCE_DB_PATH: /data/intelligence.db
+      WORKSPACE_MOUNT_PATH: /workspace
+      GITHUB_CLONE_ROOT: /data/github-clones
+    volumes:
+      - ./backend/app:/app/app
+      - ./backend/alembic:/app/alembic
+      - intelligence_data:/data
+      - github_clones:/data/github-clones
+      - .:/workspace:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    command: ./ingest-worker-entrypoint.sh
+
   backend-test:
     build:
       context: ./backend
@@ -84,11 +179,13 @@ services:
       - ./backend/.env
     environment:
       TEST_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-prism}:${POSTGRES_PASSWORD:-prism}@postgres:5432/${POSTGRES_DB:-prism}
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://redis:6379/15
+      TEST_REDIS_URL: redis://redis:6379/15
       QDRANT_URL: http://qdrant:6333
       QDRANT_ENABLED: "false"
       INTELLIGENCE_DB_PATH: /tmp/intelligence-test.db
       WORKSPACE_MOUNT_PATH: /workspace
+      RUN_ENRICHMENT_WORKER: "false"
     volumes:
       - ./backend/app:/app/app
       - ./backend/alembic:/app/alembic
@@ -116,3 +213,4 @@ volumes:
   qdrant_data:
   intelligence_data:
   github_clones:
+  zoekt_index:

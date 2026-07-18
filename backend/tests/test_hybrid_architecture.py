@@ -71,3 +71,46 @@ def test_reconcile_counts_local_ahead(tmp_path):
     )
     count = IndexReconcileService(repo).count_local_ahead(UUID(pid))
     assert count == 1
+
+
+def test_clear_local_override_restores_remote_provenance(tmp_path):
+    from app.intelligence.store import IntelligenceStore
+
+    store = IntelligenceStore(tmp_path / "intel.db")
+    repo = IntelligenceRepository(store)
+    pid = str(uuid4())
+    repo.ensure_project(pid)
+    repo.apply_batch(
+        project_id=pid,
+        batch_seq=1,
+        merkle_root="root",
+        index_generation=1,
+        status="ready_structural",
+        deleted_paths=[],
+        deleted_symbol_ids=[],
+        renames=[],
+        files=[
+            {
+                "path": "a.py",
+                "content_hash": "local",
+                "source_stream": "local",
+                "remote_hash": "remote",
+                "local_hash": "local",
+            }
+        ],
+        symbols=[],
+        edges=[],
+    )
+
+    repo.clear_local_overrides(pid, ["a.py"])
+
+    provenance = repo.list_file_provenance(pid)
+    assert provenance == [
+        {
+            "path": "a.py",
+            "content_hash": "remote",
+            "source_stream": "remote",
+            "remote_hash": "remote",
+            "local_hash": None,
+        }
+    ]

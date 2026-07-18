@@ -51,8 +51,9 @@ CI: push tag `agent-v1.0.0` or run the **Agent Release** GitHub Actions workflow
 
 1. Web UI generates a 6-character code (valid 10 minutes).
 2. Desktop app calls `POST /api/v1/agent/pair/claim` with system info.
-3. Agent stores token in `~/.prism/agent-config.json` and sends heartbeats every 15s.
-4. When you index a repo in the web UI, Prism queues a command delivered on the next heartbeat.
+3. Agent stores token in `~/.prism/agent-config.json`, starts heartbeats immediately, and sends them every 15s.
+4. Repo discovery scans common project folders (not the entire profile tree), caches results for 3 minutes, and reads git metadata from `.git` files without spawning subprocesses.
+5. When you index a repo in the web UI, Prism queues a command delivered on the next heartbeat.
 
 ## Legacy CLI (developers only)
 

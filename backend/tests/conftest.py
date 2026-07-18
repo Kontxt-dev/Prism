@@ -4,9 +4,12 @@ import os
 if os.getenv("TEST_DATABASE_URL"):
     os.environ.setdefault("DATABASE_URL", os.environ["TEST_DATABASE_URL"])
 if os.getenv("TEST_REDIS_URL"):
-    os.environ.setdefault("REDIS_URL", os.environ["TEST_REDIS_URL"])
+    os.environ["REDIS_URL"] = os.environ["TEST_REDIS_URL"]
+elif not os.getenv("REDIS_URL"):
+    os.environ["REDIS_URL"] = "redis://localhost:6379/15"
 os.environ.setdefault("QDRANT_ENABLED", "false")
 os.environ.setdefault("PRISM_DISABLE_BACKGROUND_SCAN", "1")
+os.environ.setdefault("RUN_ENRICHMENT_WORKER", "false")
 
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -19,7 +22,8 @@ from sqlalchemy.pool import NullPool
 
 from app.api.dependencies import get_db
 from app.config import settings
-from app.infrastructure.redis_client import close_redis, init_redis
+from app.db.session import close_db
+from app.infrastructure.redis_client import close_redis, get_redis, init_redis
 from app.intelligence.dependencies import init_intelligence_store
 from app.main import create_app
 
@@ -77,15 +81,13 @@ async def db_engine():
 
 @pytest.fixture
 async def db_session(db_engine) -> AsyncGenerator[AsyncSession, None]:
-    connection = await db_engine.connect()
-    transaction = await connection.begin()
-    session = AsyncSession(bind=connection, expire_on_commit=False)
-
-    yield session
-
-    await session.close()
-    await transaction.rollback()
-    await connection.close()
+    # Do not wrap in an outer txn: structural/enrichment workers open their own
+    # sessions and must see committed rows from API requests.
+    session = AsyncSession(db_engine, expire_on_commit=False)
+    try:
+        yield session
+    finally:
+        await session.close()
 
 
 @pytest.fixture
@@ -97,14 +99,26 @@ async def client(db_session: AsyncSession, tmp_path: Path) -> AsyncGenerator[Asy
     app = create_app(testing=True)
 
     async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
-        yield db_session
+        try:
+            yield db_session
+            await db_session.commit()
+        except Exception:
+            await db_session.rollback()
+            raise
 
     app.dependency_overrides[get_db] = override_get_db
 
-    await init_redis()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        # Init Redis on the same event loop that runs the test body / ASGI app.
+        # The background queue services use the global SQLAlchemy engine; dispose
+        # pooled asyncpg connections inherited from a previous pytest event loop.
+        await close_db()
+        await close_redis()
+        await init_redis()
+        await get_redis().flushdb()
         yield ac
 
     app.dependency_overrides.clear()
     await close_redis()
+    await close_db()
