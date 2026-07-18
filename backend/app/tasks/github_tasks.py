@@ -232,6 +232,9 @@ async def run_github_index(
             symbols=payload["symbols"],
             edges=payload["edges"],
             source_stream="github",
+            file_sources=payload.get("file_sources"),
+            precise_symbols=payload.get("precise_symbols"),
+            precise_occurrences=payload.get("precise_occurrences"),
             replace_snapshot=parsed_files is None,
         )
         if ingest.last_retired_symbol_ids:

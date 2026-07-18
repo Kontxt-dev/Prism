@@ -70,6 +70,9 @@ async def run_initial_scan(
                 symbols=payload["symbols"],
                 edges=payload["edges"],
                 source_stream="local",
+                file_sources=payload.get("file_sources"),
+                precise_symbols=payload.get("precise_symbols"),
+                precise_occurrences=payload.get("precise_occurrences"),
                 replace_snapshot=True,
             )
             if ingest.last_retired_symbol_ids:
