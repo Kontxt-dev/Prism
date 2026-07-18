@@ -37,7 +37,7 @@ _GENERATED_NAME_RE = re.compile(
 
 
 def classify_file(path: str) -> str:
-    """Return file_class: production | test | vendor | generated."""
+    """Return file_class: production | test | vendor | generated | document | config."""
     normalized = path.replace("\\", "/")
     if _VENDOR_RE.search(normalized):
         return "vendor"
@@ -45,4 +45,47 @@ def classify_file(path: str) -> str:
         return "generated"
     if is_test_file(normalized):
         return "test"
+    lower = normalized.lower()
+    base = lower.rsplit("/", 1)[-1]
+    if base in {
+        "dockerfile",
+        "makefile",
+        "cmakelists.txt",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        "pyproject.toml",
+        "package.json",
+        "tsconfig.json",
+        "cargo.toml",
+    } or base.startswith(".env") or base.startswith("dockerfile"):
+        return "config"
+    if any(
+        lower.endswith(ext)
+        for ext in (
+            ".md",
+            ".rst",
+            ".txt",
+            ".yaml",
+            ".yml",
+            ".json",
+            ".toml",
+            ".xml",
+            ".sql",
+            ".sh",
+            ".bash",
+            ".tf",
+            ".proto",
+            ".graphql",
+            ".gql",
+            ".env",
+        )
+    ):
+        # Treat config-ish formats as config when under config/deploy paths.
+        if any(seg in lower for seg in ("/config/", "/configs/", "/deploy/", "/infra/", "/.github/")):
+            return "config"
+        if lower.endswith((".md", ".rst", ".txt")):
+            return "document"
+        return "config"
     return "production"

@@ -50,6 +50,42 @@ LANGUAGE_EXTENSIONS: dict[str, str] = {
     ".kt": "kotlin",
     ".kts": "kotlin",
     ".scala": "scala",
+    # Document / config (Tier D — inventory + chunked, not tree-sitter structural)
+    ".md": "markdown",
+    ".rst": "restructuredtext",
+    ".txt": "text",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".json": "json",
+    ".toml": "toml",
+    ".xml": "xml",
+    ".sql": "sql",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".zsh": "shell",
+    ".tf": "terraform",
+    ".proto": "protobuf",
+    ".graphql": "graphql",
+    ".gql": "graphql",
+    ".env": "dotenv",
+}
+
+# Basename → language for extensionless / special config files.
+DOCUMENT_BASENAMES: dict[str, str] = {
+    "dockerfile": "dockerfile",
+    "makefile": "makefile",
+    "cmakelists.txt": "cmake",
+    "docker-compose.yml": "yaml",
+    "docker-compose.yaml": "yaml",
+    "compose.yml": "yaml",
+    "compose.yaml": "yaml",
+    ".env": "dotenv",
+    ".env.local": "dotenv",
+    ".env.example": "dotenv",
+    "pyproject.toml": "toml",
+    "cargo.toml": "toml",
+    "package.json": "json",
+    "tsconfig.json": "json",
 }
 
 
@@ -103,7 +139,15 @@ def _is_ignored(rel_path: str, specs: list[tuple[str, pathspec.PathSpec]]) -> bo
 
 
 def detect_language(path: str) -> str | None:
-    return LANGUAGE_EXTENSIONS.get(Path(path).suffix.lower())
+    normalized = path.replace("\\", "/")
+    base = Path(normalized).name.lower()
+    if base in DOCUMENT_BASENAMES:
+        return DOCUMENT_BASENAMES[base]
+    if base.startswith(".env."):
+        return "dotenv"
+    if base.startswith("dockerfile"):
+        return "dockerfile"
+    return LANGUAGE_EXTENSIONS.get(Path(normalized).suffix.lower())
 
 
 def scan_directory(root_path: str | Path, *, content_hasher) -> ScanResult:
