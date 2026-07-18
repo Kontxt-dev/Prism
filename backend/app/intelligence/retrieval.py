@@ -26,7 +26,7 @@ def weighted_rrf_merge(
         if weight <= 0:
             continue
         for rank, row in enumerate(rows, start=1):
-            sid = row.get("symbol_id")
+            sid = row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id")
             if not sid:
                 continue
             contrib = weight * (1.0 / (k + rank))

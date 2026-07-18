@@ -10,6 +10,7 @@ from app.core.enums import IndexStatus
 from app.core.logging import get_logger
 from app.infrastructure.llm_gateway import get_llm_gateway
 from app.infrastructure.qdrant_client import get_vector_store
+from app.infrastructure.zoekt_client import get_zoekt_client
 from app.intelligence.analytics import (
     build_networkx_graph,
     god_nodes,
@@ -19,14 +20,23 @@ from app.intelligence.analytics import (
 )
 from app.intelligence.chunks import build_chunks_for_symbols
 from app.intelligence.cluster import community_labels, detect_communities
-from app.intelligence.embedder import build_embed_text, embed_texts_async, get_embed_model
+from app.intelligence.embedder import (
+    EmbeddingUnavailable,
+    build_embed_text,
+    embed_texts_async,
+    get_effective_embed_model,
+)
 from app.intelligence.hashing import sha256_text
+from app.intelligence.document_chunks import build_document_chunks, is_document_language
 from app.intelligence.file_class import classify_file
 from app.intelligence.graph_build import (
     _drop_superseded_ambiguous_calls,
     build_cross_file_edges,
     build_file_payload,
 )
+from app.intelligence.repo_map import build_repo_map, seed_symbol_ids_from_hits
+from app.intelligence.scip import load_precise_index_for_root
+from app.intelligence.zoekt_scope import zoekt_repo_filter
 from app.intelligence.hashing import build_merkle_root, normalize_newlines, sha256_hex
 from app.intelligence.parse_cache import file_content_hash, load_cached, save_cached
 from app.intelligence.parser import parse_file, parsed_from_cache_dict, parsed_to_cache_dict
@@ -73,6 +83,7 @@ class ScanService:
         files: list[dict[str, Any]] = []
         symbols: list[dict[str, Any]] = []
         edges: list[dict[str, Any]] = []
+        file_sources: dict[str, str] = {}
         symbols_by_file: dict[str, list[dict[str, Any]]] = {}
         imports_by_file: dict[str, list[str]] = {}
 
@@ -93,6 +104,11 @@ class ScanService:
                 raw = scanned.absolute_path.read_bytes()
                 source = raw.decode("utf-8", errors="replace")
             except OSError:
+                continue
+            file_sources[scanned.path] = source
+
+            # Document/config files: inventory + document chunks only (no tree-sitter).
+            if is_document_language(scanned.language):
                 continue
 
             content_hash = file_content_hash(raw)
@@ -123,7 +139,7 @@ class ScanService:
             symbols_by_file=symbols_by_file,
             imports_by_file=imports_by_file,
             edges=edges,
-            root_path=str(root_path) if root_path else None,
+            root_path=None,  # SCIP loaded once below for edges + first-class store
         )
         resolved_calls = [
             e for e in cross_edges if e.get("edge_type") == "calls" and e.get("to_symbol_id")
@@ -131,11 +147,38 @@ class ScanService:
         edges = _drop_superseded_ambiguous_calls(edges, resolved_calls)
         edges.extend(cross_edges)
 
+        document_chunks: list[dict[str, Any]] = []
+        for file_entry in files:
+            lang = file_entry.get("language")
+            path = file_entry["path"]
+            if not is_document_language(lang):
+                continue
+            source = file_sources.get(path)
+            if not source:
+                continue
+            document_chunks.extend(
+                build_document_chunks(
+                    project_id=pid,
+                    path=path,
+                    language=lang,
+                    source=source,
+                    source_stream=file_entry.get("source_stream"),
+                )
+            )
+
+        precise = load_precise_index_for_root(root_path, symbols_by_file=symbols_by_file)
+        if precise.get("edges"):
+            edges.extend(precise["edges"])
+
         return {
             "merkle_root": merkle_root,
             "files": files,
             "symbols": symbols,
             "edges": edges,
+            "file_sources": file_sources,
+            "document_chunks": document_chunks,
+            "precise_symbols": precise.get("precise_symbols") or [],
+            "precise_occurrences": precise.get("precise_occurrences") or [],
             "file_count": len(files),
             "symbol_count": len(symbols),
             "skipped": scan.skipped,
@@ -153,6 +196,7 @@ class ScanService:
         files: list[dict[str, Any]] = []
         symbols: list[dict[str, Any]] = []
         edges: list[dict[str, Any]] = []
+        file_sources: dict[str, str] = {}
         symbols_by_file: dict[str, list[dict[str, Any]]] = {}
         imports_by_file: dict[str, list[str]] = {}
         cache_base = cache_root or _PARSE_CACHE_ROOT / pid
@@ -167,6 +211,9 @@ class ScanService:
             files.append(self._file_entry(path, content_hash, language, provenance))
 
             raw = content.encode("utf-8")
+            file_sources[path] = content
+            if is_document_language(language):
+                continue
             cached = load_cached(cache_base, file_content_hash(raw))
             if cached is not None:
                 parsed = parsed_from_cache_dict(path, language, cached)
@@ -192,11 +239,31 @@ class ScanService:
         edges = _drop_superseded_ambiguous_calls(edges, resolved_calls)
         edges.extend(cross_edges)
         merkle_root = build_merkle_root({f["path"]: f["content_hash"] for f in files})
+        document_chunks: list[dict[str, Any]] = []
+        for file_entry in files:
+            lang = file_entry.get("language")
+            path = file_entry["path"]
+            if not is_document_language(lang):
+                continue
+            source = file_sources.get(path)
+            if not source:
+                continue
+            document_chunks.extend(
+                build_document_chunks(
+                    project_id=pid,
+                    path=path,
+                    language=lang,
+                    source=source,
+                    source_stream=file_entry.get("source_stream"),
+                )
+            )
         return {
             "merkle_root": merkle_root,
             "files": files,
             "symbols": symbols,
             "edges": edges,
+            "file_sources": file_sources,
+            "document_chunks": document_chunks,
             "file_count": len(files),
             "symbol_count": len(symbols),
         }
@@ -226,6 +293,10 @@ def _infer_domain(path: str, *, file_class: str | None = None) -> str | None:
         return "vendor"
     if file_class == "generated":
         return "generated"
+    if file_class == "document":
+        return "docs"
+    if file_class == "config":
+        return "config"
     lowered = path.lower().replace("\\", "/")
     if "/test" in lowered or lowered.startswith("test") or "_test." in lowered:
         return "test"
@@ -326,20 +397,40 @@ class IngestService:
         edges: list[dict[str, Any]],
         source_stream: str = "default",
         chunks: list[dict[str, Any]] | None = None,
+        file_sources: dict[str, str] | None = None,
         replace_snapshot: bool = False,
+        precise_symbols: list[dict[str, Any]] | None = None,
+        precise_occurrences: list[dict[str, Any]] | None = None,
     ) -> tuple[int, int]:
         pid = str(project_id)
         self._repo.ensure_project(pid)
         self.last_retired_symbol_ids = []
 
         language_by_path = {f["path"]: f.get("language") for f in files}
+        source_stream_by_path = {f["path"]: f.get("source_stream") for f in files}
         chunk_rows = chunks
         if chunk_rows is None:
             chunk_rows = build_chunks_for_symbols(
                 project_id=pid,
                 symbols=symbols,
                 language_by_path=language_by_path,
+                file_sources=file_sources,
+                source_stream_by_path=source_stream_by_path,
             )
+            if file_sources:
+                for path, source in file_sources.items():
+                    lang = language_by_path.get(path)
+                    if not is_document_language(lang):
+                        continue
+                    chunk_rows.extend(
+                        build_document_chunks(
+                            project_id=pid,
+                            path=path,
+                            language=lang,
+                            source=source,
+                            source_stream=source_stream_by_path.get(path) or source_stream,
+                        )
+                    )
 
         file_count, symbol_count = self._repo.apply_batch(
             project_id=pid,
@@ -358,6 +449,14 @@ class IngestService:
             replace_snapshot=replace_snapshot,
         )
 
+        if precise_symbols is not None or precise_occurrences is not None:
+            self._repo.replace_precise_index(
+                project_id=pid,
+                index_generation=index_generation,
+                precise_symbols=precise_symbols or [],
+                precise_occurrences=precise_occurrences or [],
+            )
+
         if deleted_paths or deleted_symbol_ids or replace_snapshot:
             self.last_retired_symbol_ids = self._repo.list_tombstoned_symbol_ids(pid)
             self._repo.hard_delete_tombstones(pid, older_than_days=0)
@@ -372,6 +471,8 @@ class IngestService:
             status=status,
             replace_snapshot=replace_snapshot,
             chunk_count=len(chunk_rows or []),
+            precise_symbols=len(precise_symbols or []),
+            precise_occurrences=len(precise_occurrences or []),
             retired_symbols=len(self.last_retired_symbol_ids),
         )
 
@@ -548,6 +649,9 @@ class IngestService:
             tombstoned = self._repo.list_symbol_ids_for_paths(str(project_id), deleted_paths)
             if tombstoned:
                 await self._delete_vectors(tombstoned)
+            chunk_ids = self._repo.list_chunk_ids_for_paths(str(project_id), deleted_paths)
+            if chunk_ids:
+                await self._delete_chunk_vectors(chunk_ids)
 
     async def apply_batch(
         self,
@@ -628,6 +732,42 @@ class IngestService:
             return
         vector_store.delete_by_symbol_ids([qdrant_point_id(sid) for sid in symbol_ids])
 
+    async def _delete_chunk_vectors(self, chunk_ids: list[str]) -> None:
+        vector_store = get_vector_store()
+        if vector_store is None or not chunk_ids:
+            return
+        vector_store.delete_by_symbol_ids(
+            [qdrant_point_id(f"chunk:{chunk_id}") for chunk_id in chunk_ids]
+        )
+
+    def reconcile_vector_integrity(self, project_id: UUID) -> int:
+        vector_store = get_vector_store()
+        if vector_store is None:
+            return 0
+        pid = str(project_id)
+        symbol_ids = self._repo.list_ready_symbol_ids(pid)
+        symbol_points = [qdrant_point_id(sid) for sid in symbol_ids]
+        missing_symbol_points = vector_store.find_missing_points(symbol_points)
+        missing_symbol_ids = [
+            symbol_ids[idx]
+            for idx, point_id in enumerate(symbol_points)
+            if point_id in set(missing_symbol_points)
+        ]
+        if missing_symbol_ids:
+            self._repo.mark_symbol_vectors_pending(pid, missing_symbol_ids)
+
+        chunk_ids = self._repo.list_ready_chunk_ids(pid)
+        chunk_points = [qdrant_point_id(f"chunk:{chunk_id}") for chunk_id in chunk_ids]
+        missing_chunk_points = vector_store.find_missing_points(chunk_points)
+        missing_chunk_ids = [
+            chunk_ids[idx]
+            for idx, point_id in enumerate(chunk_points)
+            if point_id in set(missing_chunk_points)
+        ]
+        if missing_chunk_ids:
+            self._repo.mark_chunk_vectors_pending(pid, missing_chunk_ids)
+        return len(missing_symbol_ids) + len(missing_chunk_ids)
+
     async def _apply_vectors(
         self,
         project_id: UUID,
@@ -669,7 +809,7 @@ class IngestService:
                                 body_snippet=sym.get("body_snippet"),
                             )
                         ),
-                        "ready",
+                        "unavailable",
                     )
                     for sym in symbols
                 ],
@@ -684,7 +824,7 @@ class IngestService:
         missing_hashes: list[str] = []
         cache_entries: list[tuple[str, str, list[float]]] = []
         ready_states: list[tuple[str, str]] = []
-        model_name = get_embed_model()
+        model_name = get_effective_embed_model()
 
         for sym in symbols:
             sid = sym["symbol_id"]
@@ -750,7 +890,14 @@ class IngestService:
             missing_hashes = remaining_hashes
 
         if missing_texts:
-            generated = await embed_texts_async(missing_texts)
+            try:
+                generated = await embed_texts_async(missing_texts)
+            except EmbeddingUnavailable:
+                self._repo.update_symbol_vector_states(
+                    str(project_id),
+                    [(sym["symbol_id"], embed_hash, "unavailable") for sym, embed_hash in zip(missing_meta, missing_hashes, strict=True)],
+                )
+                return
             for sym, vector, embed_hash in zip(
                 missing_meta, generated, missing_hashes, strict=True
             ):
@@ -821,13 +968,13 @@ class IngestService:
             self._repo.update_chunk_vector_states(
                 str(project_id),
                 [
-                    (chunk["chunk_id"], sha256_text(chunk["text"]), "ready")
+                    (chunk["chunk_id"], sha256_text(chunk["text"]), "unavailable")
                     for chunk in chunks
                 ],
             )
             return
 
-        model_name = get_embed_model()
+        model_name = get_effective_embed_model()
         chunk_texts: list[str] = []
         chunk_hashes: list[str] = []
         for chunk in chunks:
@@ -849,7 +996,14 @@ class IngestService:
                 chunk_vectors.append(vector)
 
         if missing_texts:
-            generated = await embed_texts_async(missing_texts)
+            try:
+                generated = await embed_texts_async(missing_texts)
+            except EmbeddingUnavailable:
+                self._repo.update_chunk_vector_states(
+                    str(project_id),
+                    [(chunk["chunk_id"], embed_hash, "unavailable") for chunk, embed_hash in zip(chunks, chunk_hashes, strict=True)],
+                )
+                return
             gen_iter = iter(generated)
             cache_entries: list[tuple[str, str, list[float]]] = []
             for idx, vector in enumerate(chunk_vectors):
@@ -1036,7 +1190,61 @@ class QueryService:
         self._graph = GraphAnalysisService(repository)
 
     def get_status(self, project_id: UUID) -> dict[str, Any] | None:
-        return self._repo.get_project_index(str(project_id))
+        status = self._repo.get_project_index(str(project_id))
+        if status is None:
+            return None
+        status["manifests"] = self._repo.list_latest_manifests(str(project_id))
+        status["published_manifest"] = self._repo.get_published_manifest(str(project_id))
+        return status
+
+    def reconcile_integrity(self, project_id: UUID) -> dict[str, Any]:
+        from app.intelligence.integrity_reconciler import reconcile_index_integrity
+
+        report = reconcile_index_integrity(self._repo, str(project_id))
+        ingest = IngestService(self._repo)
+        missing_vectors = ingest.reconcile_vector_integrity(project_id)
+        report["missing_vectors"] = missing_vectors
+        if missing_vectors:
+            report["ok"] = False
+            report["issue_count"] = int(report.get("issue_count") or 0) + 1
+            issues = list(report.get("issues") or [])
+            issues.append({"code": "missing_vectors", "count": missing_vectors})
+            report["issues"] = issues
+        return report
+
+    def pack_context(
+        self,
+        project_id: UUID,
+        query: str,
+        hits: list[dict[str, Any]],
+        *,
+        token_budget: int | None = None,
+    ) -> dict[str, Any]:
+        from app.intelligence.context_packer import pack_evidence_context
+        from app.intelligence.query_planner import plan_retrieval
+
+        plan = plan_retrieval(query)
+        repo_map = None
+        if plan.run_map:
+            repo_map = self.get_repo_map(project_id, query=query)
+        return pack_evidence_context(
+            query=query,
+            hits=hits,
+            repo_map=repo_map,
+            query_class=plan.classification.query_class.value,
+            token_budget=token_budget or plan.pack_token_budget,
+        )
+
+    def get_language_capabilities(self, project_id: UUID) -> dict[str, Any]:
+        from app.intelligence.language_capabilities import project_language_capabilities
+
+        pid = str(project_id)
+        payload = project_language_capabilities(
+            file_rows=self._repo.list_files(pid),
+            symbol_rows=self._repo.list_active_symbols(pid),
+        )
+        payload["precise"] = self._repo.count_precise_coverage(pid)
+        return payload
 
     def get_insights(self, project_id: UUID) -> dict[str, Any]:
         stored = self._repo.get_insights(str(project_id))
@@ -1055,6 +1263,35 @@ class QueryService:
     def resolve_symbol(self, project_id: UUID, path: str, line: int) -> dict[str, Any] | None:
         return self._repo.resolve_symbol_at_line(str(project_id), path, line)
 
+    def get_repo_map(
+        self,
+        project_id: UUID,
+        *,
+        query: str | None = None,
+        seed_paths: list[str] | None = None,
+        limit_files: int = 20,
+        limit_symbols: int = 40,
+    ) -> dict[str, Any]:
+        from app.intelligence.query_classify import classify_query
+
+        pid = str(project_id)
+        symbols = self._repo.list_active_symbols_detailed(pid)
+        edges = self._repo.list_active_edges(pid)
+        identifiers: list[str] = []
+        paths = list(seed_paths or [])
+        if query:
+            classification = classify_query(query)
+            identifiers = list(classification.identifiers)
+            paths.extend(classification.paths)
+        return build_repo_map(
+            symbols,
+            edges,
+            seed_paths=paths,
+            query_identifiers=identifiers,
+            limit_files=limit_files,
+            limit_symbols=limit_symbols,
+        )
+
     def get_context(self, project_id: UUID, symbol_id_value: str, hops: int = 2) -> dict[str, Any]:
         return self._repo.get_symbol_context(str(project_id), symbol_id_value, hops=hops)
 
@@ -1065,8 +1302,15 @@ class QueryService:
         *,
         limit: int = 20,
         mode: str = "hybrid",
+        disabled_channels: set[str] | None = None,
+        channel_weights: dict[str, float] | None = None,
     ) -> list[dict[str, Any]]:
-        from app.intelligence.query_classify import classify_query
+        from app.intelligence.iterative_retrieval import (
+            build_expansion_queries,
+            merge_iterative_hits,
+            should_iterate,
+        )
+        from app.intelligence.query_planner import plan_retrieval
         from app.intelligence.retrieval import (
             diversify_hits,
             expand_graph_neighbors,
@@ -1076,51 +1320,167 @@ class QueryService:
         )
 
         pid = str(project_id)
-        classification = classify_query(query)
+        plan = plan_retrieval(
+            query,
+            mode=mode,
+            disabled_channels=disabled_channels,
+            channel_weights=channel_weights,
+        )
+        classification = plan.classification
         channel_limit = max(limit * 2, 20)
+        disabled = {c.lower() for c in (disabled_channels or set())}
+        if "bm25" in disabled:
+            disabled.add("sparse")
+        if "sparse" in disabled:
+            disabled.add("bm25")
 
-        exact_rows = self._repo.search_exact_identifiers(
-            pid, list(classification.identifiers), limit=channel_limit
-        )
-        path_rows = self._repo.search_paths(
-            pid,
-            query=query,
-            path_hints=list(classification.paths),
-            limit=channel_limit,
-        )
+        exact_rows = []
+        if "exact" not in disabled:
+            exact_rows = self._repo.search_exact_identifiers(
+                pid, list(classification.identifiers), limit=channel_limit
+            )
+        zoekt_rows: list[dict[str, Any]] = []
+        zoekt_client = get_zoekt_client()
+        if plan.run_zoekt and zoekt_client is not None:
+            try:
+                zoekt_matches = await zoekt_client.search(
+                    query,
+                    limit=channel_limit,
+                    repo_filter=zoekt_repo_filter(pid),
+                )
+                # Fallback for older indexes named by bare project UUID directory.
+                if not zoekt_matches:
+                    zoekt_matches = await zoekt_client.search(
+                        query,
+                        limit=channel_limit,
+                        repo_filter=f"repo:^{pid}$",
+                    )
+            except Exception as exc:  # pragma: no cover - best-effort safeguard
+                logger.warning("zoekt.search_error", error=str(exc))
+                zoekt_matches = []
+            seen: set[str] = set()
+            for match in zoekt_matches:
+                row = self._repo.resolve_symbol_at_line(pid, match.file_path, match.line)
+                if row:
+                    symbol_id_value = row.get("symbol_id")
+                    hit_key = symbol_id_value or f"zoekt:{match.file_path}:{match.line}"
+                    if hit_key in seen:
+                        continue
+                    seen.add(hit_key)
+                    row = dict(row)
+                    row["score"] = match.score
+                    row["zoekt_preview"] = match.preview
+                    if match.preview and not row.get("chunk_text"):
+                        row["chunk_text"] = match.preview
+                        row["chunk_kind"] = "zoekt_match"
+                        row["chunk_start_line"] = match.line
+                        row["chunk_end_line"] = match.line
+                    zoekt_rows.append(row)
+                else:
+                    hit_key = f"zoekt:{match.file_path}:{match.line}"
+                    if hit_key in seen:
+                        continue
+                    seen.add(hit_key)
+                    zoekt_rows.append(
+                        {
+                            "hit_id": hit_key,
+                            "file_path": match.file_path,
+                            "start_line": match.line,
+                            "end_line": match.line,
+                            "score": match.score,
+                            "zoekt_preview": match.preview,
+                            "chunk_text": match.preview,
+                            "chunk_kind": "zoekt_match",
+                            "chunk_start_line": match.line,
+                            "chunk_end_line": match.line,
+                        }
+                    )
+                if len(zoekt_rows) >= channel_limit:
+                    break
+        path_rows = []
+        if "path" not in disabled:
+            path_rows = self._repo.search_paths(
+                pid,
+                query=query,
+                path_hints=list(classification.paths),
+                limit=channel_limit,
+            )
         preferred_paths = {r["file_path"] for r in path_rows if r.get("file_path")}
         preferred_paths.update(classification.paths)
 
-        sparse_rows = self._repo.search_chunks_fts(
-            pid,
-            query,
-            limit=channel_limit,
-            path_filter=list(preferred_paths) if (
-                preferred_paths and classification.query_class.value in {"stack_trace", "config"}
-            ) else None,
+        sparse_rows = []
+        if "sparse" not in disabled:
+            sparse_rows = self._repo.search_chunks_fts(
+                pid,
+                query,
+                limit=channel_limit,
+                path_filter=list(preferred_paths)
+                if (preferred_paths and classification.query_class.value in {"stack_trace", "config"})
+                else None,
+            )
+        lexical = [] if "lexical" in disabled else self._repo.search_fts(
+            pid, query, limit=channel_limit
         )
-        lexical = self._repo.search_fts(pid, query, limit=channel_limit)
 
         # Attach file_class for reranker when available
         paths_for_class = list(
             {
-                *(r.get("file_path") for r in exact_rows + path_rows + sparse_rows + lexical if r.get("file_path"))
+                *(
+                    r.get("file_path")
+                    for r in exact_rows + zoekt_rows + path_rows + sparse_rows + lexical
+                    if r.get("file_path")
+                )
             }
         )
         file_classes = self._repo.get_file_classes(pid, paths_for_class)
-        for row in exact_rows + path_rows + sparse_rows + lexical:
+        for row in exact_rows + zoekt_rows + path_rows + sparse_rows + lexical:
             if row.get("file_path") in file_classes:
                 row["file_class"] = file_classes[row["file_path"]]
+
+        if channel_weights:
+            # Normalize bm25 alias onto the internal sparse channel key used by fusion.
+            if "bm25" in channel_weights and "sparse" not in channel_weights:
+                channel_weights = {**channel_weights, "sparse": channel_weights["bm25"]}
+            weights = channel_weights
+        else:
+            weights = classification.weights
+
+        map_rows: list[dict[str, Any]] = []
+        map_wanted = plan.run_map
+        if map_wanted:
+            seed_hits = (exact_rows + zoekt_rows + lexical + sparse_rows)[:12]
+            repo_map = build_repo_map(
+                self._repo.list_active_symbols_detailed(pid),
+                self._repo.list_active_edges(pid),
+                seed_symbol_ids=seed_symbol_ids_from_hits(seed_hits),
+                seed_paths=list(preferred_paths) or list(classification.paths),
+                query_identifiers=list(classification.identifiers),
+                limit_files=min(channel_limit, 24),
+                limit_symbols=channel_limit,
+            )
+            for item in repo_map.get("symbols") or []:
+                sid = item.get("symbol_id")
+                if not sid:
+                    continue
+                row = self._repo.get_symbol(pid, sid)
+                if not row:
+                    continue
+                row = dict(row)
+                row["score"] = float(item.get("score") or 0.0)
+                if row.get("file_path") in file_classes:
+                    row["file_class"] = file_classes[row["file_path"]]
+                map_rows.append(row)
 
         if mode == "lexical":
             fused = weighted_rrf_merge(
                 {
                     "exact": exact_rows,
+                    "exact_code": zoekt_rows,
                     "path": path_rows,
                     "sparse": sparse_rows,
                     "lexical": lexical,
                 },
-                weights=classification.weights,
+                weights=weights,
                 limit=limit * 3,
             )
             fused = hierarchical_boost(fused, preferred_paths=preferred_paths)
@@ -1130,8 +1490,12 @@ class QueryService:
 
         vector_store = get_vector_store()
         semantic_rows: list[dict[str, Any]] = []
-        if vector_store is not None and mode in {"semantic", "hybrid"}:
-            vectors = await embed_texts_async([query])
+        if plan.run_dense and vector_store is not None:
+            try:
+                vectors = await embed_texts_async([query])
+            except EmbeddingUnavailable as exc:
+                logger.warning("index.search.embedding_unavailable", error=str(exc))
+                vectors = []
             if vectors:
                 seen: set[str] = set()
                 for doc_type in (None, "code_chunk", "code_symbol"):
@@ -1146,8 +1510,26 @@ class QueryService:
                             continue
                         row = self._repo.get_symbol(pid, symbol_id_value)
                         if not row:
-                            # Might be a chunk id or file_overview point — try path boost via chunk lookup
-                            continue
+                            chunk = self._repo.get_chunk(pid, symbol_id_value)
+                            if chunk:
+                                row = {
+                                    "hit_id": f"chunk:{chunk['chunk_id']}",
+                                    "chunk_id": chunk["chunk_id"],
+                                    "chunk_text": chunk["text"],
+                                    "chunk_kind": chunk["kind"],
+                                    "chunk_start_line": chunk["start_line"],
+                                    "chunk_end_line": chunk["end_line"],
+                                    "file_path": chunk["file_path"],
+                                    "symbol_id": chunk.get("symbol_id"),
+                                    "evidence_id": chunk.get("evidence_id"),
+                                    "evidence_json": chunk.get("evidence_json"),
+                                }
+                                if chunk.get("symbol_id"):
+                                    symbol = self._repo.get_symbol(pid, chunk["symbol_id"])
+                                    if symbol:
+                                        row.update(symbol)
+                            else:
+                                continue
                         seen.add(symbol_id_value)
                         row["score"] = score
                         if row.get("file_path") in file_classes:
@@ -1169,11 +1551,13 @@ class QueryService:
             fused = weighted_rrf_merge(
                 {
                     "exact": exact_rows,
+                    "exact_code": zoekt_rows,
                     "path": path_rows,
                     "sparse": sparse_rows,
                     "lexical": lexical,
+                    "map": map_rows,
                 },
-                weights=classification.weights,
+                weights=weights,
                 limit=limit * 3,
             )
             fused = hierarchical_boost(fused, preferred_paths=preferred_paths)
@@ -1181,11 +1565,13 @@ class QueryService:
             fused = diversify_hits(fused, limit=limit)
             return [_format_symbol_hit(row, "lexical", classification.query_class.value) for row in fused]
 
-        seed_for_graph = (exact_rows + lexical + sparse_rows + semantic_rows)[:8]
-        neighbor_map = self._repo.list_neighbor_symbols(
-            pid, [r["symbol_id"] for r in seed_for_graph if r.get("symbol_id")]
-        )
-        graph_rows = expand_graph_neighbors(seed_for_graph, neighbor_map=neighbor_map)
+        seed_for_graph = (exact_rows + zoekt_rows + lexical + sparse_rows + semantic_rows + map_rows)[:8]
+        graph_rows: list[dict[str, Any]] = []
+        if plan.run_graph:
+            neighbor_map = self._repo.list_neighbor_symbols(
+                pid, [r["symbol_id"] for r in seed_for_graph if r.get("symbol_id")]
+            )
+            graph_rows = expand_graph_neighbors(seed_for_graph, neighbor_map=neighbor_map)
         for row in graph_rows:
             if row.get("file_path") in file_classes:
                 row["file_class"] = file_classes[row["file_path"]]
@@ -1193,18 +1579,37 @@ class QueryService:
         fused = weighted_rrf_merge(
             {
                 "exact": exact_rows,
+                "exact_code": zoekt_rows,
                 "path": path_rows,
                 "sparse": sparse_rows,
                 "lexical": lexical,
                 "dense": semantic_rows,
                 "graph": graph_rows,
+                "map": map_rows,
             },
-            weights=classification.weights,
+            weights=weights,
             limit=limit * 4,
         )
         fused = hierarchical_boost(fused, preferred_paths=preferred_paths)
         fused = feature_rerank(fused, query=query, classification=classification)
         fused = diversify_hits(fused, limit=limit)
+
+        if plan.allow_iterative and should_iterate(fused):
+            expansions = build_expansion_queries(fused, original_query=query, limit=3)
+            secondary: list[dict[str, Any]] = []
+            for expansion in expansions:
+                secondary.extend(
+                    self._repo.search_exact_identifiers(
+                        pid, [expansion.split(".")[-1]], limit=8
+                    )
+                )
+                secondary.extend(self._repo.search_chunks_fts(pid, expansion, limit=8))
+                secondary.extend(self._repo.search_fts(pid, expansion, limit=8))
+            if secondary:
+                fused = merge_iterative_hits(fused, secondary, limit=limit * 2)
+                fused = feature_rerank(fused, query=query, classification=classification)
+                fused = diversify_hits(fused, limit=limit)
+
         return [_format_symbol_hit(row, "hybrid", classification.query_class.value) for row in fused]
 
 
@@ -1214,18 +1619,29 @@ def _format_symbol_hit(
     query_class: str | None = None,
 ) -> dict[str, Any]:
     return {
-        "symbol_id": row["symbol_id"],
-        "qualified_name": row["qualified_name"],
-        "file_path": row["file_path"],
-        "start_line": row["start_line"],
-        "end_line": row["end_line"],
+        "symbol_id": row.get("symbol_id"),
+        "qualified_name": row.get("qualified_name"),
+        "file_path": row.get("file_path"),
+        "start_line": row.get("start_line"),
+        "end_line": row.get("end_line"),
         "signature": row.get("signature"),
         "summary": row.get("summary"),
         "community_id": row.get("community_id"),
         "score": row.get("score"),
         "source": source,
         "query_class": query_class,
-        "match_channels": row.get("match_channels"),
+        "match_channels": [
+            ("bm25" if ch == "sparse" else ch) for ch in (row.get("match_channels") or [])
+        ]
+        if row.get("match_channels")
+        else None,
+        "chunk_id": row.get("chunk_id"),
+        "chunk_kind": row.get("chunk_kind"),
+        "chunk_start_line": row.get("chunk_start_line"),
+        "chunk_end_line": row.get("chunk_end_line"),
+        "chunk_text": row.get("chunk_text"),
+        "evidence_id": row.get("evidence_id"),
+        "evidence_json": row.get("evidence_json"),
     }
 
 
