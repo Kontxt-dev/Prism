@@ -365,6 +365,7 @@ class ProjectService:
             symbols=symbols,
             edges=edges,
             source_stream="agent",
+            file_sources=payload.get("file_sources"),
         )
         await ingest.delete_vectors_for_paths(
             project_id=project_id,
@@ -378,7 +379,9 @@ class ProjectService:
             project.local_ahead_count = local_ahead
 
         project.merkle_root = batch.get("merkle_root")
-        project.index_generation = int(batch["index_generation"])
+        batch_generation = int(batch["index_generation"])
+        if batch_generation >= project.index_generation:
+            project.index_generation = batch_generation
         project.file_count = file_count
         project.symbol_count = symbol_count
         status = str(batch["status"])

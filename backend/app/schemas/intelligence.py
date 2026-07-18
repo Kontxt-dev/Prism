@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -105,6 +105,26 @@ class ProjectStatusResponse(BaseModel):
     index_cancelled_at: datetime | None = None
     index_cancel_reason: str | None = None
     last_synced_at: datetime | None
+    manifests: list[dict[str, Any]] | None = None
+
+
+class LanguageCapabilityItem(BaseModel):
+    language: str
+    tier: str
+    parser_available: bool
+    scip_supported: bool
+    notes: str = ""
+    file_count: int = 0
+    symbol_count: int = 0
+    symbol_span_coverage: float = 0.0
+    parse_error_estimate: int = 0
+
+
+class LanguageCapabilitiesResponse(BaseModel):
+    project_id: UUID
+    languages: list[LanguageCapabilityItem]
+    registry: list[LanguageCapabilityItem] = Field(default_factory=list)
+    precise: dict[str, int] = Field(default_factory=dict)
 
 
 class AgentDeviceResponse(BaseModel):
@@ -275,11 +295,11 @@ class SymbolContextResponse(BaseModel):
 
 
 class SearchHit(BaseModel):
-    symbol_id: str
-    qualified_name: str
-    file_path: str
-    start_line: int
-    end_line: int
+    symbol_id: str | None = None
+    qualified_name: str | None = None
+    file_path: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
     signature: str | None = None
     summary: str | None = None
     community_id: int | None = None
@@ -287,6 +307,13 @@ class SearchHit(BaseModel):
     source: str
     query_class: str | None = None
     match_channels: list[str] | None = None
+    chunk_id: str | None = None
+    chunk_kind: str | None = None
+    chunk_start_line: int | None = None
+    chunk_end_line: int | None = None
+    chunk_text: str | None = None
+    evidence_id: str | None = None
+    evidence_json: dict[str, Any] | None = None
 
 
 class GodNode(BaseModel):
@@ -345,3 +372,22 @@ class SearchResponse(BaseModel):
     mode: str
     query_class: str | None = None
     hits: list[SearchHit]
+
+
+class RepoMapFile(BaseModel):
+    file_path: str
+    score: float
+
+
+class RepoMapSymbol(BaseModel):
+    symbol_id: str
+    qualified_name: str | None = None
+    file_path: str | None = None
+    kind: str | None = None
+    score: float
+
+
+class RepoMapResponse(BaseModel):
+    files: list[RepoMapFile] = Field(default_factory=list)
+    symbols: list[RepoMapSymbol] = Field(default_factory=list)
+    seed_count: int = 0

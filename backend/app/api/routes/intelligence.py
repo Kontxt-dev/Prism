@@ -37,6 +37,8 @@ from app.schemas.intelligence import (
     GraphInsightsResponse,
     GraphDiffResponse,
     CommunitySummary,
+    LanguageCapabilitiesResponse,
+    RepoMapResponse,
 )
 from app.services.agent_device_service import AgentDeviceService
 from app.services.project_service import ProjectService
@@ -113,6 +115,7 @@ async def get_project_status(
         index_cancelled_at=project.index_cancelled_at,
         index_cancel_reason=project.index_cancel_reason,
         last_synced_at=project.last_synced_at,
+        manifests=(intel or {}).get("manifests"),
     )
 
 
@@ -464,6 +467,22 @@ async def get_project_insights(
     return GraphInsightsResponse(**raw)
 
 
+@intelligence_router.get(
+    "/projects/{project_id}/language-capabilities",
+    response_model=LanguageCapabilitiesResponse,
+)
+async def get_language_capabilities(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> LanguageCapabilitiesResponse:
+    await project_service.get_for_user(current_user.id, project_id)
+    raw = query_service.get_language_capabilities(project_id)
+    return LanguageCapabilitiesResponse(project_id=project_id, **raw)
+
+
 @intelligence_router.get("/projects/{project_id}/graph-diff", response_model=GraphDiffResponse)
 async def get_graph_diff(
     project_id: UUID,
@@ -511,6 +530,56 @@ async def search_symbols(
         query_class=query_class,
         hits=[SearchHit(**hit) for hit in hits],
     )
+
+
+@intelligence_router.get("/projects/{project_id}/context-pack")
+async def get_context_pack(
+    project_id: UUID,
+    q: str,
+    mode: str = "hybrid",
+    limit: int = 20,
+    token_budget: int = 6000,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> dict:
+    await project_service.get_for_user(current_user.id, project_id)
+    hits = await query_service.search(project_id, q, limit=limit, mode=mode)
+    return query_service.pack_context(project_id, q, hits, token_budget=token_budget)
+
+
+@intelligence_router.get("/projects/{project_id}/integrity")
+async def get_index_integrity(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> dict:
+    await project_service.get_for_user(current_user.id, project_id)
+    return query_service.reconcile_integrity(project_id)
+
+
+@intelligence_router.get("/projects/{project_id}/repo-map", response_model=RepoMapResponse)
+async def get_repo_map(
+    project_id: UUID,
+    q: str | None = None,
+    limit_files: int = 20,
+    limit_symbols: int = 40,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> RepoMapResponse:
+    await project_service.get_for_user(current_user.id, project_id)
+    raw = query_service.get_repo_map(
+        project_id,
+        query=q,
+        limit_files=limit_files,
+        limit_symbols=limit_symbols,
+    )
+    return RepoMapResponse(**raw)
 
 
 def _to_symbol(row: dict) -> SymbolResponse:
