@@ -33,7 +33,9 @@ class JiraWebhookHandler:
     ) -> bool:
         secret = settings.jira_webhook_secret
         if not secret:
-            return True
+            # Fail closed: unsigned webhooks must not mutate work state.
+            logger.warning("jira.webhook.secret_missing")
+            return False
 
         if authorization and hmac.compare_digest(authorization, secret):
             return True

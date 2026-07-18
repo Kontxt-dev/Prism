@@ -174,6 +174,12 @@ async def confirm_context_relation(
         from app.core.exceptions import NotFoundError
 
         raise NotFoundError("Project", str(project_id))
+    relation_repo = ContextRelationRepository(session)
+    relation = await relation_repo.get_by_id(body.relation_id)
+    if relation is None or relation.project_id != project_id:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("ContextRelation", str(body.relation_id))
     flywheel = FeedbackFlywheel(session)
     await flywheel.confirm_relation(body.relation_id)
     await session.commit()
@@ -193,6 +199,12 @@ async def reject_context_relation(
         from app.core.exceptions import NotFoundError
 
         raise NotFoundError("Project", str(project_id))
+    relation_repo = ContextRelationRepository(session)
+    relation = await relation_repo.get_by_id(body.relation_id)
+    if relation is None or relation.project_id != project_id:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("ContextRelation", str(body.relation_id))
     flywheel = FeedbackFlywheel(session)
     await flywheel.reject_relation(body.relation_id)
     await session.commit()
