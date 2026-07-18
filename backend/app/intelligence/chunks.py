@@ -49,29 +49,74 @@ def _split_body(body: str, *, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
     return [p for p in parts if p]
 
 
+def _line_spans_for_parts(
+    body: str,
+    parts: list[str],
+    *,
+    start_line: int,
+) -> list[tuple[int, int]]:
+    """Map each body part back to exact line numbers within the original span."""
+    if not parts:
+        return []
+    if len(parts) == 1:
+        end = start_line + max(0, body.count("\n"))
+        return [(start_line, max(start_line, end))]
+
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for part in parts:
+        idx = body.find(part, cursor)
+        if idx < 0:
+            idx = cursor
+        part_start_offset = idx
+        part_end_offset = idx + len(part)
+        part_start_line = start_line + body.count("\n", 0, part_start_offset)
+        part_end_line = start_line + body.count("\n", 0, part_end_offset)
+        spans.append((part_start_line, max(part_start_line, part_end_line)))
+        cursor = max(part_end_offset - OVERLAP_CHARS, part_end_offset)
+    return spans
+
+
 def build_chunks_for_symbols(
     *,
     project_id: str,
     symbols: list[dict[str, Any]],
     language_by_path: dict[str, str | None] | None = None,
+    file_sources: dict[str, str] | None = None,
+    source_stream_by_path: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Create contextualized symbol-body chunks (split large bodies) + file overviews."""
     language_by_path = language_by_path or {}
+    file_sources = file_sources or {}
+    source_stream_by_path = source_stream_by_path or {}
     chunks: list[dict[str, Any]] = []
     by_path: dict[str, list[dict[str, Any]]] = {}
 
     for sym in symbols:
+        path = sym["file_path"]
         body = (sym.get("body_snippet") or "").strip()
         signature = (sym.get("signature") or "").strip()
+        source_text = file_sources.get(path)
+        if source_text:
+            lines = source_text.splitlines()
+            start_line = max(1, int(sym.get("start_line") or 1))
+            end_line = max(start_line, int(sym.get("end_line") or start_line))
+            if start_line <= len(lines):
+                end_line = min(len(lines), end_line)
+                body = "\n".join(lines[start_line - 1 : end_line]).strip()
         if not body and not signature:
             continue
-        path = sym["file_path"]
         by_path.setdefault(path, []).append(sym)
         header = "\n".join(_header_parts(sym, path))
         body_parts = _split_body(body) if body else [""]
         sid = sym.get("symbol_id")
         start_line = int(sym.get("start_line") or 1)
         end_line = int(sym.get("end_line") or start_line)
+        part_spans = (
+            _line_spans_for_parts(body, [p for p in body_parts if p], start_line=start_line)
+            if body
+            else [(start_line, end_line)]
+        )
         for chunk_index, part in enumerate(body_parts):
             text_parts = [header]
             if part:
@@ -81,11 +126,8 @@ def build_chunks_for_symbols(
             text = "\n".join(text_parts)
             content_hash = sha256_text(text)
             kind = "symbol_body" if chunk_index == 0 else "symbol_body_part"
-            # Rough line span for multi-parts
-            span = max(1, end_line - start_line + 1)
-            if len(body_parts) > 1:
-                part_start = start_line + (span * chunk_index) // len(body_parts)
-                part_end = start_line + (span * (chunk_index + 1)) // len(body_parts)
+            if chunk_index < len(part_spans):
+                part_start, part_end = part_spans[chunk_index]
             else:
                 part_start, part_end = start_line, end_line
             chunks.append(
@@ -102,6 +144,7 @@ def build_chunks_for_symbols(
                     "chunk_index": chunk_index,
                     "kind": kind,
                     "language": language_by_path.get(path) or sym.get("language"),
+                    "source_stream": source_stream_by_path.get(path),
                     "start_line": part_start,
                     "end_line": max(part_start, part_end),
                     "content_hash": content_hash,
@@ -134,6 +177,7 @@ def build_chunks_for_symbols(
                 "chunk_index": 10_000,
                 "kind": "file_overview",
                 "language": language_by_path.get(path),
+                "source_stream": source_stream_by_path.get(path),
                 "start_line": 1,
                 "end_line": max(int(s.get("end_line") or 1) for s in syms),
                 "content_hash": content_hash,

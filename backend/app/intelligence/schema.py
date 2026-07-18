@@ -10,8 +10,25 @@ CREATE TABLE IF NOT EXISTS project_index (
     file_count INTEGER NOT NULL DEFAULT 0,
     symbol_count INTEGER NOT NULL DEFAULT 0,
     last_batch_seq INTEGER NOT NULL DEFAULT 0,
+    published_manifest_id TEXT,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS index_manifests (
+    manifest_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    source_stream TEXT NOT NULL,
+    index_generation INTEGER NOT NULL,
+    batch_seq INTEGER NOT NULL,
+    merkle_root TEXT,
+    file_count INTEGER NOT NULL,
+    symbol_count INTEGER NOT NULL,
+    chunk_count INTEGER NOT NULL,
+    edge_count INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_manifest_project ON index_manifests(project_id, source_stream, index_generation);
 
 CREATE TABLE IF NOT EXISTS files (
     file_id TEXT PRIMARY KEY,
@@ -49,6 +66,8 @@ CREATE TABLE IF NOT EXISTS symbols (
     docstring TEXT,
     body_snippet TEXT,
     signature_hash TEXT NOT NULL,
+    evidence_id TEXT,
+    evidence_json TEXT,
     summary TEXT,
     embed_text_hash TEXT,
     vector_status TEXT NOT NULL DEFAULT 'pending',
@@ -122,10 +141,13 @@ CREATE TABLE IF NOT EXISTS code_chunks (
     chunk_index INTEGER NOT NULL DEFAULT 0,
     kind TEXT NOT NULL DEFAULT 'symbol_body',
     language TEXT,
+    source_stream TEXT,
     start_line INTEGER NOT NULL,
     end_line INTEGER NOT NULL,
     content_hash TEXT NOT NULL,
     text TEXT NOT NULL,
+    evidence_id TEXT,
+    evidence_json TEXT,
     embed_text_hash TEXT,
     vector_status TEXT NOT NULL DEFAULT 'pending',
     status TEXT NOT NULL DEFAULT 'active',
@@ -201,4 +223,43 @@ CREATE VIRTUAL TABLE IF NOT EXISTS work_entities_fts USING fts5(
     body,
     derived_text
 );
+
+CREATE TABLE IF NOT EXISTS precise_symbols (
+    precise_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    scip_symbol TEXT NOT NULL,
+    display_name TEXT,
+    kind TEXT,
+    package_name TEXT,
+    file_path TEXT,
+    start_line INTEGER,
+    end_line INTEGER,
+    mapped_symbol_id TEXT,
+    tool_name TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    index_generation INTEGER NOT NULL DEFAULT 0,
+    last_seen_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_precise_symbols_project ON precise_symbols(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_precise_symbols_scip ON precise_symbols(project_id, scip_symbol);
+CREATE INDEX IF NOT EXISTS idx_precise_symbols_mapped ON precise_symbols(mapped_symbol_id);
+
+CREATE TABLE IF NOT EXISTS precise_occurrences (
+    occurrence_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    scip_symbol TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    roles INTEGER NOT NULL DEFAULT 0,
+    is_definition INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    index_generation INTEGER NOT NULL DEFAULT 0,
+    last_seen_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_precise_occ_project ON precise_occurrences(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_precise_occ_path ON precise_occurrences(project_id, file_path);
+CREATE INDEX IF NOT EXISTS idx_precise_occ_symbol ON precise_occurrences(project_id, scip_symbol);
 """

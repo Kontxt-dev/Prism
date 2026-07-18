@@ -35,6 +35,11 @@ class IntelligenceStore:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(symbols)").fetchall()}
         if "community_id" not in cols:
             conn.execute("ALTER TABLE symbols ADD COLUMN community_id INTEGER")
+        project_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(project_index)").fetchall()
+        }
+        if "published_manifest_id" not in project_cols:
+            conn.execute("ALTER TABLE project_index ADD COLUMN published_manifest_id TEXT")
         if "body_snippet" not in cols:
             conn.execute("ALTER TABLE symbols ADD COLUMN body_snippet TEXT")
         if "embed_text_hash" not in cols:
@@ -68,6 +73,10 @@ class IntelligenceStore:
             conn.execute("ALTER TABLE symbols ADD COLUMN receiver TEXT")
         if "scope" not in cols:
             conn.execute("ALTER TABLE symbols ADD COLUMN scope TEXT")
+        if "evidence_id" not in cols:
+            conn.execute("ALTER TABLE symbols ADD COLUMN evidence_id TEXT")
+        if "evidence_json" not in cols:
+            conn.execute("ALTER TABLE symbols ADD COLUMN evidence_json TEXT")
         state_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(source_batch_state)").fetchall()
         }
@@ -75,6 +84,18 @@ class IntelligenceStore:
             conn.execute(
                 "ALTER TABLE source_batch_state ADD COLUMN last_index_generation INTEGER NOT NULL DEFAULT 0"
             )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS index_manifests ("
+            "manifest_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_stream TEXT NOT NULL, "
+            "index_generation INTEGER NOT NULL, batch_seq INTEGER NOT NULL, merkle_root TEXT, "
+            "file_count INTEGER NOT NULL, symbol_count INTEGER NOT NULL, chunk_count INTEGER NOT NULL, "
+            "edge_count INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))"
+            ")"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_manifest_project ON "
+            "index_manifests(project_id, source_stream, index_generation)"
+        )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS work_chunks ("
             "chunk_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, entity_id TEXT NOT NULL, "
@@ -88,7 +109,7 @@ class IntelligenceStore:
             "CREATE TABLE IF NOT EXISTS code_chunks ("
             "chunk_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, file_path TEXT NOT NULL, "
             "symbol_id TEXT, chunk_index INTEGER NOT NULL DEFAULT 0, "
-            "kind TEXT NOT NULL DEFAULT 'symbol_body', language TEXT, "
+            "kind TEXT NOT NULL DEFAULT 'symbol_body', language TEXT, source_stream TEXT, "
             "start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, "
             "content_hash TEXT NOT NULL, text TEXT NOT NULL, "
             "embed_text_hash TEXT, "
@@ -105,6 +126,12 @@ class IntelligenceStore:
             conn.execute(
                 "ALTER TABLE code_chunks ADD COLUMN vector_status TEXT NOT NULL DEFAULT 'ready'"
             )
+        if "source_stream" not in chunk_cols:
+            conn.execute("ALTER TABLE code_chunks ADD COLUMN source_stream TEXT")
+        if "evidence_id" not in chunk_cols:
+            conn.execute("ALTER TABLE code_chunks ADD COLUMN evidence_id TEXT")
+        if "evidence_json" not in chunk_cols:
+            conn.execute("ALTER TABLE code_chunks ADD COLUMN evidence_json TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_code_chunks_project ON code_chunks(project_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_code_chunks_symbol ON code_chunks(symbol_id)")
         conn.execute(
@@ -190,6 +217,50 @@ class IntelligenceStore:
                 "last_batch_seq = MAX(source_batch_state.last_batch_seq, excluded.last_batch_seq)",
                 (row[0], row[1]),
             )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS precise_symbols ("
+            "precise_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, scip_symbol TEXT NOT NULL, "
+            "display_name TEXT, kind TEXT, package_name TEXT, file_path TEXT, "
+            "start_line INTEGER, end_line INTEGER, mapped_symbol_id TEXT, tool_name TEXT, "
+            "status TEXT NOT NULL DEFAULT 'active', "
+            "index_generation INTEGER NOT NULL DEFAULT 0, "
+            "last_seen_at TEXT NOT NULL DEFAULT (datetime('now'))"
+            ")"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_precise_symbols_project ON "
+            "precise_symbols(project_id, status)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_precise_symbols_scip ON "
+            "precise_symbols(project_id, scip_symbol)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_precise_symbols_mapped ON "
+            "precise_symbols(mapped_symbol_id)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS precise_occurrences ("
+            "occurrence_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, scip_symbol TEXT NOT NULL, "
+            "file_path TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, "
+            "roles INTEGER NOT NULL DEFAULT 0, is_definition INTEGER NOT NULL DEFAULT 0, "
+            "status TEXT NOT NULL DEFAULT 'active', "
+            "index_generation INTEGER NOT NULL DEFAULT 0, "
+            "last_seen_at TEXT NOT NULL DEFAULT (datetime('now'))"
+            ")"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_precise_occ_project ON "
+            "precise_occurrences(project_id, status)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_precise_occ_path ON "
+            "precise_occurrences(project_id, file_path)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_precise_occ_symbol ON "
+            "precise_occurrences(project_id, scip_symbol)"
+        )
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:

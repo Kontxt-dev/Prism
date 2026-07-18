@@ -7,7 +7,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.enums import RecordStatus
-from app.intelligence.hashing import chunk_id, edge_id, file_id, symbol_id
+from app.intelligence.errors import BatchSequenceGapError
+from app.intelligence.evidence import make_chunk_evidence, make_symbol_evidence
+from app.intelligence.hashing import chunk_id, edge_id, file_id, sha256_text, symbol_id
 from app.intelligence.store import IntelligenceStore
 
 
@@ -72,6 +74,86 @@ class IntelligenceRepository:
         )
         return dict(row) if row else None
 
+    def get_latest_manifest(
+        self, project_id: str, *, source_stream: str | None = None
+    ) -> dict[str, Any] | None:
+        if source_stream:
+            row = self._store.fetchone(
+                """
+                SELECT * FROM index_manifests
+                WHERE project_id = ? AND source_stream = ?
+                ORDER BY index_generation DESC, batch_seq DESC, created_at DESC
+                LIMIT 1
+                """,
+                (project_id, source_stream),
+            )
+        else:
+            row = self._store.fetchone(
+                """
+                SELECT * FROM index_manifests
+                WHERE project_id = ?
+                ORDER BY index_generation DESC, batch_seq DESC, created_at DESC
+                LIMIT 1
+                """,
+                (project_id,),
+            )
+        return dict(row) if row else None
+
+    def get_published_manifest(self, project_id: str) -> dict[str, Any] | None:
+        project = self.get_project_index(project_id)
+        if not project:
+            return None
+        manifest_id = project.get("published_manifest_id")
+        if not manifest_id:
+            return self.get_latest_manifest(project_id)
+        row = self._store.fetchone(
+            "SELECT * FROM index_manifests WHERE manifest_id = ?",
+            (manifest_id,),
+        )
+        return dict(row) if row else self.get_latest_manifest(project_id)
+
+    def find_batch_sequence_gap(self, project_id: str) -> dict[str, Any] | None:
+        """Return the first contiguous gap across source streams, if any."""
+        rows = self._store.fetchall(
+            """
+            SELECT source_stream, batch_seq
+            FROM sync_batch_ledger
+            WHERE project_id = ?
+            ORDER BY source_stream ASC, batch_seq ASC
+            """,
+            (project_id,),
+        )
+        by_stream: dict[str, list[int]] = {}
+        for row in rows:
+            by_stream.setdefault(row["source_stream"], []).append(int(row["batch_seq"]))
+        for stream, seqs in by_stream.items():
+            expected = 1
+            for seq in seqs:
+                if seq > expected:
+                    return {
+                        "source_stream": stream,
+                        "expected": expected,
+                        "found": seq,
+                    }
+                expected = seq + 1
+        return None
+
+    def list_latest_manifests(self, project_id: str) -> list[dict[str, Any]]:
+        rows = self._store.fetchall(
+            """
+            SELECT * FROM index_manifests
+            WHERE project_id = ?
+            ORDER BY source_stream ASC, index_generation DESC, batch_seq DESC, created_at DESC
+            """,
+            (project_id,),
+        )
+        latest: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            stream = row["source_stream"]
+            if stream not in latest:
+                latest[stream] = dict(row)
+        return list(latest.values())
+
     def is_batch_applied(
         self, project_id: str, batch_seq: int, *, source_stream: str = "default"
     ) -> bool:
@@ -101,6 +183,22 @@ class IntelligenceRepository:
             if project is None:
                 return 0
             return int(project.get("last_batch_seq") or 0)
+        return 0
+
+    def get_last_index_generation(
+        self, project_id: str, *, source_stream: str = "default"
+    ) -> int:
+        row = self._store.fetchone(
+            "SELECT last_index_generation FROM source_batch_state WHERE project_id = ? AND source_stream = ?",
+            (project_id, source_stream),
+        )
+        if row is not None:
+            return int(row["last_index_generation"] or 0)
+        if source_stream == "legacy":
+            project = self.get_project_index(project_id)
+            if project is None:
+                return 0
+            return int(project.get("index_generation") or 0)
         return 0
 
     def delete_project_data(self, project_id: str) -> None:
@@ -152,6 +250,14 @@ class IntelligenceRepository:
                 int(existing["file_count"]) if existing else 0,
                 int(existing["symbol_count"]) if existing else 0,
             )
+        expected = last_seq + 1
+        if batch_seq > expected:
+            raise BatchSequenceGapError(
+                project_id=project_id,
+                source_stream=source_stream,
+                expected=expected,
+                got=batch_seq,
+            )
 
         active_paths = {f["path"] for f in files}
         active_symbol_ids = set()
@@ -194,6 +300,27 @@ class IntelligenceRepository:
                 )
 
             for path in deleted_paths:
+                row = conn.execute(
+                    """
+                    SELECT remote_hash, local_hash, source_stream
+                    FROM files
+                    WHERE project_id = ? AND path = ? AND status = 'active'
+                    """,
+                    (project_id, path),
+                ).fetchone()
+                if row:
+                    local_hash = row["local_hash"]
+                    remote_hash = row["remote_hash"]
+                    if local_hash and (not remote_hash or local_hash != remote_hash):
+                        continue
+                    stream = row["source_stream"] or "remote"
+                    if source_stream in {"github", "local", "remote"} and stream not in {
+                        "remote",
+                        "github",
+                        "local",
+                        source_stream,
+                    }:
+                        continue
                 fid = file_id(project_id, path)
                 conn.execute(
                     """
@@ -246,11 +373,26 @@ class IntelligenceRepository:
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
                     ON CONFLICT(project_id, path) DO UPDATE SET
-                        content_hash = excluded.content_hash,
+                        content_hash = CASE
+                            WHEN files.local_hash IS NOT NULL
+                             AND files.local_hash != COALESCE(files.remote_hash, '')
+                             AND excluded.source_stream IN ('github', 'remote', 'local')
+                             AND excluded.source_stream != 'agent'
+                             AND excluded.local_hash IS NULL
+                            THEN files.content_hash
+                            ELSE excluded.content_hash
+                        END,
                         language = excluded.language,
                         domain = excluded.domain,
                         file_class = excluded.file_class,
-                        source_stream = excluded.source_stream,
+                        source_stream = CASE
+                            WHEN files.local_hash IS NOT NULL
+                             AND files.local_hash != COALESCE(files.remote_hash, '')
+                             AND excluded.source_stream IN ('github', 'remote', 'local')
+                             AND excluded.local_hash IS NULL
+                            THEN files.source_stream
+                            ELSE excluded.source_stream
+                        END,
                         remote_hash = COALESCE(excluded.remote_hash, files.remote_hash),
                         local_hash = COALESCE(excluded.local_hash, files.local_hash),
                         status = 'active',
@@ -281,6 +423,19 @@ class IntelligenceRepository:
                     sym["qualified_name"],
                     sym["signature_hash"],
                 )
+                evidence = make_symbol_evidence(
+                    project_id=project_id,
+                    source_stream=source_stream,
+                    file_path=sym["file_path"],
+                    qualified_name=sym["qualified_name"],
+                    signature_hash=sym["signature_hash"],
+                    kind=sym["kind"],
+                    start_line=int(sym["start_line"]),
+                    end_line=int(sym["end_line"]),
+                    symbol_id_value=sid,
+                )
+                evidence_id_value = evidence.evidence_id
+                evidence_json = evidence.to_json()
                 docstring = sym.get("docstring")
                 summary = sym.get("summary")
                 if docstring:
@@ -297,9 +452,10 @@ class IntelligenceRepository:
                         symbol_id, project_id, file_id, file_path, kind, name, qualified_name,
                         receiver, scope,
                         start_line, end_line, signature, docstring, body_snippet, signature_hash, summary,
+                        evidence_id, evidence_json,
                         embed_text_hash, vector_status, summary_status,
                         status, index_generation, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
                     ON CONFLICT(symbol_id) DO UPDATE SET
                         file_id = excluded.file_id,
                         file_path = excluded.file_path,
@@ -315,6 +471,8 @@ class IntelligenceRepository:
                         body_snippet = COALESCE(excluded.body_snippet, symbols.body_snippet),
                         signature_hash = excluded.signature_hash,
                         summary = COALESCE(excluded.summary, symbols.summary),
+                        evidence_id = excluded.evidence_id,
+                        evidence_json = excluded.evidence_json,
                         embed_text_hash = CASE
                             WHEN symbols.file_path = excluded.file_path
                              AND symbols.qualified_name = excluded.qualified_name
@@ -363,6 +521,8 @@ class IntelligenceRepository:
                         sym.get("body_snippet"),
                         sym["signature_hash"],
                         summary,
+                        evidence_id_value,
+                        evidence_json,
                         None,
                         "pending",
                         summary_status,
@@ -396,24 +556,41 @@ class IntelligenceRepository:
                     chunk_index=int(chunk.get("chunk_index") or 0),
                     content_hash=chunk["content_hash"],
                 )
+                evidence = make_chunk_evidence(
+                    project_id=project_id,
+                    source_stream=chunk.get("source_stream") or source_stream,
+                    file_path=chunk["file_path"],
+                    chunk_id_value=cid,
+                    kind=chunk.get("kind") or "symbol_body",
+                    start_line=int(chunk.get("start_line") or 0),
+                    end_line=int(chunk.get("end_line") or 0),
+                    content_hash=chunk["content_hash"],
+                    symbol_id_value=chunk.get("symbol_id"),
+                )
+                evidence_id_value = evidence.evidence_id
+                evidence_json = evidence.to_json()
                 active_chunk_ids.add(cid)
                 conn.execute(
                     """
                     INSERT INTO code_chunks (
-                        chunk_id, project_id, file_path, symbol_id, chunk_index, kind, language,
-                        start_line, end_line, content_hash, text, embed_text_hash, vector_status,
+                        chunk_id, project_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
+                        start_line, end_line, content_hash, text, evidence_id, evidence_json,
+                        embed_text_hash, vector_status,
                         status, index_generation, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
                     ON CONFLICT(chunk_id) DO UPDATE SET
                         file_path = excluded.file_path,
                         symbol_id = excluded.symbol_id,
                         chunk_index = excluded.chunk_index,
                         kind = excluded.kind,
                         language = excluded.language,
+                        source_stream = excluded.source_stream,
                         start_line = excluded.start_line,
                         end_line = excluded.end_line,
                         content_hash = excluded.content_hash,
                         text = excluded.text,
+                        evidence_id = excluded.evidence_id,
+                        evidence_json = excluded.evidence_json,
                         embed_text_hash = COALESCE(code_chunks.embed_text_hash, excluded.embed_text_hash),
                         vector_status = code_chunks.vector_status,
                         status = 'active',
@@ -428,10 +605,13 @@ class IntelligenceRepository:
                         int(chunk.get("chunk_index") or 0),
                         chunk.get("kind") or "symbol_body",
                         chunk.get("language"),
+                        chunk.get("source_stream"),
                         int(chunk.get("start_line") or 1),
                         int(chunk.get("end_line") or 1),
                         chunk["content_hash"],
                         chunk["text"],
+                        evidence_id_value,
+                        evidence_json,
                         None,
                         "pending",
                         index_generation,
@@ -641,6 +821,14 @@ class IntelligenceRepository:
                 "SELECT COUNT(*) FROM symbols WHERE project_id = ? AND status = 'active'",
                 (project_id,),
             ).fetchone()[0]
+            chunk_count = conn.execute(
+                "SELECT COUNT(*) FROM code_chunks WHERE project_id = ? AND status = 'active'",
+                (project_id,),
+            ).fetchone()[0]
+            edge_count = conn.execute(
+                "SELECT COUNT(*) FROM symbol_edges WHERE project_id = ? AND status = 'active'",
+                (project_id,),
+            ).fetchone()[0]
 
             conn.execute(
                 """
@@ -672,6 +860,38 @@ class IntelligenceRepository:
                 "INSERT INTO sync_batch_ledger (project_id, source_stream, batch_seq) VALUES (?, ?, ?)",
                 (project_id, source_stream, batch_seq),
             )
+            manifest_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO index_manifests (
+                    manifest_id, project_id, source_stream, index_generation, batch_seq,
+                    merkle_root, file_count, symbol_count, chunk_count, edge_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    manifest_id,
+                    project_id,
+                    source_stream,
+                    index_generation,
+                    batch_seq,
+                    merkle_root,
+                    int(file_count),
+                    int(symbol_count),
+                    int(chunk_count),
+                    int(edge_count),
+                    _now_iso(),
+                ),
+            )
+            # Publish effective snapshot after contiguous snapshot replaces or ready states.
+            if replace_snapshot or status in {"ready_structural", "ready_semantic"}:
+                conn.execute(
+                    """
+                    UPDATE project_index
+                    SET published_manifest_id = ?, updated_at = ?
+                    WHERE project_id = ?
+                    """,
+                    (manifest_id, _now_iso(), project_id),
+                )
             conn.execute(
                 """
                 INSERT INTO source_batch_state (
@@ -1056,7 +1276,7 @@ class IntelligenceRepository:
         rows = self._store.fetchall(
             """
             SELECT c.chunk_id, c.file_path, c.symbol_id, c.kind, c.start_line, c.end_line,
-                   c.text, bm25(code_chunks_fts) AS score
+                   c.text, c.evidence_id, c.evidence_json, bm25(code_chunks_fts) AS score
             FROM code_chunks_fts
             JOIN code_chunks c ON c.chunk_id = code_chunks_fts.chunk_id
             WHERE code_chunks_fts MATCH ?
@@ -1072,27 +1292,22 @@ class IntelligenceRepository:
             allowed = {p.replace("\\", "/") for p in path_filter}
 
         out: list[dict[str, Any]] = []
-        seen_symbols: set[str] = set()
+        seen_chunks: set[str] = set()
         for row in rows:
             path = str(row["file_path"]).replace("\\", "/")
             if allowed is not None and path not in allowed:
                 continue
+            cid = row["chunk_id"]
+            if cid in seen_chunks:
+                continue
+            seen_chunks.add(cid)
+            item: dict[str, Any] = {}
             sid = row["symbol_id"]
             if sid:
-                if sid in seen_symbols:
-                    continue
-                seen_symbols.add(sid)
                 symbol = self.get_symbol(project_id, sid)
-                if not symbol:
-                    continue
-                item = dict(symbol)
-                # bm25 is lower=better; invert lightly for fusion ranking lists
-                raw = float(row["score"] or 0.0)
-                item["score"] = 1.0 / (1.0 + abs(raw))
-                item["chunk_kind"] = row["kind"]
-                out.append(item)
+                if symbol:
+                    item.update(symbol)
             else:
-                # file_overview → promote module or first symbol in file
                 module_rows = self._store.fetchall(
                     """
                     SELECT * FROM symbols
@@ -1102,16 +1317,27 @@ class IntelligenceRepository:
                     """,
                     (project_id, path),
                 )
-                if not module_rows:
-                    continue
-                item = dict(module_rows[0])
-                if item["symbol_id"] in seen_symbols:
-                    continue
-                seen_symbols.add(item["symbol_id"])
-                raw = float(row["score"] or 0.0)
-                item["score"] = 1.0 / (1.0 + abs(raw))
-                item["chunk_kind"] = row["kind"]
-                out.append(item)
+                if module_rows:
+                    item.update(dict(module_rows[0]))
+            raw = float(row["score"] or 0.0)
+            item.update(
+                {
+                    "hit_id": f"chunk:{cid}",
+                    "chunk_id": cid,
+                    "chunk_text": row["text"],
+                    "chunk_kind": row["kind"],
+                    "chunk_start_line": row["start_line"],
+                    "chunk_end_line": row["end_line"],
+                    "file_path": path,
+                    "symbol_id": sid,
+                    "evidence_id": row["evidence_id"],
+                    "evidence_json": json.loads(row["evidence_json"])
+                    if row["evidence_json"]
+                    else None,
+                    "score": 1.0 / (1.0 + abs(raw)),
+                }
+            )
+            out.append(item)
             if len(out) >= limit:
                 break
         return out
@@ -1362,6 +1588,21 @@ class IntelligenceRepository:
                 (_now_iso(), project_id, *symbol_ids),
             )
 
+    def mark_chunk_vectors_pending(self, project_id: str, chunk_ids: list[str]) -> None:
+        if not chunk_ids:
+            return
+        placeholders = ",".join("?" for _ in chunk_ids)
+        with self._store.connection() as conn:
+            conn.execute(
+                f"""
+                UPDATE code_chunks
+                SET vector_status = 'pending', embed_text_hash = NULL, last_seen_at = ?
+                WHERE project_id = ? AND status = 'active'
+                  AND chunk_id IN ({placeholders})
+                """,
+                (_now_iso(), project_id, *chunk_ids),
+            )
+
     def update_chunk_vector_state(
         self, project_id: str, chunk_id_value: str, *, embed_text_hash: str, status: str
     ) -> None:
@@ -1486,7 +1727,7 @@ class IntelligenceRepository:
     def list_active_code_chunks(self, project_id: str) -> list[dict[str, Any]]:
         rows = self._store.fetchall(
             """
-            SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language,
+            SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
                    embed_text_hash, vector_status
             FROM code_chunks
@@ -1497,13 +1738,46 @@ class IntelligenceRepository:
         )
         return [dict(r) for r in rows]
 
+    def list_ready_symbol_ids(self, project_id: str) -> list[str]:
+        rows = self._store.fetchall(
+            """
+            SELECT symbol_id FROM symbols
+            WHERE project_id = ? AND status = 'active' AND vector_status = 'ready'
+            """,
+            (project_id,),
+        )
+        return [str(r["symbol_id"]) for r in rows]
+
+    def list_ready_chunk_ids(self, project_id: str) -> list[str]:
+        rows = self._store.fetchall(
+            """
+            SELECT chunk_id FROM code_chunks
+            WHERE project_id = ? AND status = 'active' AND vector_status = 'ready'
+            """,
+            (project_id,),
+        )
+        return [str(r["chunk_id"]) for r in rows]
+
+    def list_chunk_ids_for_paths(self, project_id: str, paths: list[str]) -> list[str]:
+        if not paths:
+            return []
+        placeholders = ",".join("?" for _ in paths)
+        rows = self._store.fetchall(
+            f"""
+            SELECT chunk_id FROM code_chunks
+            WHERE project_id = ? AND status = 'active' AND file_path IN ({placeholders})
+            """,
+            (project_id, *paths),
+        )
+        return [str(r["chunk_id"]) for r in rows]
+
     def list_chunks_by_ids(self, project_id: str, chunk_ids: list[str]) -> list[dict[str, Any]]:
         if not chunk_ids:
             return []
         placeholders = ",".join("?" for _ in chunk_ids)
         rows = self._store.fetchall(
             f"""
-            SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language,
+            SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
                    embed_text_hash, vector_status
             FROM code_chunks
@@ -1513,6 +1787,27 @@ class IntelligenceRepository:
             (project_id, *chunk_ids),
         )
         return [dict(r) for r in rows]
+
+    def get_chunk(self, project_id: str, chunk_id_value: str) -> dict[str, Any] | None:
+        row = self._store.fetchone(
+            """
+            SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
+                   start_line, end_line, content_hash, text, index_generation,
+                   embed_text_hash, vector_status, evidence_id, evidence_json
+            FROM code_chunks
+            WHERE project_id = ? AND status = 'active' AND chunk_id = ?
+            """,
+            (project_id, chunk_id_value),
+        )
+        if row is None:
+            return None
+        result = dict(row)
+        if result.get("evidence_json"):
+            try:
+                result["evidence_json"] = json.loads(result["evidence_json"])
+            except json.JSONDecodeError:
+                result["evidence_json"] = None
+        return result
 
     def count_semantic_lag(self, project_id: str) -> int:
         with self._store.connection() as conn:
@@ -1595,6 +1890,174 @@ class IntelligenceRepository:
             (project_id,),
         )
         return [dict(r) for r in rows]
+
+    def replace_precise_index(
+        self,
+        *,
+        project_id: str,
+        index_generation: int,
+        precise_symbols: list[dict[str, Any]],
+        precise_occurrences: list[dict[str, Any]],
+    ) -> None:
+        """Atomically replace first-class SCIP precise rows for a project."""
+        from app.intelligence.hashing import sha256_text
+
+        now = _now_iso()
+        with self._store.connection() as conn:
+            conn.execute(
+                "UPDATE precise_symbols SET status = 'tombstoned' WHERE project_id = ? AND status = 'active'",
+                (project_id,),
+            )
+            conn.execute(
+                "UPDATE precise_occurrences SET status = 'tombstoned' "
+                "WHERE project_id = ? AND status = 'active'",
+                (project_id,),
+            )
+            for row in precise_symbols:
+                scip_symbol = str(row.get("scip_symbol") or "").strip()
+                if not scip_symbol:
+                    continue
+                precise_id = sha256_text(f"{project_id}|precise|{scip_symbol}")
+                conn.execute(
+                    """
+                    INSERT INTO precise_symbols (
+                        precise_id, project_id, scip_symbol, display_name, kind,
+                        package_name, file_path, start_line, end_line,
+                        mapped_symbol_id, tool_name, status, index_generation, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                    ON CONFLICT(precise_id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        kind = excluded.kind,
+                        package_name = excluded.package_name,
+                        file_path = excluded.file_path,
+                        start_line = excluded.start_line,
+                        end_line = excluded.end_line,
+                        mapped_symbol_id = excluded.mapped_symbol_id,
+                        tool_name = excluded.tool_name,
+                        status = 'active',
+                        index_generation = excluded.index_generation,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (
+                        precise_id,
+                        project_id,
+                        scip_symbol,
+                        row.get("display_name"),
+                        row.get("kind"),
+                        row.get("package_name"),
+                        row.get("file_path"),
+                        row.get("start_line"),
+                        row.get("end_line"),
+                        row.get("mapped_symbol_id"),
+                        row.get("tool_name"),
+                        index_generation,
+                        now,
+                    ),
+                )
+            for row in precise_occurrences:
+                scip_symbol = str(row.get("scip_symbol") or "").strip()
+                file_path = str(row.get("file_path") or "").strip()
+                start_line = int(row.get("start_line") or 0)
+                if not scip_symbol or not file_path or start_line <= 0:
+                    continue
+                end_line = int(row.get("end_line") or start_line)
+                roles = int(row.get("roles") or 0)
+                is_def = 1 if row.get("is_definition") else 0
+                occurrence_id = sha256_text(
+                    f"{project_id}|occ|{scip_symbol}|{file_path}|{start_line}|{end_line}|{roles}"
+                )
+                conn.execute(
+                    """
+                    INSERT INTO precise_occurrences (
+                        occurrence_id, project_id, scip_symbol, file_path,
+                        start_line, end_line, roles, is_definition,
+                        status, index_generation, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                    ON CONFLICT(occurrence_id) DO UPDATE SET
+                        status = 'active',
+                        index_generation = excluded.index_generation,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (
+                        occurrence_id,
+                        project_id,
+                        scip_symbol,
+                        file_path,
+                        start_line,
+                        end_line,
+                        roles,
+                        is_def,
+                        index_generation,
+                        now,
+                    ),
+                )
+
+    def list_precise_symbols(self, project_id: str, *, limit: int = 500) -> list[dict[str, Any]]:
+        rows = self._store.fetchall(
+            """
+            SELECT precise_id, scip_symbol, display_name, kind, package_name,
+                   file_path, start_line, end_line, mapped_symbol_id, tool_name
+            FROM precise_symbols
+            WHERE project_id = ? AND status = 'active'
+            ORDER BY file_path, start_line
+            LIMIT ?
+            """,
+            (project_id, limit),
+        )
+        return [dict(r) for r in rows]
+
+    def list_precise_occurrences(
+        self,
+        project_id: str,
+        *,
+        scip_symbol: str | None = None,
+        file_path: str | None = None,
+        definitions_only: bool = False,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses = ["project_id = ?", "status = 'active'"]
+        params: list[Any] = [project_id]
+        if scip_symbol:
+            clauses.append("scip_symbol = ?")
+            params.append(scip_symbol)
+        if file_path:
+            clauses.append("file_path = ?")
+            params.append(file_path)
+        if definitions_only:
+            clauses.append("is_definition = 1")
+        params.append(limit)
+        rows = self._store.fetchall(
+            f"""
+            SELECT occurrence_id, scip_symbol, file_path, start_line, end_line,
+                   roles, is_definition
+            FROM precise_occurrences
+            WHERE {' AND '.join(clauses)}
+            ORDER BY file_path, start_line
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+        return [dict(r) for r in rows]
+
+    def count_precise_coverage(self, project_id: str) -> dict[str, int]:
+        sym = self._store.fetchone(
+            "SELECT COUNT(*) AS c FROM precise_symbols WHERE project_id = ? AND status = 'active'",
+            (project_id,),
+        )
+        occ = self._store.fetchone(
+            "SELECT COUNT(*) AS c FROM precise_occurrences WHERE project_id = ? AND status = 'active'",
+            (project_id,),
+        )
+        mapped = self._store.fetchone(
+            "SELECT COUNT(*) AS c FROM precise_symbols "
+            "WHERE project_id = ? AND status = 'active' AND mapped_symbol_id IS NOT NULL",
+            (project_id,),
+        )
+        return {
+            "precise_symbol_count": int(sym["c"] if sym else 0),
+            "precise_occurrence_count": int(occ["c"] if occ else 0),
+            "mapped_precise_symbol_count": int(mapped["c"] if mapped else 0),
+        }
 
     def update_communities(self, project_id: str, communities: dict[str, int]) -> None:
         with self._store.connection() as conn:
