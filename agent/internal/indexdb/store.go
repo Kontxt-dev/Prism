@@ -73,28 +73,28 @@ func (s *Store) SaveSyncState(projectID, rootPath string, generation, batchSeq i
 	return err
 }
 
-func (s *Store) LoadSyncState(projectID string) (generation, batchSeq int, hashes map[string]string, err error) {
+func (s *Store) LoadSyncState(projectID string) (generation, batchSeq int, merkleRoot string, hashes map[string]string, err error) {
 	hashes = map[string]string{}
-	row := s.db.QueryRow(`SELECT generation, batch_seq FROM sync_state WHERE project_id = ?`, projectID)
-	if err = row.Scan(&generation, &batchSeq); err != nil {
+	row := s.db.QueryRow(`SELECT generation, batch_seq, merkle_root FROM sync_state WHERE project_id = ?`, projectID)
+	if err = row.Scan(&generation, &batchSeq, &merkleRoot); err != nil {
 		if err == sql.ErrNoRows {
-			return 0, 0, hashes, nil
+			return 0, 0, "", hashes, nil
 		}
-		return 0, 0, nil, err
+		return 0, 0, "", nil, err
 	}
 	rows, err := s.db.Query(`SELECT path, content_hash FROM file_hashes WHERE project_id = ?`, projectID)
 	if err != nil {
-		return generation, batchSeq, hashes, err
+		return generation, batchSeq, merkleRoot, hashes, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var path, hash string
 		if err := rows.Scan(&path, &hash); err != nil {
-			return generation, batchSeq, hashes, err
+			return generation, batchSeq, merkleRoot, hashes, err
 		}
 		hashes[path] = hash
 	}
-	return generation, batchSeq, hashes, rows.Err()
+	return generation, batchSeq, merkleRoot, hashes, rows.Err()
 }
 
 func (s *Store) UpsertFileHash(projectID, path, hash string) error {

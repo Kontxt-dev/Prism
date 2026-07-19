@@ -23,6 +23,7 @@ from app.services.github_service import GitHubService
 from app.services.gpt_integration_service import GPTIntegrationService
 from app.services.project_service import ProjectService
 from app.services.user_service import UserService
+from app.work.adapters.jira.service import JiraService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _device_bearer = HTTPBearer(auto_error=False)
@@ -59,15 +60,26 @@ def get_extension_device_service(
     return ExtensionDeviceService(device_repository)
 
 
+def get_jira_service(
+    oauth_repository: OAuthConnectionRepository = Depends(get_oauth_connection_repository),
+) -> JiraService:
+    return JiraService(oauth_repository)
+
+
 def get_connector_service(
     github_service: GitHubService = Depends(get_github_service),
+    jira_service: JiraService = Depends(get_jira_service),
     project_repository: ProjectRepository = Depends(get_project_repository),
     extension_device_repository: ExtensionDeviceRepository = Depends(get_extension_device_repository),
 ) -> ConnectorService:
     return ConnectorService(
+        
         github_service=github_service,
+       
+        jira_service=jira_service,
         project_repository=project_repository,
         extension_device_repository=extension_device_repository,
+    ,
     )
 
 

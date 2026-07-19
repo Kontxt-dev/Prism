@@ -3,16 +3,16 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
 from fastapi.responses import RedirectResponse
 
-from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user
+from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
 from app.api.intelligence_dependencies import (
     get_agent_device_service,
     get_connector_service,
     get_github_service,
-    get_project_repository,
+    get_jira_service,
     get_project_service,
 )
-from app.repositories.project_repository import ProjectRepository
 from app.config import settings
+from app.core.paths import normalize_agent_host_path
 from app.db.models.user import User
 from app.schemas.connectors import (
     ConnectorStatus,
@@ -21,12 +21,15 @@ from app.schemas.connectors import (
     GitHubRepoItem,
     LinkAgentRequest,
 )
+from app.schemas.work import JiraAuthorizeResponse, JiraProjectItem, JiraSiteItem
 from app.schemas.intelligence import ProjectResponse
 from app.services.agent_device_service import AgentDeviceService
 from app.services.connector_service import ConnectorService
 from app.services.github_service import GitHubService
 from app.services.project_service import ProjectService
-from app.tasks.github_tasks import run_github_index
+from app.tasks.github_tasks import schedule_github_index
+from app.work.adapters.jira.service import JiraService
+from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/connectors", tags=["connectors"])
 
@@ -90,7 +93,7 @@ async def create_github_project(
     _rate_limit: None = Depends(enforce_auth_write_rate_limit),
     current_user: User = Depends(get_current_user),
     connector_service: ConnectorService = Depends(get_connector_service),
-    project_repository: ProjectRepository = Depends(get_project_repository),
+    session: AsyncSession = Depends(get_db),
 ) -> ProjectResponse:
     project = await connector_service.create_github_project(
         user_id=current_user.id,
@@ -99,15 +102,16 @@ async def create_github_project(
         name=body.name,
         device_id=body.device_id,
     )
-    await project_repository.session.commit()
+    # BackgroundTasks can start before get_db's teardown commit; flush visibility first.
+    await session.commit()
     background_tasks.add_task(
-        run_github_index,
+        schedule_github_index,
         project.id,
         current_user.id,
         body.repo_full_name,
         project.github_default_branch or "main",
     )
-    return ProjectResponse.model_validate(project)
+    return ProjectResponse.from_project(project)
 
 
 @router.post("/projects/{project_id}/link-agent", response_model=ProjectResponse)
@@ -130,6 +134,58 @@ async def link_agent_to_project(
     await device_service.queue_index_command(
         device_id=body.device_id,
         project_id=project.id,
-        root_path=project.host_root_path or project.root_path,
+        root_path=normalize_agent_host_path(project.host_root_path or project.root_path),
     )
-    return ProjectResponse.model_validate(project)
+    return ProjectResponse.from_project(project)
+
+
+@router.get("/jira/authorize", response_model=JiraAuthorizeResponse)
+async def jira_authorize(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    jira_service: JiraService = Depends(get_jira_service),
+) -> JiraAuthorizeResponse:
+    url = await jira_service.create_authorize_url(current_user.id)
+    return JiraAuthorizeResponse(authorize_url=url)
+
+
+@router.get("/jira/callback")
+async def jira_callback(
+    code: str,
+    state: str,
+    jira_service: JiraService = Depends(get_jira_service),
+    _db: AsyncSession = Depends(get_db),
+) -> RedirectResponse:
+    user_id = await jira_service.consume_oauth_state(state)
+    await jira_service.exchange_code(user_id=user_id, code=code, state=state)
+    return RedirectResponse(url=f"{settings.frontend_url}/app/connections/jira?connected=1")
+
+
+@router.delete("/jira", status_code=status.HTTP_204_NO_CONTENT)
+async def jira_disconnect(
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    jira_service: JiraService = Depends(get_jira_service),
+) -> None:
+    await jira_service.disconnect(current_user.id)
+
+
+@router.get("/jira/sites", response_model=list[JiraSiteItem])
+async def jira_list_sites(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    jira_service: JiraService = Depends(get_jira_service),
+) -> list[JiraSiteItem]:
+    sites = await jira_service.list_sites(current_user.id)
+    return [JiraSiteItem(**site) for site in sites]
+
+
+@router.get("/jira/projects", response_model=list[JiraProjectItem])
+async def jira_list_projects(
+    cloud_id: str = Query(..., min_length=1),
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    jira_service: JiraService = Depends(get_jira_service),
+) -> list[JiraProjectItem]:
+    projects = await jira_service.list_projects(current_user.id, cloud_id)
+    return [JiraProjectItem(**project) for project in projects]

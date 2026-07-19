@@ -7,6 +7,8 @@ from uuid import UUID
 from app.core.enums import IndexStatus
 from app.core.logging import get_logger
 from app.db.session import async_session_factory
+from app.index.enrichment_queue import schedule_project_enrichment
+from app.index.scan_queue import enqueue_github_index, mark_job_failed, mark_job_skipped
 from app.intelligence.dependencies import get_intelligence_repository
 from app.intelligence.services import IngestService, ScanService
 from app.repositories.oauth_connection_repository import OAuthConnectionRepository
@@ -15,8 +17,31 @@ from app.services.github_service import GitHubService
 
 logger = get_logger(__name__)
 
-_PROJECT_LOOKUP_ATTEMPTS = 12
+# Defense in depth if a caller schedules before commit; primary fix is explicit commit.
+_PROJECT_LOOKUP_ATTEMPTS = 40
 _PROJECT_LOOKUP_DELAY_SEC = 0.25
+# Keep strong refs so fire-and-forget enqueue tasks are not GC'd mid-flight.
+_pending_index_tasks: set[asyncio.Task] = set()
+
+
+def _track_task(task: asyncio.Task) -> None:
+    _pending_index_tasks.add(task)
+
+    def _done(done: asyncio.Task) -> None:
+        _pending_index_tasks.discard(done)
+        if done.cancelled():
+            return
+        exc = done.exception()
+        if exc is not None:
+            logger.error("github.index_task_crashed", error=str(exc))
+
+    task.add_done_callback(_done)
+
+
+def _indexing_disabled() -> bool:
+    import os
+
+    return os.getenv("PRISM_DISABLE_BACKGROUND_SCAN") == "1"
 
 
 async def _wait_for_project(project_id: UUID) -> bool:
@@ -40,9 +65,19 @@ async def _mark_index_failed(project_id: UUID, error: str) -> None:
         row = await ProjectRepository(session).get_by_id(project_id)
         if row is None:
             return
+        if row.index_status == IndexStatus.CANCELLED.value:
+            return
         row.index_status = IndexStatus.FAILED.value
         row.index_error = error[:2000]
         await session.commit()
+
+
+async def _is_cancelled(project_id: UUID) -> bool:
+    async with async_session_factory() as session:
+        project = await ProjectRepository(session).get_by_id(project_id)
+        if project is None:
+            return True
+        return project.index_status == IndexStatus.CANCELLED.value
 
 
 async def run_github_index(
@@ -50,19 +85,31 @@ async def run_github_index(
     user_id: UUID,
     repo_full_name: str,
     branch: str,
-) -> None:
+    *,
+    force: bool = False,
+    job_id: UUID | None = None,
+    expected_sha: str | None = None,
+) -> str:
+    """Clone/pull + structural index. Returns outcome: completed|skipped|cancelled|failed."""
     logger.info(
         "github.index_started",
         project_id=str(project_id),
         repo=repo_full_name,
         branch=branch,
+        force=force,
     )
 
     if not await _wait_for_project(project_id):
         message = "Project was not visible in the database before indexing could start"
         logger.error("github.index_project_missing", project_id=str(project_id))
         await _mark_index_failed(project_id, message)
-        return
+        if job_id is not None:
+            await mark_job_failed(job_id, message)
+        return "failed"
+    if await _is_cancelled(project_id):
+        if job_id is not None:
+            await mark_job_skipped(job_id, "Project indexing cancelled")
+        return "cancelled"
 
     try:
         async with async_session_factory() as session:
@@ -72,6 +119,36 @@ async def run_github_index(
             project = await projects.get_by_id(project_id)
             if project is None:
                 raise RuntimeError("Project disappeared before clone could start")
+            if project.index_status == IndexStatus.CANCELLED.value:
+                if job_id is not None:
+                    await mark_job_skipped(job_id, "Project indexing cancelled")
+                return "cancelled"
+
+            remote_sha = expected_sha or await github.resolve_remote_head(
+                user_id=user_id,
+                repo_full_name=repo_full_name,
+                branch=branch,
+            )
+            prior_sha = project.remote_head_sha
+            has_index = int(project.symbol_count or 0) > 0 or int(project.file_count or 0) > 0
+            if (
+                not force
+                and remote_sha
+                and prior_sha
+                and prior_sha == remote_sha
+                and has_index
+            ):
+                project.last_synced_at = datetime.now(UTC)
+                project.index_error = None
+                await session.commit()
+                logger.info(
+                    "github.index_skipped_unchanged",
+                    project_id=str(project_id),
+                    sha=remote_sha,
+                )
+                if job_id is not None:
+                    await mark_job_skipped(job_id, f"HEAD unchanged at {remote_sha}")
+                return "skipped"
 
             clone_root, head_sha = await github.clone_or_pull(
                 user_id=user_id,
@@ -80,7 +157,6 @@ async def run_github_index(
                 branch=branch,
             )
             project.root_path = str(clone_root)
-            project.remote_head_sha = head_sha
             project.index_status = IndexStatus.INDEXING_STRUCTURAL.value
             project.index_error = None
             await session.commit()
@@ -94,27 +170,75 @@ async def run_github_index(
             and (not row.get("remote_hash") or row["local_hash"] != row["remote_hash"])
         }
 
+        changed_paths: set[str] | None = None
+        deleted_paths: list[str] = []
+        renames: list[dict[str, str]] = []
+        if prior_sha and head_sha and not force and prior_sha != head_sha:
+            changed_paths, deleted_paths, renames = await github.diff_paths(
+                repo_path=clone_root, base_sha=prior_sha, head_sha=head_sha
+            )
+            if skip_paths and changed_paths is not None:
+                changed_paths = {p for p in changed_paths if p not in skip_paths}
+                deleted_paths = [p for p in deleted_paths if p not in skip_paths]
+                renames = [
+                    r
+                    for r in renames
+                    if r["from_path"] not in skip_paths and r["to_path"] not in skip_paths
+                ]
+        parsed_files = list(changed_paths) if changed_paths is not None else None
+
         payload = ScanService().build_index_payload(
             project_id=project_id,
             root_path=str(clone_root),
+            parsed_files=parsed_files,
             provenance="remote",
             skip_paths=skip_paths,
         )
+        if await _is_cancelled(project_id):
+            if job_id is not None:
+                await mark_job_skipped(job_id, "Project indexing cancelled")
+            return "cancelled"
+        if parsed_files is not None and not payload["files"] and not deleted_paths and not renames:
+            async with async_session_factory() as update_session:
+                upd = ProjectRepository(update_session)
+                row = await upd.get_by_id(project_id)
+                if row is not None:
+                    row.remote_head_sha = head_sha
+                    row.last_synced_at = datetime.now(UTC)
+                    row.index_error = None
+                    await update_session.commit()
+            logger.info(
+                "github.index_skipped_no_changes",
+                project_id=str(project_id),
+                sha=head_sha,
+            )
+            if job_id is not None:
+                await mark_job_skipped(job_id, f"No file changes at {head_sha}")
+            return "skipped"
+        index_generation, batch_seq = intel_repo.allocate_next_index(
+            str(project_id), source_stream="github"
+        )
         ingest = IngestService(intel_repo)
-        file_count, symbol_count = await ingest.apply_batch(
+        file_count, symbol_count = ingest.apply_structural_batch(
             project_id=project_id,
-            batch_seq=1,
+            batch_seq=batch_seq,
             merkle_root=payload["merkle_root"],
-            index_generation=1,
+            index_generation=index_generation,
             status=IndexStatus.READY_STRUCTURAL.value,
-            deleted_paths=[],
+            deleted_paths=deleted_paths,
             deleted_symbol_ids=[],
-            renames=[],
+            renames=renames,
             files=payload["files"],
             symbols=payload["symbols"],
             edges=payload["edges"],
-            vectors=[],
+            source_stream="github",
+            file_sources=payload.get("file_sources"),
+            precise_symbols=payload.get("precise_symbols"),
+            precise_occurrences=payload.get("precise_occurrences"),
+            replace_snapshot=parsed_files is None,
         )
+        if ingest.last_retired_symbol_ids:
+            await ingest._delete_vectors(ingest.last_retired_symbol_ids)
 
         async with async_session_factory() as update_session:
             upd = ProjectRepository(update_session)
@@ -122,60 +246,100 @@ async def run_github_index(
             if row is None:
                 raise RuntimeError("Project disappeared after structural indexing")
             row.merkle_root = payload["merkle_root"]
-            row.index_generation = 1
+            row.remote_head_sha = head_sha
+            row.index_generation = index_generation
             row.file_count = file_count
             row.symbol_count = symbol_count
-            row.index_status = IndexStatus.READY_STRUCTURAL.value
+            row.index_status = IndexStatus.INDEXING_STRUCTURAL.value
             row.last_synced_at = datetime.now(UTC)
             await update_session.commit()
 
-        await ingest.apply_batch(
-            project_id=project_id,
-            batch_seq=2,
-            merkle_root=payload["merkle_root"],
-            index_generation=2,
-            status=IndexStatus.READY_SEMANTIC.value,
-            deleted_paths=[],
-            deleted_symbol_ids=[],
-            renames=[],
-            files=[],
-            symbols=payload["symbols"],
-            edges=[],
-            vectors=[],
+        await schedule_project_enrichment(
+            project_id, index_generation=index_generation, batch_seq=batch_seq
         )
-
-        async with async_session_factory() as final_session:
-            fin = ProjectRepository(final_session)
-            row = await fin.get_by_id(project_id)
-            if row is None:
-                raise RuntimeError("Project disappeared after semantic indexing")
-            row.index_status = IndexStatus.READY_SEMANTIC.value
-            row.index_generation = 2
-            row.last_synced_at = datetime.now(UTC)
-            await final_session.commit()
 
         from app.intelligence.reconcile import IndexReconcileService
 
         IndexReconcileService(get_intelligence_repository()).reconcile(project_id)
+
+        async with async_session_factory() as feedback_session:
+            from app.work.github_feedback import GitHubWorkFeedbackScanner
+
+            scanner = GitHubWorkFeedbackScanner(
+                feedback_session,
+                github=GitHubService(OAuthConnectionRepository(feedback_session)),
+                projects=ProjectRepository(feedback_session),
+            )
+            await scanner.scan_project(project_id, user_id)
+            await feedback_session.commit()
+
         logger.info(
             "github.index_completed",
             project_id=str(project_id),
             file_count=file_count,
             symbol_count=symbol_count,
         )
+        return "completed"
     except Exception as exc:
         logger.exception("github.index_failed", project_id=str(project_id))
         await _mark_index_failed(project_id, str(exc))
+        if job_id is not None:
+            await mark_job_failed(job_id, str(exc))
+        return "failed"
 
 
-def schedule_github_index(
+async def schedule_github_index(
     project_id: UUID,
     user_id: UUID,
     repo_full_name: str,
     branch: str,
+    *,
+    force: bool = False,
+    target_sha: str | None = None,
 ) -> None:
-    import os
-
-    if os.getenv("PRISM_DISABLE_BACKGROUND_SCAN") == "1":
+    """Enqueue GitHub indexing on the scan worker (durable Redis job)."""
+    if _indexing_disabled():
         return
-    asyncio.create_task(run_github_index(project_id, user_id, repo_full_name, branch))
+    await enqueue_github_index(
+        project_id=project_id,
+        user_id=user_id,
+        repo_full_name=repo_full_name,
+        branch=branch,
+        force=force,
+        target_sha=target_sha,
+    )
+
+
+def spawn_github_index(
+    project_id: UUID,
+    user_id: UUID,
+    repo_full_name: str,
+    branch: str,
+    *,
+    force: bool = False,
+    target_sha: str | None = None,
+) -> None:
+    """Non-blocking enqueue from an already-running event loop (e.g. service layer)."""
+    if _indexing_disabled():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        logger.error(
+            "github.index_spawn_no_loop",
+            project_id=str(project_id),
+            repo=repo_full_name,
+        )
+        return
+    task = loop.create_task(
+        enqueue_github_index(
+            project_id=project_id,
+            user_id=user_id,
+            repo_full_name=repo_full_name,
+            branch=branch,
+            force=force,
+            target_sha=target_sha,
+        ),
+        name=f"github-index-enqueue:{project_id}",
+    )
+    _track_task(task)

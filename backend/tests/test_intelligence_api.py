@@ -1,10 +1,10 @@
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
 
 from app.intelligence.hashing import sha256_text, symbol_id
+from app.index.structural_queue import process_structural_queue_once
 from tests.conftest import auth_headers, register_user
 
 
@@ -100,10 +100,10 @@ async def test_pair_agent_and_ingest_batch(client: AsyncClient, tmp_path: Path):
         headers={"Authorization": f"Bearer {device_token}"},
         json=batch,
     )
-    assert ingest.status_code == 200
+    assert ingest.status_code == 202
+    assert await process_structural_queue_once() is True
     body = ingest.json()
     assert body["applied"] is True
-    assert body["symbol_count"] == 1
 
     status = await client.get(
         f"/api/v1/registry/projects/{project_id}/status",
@@ -162,6 +162,7 @@ async def test_resolve_symbol_and_search(client: AsyncClient, tmp_path: Path):
             },
         },
     )
+    assert await process_structural_queue_once() is True
 
     resolved = await client.get(
         f"/api/v1/intelligence/projects/{project_id}/symbols/resolve",
@@ -217,8 +218,8 @@ async def test_agent_files_only_batch_enriches_symbols(client: AsyncClient, tmp_
             },
         },
     )
-    assert ingest.status_code == 200
-    assert ingest.json()["symbol_count"] >= 1
+    assert ingest.status_code == 202
+    assert await process_structural_queue_once() is True
 
     search = await client.get(
         f"/api/v1/intelligence/projects/{project_id}/search",
@@ -251,3 +252,41 @@ async def test_agent_batch_rejects_user_token(client: AsyncClient, tmp_path: Pat
         },
     )
     assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_reindex_project_returns_200_with_timestamps(
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    monkeypatch.setattr(
+        "app.tasks.index_tasks.schedule_initial_scan",
+        AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "app.tasks.index_tasks.spawn_initial_scan",
+        MagicMock(),
+    )
+
+    _, token, _, _ = await register_user(client)
+    repo = _sample_repo(tmp_path)
+    created = await client.post(
+        "/api/v1/registry/projects",
+        headers=auth_headers(token),
+        json={"name": "Reindex Me", "root_path": str(repo)},
+    )
+    project_id = created.json()["id"]
+
+    reindexed = await client.post(
+        f"/api/v1/registry/projects/{project_id}/reindex",
+        headers=auth_headers(token),
+    )
+
+    assert reindexed.status_code == 200, reindexed.text
+    body = reindexed.json()
+    assert body["index_status"] == "indexing_structural"
+    assert body["created_at"]
+    assert body["updated_at"]

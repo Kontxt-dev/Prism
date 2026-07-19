@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.config import settings
 from app.db.base import Base
-from app.db.models import User  # noqa: F401 — register metadata
+from app.db.models import IndexJob, User  # noqa: F401 — register metadata
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url)

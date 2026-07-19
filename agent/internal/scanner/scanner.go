@@ -10,18 +10,52 @@ import (
 	"github.com/prism-app/prism-agent/internal/hashutil"
 )
 
+const maxFiles = 50000
+const maxFileBytes = 2 * 1024 * 1024
+
 var defaultIgnoreDirs = map[string]struct{}{
 	".git": {}, ".hg": {}, ".svn": {}, "node_modules": {}, "__pycache__": {},
 	".venv": {}, "venv": {}, "dist": {}, "build": {}, ".next": {}, "target": {},
 	".idea": {}, ".cursor": {}, "coverage": {}, ".pytest_cache": {},
+	".mypy_cache": {}, ".ruff_cache": {},
 }
 
+// Canonical language map shared with backend scanner.py.
 var languageExtensions = map[string]string{
 	".py": "python", ".js": "javascript", ".jsx": "javascript",
 	".ts": "typescript", ".tsx": "typescript", ".go": "go",
 	".rs": "rust", ".java": "java", ".rb": "ruby", ".php": "php",
 	".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".hpp": "cpp",
 	".cs": "csharp", ".kt": "kotlin", ".kts": "kotlin", ".scala": "scala",
+	".md": "markdown", ".rst": "restructuredtext", ".txt": "text",
+	".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml",
+	".xml": "xml", ".sql": "sql", ".sh": "shell", ".bash": "shell", ".zsh": "shell",
+	".tf": "terraform", ".proto": "protobuf", ".graphql": "graphql", ".gql": "graphql",
+	".env": "dotenv",
+}
+
+var documentBasenames = map[string]string{
+	"dockerfile": "dockerfile", "makefile": "makefile", "cmakelists.txt": "cmake",
+	"docker-compose.yml": "yaml", "docker-compose.yaml": "yaml",
+	"compose.yml": "yaml", "compose.yaml": "yaml",
+	".env": "dotenv", ".env.local": "dotenv", ".env.example": "dotenv",
+	"pyproject.toml": "toml", "cargo.toml": "toml",
+	"package.json": "json", "tsconfig.json": "json",
+}
+
+func detectLanguage(rel string) string {
+	base := strings.ToLower(filepath.Base(rel))
+	if lang, ok := documentBasenames[base]; ok {
+		return lang
+	}
+	if strings.HasPrefix(base, ".env.") {
+		return "dotenv"
+	}
+	if strings.HasPrefix(base, "dockerfile") {
+		return "dockerfile"
+	}
+	ext := strings.ToLower(filepath.Ext(rel))
+	return languageExtensions[ext]
 }
 
 type FileRecord struct {
@@ -35,9 +69,14 @@ type ScanResult struct {
 	Skip  int
 }
 
+type ignoreSpec struct {
+	prefix   string
+	patterns []string
+}
+
 func Scan(root string) (ScanResult, error) {
 	root = filepath.Clean(root)
-	specs, _ := loadGitignore(root)
+	specs, _ := loadIgnoreSpecs(root)
 	result := ScanResult{}
 
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -58,9 +97,14 @@ func Scan(root string) (ScanResult, error) {
 			if _, skip := defaultIgnoreDirs[name]; skip {
 				return filepath.SkipDir
 			}
-			if ignored(rel+"/", specs) {
+			if ignored(rel+"/", specs) || ignored(rel, specs) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+
+		base := entry.Name()
+		if base == ".gitignore" || base == ".cursorignore" || base == ".prismignore" {
 			return nil
 		}
 
@@ -73,19 +117,28 @@ func Scan(root string) (ScanResult, error) {
 		if err != nil {
 			return err
 		}
-		if info.Size() > 2*1024*1024 {
+		if info.Size() > maxFileBytes {
 			result.Skip++
 			return nil
 		}
 
-		hash, err := hashutil.SHA256File(path)
+		lang := detectLanguage(rel)
+		if lang == "" {
+			result.Skip++
+			return nil
+		}
+
+		if len(result.Files) >= maxFiles {
+			result.Skip++
+			return nil
+		}
+
+		hash, err := hashutil.SHA256NormalizedFile(path)
 		if err != nil {
 			result.Skip++
 			return nil
 		}
 
-		ext := strings.ToLower(filepath.Ext(rel))
-		lang := languageExtensions[ext]
 		result.Files = append(result.Files, FileRecord{
 			Path:        rel,
 			ContentHash: hash,
@@ -96,13 +149,46 @@ func Scan(root string) (ScanResult, error) {
 	return result, err
 }
 
-func loadGitignore(root string) ([]string, error) {
-	path := filepath.Join(root, ".gitignore")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil
-	}
-	lines := strings.Split(string(data), "\n")
+func loadIgnoreSpecs(root string) ([]ignoreSpec, error) {
+	var specs []ignoreSpec
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry == nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			name := entry.Name()
+			if _, skip := defaultIgnoreDirs[name]; skip && path != root {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		base := entry.Name()
+		if base != ".gitignore" && base != ".cursorignore" && base != ".prismignore" {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		relDir, err := filepath.Rel(root, filepath.Dir(path))
+		if err != nil {
+			return nil
+		}
+		prefix := ""
+		if relDir != "." {
+			prefix = filepath.ToSlash(relDir)
+		}
+		patterns := parseIgnorePatterns(string(data))
+		if len(patterns) > 0 {
+			specs = append(specs, ignoreSpec{prefix: prefix, patterns: patterns})
+		}
+		return nil
+	})
+	return specs, nil
+}
+
+func parseIgnorePatterns(data string) []string {
+	lines := strings.Split(data, "\n")
 	var patterns []string
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
@@ -111,13 +197,26 @@ func loadGitignore(root string) ([]string, error) {
 		}
 		patterns = append(patterns, line)
 	}
-	return patterns, nil
+	return patterns
 }
 
-func ignored(path string, patterns []string) bool {
-	for _, pattern := range patterns {
-		if matched, _ := doublestar.Match(pattern, path); matched {
-			return true
+func ignored(path string, specs []ignoreSpec) bool {
+	for _, spec := range specs {
+		local := path
+		if spec.prefix != "" {
+			if path == spec.prefix || strings.HasPrefix(path, spec.prefix+"/") {
+				local = strings.TrimPrefix(path[len(spec.prefix):], "/")
+			} else {
+				continue
+			}
+		}
+		for _, pattern := range spec.patterns {
+			if matched, _ := doublestar.Match(pattern, local); matched {
+				return true
+			}
+			if matched, _ := doublestar.Match(pattern, path); matched {
+				return true
+			}
 		}
 	}
 	return false

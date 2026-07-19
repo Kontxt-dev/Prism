@@ -18,12 +18,14 @@ import {
 } from "lucide-react";
 import { EmptyState, PageHeader } from "@/components/app/app-shell";
 import { AgentDownload } from "@/components/app/agent-download";
+import { WorkContextPanel } from "@/components/app/work-context-panel";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import { Input } from "@/components/ui/input";
 import {
   connectProjectFromDevice,
   createPairingCode,
+  cancelProjectIndex,
   deleteProject,
   formatApiError,
   getProjectInsights,
@@ -31,6 +33,7 @@ import {
   listAgentDevices,
   listProjects,
   reindexProject,
+  revokeAgentDevice,
   searchSymbols,
   type AgentDeviceDetail,
   type DiscoveredRepo,
@@ -46,16 +49,35 @@ import { cn } from "@/lib/utils";
 const STATUS_LABELS: Record<string, string> = {
   pending: "Pending",
   indexing_structural: "Indexing structure…",
-  ready_structural: "Structure ready",
-  indexing_semantic: "Indexing semantics…",
+  ready_structural: "Searchable",
+  indexing_semantic: "Enhancing…",
   ready_semantic: "Fully indexed",
   failed: "Failed",
+  cancelled: "Cancelled",
 };
+
+const ENRICHMENT_STAGE_LABELS: Record<string, string> = {
+  queued: "Queued",
+  summaries: "Summarizing symbols",
+  embeddings: "Embedding symbols",
+  chunk_embeddings: "Embedding code",
+  graph: "Building graph",
+  finalize: "Finalizing",
+  done: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+function enrichmentLabel(stage: string | null | undefined): string {
+  if (!stage) return "Enriching";
+  return ENRICHMENT_STAGE_LABELS[stage] ?? stage;
+}
 
 function statusBadgeClass(status: string) {
   if (status === "ready_semantic") return "badge-emerald";
   if (status === "ready_structural") return "badge-cyan";
   if (status === "failed") return "badge-red";
+  if (status === "cancelled") return "badge-muted";
   if (status.startsWith("indexing")) return "badge-amber";
   return "badge-muted";
 }
@@ -119,62 +141,82 @@ function DeviceCard({
   device,
   selected,
   onClick,
+  onRemove,
+  busy,
 }: {
   device: AgentDeviceDetail;
   selected: boolean;
   onClick: () => void;
+  onRemove?: () => void;
+  busy?: boolean;
 }) {
   const os = device.system_json?.os as string | undefined;
   const arch = device.system_json?.arch as string | undefined;
+  const repoCount = device.repos_json?.length ?? 0;
 
   return (
-    <button
-      type="button"
-      onClick={onClick}
+    <div
       className={cn(
-        "w-full rounded-2xl border p-4 text-left transition-all duration-200 ease-premium",
+        "relative w-full rounded-2xl border p-4 text-left transition-all duration-200 ease-premium",
         selected
           ? "border-cyan-400/30 bg-cyan-400/[0.06] shadow-[0_0_24px_rgba(34,211,238,0.08)]"
           : "border-white/[0.08] bg-white/[0.02] hover:border-white/[0.13] hover:bg-white/[0.04]",
       )}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div
-            className={cn(
-              "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border",
-              selected ? "border-cyan-400/20 bg-cyan-400/10" : "border-white/[0.08] bg-white/[0.04]",
-            )}
-          >
-            <Monitor className={cn("h-4 w-4", selected ? "text-cyan-300" : "text-white/40")} />
-          </div>
-          <div>
-            <p className="font-medium text-sm text-white leading-tight">
-              {device.hostname || device.name}
-            </p>
-            {(os || arch) && (
-              <p className="mt-0.5 font-mono text-[10px] text-white/35">
-                {[os, arch].filter(Boolean).join(" · ")}
-                {device.agent_version && ` · v${device.agent_version}`}
+      <button type="button" onClick={onClick} className="w-full text-left">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div
+              className={cn(
+                "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border",
+                selected ? "border-cyan-400/20 bg-cyan-400/10" : "border-white/[0.08] bg-white/[0.04]",
+              )}
+            >
+              <Monitor className={cn("h-4 w-4", selected ? "text-cyan-300" : "text-white/40")} />
+            </div>
+            <div>
+              <p className="font-medium text-sm text-white leading-tight">
+                {device.hostname || device.name}
               </p>
+              {(os || arch) && (
+                <p className="mt-0.5 font-mono text-[10px] text-white/35">
+                  {[os, arch].filter(Boolean).join(" · ")}
+                  {device.agent_version && ` · v${device.agent_version}`}
+                  {repoCount > 0 && ` · ${repoCount} repos`}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+            {device.is_online ? (
+              <>
+                <div className="dot-online" />
+                <span className="font-mono text-[10px] text-emerald-300">Online</span>
+              </>
+            ) : (
+              <>
+                <div className="dot-offline" />
+                <span className="font-mono text-[10px] text-white/30">Offline</span>
+              </>
             )}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
-          {device.is_online ? (
-            <>
-              <div className="dot-online" />
-              <span className="font-mono text-[10px] text-emerald-300">Online</span>
-            </>
-          ) : (
-            <>
-              <div className="dot-offline" />
-              <span className="font-mono text-[10px] text-white/30">Offline</span>
-            </>
-          )}
-        </div>
-      </div>
-    </button>
+      </button>
+      {!device.is_online && onRemove && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemove();
+          }}
+          className="absolute bottom-3 right-3 flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2 py-1 font-mono text-[9px] uppercase tracking-wider text-white/40 transition-colors hover:border-red-400/30 hover:bg-red-400/[0.06] hover:text-red-200 disabled:opacity-50"
+        >
+          <Trash2 className="h-3 w-3" />
+          Remove
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -233,6 +275,7 @@ function ProjectCard({
   selected,
   onClick,
   onReindex,
+  onCancel,
   onDelete,
   busy,
 }: {
@@ -240,6 +283,7 @@ function ProjectCard({
   selected: boolean;
   onClick: () => void;
   onReindex: () => void;
+  onCancel: () => void;
   onDelete: () => void;
   busy: boolean;
 }) {
@@ -309,11 +353,51 @@ function ProjectCard({
               <span className="text-amber-300/70">{project.local_ahead_count} local ahead</span>
             </>
           )}
+          {(project.semantic_lag ?? 0) > 0 && (
+            <>
+              <span className="h-px w-4 bg-white/10" />
+              <span className="text-white/40">{project.semantic_lag} semantic lag</span>
+            </>
+          )}
         </div>
+
+        {project.index_status === "indexing_semantic" && (project.enrichment_total ?? 0) > 0 && (
+          <div className="mt-3 px-0.5">
+            <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-cyan-400 transition-all duration-500"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round(
+                      ((project.enrichment_completed ?? 0) / (project.enrichment_total ?? 1)) * 100,
+                    ),
+                  )}%`,
+                }}
+              />
+            </div>
+            <p className="mt-1.5 font-mono text-[9px] uppercase tracking-wider text-white/35">
+              {enrichmentLabel(project.enrichment_stage)} — {project.enrichment_completed ?? 0}/
+              {project.enrichment_total}
+              {(project.enrichment_stage === "embeddings" ||
+                project.enrichment_stage === "chunk_embeddings" ||
+                project.enrichment_stage === "summaries") &&
+                (project.enrichment_offset ?? 0) > 0 && (
+                  <span className="text-white/25"> · offset {project.enrichment_offset}</span>
+                )}
+            </p>
+          </div>
+        )}
       </button>
 
       {selected && (
         <div className="flex items-center gap-2 border-t border-white/[0.06] px-4 py-3">
+          {indexing && (
+            <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
+              <RotateCcw className="h-3.5 w-3.5" />
+              Stop indexing
+            </Button>
+          )}
           <Button variant="ghost" size="sm" onClick={onReindex} disabled={busy}>
             <RotateCcw className="h-3.5 w-3.5" />
             Reindex
@@ -485,7 +569,17 @@ export default function ProjectsPage() {
       ]);
       setProjects(projectData);
       setDevices(deviceData);
-      if (!selectedDeviceId && deviceData.length > 0) setSelectedDeviceId(deviceData[0].id);
+      const onlineDevice = deviceData.find((d) => d.is_online);
+      if (onlineDevice) {
+        setSelectedDeviceId(onlineDevice.id);
+      } else if (!selectedDeviceId && deviceData.length > 0) {
+        setSelectedDeviceId(deviceData[0].id);
+      } else if (
+        selectedDeviceId &&
+        !deviceData.some((d) => d.id === selectedDeviceId)
+      ) {
+        setSelectedDeviceId(deviceData[0]?.id ?? null);
+      }
       if (!selectedId && projectData.length > 0) setSelectedId(projectData[0].id);
     } catch (err) {
       setError(formatApiError(err, "Failed to load"));
@@ -508,14 +602,39 @@ export default function ProjectsPage() {
   useEffect(() => {
     if (!accessToken) return;
     const interval = setInterval(() => {
-      void listAgentDevices(accessToken).then(setDevices).catch(() => undefined);
+      void listAgentDevices(accessToken)
+        .then((deviceData) => {
+          setDevices(deviceData);
+          const online = deviceData.find((d) => d.is_online);
+          if (online) {
+            setSelectedDeviceId((current) => {
+              const currentDevice = deviceData.find((d) => d.id === current);
+              if (!current || !currentDevice?.is_online) return online.id;
+              return current;
+            });
+          }
+        })
+        .catch(() => undefined);
       if (selectedId) {
         void getProjectStatus(accessToken, selectedId)
           .then((status) =>
             setProjects((prev) =>
               prev.map((p) =>
                 p.id === selectedId
-                  ? { ...p, index_status: status.index_status, file_count: status.file_count, symbol_count: status.symbol_count }
+                  ? {
+                      ...p,
+                      index_status: status.index_status,
+                      file_count: status.file_count,
+                      symbol_count: status.symbol_count,
+                      enrichment_total: status.enrichment_total,
+                      enrichment_completed: status.enrichment_completed,
+                      enrichment_stage: status.enrichment_stage,
+                      enrichment_heartbeat_at: status.enrichment_heartbeat_at,
+                      enrichment_offset: status.enrichment_offset,
+                      semantic_lag: status.semantic_lag,
+                      index_cancelled_at: status.index_cancelled_at,
+                      index_cancel_reason: status.index_cancel_reason,
+                    }
                   : p,
               ),
             ),
@@ -568,6 +687,36 @@ export default function ProjectsPage() {
       setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));
     } catch (err) {
       setError(formatApiError(err, "Failed to reindex"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancel = async (projectId: string) => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      const updated = await cancelProjectIndex(accessToken, projectId);
+      setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));
+    } catch (err) {
+      setError(formatApiError(err, "Failed to stop indexing"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteDevice = async (deviceId: string) => {
+    if (!accessToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await revokeAgentDevice(accessToken, deviceId);
+      setDevices((prev) => prev.filter((d) => d.id !== deviceId));
+      if (selectedDeviceId === deviceId) {
+        setSelectedDeviceId(null);
+      }
+    } catch (err) {
+      setError(formatApiError(err, "Failed to remove computer"));
     } finally {
       setBusy(false);
     }
@@ -775,6 +924,12 @@ export default function ProjectsPage() {
                 device={device}
                 selected={selectedDeviceId === device.id}
                 onClick={() => setSelectedDeviceId(device.id)}
+                onRemove={
+                  !device.is_online
+                    ? () => void handleDeleteDevice(device.id)
+                    : undefined
+                }
+                busy={busy}
               />
             ))}
           </div>
@@ -793,29 +948,40 @@ export default function ProjectsPage() {
             </div>
           </div>
 
-          {!selectedDevice.is_online ? (
+          {!selectedDevice.is_online && repos.length === 0 ? (
             <div className="rounded-xl border border-amber-400/20 bg-amber-400/[0.06] px-4 py-3">
               <p className="text-sm text-amber-200/80">
-                Computer is offline — open Prism Agent to bring it online.
+                Computer is offline — open Prism Agent to bring it online. If heartbeats fail,
+                check that the API URL in the agent matches your tunnel and that cloudflared is
+                running.
               </p>
             </div>
           ) : repos.length === 0 ? (
             <EmptyState
               icon={FolderGit2}
               title="No repositories found"
-              description="Prism Agent scans your home directory. Heartbeat refreshes every 30 seconds."
+              description="Prism Agent scans common project folders. Heartbeat refreshes every 15 seconds."
             />
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {repos.map((repo) => (
-                <RepoCard
-                  key={repo.path}
-                  repo={repo}
-                  onIndex={() => void handleIndexRepo(repo)}
-                  busy={busy}
-                  alreadyIndexed={indexedPaths.has(repo.path)}
-                />
-              ))}
+            <div className="space-y-4">
+              {!selectedDevice.is_online && (
+                <div className="rounded-xl border border-amber-400/20 bg-amber-400/[0.06] px-4 py-3">
+                  <p className="text-sm text-amber-200/80">
+                    Showing last known repositories — bring the agent online to index.
+                  </p>
+                </div>
+              )}
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {repos.map((repo) => (
+                  <RepoCard
+                    key={repo.path}
+                    repo={repo}
+                    onIndex={() => void handleIndexRepo(repo)}
+                    busy={busy || !selectedDevice.is_online}
+                    alreadyIndexed={indexedPaths.has(repo.path)}
+                  />
+                ))}
+              </div>
             </div>
           )}
         </section>
@@ -849,6 +1015,7 @@ export default function ProjectsPage() {
                 selected={selectedId === project.id}
                 onClick={() => setSelectedId(project.id)}
                 onReindex={() => void handleReindex(project.id)}
+                onCancel={() => void handleCancel(project.id)}
                 onDelete={() => void handleDelete(project.id)}
                 busy={busy}
               />
@@ -856,6 +1023,10 @@ export default function ProjectsPage() {
           </div>
         )}
       </section>
+
+      {selected && accessToken && (
+        <WorkContextPanel accessToken={accessToken} projectId={selected.id} />
+      )}
 
       {/* ── SEARCH ──────────────────────────────────────────── */}
       {selected && selected.symbol_count > 0 && (

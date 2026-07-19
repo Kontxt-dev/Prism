@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from uuid import UUID
 
 from app.core.enums import IndexStatus, ProjectMode, ProjectSource
@@ -8,6 +9,8 @@ from app.db.models.project import Project
 from app.repositories.extension_device_repository import ExtensionDeviceRepository
 from app.repositories.project_repository import ProjectRepository
 from app.services.github_service import GitHubService
+from app.work.adapters.jira.service import JiraService
+
 logger = get_logger(__name__)
 
 
@@ -18,8 +21,10 @@ class ConnectorService:
         github_service: GitHubService,
         project_repository: ProjectRepository,
         extension_device_repository: ExtensionDeviceRepository,
+        jira_service: JiraService | None = None,
     ) -> None:
         self._github = github_service
+        self._jira = jira_service
         self._projects = project_repository
         self._extension_devices = extension_device_repository
 
@@ -54,16 +59,29 @@ class ConnectorService:
     async def claude_status(self, user_id: UUID) -> dict:
         return await self._extension_status(user_id, "claude")
 
+    async def jira_status(self, user_id: UUID) -> dict:
+        if self._jira is None:
+            return {"provider": "jira", "configured": False, "connected": False}
+        conn = await self._jira.get_connection(user_id)
+        return {
+            "provider": "jira",
+            "configured": self._jira.is_configured(),
+            "connected": conn is not None,
+            "login": conn.external_login if conn else None,
+            "scopes": conn.scopes if conn else None,
+        }
+
     async def list_connectors(self, user_id: UUID) -> list[dict]:
         github = await self.github_status(user_id)
         chatgpt = await self.chatgpt_status(user_id)
         claude = await self.claude_status(user_id)
+        jira = await self.jira_status(user_id)
         return [
             github,
             chatgpt,
             claude,
+            jira,
             {"provider": "sentry", "configured": False, "connected": False},
-            {"provider": "jira", "configured": False, "connected": False},
             {"provider": "cursor", "configured": False, "connected": False},
         ]
 
@@ -100,6 +118,7 @@ class ConnectorService:
         )
         project = await self._projects.add(project)
         project.root_path = str(self._github.clone_path(user_id, project.id))
+        project.updated_at = datetime.now(UTC)
         await self._projects.session.flush()
 
         from app.intelligence.dependencies import get_intelligence_repository
@@ -121,7 +140,7 @@ class ConnectorService:
         device_id: UUID,
         host_root_path: str,
     ) -> Project:
-        from pathlib import Path
+        from app.core.paths import normalize_agent_host_path
 
         project = await self._projects.get_by_id_for_user(project_id, user_id)
         if project is None:
@@ -133,9 +152,10 @@ class ConnectorService:
 
             raise ValidationError("Project is not linked to a GitHub repository")
 
-        normalized = str(Path(host_root_path).resolve())
+        normalized = normalize_agent_host_path(host_root_path)
         project.device_id = device_id
         project.host_root_path = normalized
         project.index_mode = ProjectMode.HYBRID.value
+        project.updated_at = datetime.now(UTC)
         await self._projects.session.flush()
         return await self._loaded_project(project)

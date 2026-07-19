@@ -1,7 +1,13 @@
+from __future__ import annotations
+
 from datetime import datetime
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    from app.db.models.project import Project
 
 
 class ProjectCreateRequest(BaseModel):
@@ -36,9 +42,51 @@ class ProjectResponse(BaseModel):
     index_generation: int
     file_count: int
     symbol_count: int
+    enrichment_total: int = 0
+    enrichment_completed: int = 0
+    enrichment_stage: str | None = None
+    enrichment_heartbeat_at: datetime | None = None
+    enrichment_offset: int = 0
+    semantic_lag: int = 0
+    index_cancelled_at: datetime | None = None
+    index_cancel_reason: str | None = None
     last_synced_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+    @classmethod
+    def from_project(cls, project: Project) -> ProjectResponse:
+        """Map a loaded Project ORM row without triggering async lazy loads."""
+        return cls(
+            id=project.id,
+            name=project.name,
+            root_path=project.root_path,
+            host_root_path=project.host_root_path,
+            device_id=project.device_id,
+            source=project.source,
+            index_mode=project.index_mode,
+            github_repo_full_name=project.github_repo_full_name,
+            github_default_branch=project.github_default_branch,
+            remote_head_sha=project.remote_head_sha,
+            local_ahead_count=project.local_ahead_count,
+            index_status=project.index_status,
+            index_error=project.index_error,
+            merkle_root=project.merkle_root,
+            index_generation=project.index_generation,
+            file_count=project.file_count,
+            symbol_count=project.symbol_count,
+            enrichment_total=project.enrichment_total,
+            enrichment_completed=project.enrichment_completed,
+            enrichment_stage=project.enrichment_stage,
+            enrichment_heartbeat_at=project.enrichment_heartbeat_at,
+            enrichment_offset=project.enrichment_offset,
+            semantic_lag=project.semantic_lag,
+            index_cancelled_at=project.index_cancelled_at,
+            index_cancel_reason=project.index_cancel_reason,
+            last_synced_at=project.last_synced_at,
+            created_at=project.created_at,
+            updated_at=project.updated_at,
+        )
 
 
 class ProjectStatusResponse(BaseModel):
@@ -48,7 +96,35 @@ class ProjectStatusResponse(BaseModel):
     index_generation: int
     file_count: int
     symbol_count: int
+    enrichment_total: int = 0
+    enrichment_completed: int = 0
+    enrichment_stage: str | None = None
+    enrichment_heartbeat_at: datetime | None = None
+    enrichment_offset: int = 0
+    semantic_lag: int = 0
+    index_cancelled_at: datetime | None = None
+    index_cancel_reason: str | None = None
     last_synced_at: datetime | None
+    manifests: list[dict[str, Any]] | None = None
+
+
+class LanguageCapabilityItem(BaseModel):
+    language: str
+    tier: str
+    parser_available: bool
+    scip_supported: bool
+    notes: str = ""
+    file_count: int = 0
+    symbol_count: int = 0
+    symbol_span_coverage: float = 0.0
+    parse_error_estimate: int = 0
+
+
+class LanguageCapabilitiesResponse(BaseModel):
+    project_id: UUID
+    languages: list[LanguageCapabilityItem]
+    registry: list[LanguageCapabilityItem] = Field(default_factory=list)
+    precise: dict[str, int] = Field(default_factory=dict)
 
 
 class AgentDeviceResponse(BaseModel):
@@ -88,6 +164,18 @@ class AgentHeartbeatResponse(BaseModel):
     device_id: UUID
     online: bool = True
     command: dict | None = None
+
+
+class AgentIndexFailureRequest(BaseModel):
+    project_id: UUID
+    error: str = Field(..., min_length=1, max_length=4096)
+
+
+class AgentIndexCompleteRequest(BaseModel):
+    project_id: UUID
+    index_generation: int
+    merkle_root: str | None = None
+    batch_seq: int | None = None
 
 
 class DiscoveredRepo(BaseModel):
@@ -171,6 +259,7 @@ class IndexBatchRequest(BaseModel):
     index_generation: int
     batch_seq: int = Field(..., ge=1)
     status: str
+    has_more: bool = False
     upserts: dict | None = None
     deletes: dict | None = None
     renames: list[IndexRename] = Field(default_factory=list)
@@ -206,16 +295,25 @@ class SymbolContextResponse(BaseModel):
 
 
 class SearchHit(BaseModel):
-    symbol_id: str
-    qualified_name: str
-    file_path: str
-    start_line: int
-    end_line: int
+    symbol_id: str | None = None
+    qualified_name: str | None = None
+    file_path: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
     signature: str | None = None
     summary: str | None = None
     community_id: int | None = None
     score: float | None = None
     source: str
+    query_class: str | None = None
+    match_channels: list[str] | None = None
+    chunk_id: str | None = None
+    chunk_kind: str | None = None
+    chunk_start_line: int | None = None
+    chunk_end_line: int | None = None
+    chunk_text: str | None = None
+    evidence_id: str | None = None
+    evidence_json: dict[str, Any] | None = None
 
 
 class GodNode(BaseModel):
@@ -272,4 +370,24 @@ class GraphInsightsResponse(BaseModel):
 class SearchResponse(BaseModel):
     query: str
     mode: str
+    query_class: str | None = None
     hits: list[SearchHit]
+
+
+class RepoMapFile(BaseModel):
+    file_path: str
+    score: float
+
+
+class RepoMapSymbol(BaseModel):
+    symbol_id: str
+    qualified_name: str | None = None
+    file_path: str | None = None
+    kind: str | None = None
+    score: float
+
+
+class RepoMapResponse(BaseModel):
+    files: list[RepoMapFile] = Field(default_factory=list)
+    symbols: list[RepoMapSymbol] = Field(default_factory=list)
+    seed_count: int = 0

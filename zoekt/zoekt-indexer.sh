@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+
+INDEX_DIR="${ZOEKT_INDEX_DIR:-/data/index}"
+REPO_ROOTS="${ZOEKT_REPO_ROOTS:-/data/github-clones:/workspace}"
+SLEEP_SECONDS="${ZOEKT_INDEX_INTERVAL_SEC:-600}"
+
+mkdir -p "${INDEX_DIR}"
+
+# Prism GitHub clones live at /data/github-clones/<user_id>/<project_id>.
+# Search filters expect Zoekt repo names of the form prism-<project_id>.
+zoekt_repo_name() {
+  repo_path="$1"
+  base="$(basename "${repo_path}")"
+  parent="$(basename "$(dirname "${repo_path}")")"
+  # UUID project directories under github-clones
+  case "${base}" in
+    *[!0-9a-fA-F-]* ) ;;
+    * )
+      # rough UUID length check
+      if [ "${#base}" -eq 36 ]; then
+        echo "prism-${base}"
+        return 0
+      fi
+      ;;
+  esac
+  # Explicit override file written by Prism
+  if [ -f "${repo_path}/.prism/zoekt-name" ]; then
+    tr -d '\r\n' < "${repo_path}/.prism/zoekt-name"
+    return 0
+  fi
+  echo "${base}"
+}
+
+old_ifs="${IFS}"
+IFS=":"
+set -- ${REPO_ROOTS}
+IFS="${old_ifs}"
+
+while true; do
+  for root in "$@"; do
+    if [ ! -d "${root}" ]; then
+      continue
+    fi
+    find "${root}" -type d -name ".git" -print | while IFS= read -r git_dir; do
+      repo_path="${git_dir%/.git}"
+      name="$(zoekt_repo_name "${repo_path}")"
+      echo "Indexing ${repo_path} as ${name}"
+      zoekt-git-index -index "${INDEX_DIR}" -name "${name}" "${repo_path}" || true
+    done
+  done
+  sleep "${SLEEP_SECONDS}"
+done

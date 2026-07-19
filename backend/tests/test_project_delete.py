@@ -1,6 +1,7 @@
 import pytest
 from httpx import AsyncClient
 
+from app.index.structural_queue import process_structural_queue_once
 from app.intelligence.hashing import sha256_text, symbol_id
 from tests.conftest import auth_headers, register_user
 
@@ -24,7 +25,7 @@ async def test_delete_project_cascades_intelligence(client: AsyncClient, tmp_pat
     sig = sha256_text("def fn():")
     sid = symbol_id(project_id, "app.py", "fn", sig)
 
-    await client.post(
+    ingest = await client.post(
         "/api/v1/agent/index/batch",
         headers={"Authorization": f"Bearer {device_token}"},
         json={
@@ -44,6 +45,8 @@ async def test_delete_project_cascades_intelligence(client: AsyncClient, tmp_pat
             },
         },
     )
+    assert ingest.status_code == 202
+    assert await process_structural_queue_once() is True
 
     deleted = await client.delete(
         f"/api/v1/registry/projects/{project_id}",

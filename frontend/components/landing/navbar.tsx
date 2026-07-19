@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Menu, X } from "lucide-react";
-import { useAuth } from "@/components/providers/auth-provider";
 import { navLinks, siteConfig } from "@/config/site";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
@@ -11,7 +10,6 @@ import { LogoMark } from "@/components/ui/logo";
 import { cn } from "@/lib/utils";
 
 export function Navbar() {
-  const { user, loading } = useAuth();
   const [scrolled, setScrolled] = useState(false);
   const [open, setOpen] = useState(false);
 
@@ -54,20 +52,9 @@ export function Navbar() {
           </div>
 
           <div className="hidden items-center gap-2 md:flex">
-            {!loading && user ? (
-              <Link href="/app">
-                <Button className="bg-white text-void hover:bg-white/90">Open app</Button>
-              </Link>
-            ) : (
-              <>
-                <Link href="/login">
-                  <Button className="glass text-white/70 hover:text-white">Sign in</Button>
-                </Link>
-                <Link href="/signup">
-                  <Button className="bg-white text-void hover:bg-white/90">Get started</Button>
-                </Link>
-              </>
-            )}
+            <Link href={siteConfig.waitlistPath}>
+              <Button className="bg-white text-void hover:bg-white/90">Join the waitlist</Button>
+            </Link>
           </div>
 
           <button
@@ -92,20 +79,9 @@ export function Navbar() {
                 {link.label}
               </a>
             ))}
-            {!loading && user ? (
-              <Link href="/app" onClick={() => setOpen(false)}>
-                <Button className="mt-2 w-full bg-white text-void">Open app</Button>
-              </Link>
-            ) : (
-              <>
-                <Link href="/login" onClick={() => setOpen(false)}>
-                  <Button className="mt-2 w-full glass text-white/70">Sign in</Button>
-                </Link>
-                <Link href="/signup" onClick={() => setOpen(false)}>
-                  <Button className="w-full bg-white text-void">Get started</Button>
-                </Link>
-              </>
-            )}
+            <Link href={siteConfig.waitlistPath} onClick={() => setOpen(false)}>
+              <Button className="mt-2 w-full bg-white text-void">Join the waitlist</Button>
+            </Link>
           </div>
         )}
       </Container>

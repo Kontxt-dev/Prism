@@ -1,15 +1,34 @@
 from app.db.models.agent_device import AgentDevice
 from app.db.models.chatbot_session import ChatbotSession
 from app.db.models.extension_device import ExtensionDevice
+from app.db.models.context_relation import ContextRelation
+from app.db.models.entity_timeline import EntityTimeline
+from app.db.models.index_job import IndexJob
 from app.db.models.oauth_connection import OAuthConnection
 from app.db.models.project import Project
+from app.db.models.project_binding import ProjectBinding
+from app.db.models.sync_job import SyncJob
 from app.db.models.user import User
+from app.db.models.work_entity import WorkEntity
+from app.db.models.work_relation import WorkRelation
 
 __all__ = [
+    
     "AgentDevice",
     "ChatbotSession",
     "ExtensionDevice",
+   
+    "ContextRelation",
+    "EntityTimeline",
+    "IndexJob",
     "OAuthConnection",
+   
     "Project",
+   
+    "ProjectBinding",
+    "SyncJob",
     "User",
+    "WorkEntity",
+    "WorkRelation",
+,
 ]

@@ -6,6 +6,12 @@ const config: Config = {
     extend: {
       colors: {
         void: { DEFAULT: "#030303", 50: "#0a0a0a", 100: "#111111", 200: "#181818" },
+        kontxt: { 
+          navy: "#1e3a8a", 
+          blue: "#3b82f6", 
+          lightBlue: "#60a5fa", 
+          accent: "#93c5fd" 
+        },
         prism: { cyan: "#22d3ee", violet: "#a78bfa", magenta: "#f472b6", blue: "#60a5fa" },
       },
       fontFamily: {
@@ -35,8 +41,8 @@ const config: Config = {
           "100%": { transform: "translateX(150%)" },
         },
         "pulse-ring": {
-          "0%, 100%": { boxShadow: "0 0 0 0 rgba(34,211,238,0.5)" },
-          "50%": { boxShadow: "0 0 0 6px rgba(34,211,238,0)" },
+          "0%, 100%": { boxShadow: "0 0 0 0 rgba(59,130,246,0.5)" },
+          "50%": { boxShadow: "0 0 0 6px rgba(59,130,246,0)" },
         },
         "slide-up": {
           from: { opacity: "0", transform: "translateY(14px)" },
@@ -60,13 +66,13 @@ const config: Config = {
         },
       },
       boxShadow: {
-        "glow-cyan": "0 0 16px rgba(34,211,238,0.35), 0 0 48px rgba(34,211,238,0.12)",
+        "glow-cyan": "0 0 16px rgba(59,130,246,0.35), 0 0 48px rgba(59,130,246,0.12)",
         "glow-violet": "0 0 16px rgba(167,139,250,0.35), 0 0 48px rgba(167,139,250,0.12)",
         "glow-emerald": "0 0 16px rgba(52,211,153,0.35), 0 0 48px rgba(52,211,153,0.12)",
-        "glow-sm-cyan": "0 0 8px rgba(34,211,238,0.4)",
+        "glow-sm-cyan": "0 0 8px rgba(59,130,246,0.4)",
         "glow-sm-emerald": "0 0 8px rgba(52,211,153,0.4)",
         card: "0 4px 24px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.06)",
-        "card-hover": "0 8px 40px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.08), 0 0 48px rgba(34,211,238,0.04)",
+        "card-hover": "0 8px 40px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.08), 0 0 48px rgba(59,130,246,0.04)",
         "inner-glow": "inset 0 1px 0 rgba(255,255,255,0.1)",
       },
     },

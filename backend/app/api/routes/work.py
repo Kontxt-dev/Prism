@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+from uuid import UUID
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, status
+
+from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
+from app.api.intelligence_dependencies import get_project_repository
+from app.db.models.user import User
+from app.repositories.oauth_connection_repository import OAuthConnectionRepository
+from app.repositories.project_repository import ProjectRepository
+from app.repositories.work_repository import (
+    ContextRelationRepository,
+    ProjectBindingRepository,
+    SyncJobRepository,
+    WorkEntityRepository,
+)
+from app.schemas.work import (
+    ConfirmRelationRequest,
+    ContextSnapshotResponse,
+    CreateProjectBindingRequest,
+    DevArtifactFeedbackRequest,
+    ProjectBindingResponse,
+    RejectRelationRequest,
+    WorkEntitySummary,
+)
+from app.work.adapters.jira.service import JiraService
+from app.work.adapters.jira.webhooks import JiraWebhookHandler
+from app.work.binding_service import BindingService
+from app.work.feedback import FeedbackFlywheel
+from app.work.permissions import PermissionFilter
+from app.work.recall.service import WorkRecallService
+from sqlalchemy.ext.asyncio import AsyncSession
+
+router = APIRouter(prefix="/projects", tags=["work-context"])
+
+
+def _binding_service(session: AsyncSession = Depends(get_db)) -> BindingService:
+    return BindingService(
+        session,
+        binding_repo=ProjectBindingRepository(session),
+        project_repo=ProjectRepository(session),
+        jira_service=JiraService(OAuthConnectionRepository(session)),
+        sync_jobs=SyncJobRepository(session),
+    )
+
+
+@router.post(
+    "/{project_id}/bindings",
+    response_model=ProjectBindingResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_project_binding(
+    project_id: UUID,
+    body: CreateProjectBindingRequest,
+    background_tasks: BackgroundTasks,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    binding_service: BindingService = Depends(_binding_service),
+    session: AsyncSession = Depends(get_db),
+) -> ProjectBindingResponse:
+    binding = await binding_service.create_binding(
+        user_id=current_user.id,
+        project_id=project_id,
+        provider=body.provider,
+        external_workspace_id=body.external_workspace_id,
+        external_resource_id=body.external_resource_id,
+        external_meta={
+            "site_url": body.site_url,
+            "site_name": body.site_name,
+        },
+    )
+    await binding_service.enqueue_sync(binding.id, cold=True)
+    await session.commit()
+    return ProjectBindingResponse.model_validate(binding)
+
+
+@router.get("/{project_id}/bindings", response_model=list[ProjectBindingResponse])
+async def list_project_bindings(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    binding_service: BindingService = Depends(_binding_service),
+) -> list[ProjectBindingResponse]:
+    bindings = await binding_service.list_bindings(project_id, current_user.id)
+    return [ProjectBindingResponse.model_validate(b) for b in bindings]
+
+
+@router.post("/{project_id}/bindings/{binding_id}/sync", status_code=status.HTTP_202_ACCEPTED)
+async def trigger_binding_sync(
+    project_id: UUID,
+    binding_id: UUID,
+    cold: bool = Query(default=False),
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    binding_service: BindingService = Depends(_binding_service),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    bindings = await binding_service.list_bindings(project_id, current_user.id)
+    if not any(b.id == binding_id for b in bindings):
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("ProjectBinding", str(binding_id))
+    job_id = await binding_service.enqueue_sync(binding_id, cold=cold)
+    await session.commit()
+    return {"job_id": str(job_id), "status": "queued"}
+
+
+@router.get("/{project_id}/work-items", response_model=list[WorkEntitySummary])
+async def list_work_items(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_repo: ProjectRepository = Depends(get_project_repository),
+    session: AsyncSession = Depends(get_db),
+) -> list[WorkEntitySummary]:
+    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
+    if project is None:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Project", str(project_id))
+    entities = WorkEntityRepository(session)
+    rows = await entities.list_for_project(project_id, entity_type="work_item", limit=100)
+    rows = PermissionFilter().filter_entities(rows, user_id=str(current_user.id))
+    return [
+        WorkEntitySummary(
+            id=row.id,
+            external_id=row.external_id,
+            title=row.title,
+            status=row.status,
+            entity_type=row.entity_type,
+            external_url=row.external_url,
+        )
+        for row in rows
+    ]
+
+
+@router.get("/{project_id}/context/snapshot", response_model=ContextSnapshotResponse)
+async def get_context_snapshot(
+    project_id: UUID,
+    work_key: str | None = Query(default=None),
+    message: str | None = Query(default=None),
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_repo: ProjectRepository = Depends(get_project_repository),
+    session: AsyncSession = Depends(get_db),
+) -> ContextSnapshotResponse:
+    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
+    if project is None:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Project", str(project_id))
+    recall = WorkRecallService(session)
+    snapshot = await recall.build_snapshot(
+        project_id,
+        user_id=str(current_user.id),
+        work_key=work_key,
+        message=message,
+    )
+    return ContextSnapshotResponse(**snapshot)
+
+
+@router.post("/{project_id}/context/relations/confirm", status_code=status.HTTP_204_NO_CONTENT)
+async def confirm_context_relation(
+    project_id: UUID,
+    body: ConfirmRelationRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_repo: ProjectRepository = Depends(get_project_repository),
+    session: AsyncSession = Depends(get_db),
+) -> None:
+    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
+    if project is None:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Project", str(project_id))
+    relation_repo = ContextRelationRepository(session)
+    relation = await relation_repo.get_by_id(body.relation_id)
+    if relation is None or relation.project_id != project_id:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("ContextRelation", str(body.relation_id))
+    flywheel = FeedbackFlywheel(session)
+    await flywheel.confirm_relation(body.relation_id)
+    await session.commit()
+
+
+@router.post("/{project_id}/context/relations/reject", status_code=status.HTTP_204_NO_CONTENT)
+async def reject_context_relation(
+    project_id: UUID,
+    body: RejectRelationRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_repo: ProjectRepository = Depends(get_project_repository),
+    session: AsyncSession = Depends(get_db),
+) -> None:
+    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
+    if project is None:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Project", str(project_id))
+    relation_repo = ContextRelationRepository(session)
+    relation = await relation_repo.get_by_id(body.relation_id)
+    if relation is None or relation.project_id != project_id:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("ContextRelation", str(body.relation_id))
+    flywheel = FeedbackFlywheel(session)
+    await flywheel.reject_relation(body.relation_id)
+    await session.commit()
+
+
+@router.post("/{project_id}/context/feedback/dev-artifact")
+async def record_dev_artifact_feedback(
+    project_id: UUID,
+    body: DevArtifactFeedbackRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_repo: ProjectRepository = Depends(get_project_repository),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, int]:
+    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
+    if project is None:
+        from app.core.exceptions import NotFoundError
+
+        raise NotFoundError("Project", str(project_id))
+    flywheel = FeedbackFlywheel(session)
+    saved = await flywheel.record_dev_artifact(
+        project_id=project_id,
+        issue_key=body.issue_key,
+        changed_files=body.changed_files,
+        artifact_type=body.artifact_type,
+        artifact_id=body.artifact_id,
+    )
+    await session.commit()
+    return {"relations_recorded": len(saved)}
+
+
+webhooks_router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+
+
+@webhooks_router.post("/jira", status_code=status.HTTP_202_ACCEPTED)
+async def jira_webhook(
+    request: Request,
+    binding_service: BindingService = Depends(_binding_service),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    raw = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256") or request.headers.get("X-Hub-Signature")
+    authorization = request.headers.get("Authorization")
+    handler = JiraWebhookHandler(session, binding_service)
+    if not handler.verify_signature(raw, signature=signature, authorization=authorization):
+        from app.core.exceptions import ForbiddenError
+
+        raise ForbiddenError("Invalid Jira webhook signature")
+    payload = await request.json()
+    await handler.handle_event(payload)
+    await session.commit()
+    return {"status": "accepted"}
+
+
+@webhooks_router.post("/github", status_code=status.HTTP_202_ACCEPTED)
+async def github_webhook(
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict:
+    from app.core.exceptions import ForbiddenError
+    from app.services.github_webhook import GitHubWebhookHandler
+
+    raw = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256")
+    handler = GitHubWebhookHandler(session)
+    if not handler.verify_signature(raw, signature=signature):
+        raise ForbiddenError("Invalid GitHub webhook signature")
+    import json
+
+    payload = json.loads(raw.decode("utf-8") or "{}")
+    event = request.headers.get("X-GitHub-Event")
+    result = await handler.handle_event(event, payload)
+    await session.commit()
+    return result

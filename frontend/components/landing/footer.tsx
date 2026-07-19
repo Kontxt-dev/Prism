@@ -18,11 +18,11 @@ export function Footer() {
           </div>
 
           <div>
-            <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Product</p>
+            <p className="font-mono text-[10px] uppercase tracking-wider text-white/60">Product</p>
             <ul className="mt-4 space-y-2.5">
               {navLinks.map((link) => (
                 <li key={link.href}>
-                  <a href={link.href} className="text-sm text-white/40 transition-colors hover:text-white/70">
+                  <a href={link.href} className="text-sm text-white/65 transition-colors hover:text-white">
                     {link.label}
                   </a>
                 </li>
@@ -31,24 +31,33 @@ export function Footer() {
           </div>
 
           <div>
-            <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Resources</p>
+            <p className="font-mono text-[10px] uppercase tracking-wider text-white/60">Company</p>
             <ul className="mt-4 space-y-2.5">
-              {["Documentation", "API Reference", "GitHub"].map((item) => (
-                <li key={item}>
-                  <a href="#" className="text-sm text-white/40 transition-colors hover:text-white/70">
-                    {item}
-                  </a>
-                </li>
-              ))}
+              <li>
+                <Link
+                  href={siteConfig.waitlistPath}
+                  className="text-sm text-white/65 transition-colors hover:text-white"
+                >
+                  Join the waitlist
+                </Link>
+              </li>
+              <li>
+                <a
+                  href={`mailto:${siteConfig.contactEmail}`}
+                  className="text-sm text-white/65 transition-colors hover:text-white"
+                >
+                  {siteConfig.contactEmail}
+                </a>
+              </li>
             </ul>
           </div>
         </div>
 
         <div className="mt-12 flex flex-col items-center justify-between gap-3 border-t border-white/[0.06] pt-8 sm:flex-row">
-          <p className="font-mono text-[11px] text-white/28">
+          <p className="font-mono text-[11px] text-white/55">
             © {new Date().getFullYear()} {siteConfig.name}. All rights reserved.
           </p>
-          <p className="font-mono text-[11px] text-white/28">Prism plans. Your AI tool executes.</p>
+          <p className="font-mono text-[11px] text-white/55">Kontxt remembers. Your AI executes.</p>
         </div>
       </Container>
     </footer>
