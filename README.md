@@ -20,7 +20,7 @@ Prism/
 ├── backend/          FastAPI application
 │   ├── .env          Backend secrets & config (not committed)
 │   └── .env.example
-├── frontend/         Next.js web UI
+├── frontend/         Next.js product app (login/dashboard) — marketing is separate `web` repo
 │   ├── .env.local    Frontend config (not committed)
 │   └── .env.example
 ├── bridge/           Cursor workspace sync (host-only)
