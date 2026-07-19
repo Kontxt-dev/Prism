@@ -186,9 +186,18 @@ function sendMessage(msg) {
 }
 
 // Map<sessionId, TrackedSession>. TrackedSession: { sessionId, queryText,
-// createdAt, turnIndexAtCreation, anchorTurnEl, anchorIsFallback,
-// lastMutationAt, lastTextSnapshot, completing, completed }
+// createdAt, anchorTurnEl, anchorIsFallback, lastMutationAt,
+// lastTextSnapshot, completing, completed }
 const openSessions = new Map();
+
+// Set of assistant-turn elements already claimed by some tracked session —
+// NOT a count comparison (see resolveAnchorForSession for why counts are
+// unsafe under Claude's virtualized message list). Using a plain Set (not
+// WeakSet) because we also need to iterate/inspect membership when picking
+// the next unclaimed turn; entries are removed as their owning session
+// completes or as they go stale, so this doesn't grow unbounded across a
+// long-lived page session.
+const claimedAnchors = new Set();
 
 let pillEl = null;
 let autoAttachEnabledCache = true;
@@ -317,18 +326,33 @@ function resolveAnchorForSession(tracked) {
   if (tracked.anchorTurnEl && !tracked.anchorIsFallback && tracked.anchorTurnEl.isConnected) {
     return tracked.anchorTurnEl;
   }
+  if (tracked.anchorTurnEl && !tracked.anchorTurnEl.isConnected) {
+    claimedAnchors.delete(tracked.anchorTurnEl); // stale claim — release it so it can't block anything
+    tracked.anchorTurnEl = null;
+  }
 
-  // Always re-check for a real (non-fallback) match first, even if a
-  // fallback anchor was cached earlier — the fallback can fire before the
-  // real assistantTurn element renders (e.g. it grabs a UI chrome element
-  // like the model picker before .standard-markdown exists), and without
-  // this re-check that wrong anchor would be locked in permanently instead
-  // of being replaced once the real content appears moments later.
+  // CONFIRMED BUG (fixed here): this used to compare queryAllTurns().length
+  // against a turn COUNT captured at send time. That's unsafe on Claude
+  // because its message list is virtualized — older turns can be UNMOUNTED
+  // from the DOM as new ones stream in, so the live count is not
+  // monotonically increasing relative to a stale baseline. This broke every
+  // question after the first in a multi-turn conversation: the count-based
+  // "did a new turn appear" check could permanently fail to trigger, so
+  // resolution fell through to unreliable structural fallbacks that tended
+  // to re-surface old/wrong content.
+  //
+  // Fixed by tracking IDENTITY instead of COUNT: pick the first currently-
+  // mounted assistant turn that isn't already claimed by another session.
+  // This is correct regardless of how many turns are mounted or unmounted,
+  // since it's checking "which of these elements is mine" rather than
+  // "how many elements exist now vs before."
   const turns = queryAllTurns();
-  if (turns.length > tracked.turnIndexAtCreation) {
-    tracked.anchorTurnEl = turns[turns.length - 1];
+  const unclaimed = turns.find((t) => !claimedAnchors.has(t));
+  if (unclaimed) {
+    tracked.anchorTurnEl = unclaimed;
     tracked.anchorIsFallback = false;
-    return tracked.anchorTurnEl;
+    claimedAnchors.add(unclaimed);
+    return unclaimed;
   }
 
   if (tracked.anchorTurnEl && tracked.anchorTurnEl.isConnected) return tracked.anchorTurnEl; // keep prior fallback until a real match appears
@@ -663,12 +687,10 @@ async function interceptAndSend(e) {
 
   if (res?.ok) {
     const sessionId = res.data.session_id;
-    const turnIndexAtCreation = queryAllTurns().length;
     openSessions.set(sessionId, {
       sessionId,
       queryText: query,
       createdAt: Date.now(),
-      turnIndexAtCreation,
       anchorTurnEl: null,
       anchorIsFallback: false,
       lastMutationAt: 0,
@@ -676,7 +698,7 @@ async function interceptAndSend(e) {
       completing: false,
       completed: false,
     });
-    console.info("[PRISM-SYNC] session tracked:", sessionId, "| turnIndexAtCreation:", turnIndexAtCreation, "| openSessions size:", openSessions.size);
+    console.info("[PRISM-SYNC] session tracked:", sessionId, "| openSessions size:", openSessions.size);
     insertIntoComposeBox(box, formatContextBlock(res.data));
     setPillState("ready", "Context attached");
   } else {
@@ -744,9 +766,16 @@ function mountManualSyncButton() {
     }
     // Force a fresh anchor resolution rather than trusting a stale/fallback
     // one, so a manual click after more content has rendered gets the best
-    // available text rather than whatever was guessed earlier.
-    tracked.anchorTurnEl = null;
-    tracked.anchorIsFallback = false;
+    // available text rather than whatever was guessed earlier. Only clears
+    // a FALLBACK anchor (never confirmed as this session's real turn) — a
+    // real, already-claimed anchor must be kept as-is, since re-resolving
+    // from scratch would skip it (already in claimedAnchors) and incorrectly
+    // hunt for a different, unclaimed turn instead of just re-reading the
+    // same correct one.
+    if (tracked.anchorIsFallback) {
+      tracked.anchorTurnEl = null;
+      tracked.anchorIsFallback = false;
+    }
     const anchorEl = resolveAnchorForSession(tracked);
     const summary = extractAnswerText(anchorEl);
     if (!summary) {
