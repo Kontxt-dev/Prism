@@ -29,6 +29,7 @@ class OAuthConnectionRepository(UserScopedRepository[OAuthConnection]):
             existing.external_login = connection.external_login
             existing.external_user_id = connection.external_user_id
             existing.token_expires_at = connection.token_expires_at
+            existing.provider_account_id = connection.provider_account_id
             existing.is_active = True
             await self._session.flush()
             return existing

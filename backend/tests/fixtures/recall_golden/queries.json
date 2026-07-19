@@ -1,0 +1,38 @@
+[
+  {
+    "query": "user login authentication",
+    "expected_qualified_names": ["UserService.login", "login", "UserService", "authenticate"],
+    "expected_paths": ["app/service.py", "app/models/user.py"],
+    "k": 5
+  },
+  {
+    "query": "payment retry charge order",
+    "expected_qualified_names": ["retry_payment", "process_charge"],
+    "expected_paths": ["app/payments/client.py"],
+    "k": 5
+  },
+  {
+    "query": "User model authenticate password",
+    "expected_qualified_names": ["authenticate", "User.authenticate", "User"],
+    "expected_paths": ["app/models/user.py"],
+    "k": 5
+  },
+  {
+    "query": "UserService session",
+    "expected_qualified_names": ["UserService", "UserService.login"],
+    "expected_paths": ["app/service.py"],
+    "k": 3
+  },
+  {
+    "query": "retry_payment",
+    "expected_qualified_names": ["retry_payment"],
+    "expected_paths": ["app/payments/client.py"],
+    "k": 3
+  },
+  {
+    "query": "File \"app/service.py\", line 8, in login",
+    "expected_qualified_names": ["UserService.login", "login", "UserService"],
+    "expected_paths": ["app/service.py"],
+    "k": 5
+  }
+]

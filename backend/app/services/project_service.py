@@ -3,18 +3,29 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
+from app.core.enums import IndexStatus
 from app.core.logging import get_logger
+from app.core.paths import normalize_agent_host_path
 from app.intelligence.dependencies import get_intelligence_repository
 from app.intelligence.reconcile import IndexReconcileService
 from app.intelligence.services import IngestService, ScanService
 from app.repositories.project_repository import ProjectRepository
+from app.schemas.intelligence import ProjectResponse
 
 logger = get_logger(__name__)
+
+
+def _touch_project(project) -> None:
+    project.updated_at = datetime.now(UTC)
 
 
 class ProjectService:
     def __init__(self, project_repository: ProjectRepository) -> None:
         self._projects = project_repository
+
+    async def _project_response(self, project) -> ProjectResponse:
+        await self._projects.session.refresh(project)
+        return ProjectResponse.from_project(project)
 
     async def create_project(
         self,
@@ -61,9 +72,11 @@ class ProjectService:
         get_intelligence_repository().ensure_project(str(project.id))
         logger.info("project.created", project_id=str(project.id), root_path=normalized_root)
         if source != ProjectSource.AGENT:
-            from app.tasks.index_tasks import schedule_initial_scan
+            from app.tasks.index_tasks import spawn_initial_scan
 
-            schedule_initial_scan(project.id, normalized_root)
+            # Spawned tasks open a new session; commit so the row is visible.
+            await self._projects.session.commit()
+            spawn_initial_scan(project.id, normalized_root)
         return project
 
     async def create_project_from_device(
@@ -74,12 +87,10 @@ class ProjectService:
         name: str,
         host_root_path: str,
     ):
-        from pathlib import Path
-
         from app.core.enums import ProjectMode, ProjectSource
         from app.db.models.project import Project
 
-        normalized_host = str(Path(host_root_path).resolve())
+        normalized_host = normalize_agent_host_path(host_root_path)
         existing = await self._projects.get_by_host_path(user_id, normalized_host)
         if existing is not None:
             from app.core.exceptions import ConflictError
@@ -124,12 +135,114 @@ class ProjectService:
         project = await self.get_for_user(user_id, project_id)
         project.index_status = "indexing_structural"
         project.index_error = None
+        project.index_cancelled_at = None
+        project.index_cancel_reason = None
+        _touch_project(project)
         await self._projects.session.flush()
         if project.source != ProjectSource.GITHUB.value and project.source != ProjectSource.AGENT.value:
-            from app.tasks.index_tasks import schedule_initial_scan
+            from app.tasks.index_tasks import spawn_initial_scan
 
-            schedule_initial_scan(project.id, project.root_path)
+            await self._projects.session.commit()
+            spawn_initial_scan(project.id, project.root_path)
         return project
+
+    async def reindex_for_user(
+        self,
+        user_id: UUID,
+        project_id: UUID,
+        *,
+        device_service,
+        background_tasks=None,
+    ) -> ProjectResponse:
+        from fastapi import BackgroundTasks
+
+        from app.core.enums import ProjectSource
+        from app.tasks.github_tasks import schedule_github_index, spawn_github_index
+        from app.tasks.index_tasks import schedule_initial_scan, spawn_initial_scan
+
+        project = await self.get_for_user(user_id, project_id)
+        project.index_status = "indexing_structural"
+        project.index_error = None
+        project.index_cancelled_at = None
+        project.index_cancel_reason = None
+        _touch_project(project)
+        await self._projects.session.flush()
+        # Background / spawned index work must see committed status updates.
+        await self._projects.session.commit()
+
+        if project.source == ProjectSource.GITHUB.value and project.github_repo_full_name:
+            if isinstance(background_tasks, BackgroundTasks):
+                background_tasks.add_task(
+                    schedule_github_index,
+                    project.id,
+                    user_id,
+                    project.github_repo_full_name,
+                    project.github_default_branch or "main",
+                    force=True,
+                )
+            else:
+                spawn_github_index(
+                    project.id,
+                    user_id,
+                    project.github_repo_full_name,
+                    project.github_default_branch or "main",
+                    force=True,
+                )
+        if project.source == ProjectSource.AGENT.value and project.device_id:
+            await device_service.queue_index_command(
+                device_id=project.device_id,
+                project_id=project.id,
+                root_path=normalize_agent_host_path(project.host_root_path or project.root_path),
+            )
+        elif project.source == ProjectSource.GITHUB.value and project.device_id:
+            await device_service.queue_index_command(
+                device_id=project.device_id,
+                project_id=project.id,
+                root_path=normalize_agent_host_path(project.host_root_path or project.root_path),
+            )
+        elif project.source != ProjectSource.GITHUB.value and project.source != ProjectSource.AGENT.value:
+            if isinstance(background_tasks, BackgroundTasks):
+                background_tasks.add_task(
+                    schedule_initial_scan,
+                    project.id,
+                    project.root_path,
+                    force=True,
+                )
+            else:
+                spawn_initial_scan(project.id, project.root_path, force=True)
+
+        return await self._project_response(project)
+
+    async def cancel_indexing(
+        self,
+        *,
+        user_id: UUID,
+        project_id: UUID,
+        device_service,
+    ) -> ProjectResponse:
+        project = await self.get_for_user(user_id, project_id)
+        project.index_status = IndexStatus.CANCELLED.value
+        project.index_cancelled_at = datetime.now(UTC)
+        project.index_cancel_reason = "Cancelled by user"
+        project.index_error = project.index_cancel_reason
+        project.enrichment_stage = "cancelled"
+        _touch_project(project)
+        await self._projects.session.flush()
+
+        from app.core.enums import IndexJobType
+        from app.repositories.index_job_repository import IndexJobRepository
+
+        jobs = IndexJobRepository(self._projects.session)
+        await jobs.cancel_queued(project_id, IndexJobType.GITHUB_INDEX)
+        await jobs.cancel_queued(project_id, IndexJobType.LOCAL_SCAN)
+
+        if project.device_id:
+            await device_service.queue_cancel_index_command(
+                device_id=project.device_id,
+                project_id=project.id,
+            )
+
+        return await self._project_response(project)
 
     async def apply_agent_batch(
         self,
@@ -138,9 +251,15 @@ class ProjectService:
         project_id: UUID,
         batch: dict,
     ) -> tuple:
+        project = await self.get_for_user(user_id, project_id)
+        return await self.apply_agent_batch_internal(project, batch=batch)
+
+    async def apply_agent_batch_internal(self, project, *, batch: dict) -> tuple:
         from app.core.enums import ProjectMode
 
-        project = await self.get_for_user(user_id, project_id)
+        project_id = project.id
+        if project.index_status == IndexStatus.CANCELLED.value:
+            return project, project.file_count, project.symbol_count
         ingest = IngestService(get_intelligence_repository())
         repo = get_intelligence_repository()
 
@@ -151,6 +270,7 @@ class ProjectService:
         file_contents = list(upserts.get("file_contents") or [])
         symbols = list(upserts.get("symbols") or [])
         edges = list(upserts.get("edges") or [])
+        deleted_paths = list(deletes.get("paths") or [])
 
         extra_deleted_symbol_ids: list[str] = []
 
@@ -199,21 +319,58 @@ class ProjectService:
                     edges = payload["edges"]
                     files = payload["files"]
 
+        if (
+            deleted_paths
+            and (project.index_mode == ProjectMode.HYBRID.value or project.github_repo_full_name)
+        ):
+            from pathlib import Path
+
+            remote_hashes = repo.list_remote_hashes(str(project_id))
+            restore_paths = [path for path in deleted_paths if remote_hashes.get(path)]
+            if restore_paths:
+                remote_root = Path(project.root_path)
+                if not remote_root.is_dir():
+                    raise RuntimeError(
+                        "Cannot restore GitHub baseline after local deletion: clone is unavailable"
+                    )
+                for path in restore_paths:
+                    extra_deleted_symbol_ids.extend(
+                        repo.list_symbol_ids_for_paths(str(project_id), [path])
+                    )
+                repo.clear_local_overrides(str(project_id), restore_paths)
+                remote_payload = ScanService().build_index_payload(
+                    project_id=project_id,
+                    root_path=str(remote_root),
+                    parsed_files=restore_paths,
+                    provenance="remote",
+                )
+                files.extend(remote_payload["files"])
+                symbols.extend(remote_payload["symbols"])
+                edges.extend(remote_payload["edges"])
+                restore_set = set(restore_paths)
+                deleted_paths = [path for path in deleted_paths if path not in restore_set]
+
         deleted_symbol_ids = list(deletes.get("symbol_ids") or []) + extra_deleted_symbol_ids
 
-        file_count, symbol_count = await ingest.apply_batch(
+        file_count, symbol_count = ingest.apply_structural_batch(
             project_id=project_id,
             batch_seq=int(batch["batch_seq"]),
             merkle_root=batch.get("merkle_root"),
             index_generation=int(batch["index_generation"]),
             status=str(batch["status"]),
-            deleted_paths=list(deletes.get("paths") or []),
+            deleted_paths=deleted_paths,
             deleted_symbol_ids=deleted_symbol_ids,
             renames=[r if isinstance(r, dict) else r.model_dump() for r in batch.get("renames", [])],
             files=files,
             symbols=symbols,
             edges=edges,
-            vectors=[v if isinstance(v, dict) else v.model_dump() for v in batch.get("vectors", [])],
+            source_stream="agent",
+            file_sources=payload.get("file_sources"),
+        )
+        await ingest.delete_vectors_for_paths(
+            project_id=project_id,
+            deleted_paths=deleted_paths,
+            deleted_symbol_ids=deleted_symbol_ids,
         )
 
         reconcile = IndexReconcileService(repo)
@@ -222,15 +379,67 @@ class ProjectService:
             project.local_ahead_count = local_ahead
 
         project.merkle_root = batch.get("merkle_root")
-        project.index_generation = int(batch["index_generation"])
+        batch_generation = int(batch["index_generation"])
+        if batch_generation >= project.index_generation:
+            project.index_generation = batch_generation
         project.file_count = file_count
         project.symbol_count = symbol_count
-        project.index_status = str(batch["status"])
+        status = str(batch["status"])
+        if status == IndexStatus.READY_SEMANTIC.value:
+            project.index_status = IndexStatus.INDEXING_SEMANTIC.value
+        else:
+            project.index_status = IndexStatus.INDEXING_STRUCTURAL.value
         project.index_error = None
         project.last_synced_at = datetime.now(UTC)
+        _touch_project(project)
         await self._projects.session.flush()
         await self.update_stack_from_index(project, [f["path"] for f in files])
+        # Enrichment is scheduled by the structural worker after the queue drains
+        # (avoids racing /index/complete against in-flight structural batches).
         return project, file_count, symbol_count
+
+    async def mark_agent_batch_queued(
+        self,
+        *,
+        user_id: UUID,
+        project_id: UUID,
+        index_generation: int,
+        merkle_root: str | None,
+    ):
+        project = await self.get_for_user(user_id, project_id)
+        if project.index_status == IndexStatus.CANCELLED.value:
+            return project
+        if index_generation >= project.index_generation:
+            project.index_generation = index_generation
+        if merkle_root:
+            project.merkle_root = merkle_root
+        project.index_status = IndexStatus.INDEXING_STRUCTURAL.value
+        project.index_error = None
+        project.last_synced_at = datetime.now(UTC)
+        _touch_project(project)
+        await self._projects.session.flush()
+        return project
+
+    async def report_agent_index_failure(
+        self,
+        *,
+        user_id: UUID,
+        project_id: UUID,
+        error: str,
+    ):
+        project = await self.get_for_user(user_id, project_id)
+        if project.index_status == IndexStatus.CANCELLED.value:
+            return project
+        project.index_status = IndexStatus.FAILED.value
+        project.index_error = error.strip()[:4096] or "Indexing failed on agent"
+        _touch_project(project)
+        await self._projects.session.flush()
+        logger.warning(
+            "project.agent_index_failed",
+            project_id=str(project_id),
+            error=project.index_error,
+        )
+        return project
 
     async def delete_project(self, user_id: UUID, project_id: UUID) -> None:
         from app.infrastructure.qdrant_client import get_vector_store
@@ -266,8 +475,6 @@ class ProjectService:
         repos: list[dict] | None,
         host_root_path: str | None = None,
     ) -> UUID | None:
-        from pathlib import Path
-
         from app.core.enums import ProjectMode
 
         if not repos:
@@ -278,11 +485,23 @@ class ProjectService:
             if project is None:
                 continue
             repo_path = repo.get("path") or host_root_path
+            newly_linked = False
             if project.device_id is None and repo_path:
                 project.device_id = device_id
-                project.host_root_path = str(Path(repo_path).resolve())
+                project.host_root_path = normalize_agent_host_path(repo_path)
+                newly_linked = True
+            elif (
+                project.device_id == device_id
+                and project.host_root_path is None
+                and repo_path
+            ):
+                project.host_root_path = normalize_agent_host_path(repo_path)
+                newly_linked = True
             if project.index_mode != ProjectMode.HYBRID.value:
                 project.index_mode = ProjectMode.HYBRID.value
+                newly_linked = True
+            if not newly_linked:
+                continue
             await self._projects.session.flush()
             logger.info(
                 "project.auto_linked",

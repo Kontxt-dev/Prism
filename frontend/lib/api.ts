@@ -167,6 +167,14 @@ export interface Project {
   index_generation: number;
   file_count: number;
   symbol_count: number;
+  enrichment_total?: number;
+  enrichment_completed?: number;
+  enrichment_stage?: string | null;
+  enrichment_heartbeat_at?: string | null;
+  enrichment_offset?: number;
+  semantic_lag?: number;
+  index_cancelled_at?: string | null;
+  index_cancel_reason?: string | null;
   last_synced_at?: string | null;
   created_at: string;
   updated_at: string;
@@ -179,6 +187,14 @@ export interface ProjectStatus {
   index_generation: number;
   file_count: number;
   symbol_count: number;
+  enrichment_total?: number;
+  enrichment_completed?: number;
+  enrichment_stage?: string | null;
+  enrichment_heartbeat_at?: string | null;
+  enrichment_offset?: number;
+  semantic_lag?: number;
+  index_cancelled_at?: string | null;
+  index_cancel_reason?: string | null;
   last_synced_at?: string | null;
 }
 
@@ -308,6 +324,14 @@ export async function getProjectStatus(
 
 export async function reindexProject(accessToken: string, projectId: string): Promise<Project> {
   const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/reindex`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<Project>(res);
+}
+
+export async function cancelProjectIndex(accessToken: string, projectId: string): Promise<Project> {
+  const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/cancel`), {
     method: "POST",
     headers: authHeaders(accessToken),
   });
@@ -474,6 +498,213 @@ export async function connectGitHubProject(
     body: JSON.stringify(payload),
   });
   return parseResponse<Project>(res);
+}
+
+export interface JiraSite {
+  id: string;
+  name?: string | null;
+  url?: string | null;
+}
+
+export interface JiraProject {
+  id?: string | null;
+  key: string;
+  name?: string | null;
+  project_type?: string | null;
+}
+
+export interface ProjectBinding {
+  id: string;
+  project_id: string;
+  provider: string;
+  external_workspace_id: string;
+  external_resource_id: string;
+  external_meta_json?: Record<string, unknown> | null;
+  sync_status: string;
+  entity_count: number;
+  last_synced_at?: string | null;
+  last_error?: string | null;
+  is_active: boolean;
+}
+
+export interface WorkEntitySummary {
+  id: string;
+  external_id: string;
+  title?: string | null;
+  status?: string | null;
+  entity_type: string;
+  external_url?: string | null;
+}
+
+export interface ContextSnapshot {
+  project_id: string;
+  work_key: string;
+  work_context: Record<string, unknown>;
+  inferred_context: Array<Record<string, unknown>>;
+  code_targets: Array<Record<string, unknown>>;
+  related_tests: Array<Record<string, unknown>>;
+  gaps: string[];
+  contradictions?: string[];
+  context_incomplete: boolean;
+  overall_confidence: number;
+  pending_relations?: Array<{
+    id: string;
+    to_target_type: string;
+    to_target_id: string;
+    relation_type: string;
+    confidence: number;
+    source: string;
+    evidence?: Record<string, unknown>;
+  }>;
+  timeline?: Array<{
+    event_type: string;
+    occurred_at?: string | null;
+    payload?: Record<string, unknown>;
+  }>;
+}
+
+export async function getJiraAuthorizeUrl(accessToken: string): Promise<string> {
+  const res = await fetch(apiUrl("/api/v1/connectors/jira/authorize"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  const body = await parseResponse<{ authorize_url: string }>(res);
+  return body.authorize_url;
+}
+
+export async function disconnectJira(accessToken: string): Promise<void> {
+  const res = await fetch(apiUrl("/api/v1/connectors/jira"), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function listJiraSites(accessToken: string): Promise<JiraSite[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/jira/sites"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<JiraSite[]>(res);
+}
+
+export async function listJiraProjects(
+  accessToken: string,
+  cloudId: string,
+): Promise<JiraProject[]> {
+  const res = await fetch(
+    apiUrl(`/api/v1/connectors/jira/projects?cloud_id=${encodeURIComponent(cloudId)}`),
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    },
+  );
+  return parseResponse<JiraProject[]>(res);
+}
+
+export async function listProjectBindings(
+  accessToken: string,
+  projectId: string,
+): Promise<ProjectBinding[]> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/bindings`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ProjectBinding[]>(res);
+}
+
+export async function createProjectBinding(
+  accessToken: string,
+  projectId: string,
+  payload: {
+    provider?: string;
+    external_workspace_id: string;
+    external_resource_id: string;
+    site_url?: string;
+    site_name?: string;
+  },
+): Promise<ProjectBinding> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/bindings`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<ProjectBinding>(res);
+}
+
+export async function triggerBindingSync(
+  accessToken: string,
+  projectId: string,
+  bindingId: string,
+  cold = false,
+): Promise<{ job_id: string; status: string }> {
+  const res = await fetch(
+    apiUrl(`/api/v1/projects/${projectId}/bindings/${bindingId}/sync?cold=${cold}`),
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+    },
+  );
+  return parseResponse<{ job_id: string; status: string }>(res);
+}
+
+export async function listWorkItems(
+  accessToken: string,
+  projectId: string,
+): Promise<WorkEntitySummary[]> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/work-items`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<WorkEntitySummary[]>(res);
+}
+
+export async function getContextSnapshot(
+  accessToken: string,
+  projectId: string,
+  params?: { work_key?: string; message?: string },
+): Promise<ContextSnapshot> {
+  const query = new URLSearchParams();
+  if (params?.work_key) query.set("work_key", params.work_key);
+  if (params?.message) query.set("message", params.message);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/context/snapshot${suffix}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ContextSnapshot>(res);
+}
+
+export async function confirmContextRelation(
+  accessToken: string,
+  projectId: string,
+  relationId: string,
+): Promise<void> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/context/relations/confirm`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({ relation_id: relationId }),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function rejectContextRelation(
+  accessToken: string,
+  projectId: string,
+  relationId: string,
+): Promise<void> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/context/relations/reject`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({ relation_id: relationId }),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
 }
 
 export type AgentPlatform =

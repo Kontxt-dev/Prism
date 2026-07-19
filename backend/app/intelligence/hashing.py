@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+
+
+def normalize_newlines(data: bytes) -> bytes:
+    if b"\r" not in data:
+        return data
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
 from dataclasses import dataclass
 
 
@@ -23,6 +29,20 @@ def edge_id(from_symbol_id: str, to_symbol_id: str, edge_type: str) -> str:
 
 def file_id(project_id: str, normalized_path: str) -> str:
     return sha256_text(f"{project_id}|{normalized_path}")
+
+
+def chunk_id(
+    project_id: str,
+    file_path: str,
+    *,
+    symbol_id_value: str | None,
+    chunk_index: int,
+    content_hash: str,
+) -> str:
+    payload = (
+        f"{project_id}|{file_path}|{symbol_id_value or ''}|{chunk_index}|{content_hash}"
+    )
+    return sha256_text(payload)
 
 
 @dataclass(frozen=True)

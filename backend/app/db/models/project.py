@@ -37,8 +37,20 @@ class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     index_generation: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
     file_count: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
     symbol_count: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    enrichment_total: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    enrichment_completed: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    enrichment_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    semantic_lag: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    enrichment_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    enrichment_offset: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
     stack_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    index_cancelled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    index_cancel_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     github_repo_full_name: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     github_default_branch: Mapped[str | None] = mapped_column(String(120), nullable=True)
     github_remote_url: Mapped[str | None] = mapped_column(Text, nullable=True)

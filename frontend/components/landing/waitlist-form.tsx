@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import Link from "next/link";
 import { useState } from "react";
@@ -202,7 +202,7 @@ export function WaitlistForm() {
                   disabled={submitting}
                   className="group mt-2 h-12 w-full bg-white text-void hover:bg-white/90"
                 >
-                  {submitting ? "Submittingâ€¦" : waitlistContent.submit}
+                  {submitting ? "Submitting…" : waitlistContent.submit}
                   {!submitting && (
                     <ArrowRight size={16} className="transition-transform group-hover:translate-x-0.5" />
                   )}

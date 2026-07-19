@@ -24,5 +24,6 @@ class OAuthConnection(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     scopes: Mapped[str | None] = mapped_column(Text, nullable=True)
     external_login: Mapped[str | None] = mapped_column(String(255), nullable=True)
     external_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider_account_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_active: Mapped[bool] = mapped_column(nullable=False, server_default=text("true"))
