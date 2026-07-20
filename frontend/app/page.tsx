@@ -1,5 +1,6 @@
-import { LandingPage } from "@/components/landing/landing-page";
+import { redirect } from "next/navigation";
 
+/** Product app entry — marketing landing lives in the separate `web` repo. */
 export default function Home() {
-  return <LandingPage />;
+  redirect("/login");
 }
