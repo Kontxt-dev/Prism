@@ -4,9 +4,9 @@
   "private": true,
   "description": "Kontxt product app — login, dashboard, projects (marketing is in the web repo)",
   "scripts": {
-    "dev": "next dev -p 3001",
+    "dev": "next dev",
     "build": "next build",
-    "start": "next start -p 3001",
+    "start": "next start",
     "lint": "next lint",
     "process-logo": "node scripts/process-logo.mjs"
   },
