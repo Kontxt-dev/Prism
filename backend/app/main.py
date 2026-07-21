@@ -20,6 +20,7 @@ from app.core.logging import configure_logging, get_logger
 from app.db.session import close_db, init_db
 from app.infrastructure.qdrant_client import close_vector_store, init_vector_store
 from app.infrastructure.redis_client import close_redis, init_redis
+from app.index.enrichment_queue import start_enrichment_worker, stop_enrichment_worker
 from app.intelligence.dependencies import init_intelligence_store
 from app.services.rate_limit_service import init_rate_limit_service, refresh_rate_limit_policies
 from app.services.session_service import init_session_service
@@ -62,8 +63,22 @@ async def lifespan(app: FastAPI):
     await init_db()
     init_intelligence_store(Path(settings.intelligence_db_path))
     init_vector_store()
+    from app.work.queue_worker import start_work_sync_worker
+    from app.work.reconcile import start_reconcile_worker
+
+    start_work_sync_worker()
+    start_reconcile_worker()
+    if settings.run_enrichment_worker:
+        start_enrichment_worker()
     logger.info("app.started", version=settings.app_version, debug=settings.debug)
     yield
+    from app.work.queue_worker import stop_work_sync_worker
+    from app.work.reconcile import stop_reconcile_worker
+
+    await stop_work_sync_worker()
+    await stop_reconcile_worker()
+    if settings.run_enrichment_worker:
+        await stop_enrichment_worker()
     close_vector_store()
     await close_db()
     await close_redis()

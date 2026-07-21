@@ -49,6 +49,9 @@ class ParsedSymbol:
     signature: str
     docstring: str | None
     signature_hash: str
+    body_snippet: str | None = None
+    receiver: str | None = None
+    scope: str | None = None
 
 
 @dataclass
@@ -60,6 +63,8 @@ class ParsedFile:
     calls: list[tuple[str, str]] = field(default_factory=list)
     contains: list[tuple[str, str]] = field(default_factory=list)
     inherits: list[tuple[str, str]] = field(default_factory=list)
+    implements: list[tuple[str, str]] = field(default_factory=list)
+    exports: list[str] = field(default_factory=list)
 
 
 def _node_text(source: bytes, node: Node) -> str:
@@ -92,6 +97,17 @@ def _docstring_from_body(source: bytes, body_node: Node | None) -> str | None:
     return text.strip() or None
 
 
+def _body_snippet(source: bytes, node: Node, max_len: int = 500) -> str | None:
+    body = node.child_by_field_name("body")
+    text = _node_text(source, body if body is not None else node)
+    collapsed = " ".join(text.split())
+    if not collapsed:
+        return None
+    if len(collapsed) > max_len:
+        return collapsed[: max_len - 3] + "..."
+    return collapsed
+
+
 def _add_symbol(
     parsed: ParsedFile,
     *,
@@ -101,8 +117,15 @@ def _add_symbol(
     node: Node,
     source: bytes,
     docstring: str | None = None,
+    receiver: str | None = None,
+    scope: str | None = None,
 ) -> ParsedSymbol:
     signature = _first_line_signature(source, node)
+    scope_value = scope
+    if scope_value is None and "." in qname:
+        scope_value = qname.rsplit(".", 1)[0]
+    elif scope_value is None and receiver:
+        scope_value = receiver
     sym = ParsedSymbol(
         kind=kind,
         name=name,
@@ -112,9 +135,46 @@ def _add_symbol(
         signature=signature,
         docstring=docstring,
         signature_hash=sha256_text(signature),
+        body_snippet=_body_snippet(source, node, max_len=2000),
+        receiver=receiver,
+        scope=scope_value,
     )
     parsed.symbols.append(sym)
     return sym
+
+
+def _go_receiver_type(source: bytes, receiver_node: Node | None) -> str | None:
+    if receiver_node is None:
+        return None
+
+    def walk(node: Node) -> str | None:
+        if node.type in {"type_identifier", "identifier"} and node.parent and node.parent.type in {
+            "pointer_type",
+            "parameter_declaration",
+            "parameter_list",
+            "receiver",
+        }:
+            # Prefer type_identifier under pointer/value receiver
+            if node.type == "type_identifier":
+                return _node_text(source, node)
+        if node.type == "type_identifier":
+            return _node_text(source, node)
+        for child in node.children:
+            found = walk(child)
+            if found:
+                return found
+        return None
+
+    return walk(receiver_node)
+
+
+def _is_protocol_like(name: str) -> bool:
+    return bool(name) and (
+        name.endswith("Protocol")
+        or name.endswith("Interface")
+        or name in {"ABC", "Protocol"}
+        or name.startswith("I") and len(name) > 1 and name[1].isupper()
+    )
 
 
 class TreeSitterParser:
@@ -123,7 +183,9 @@ class TreeSitterParser:
         self._languages: dict[str, Language] = {
             "python": Language(ts_py.language()),
             "javascript": Language(ts_js.language()),
+            "jsx": Language(getattr(ts_js, "language_jsx", ts_js.language)()),
             "typescript": Language(ts_ts.language_typescript()),
+            "tsx": Language(ts_ts.language_tsx()),
             "go": Language(ts_go.language()),
         }
         for lang, mod in [
@@ -138,15 +200,24 @@ class TreeSitterParser:
             if loaded:
                 self._languages[lang] = loaded
 
-    def _get_parser(self, language: str) -> Parser | None:
-        if language not in self._languages:
+    def _grammar_key(self, language: str, path: str) -> str:
+        ext = Path(path).suffix.lower()
+        if ext == ".tsx":
+            return "tsx"
+        if ext == ".jsx":
+            return "jsx"
+        return language
+
+    def _get_parser(self, language: str, path: str) -> Parser | None:
+        key = self._grammar_key(language, path)
+        if key not in self._languages:
             return None
-        if language not in self._parsers:
-            self._parsers[language] = Parser(self._languages[language])
-        return self._parsers[language]
+        if key not in self._parsers:
+            self._parsers[key] = Parser(self._languages[key])
+        return self._parsers[key]
 
     def parse_file(self, path: str, language: str, source_text: str) -> ParsedFile:
-        parser = self._get_parser(language)
+        parser = self._get_parser(language, path)
         if parser is None:
             return ParsedFile(path=path, language=language)
 
@@ -253,16 +324,37 @@ class TreeSitterParser:
                     return
                 class_name = _node_text(source, name_node)
                 qname = ".".join(stack + [class_name])
-                _add_symbol(parsed, kind="class", name=class_name, qname=qname, node=node, source=source,
-                            docstring=_docstring_from_body(source, node.child_by_field_name("body")))
-                parent = ".".join(stack) if stack else module
-                parsed.contains.append((parent if stack else module, qname))
+                bases: list[str] = []
                 args = node.child_by_field_name("superclasses")
                 if args:
                     for arg in args.children:
                         if arg.type == "identifier":
-                            base = _node_text(source, arg)
-                            parsed.inherits.append((qname, base))
+                            bases.append(_node_text(source, arg))
+                        elif arg.type == "attribute":
+                            bases.append(_node_text(source, arg).split(".")[-1])
+                is_interface = any(_is_protocol_like(base) for base in bases) or class_name.endswith(
+                    "Protocol"
+                )
+                kind = "interface" if is_interface else "class"
+                if is_interface:
+                    interface_names.add(class_name)
+                    interface_names.add(qname)
+                _add_symbol(
+                    parsed,
+                    kind=kind,
+                    name=class_name,
+                    qname=qname,
+                    node=node,
+                    source=source,
+                    docstring=_docstring_from_body(source, node.child_by_field_name("body")),
+                )
+                parent = ".".join(stack) if stack else module
+                parsed.contains.append((parent if stack else module, qname))
+                for base in bases:
+                    if _is_protocol_like(base) or base in interface_names:
+                        parsed.implements.append((qname, base))
+                    else:
+                        parsed.inherits.append((qname, base))
                 stack.append(class_name)
                 for child in node.children:
                     walk(child)
@@ -271,21 +363,36 @@ class TreeSitterParser:
             elif node.type == "function_definition":
                 name_node = node.child_by_field_name("name")
                 if name_node is None:
+                    for child in node.children:
+                        walk(child)
                     return
                 func_name = _node_text(source, name_node)
                 qname = ".".join(stack + [func_name]) if stack else func_name
                 kind = "method" if stack else "function"
-                _add_symbol(parsed, kind=kind, name=func_name, qname=qname, node=node, source=source,
-                            docstring=_docstring_from_body(source, node.child_by_field_name("body")))
+                receiver = stack[-1] if stack else None
+                _add_symbol(
+                    parsed,
+                    kind=kind,
+                    name=func_name,
+                    qname=qname,
+                    node=node,
+                    source=source,
+                    docstring=_docstring_from_body(source, node.child_by_field_name("body")),
+                    receiver=receiver,
+                    scope=".".join(stack) if stack else None,
+                )
                 parent = ".".join(stack) if stack else module
                 parsed.contains.append((parent, qname))
                 body = node.child_by_field_name("body")
                 if body:
                     py_bodies.append((qname, body))
+                for child in node.children:
+                    walk(child)
                 return
             for child in node.children:
                 walk(child)
 
+        interface_names: set[str] = set()
         walk(root)
         self._ensure_module(parsed, path, source, root, module)
         self._finalize_calls(parsed, source, language)
@@ -298,41 +405,99 @@ class TreeSitterParser:
         js_bodies: list[tuple[str, Node]] = []
         parsed._js_bodies = js_bodies  # type: ignore[attr-defined]
 
-        def walk(node: Node) -> None:
+        def _register_js_function(node: Node, func_name: str, *, exported: bool = False) -> None:
+            qname = ".".join(stack + [func_name]) if stack else func_name
+            kind = "method" if stack else "function"
+            _add_symbol(
+                parsed,
+                kind=kind,
+                name=func_name,
+                qname=qname,
+                node=node,
+                source=source,
+                receiver=stack[-1] if stack else None,
+                scope=".".join(stack) if stack else None,
+            )
+            parsed.contains.append((stack[-1] if stack else module, qname))
+            if exported:
+                parsed.exports.append(qname)
+            body = node.child_by_field_name("body")
+            if body:
+                js_bodies.append((qname, body))
+
+        def walk(node: Node, *, in_export: bool = False) -> None:
             if node.type in {"import_statement", "import_declaration"}:
                 parsed.imports.append(_node_text(source, node).strip())
-            elif node.type in {"class_declaration", "class"}:
+            elif node.type in {"class_declaration", "class", "interface_declaration"}:
                 name_node = node.child_by_field_name("name")
                 if name_node is None:
                     return
                 class_name = _node_text(source, name_node)
                 qname = ".".join(stack + [class_name])
-                _add_symbol(parsed, kind="class", name=class_name, qname=qname, node=node, source=source)
+                kind = "interface" if node.type == "interface_declaration" else "class"
+                _add_symbol(parsed, kind=kind, name=class_name, qname=qname, node=node, source=source)
                 parsed.contains.append((module, qname))
+                if in_export:
+                    parsed.exports.append(qname)
+                # heritage: extends / implements
+                for child in node.children:
+                    if child.type in {"class_heritage", "extends_clause"}:
+                        for part in child.children:
+                            if part.type in {"identifier", "type_identifier", "member_expression"}:
+                                parsed.inherits.append((qname, _node_text(source, part).split(".")[-1]))
+                    elif child.type == "implements_clause":
+                        for part in child.children:
+                            if part.type in {"type_identifier", "identifier"}:
+                                parsed.implements.append((qname, _node_text(source, part)))
                 stack.append(class_name)
                 for child in node.children:
-                    walk(child)
+                    walk(child, in_export=False)
                 stack.pop()
                 return
             elif node.type in {"function_declaration", "method_definition", "function"}:
                 name_node = node.child_by_field_name("name")
                 if name_node is None:
+                    for child in node.children:
+                        walk(child, in_export=in_export)
                     return
                 func_name = _node_text(source, name_node)
-                qname = ".".join(stack + [func_name]) if stack else func_name
-                kind = "method" if stack else "function"
-                _add_symbol(parsed, kind=kind, name=func_name, qname=qname, node=node, source=source)
-                parsed.contains.append((stack[-1] if stack else module, qname))
-                body = node.child_by_field_name("body")
-                if body:
-                    js_bodies.append((qname, body))
+                _register_js_function(node, func_name, exported=in_export)
+                return
+            elif node.type == "lexical_declaration":
+                for child in node.children:
+                    if child.type != "variable_declarator":
+                        continue
+                    name_node = child.child_by_field_name("name")
+                    value_node = child.child_by_field_name("value")
+                    if name_node is None or value_node is None:
+                        continue
+                    if value_node.type in {"arrow_function", "function"}:
+                        _register_js_function(
+                            value_node, _node_text(source, name_node), exported=in_export
+                        )
+                return
+            elif node.type == "variable_declarator":
+                name_node = node.child_by_field_name("name")
+                value_node = node.child_by_field_name("value")
+                if name_node is not None and value_node is not None:
+                    if value_node.type in {"arrow_function", "function"}:
+                        _register_js_function(
+                            value_node, _node_text(source, name_node), exported=in_export
+                        )
                 return
             elif node.type == "export_statement":
                 for child in node.children:
-                    walk(child)
+                    if child.type == "export_clause":
+                        for part in child.children:
+                            if part.type == "export_specifier":
+                                name_node = part.child_by_field_name("name") or part.child_by_field_name("alias")
+                                if name_node is not None:
+                                    parsed.exports.append(_node_text(source, name_node))
+                    else:
+                        walk(child, in_export=True)
                 return
             for child in node.children:
-                walk(child)
+                walk(child, in_export=in_export)
 
         walk(root)
         self._ensure_module(parsed, path, source, root, module)
@@ -369,10 +534,25 @@ class TreeSitterParser:
                 if name_node is None:
                     return
                 func_name = _node_text(source, name_node)
-                _add_symbol(parsed, kind="method", name=func_name, qname=func_name, node=node, source=source)
+                receiver = _go_receiver_type(source, node.child_by_field_name("receiver"))
+                qname = f"{receiver}.{func_name}" if receiver else func_name
+                _add_symbol(
+                    parsed,
+                    kind="method",
+                    name=func_name,
+                    qname=qname,
+                    node=node,
+                    source=source,
+                    receiver=receiver,
+                    scope=receiver,
+                )
+                if receiver:
+                    parsed.contains.append((receiver, qname))
+                else:
+                    parsed.contains.append((package_name, qname))
                 body = node.child_by_field_name("body")
                 if body:
-                    go_bodies.append((func_name, body))
+                    go_bodies.append((qname, body))
                 return
             elif node.type == "type_declaration":
                 for child in node.children:
@@ -380,7 +560,16 @@ class TreeSitterParser:
                         name_node = child.child_by_field_name("name")
                         if name_node:
                             type_name = _node_text(source, name_node)
-                            _add_symbol(parsed, kind="class", name=type_name, qname=type_name, node=child, source=source)
+                            type_node = child.child_by_field_name("type")
+                            kind = "interface" if type_node and type_node.type == "interface_type" else "class"
+                            _add_symbol(
+                                parsed,
+                                kind=kind,
+                                name=type_name,
+                                qname=type_name,
+                                node=child,
+                                source=source,
+                            )
                             parsed.contains.append((package_name, type_name))
                 return
             for child in node.children:
@@ -452,6 +641,15 @@ class TreeSitterParser:
                 kind = "interface" if node.type == "interface_declaration" else "class"
                 _add_symbol(parsed, kind=kind, name=class_name, qname=qname, node=node, source=source)
                 parsed.contains.append((module, qname))
+                for child in node.children:
+                    if child.type == "superclass":
+                        for part in child.children:
+                            if part.type == "type_identifier":
+                                parsed.inherits.append((qname, _node_text(source, part)))
+                    elif child.type == "super_interfaces":
+                        for part in child.children:
+                            if part.type == "type_identifier":
+                                parsed.implements.append((qname, _node_text(source, part)))
                 stack.append(class_name)
                 body = node.child_by_field_name("body")
                 if body:
@@ -465,7 +663,17 @@ class TreeSitterParser:
                     return
                 method_name = _node_text(source, name_node)
                 qname = ".".join(stack + [method_name]) if stack else method_name
-                _add_symbol(parsed, kind="method", name=method_name, qname=qname, node=node, source=source)
+                receiver = stack[-1] if stack else None
+                _add_symbol(
+                    parsed,
+                    kind="method",
+                    name=method_name,
+                    qname=qname,
+                    node=node,
+                    source=source,
+                    receiver=receiver,
+                    scope=".".join(stack) if stack else None,
+                )
                 body = node.child_by_field_name("body")
                 if body:
                     generic_bodies.append((qname, body))
@@ -645,21 +853,45 @@ def parsed_to_cache_dict(parsed: ParsedFile) -> dict[str, Any]:
                 "end_line": s.end_line,
                 "signature": s.signature,
                 "docstring": s.docstring,
+                "body_snippet": s.body_snippet,
                 "signature_hash": s.signature_hash,
+                "receiver": s.receiver,
+                "scope": s.scope,
             }
             for s in parsed.symbols
         ],
         "calls": parsed.calls,
         "contains": parsed.contains,
         "inherits": parsed.inherits,
+        "implements": parsed.implements,
+        "exports": parsed.exports,
     }
 
 
 def parsed_from_cache_dict(path: str, language: str, data: dict[str, Any]) -> ParsedFile:
     parsed = ParsedFile(path=path, language=language, imports=data.get("imports", []))
     for s in data.get("symbols", []):
-        parsed.symbols.append(ParsedSymbol(**s))
+        known = {
+            "kind",
+            "name",
+            "qualified_name",
+            "start_line",
+            "end_line",
+            "signature",
+            "docstring",
+            "signature_hash",
+            "body_snippet",
+            "receiver",
+            "scope",
+        }
+        payload = {k: s.get(k) for k in known if k in s or k in {
+            "kind", "name", "qualified_name", "start_line", "end_line", "signature",
+            "docstring", "signature_hash",
+        }}
+        parsed.symbols.append(ParsedSymbol(**payload))
     parsed.calls = [tuple(c) for c in data.get("calls", [])]
     parsed.contains = [tuple(c) for c in data.get("contains", [])]
     parsed.inherits = [tuple(c) for c in data.get("inherits", [])]
+    parsed.implements = [tuple(c) for c in data.get("implements", [])]
+    parsed.exports = list(data.get("exports", []))
     return parsed

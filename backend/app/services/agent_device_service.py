@@ -42,6 +42,25 @@ class AgentDeviceService:
         token = f"{AGENT_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
         prefix = extract_stored_prefix(token)
         display_name = hostname.strip() or "My Computer"
+
+        existing = await self._devices.get_active_by_hostname_for_user(user_id, display_name)
+        if existing is not None:
+            existing.token_hash = hash_api_key(token)
+            existing.token_prefix = prefix
+            existing.name = display_name
+            existing.agent_version = agent_version
+            existing.system_json = system_info
+            existing.host_info = display_name
+            existing.last_seen_at = datetime.now(UTC)
+            await self._devices.session.flush()
+            logger.info(
+                "agent.repaired_via_code",
+                device_id=str(existing.id),
+                user_id=str(user_id),
+                hostname=display_name,
+            )
+            return existing, token
+
         device = AgentDevice(
             user_id=user_id,
             name=display_name,
@@ -132,6 +151,20 @@ class AgentDeviceService:
                 "action": "index",
                 "project_id": str(project_id),
                 "root_path": root_path,
+            },
+        )
+
+    async def queue_cancel_index_command(
+        self,
+        *,
+        device_id: UUID,
+        project_id: UUID,
+    ) -> None:
+        await self._pairing.set_device_command(
+            device_id,
+            {
+                "action": "cancel_index",
+                "project_id": str(project_id),
             },
         )
 

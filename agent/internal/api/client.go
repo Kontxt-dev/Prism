@@ -12,17 +12,27 @@ import (
 const Version = "1.0.0"
 
 type Client struct {
-	baseURL string
-	token   string
-	http    *http.Client
+	baseURL   string
+	token     string
+	http      *http.Client
+	batchHTTP *http.Client
 }
 
 func New(baseURL, token string) *Client {
+	transport := &http.Transport{
+		MaxIdleConns:    10,
+		IdleConnTimeout: 90 * time.Second,
+	}
 	return &Client{
 		baseURL: baseURL,
 		token:   token,
 		http: &http.Client{
-			Timeout: 120 * time.Second,
+			Timeout:   45 * time.Second,
+			Transport: transport,
+		},
+		batchHTTP: &http.Client{
+			Timeout:   10 * time.Minute,
+			Transport: transport,
 		},
 	}
 }
@@ -61,6 +71,7 @@ type BatchRequest struct {
 	IndexGeneration int            `json:"index_generation"`
 	BatchSeq        int            `json:"batch_seq"`
 	Status          string         `json:"status"`
+	HasMore         bool           `json:"has_more"`
 	Upserts         map[string]any `json:"upserts"`
 	Deletes         map[string]any `json:"deletes"`
 	Renames         []any          `json:"renames"`
@@ -177,7 +188,7 @@ func (c *Client) SendBatch(req BatchRequest) (*BatchResponse, error) {
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+c.token)
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(httpReq)
+	resp, err := c.batchHTTP.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -194,4 +205,72 @@ func (c *Client) SendBatch(req BatchRequest) (*BatchResponse, error) {
 		return nil, err
 	}
 	return &parsed, nil
+}
+
+type IndexFailureRequest struct {
+	ProjectID string `json:"project_id"`
+	Error     string `json:"error"`
+}
+
+func (c *Client) ReportIndexFailure(projectID, message string) error {
+	body, err := json.Marshal(IndexFailureRequest{
+		ProjectID: projectID,
+		Error:     message,
+	})
+	if err != nil {
+		return err
+	}
+	url := fmt.Sprintf("%s/api/v1/agent/index/failure", c.baseURL)
+	httpReq, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("index failure report failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	return nil
+}
+
+type IndexCompleteRequest struct {
+	ProjectID       string `json:"project_id"`
+	IndexGeneration int    `json:"index_generation"`
+	MerkleRoot      string `json:"merkle_root"`
+	BatchSeq        int    `json:"batch_seq,omitempty"`
+}
+
+func (c *Client) ReportIndexComplete(projectID string, indexGeneration int, merkleRoot string, batchSeq int) error {
+	body, err := json.Marshal(IndexCompleteRequest{
+		ProjectID:       projectID,
+		IndexGeneration: indexGeneration,
+		MerkleRoot:      merkleRoot,
+		BatchSeq:        batchSeq,
+	})
+	if err != nil {
+		return err
+	}
+	url := fmt.Sprintf("%s/api/v1/agent/index/complete", c.baseURL)
+	httpReq, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.batchHTTP.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("index complete report failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	return nil
 }

@@ -11,8 +11,10 @@ import { GithubIcon } from "@/components/ui/github-icon";
 import {
   createPairingCode,
   disconnectGitHub,
+  disconnectJira,
   formatApiError,
   getGitHubAuthorizeUrl,
+  getJiraAuthorizeUrl,
   listConnectors,
   listExtensionDevices,
   revokeExtensionDevice,
@@ -47,6 +49,7 @@ const PROVIDER_META: Record<
   jira: {
     label: "Jira",
     description: "Link issues and tickets directly to the code symbols they touch.",
+    href: "/app/connections/jira",
     color: "blue",
   },
   cursor: {
@@ -347,6 +350,32 @@ export default function ConnectionsPage() {
     }
   };
 
+  const connectJira = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const url = await getJiraAuthorizeUrl(accessToken);
+      window.location.href = url;
+    } catch (err) {
+      setError(formatApiError(err, "Jira connect failed"));
+      setBusy(false);
+    }
+  };
+
+  const disconnectJiraAccount = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      await disconnectJira(accessToken);
+      await load();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <Container className="py-10">
       <PageHeader
@@ -379,9 +408,19 @@ export default function ConnectionsPage() {
             <ConnectorCard
               key={connector.provider}
               connector={connector}
-              onConnect={connector.provider === "github" ? () => void connectGitHub() : undefined}
+              onConnect={
+                connector.provider === "github"
+                  ? () => void connectGitHub()
+                  : connector.provider === "jira"
+                    ? () => void connectJira()
+                    : undefined
+              }
               onDisconnect={
-                connector.provider === "github" ? () => void disconnect() : undefined
+                connector.provider === "github"
+                  ? () => void disconnect()
+                  : connector.provider === "jira"
+                    ? () => void disconnectJiraAccount()
+                    : undefined
               }
               busy={busy}
               accessToken={accessToken ?? undefined}

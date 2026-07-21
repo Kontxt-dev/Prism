@@ -2,6 +2,7 @@ export namespace agent {
 	
 	export class Status {
 	    connected: boolean;
+	    online: boolean;
 	    api_url: string;
 	    device_id?: string;
 	    project_id?: string;
@@ -19,6 +20,7 @@ export namespace agent {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.connected = source["connected"];
+	        this.online = source["online"];
 	        this.api_url = source["api_url"];
 	        this.device_id = source["device_id"];
 	        this.project_id = source["project_id"];

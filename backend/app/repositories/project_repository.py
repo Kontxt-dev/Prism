@@ -65,6 +65,17 @@ class ProjectRepository(UserScopedRepository[Project]):
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def list_by_github_repo(self, repo_full_name: str) -> list[Project]:
+        from sqlalchemy import select
+
+        stmt = (
+            select(Project)
+            .where(Project.github_repo_full_name == repo_full_name)
+            .order_by(Project.created_at.desc())
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
 
 def _normalize_github_remote(remote_url: str) -> str | None:
     url = remote_url.strip().rstrip("/")

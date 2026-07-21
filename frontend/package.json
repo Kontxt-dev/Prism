@@ -2,6 +2,7 @@
   "name": "prism-frontend",
   "version": "0.1.0",
   "private": true,
+  "description": "Kontxt product app — login, dashboard, projects (marketing is in the web repo)",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -9,6 +10,12 @@
     "lint": "next lint",
     "process-logo": "node scripts/process-logo.mjs"
   },
+  "browserslist": [
+    "chrome >= 111",
+    "edge >= 111",
+    "firefox >= 111",
+    "safari >= 16.4"
+  ],
   "dependencies": {
     "clsx": "^2.1.1",
     "framer-motion": "^12.40.0",

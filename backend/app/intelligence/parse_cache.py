@@ -9,6 +9,8 @@ from typing import Any
 
 
 def file_content_hash(content: bytes) -> str:
+    if b"\r" in content:
+        content = content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     return hashlib.sha256(content).hexdigest()
 
 
