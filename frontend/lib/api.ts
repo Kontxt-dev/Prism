@@ -281,6 +281,36 @@ export async function revokeAgentDevice(accessToken: string, deviceId: string): 
   }
 }
 
+export interface ExtensionDeviceDetail {
+  id: string;
+  name: string;
+  provider: string;
+  token_prefix: string;
+  browser?: string | null;
+  extension_version?: string | null;
+  is_online: boolean;
+  last_seen_at?: string | null;
+  created_at: string;
+}
+
+export async function listExtensionDevices(accessToken: string): Promise<ExtensionDeviceDetail[]> {
+  const res = await fetch(apiUrl("/api/v1/extension/devices"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ExtensionDeviceDetail[]>(res);
+}
+
+export async function revokeExtensionDevice(accessToken: string, deviceId: string): Promise<void> {
+  const res = await fetch(apiUrl(`/api/v1/extension/devices/${deviceId}`), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
 export async function deleteProject(accessToken: string, projectId: string): Promise<void> {
   const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}`), {
     method: "DELETE",
@@ -441,6 +471,13 @@ export interface ConnectorStatus {
   scopes?: string | null;
 }
 
+export interface ApiKeyIssueResponse {
+  user_id: string;
+  api_key: string;
+  api_key_prefix: string;
+  message: string;
+}
+
 export interface GitHubRepo {
   id: number;
   full_name: string;
@@ -468,6 +505,17 @@ export async function getGitHubAuthorizeUrl(accessToken: string): Promise<string
   });
   const body = await parseResponse<{ authorize_url: string }>(res);
   return body.authorize_url;
+}
+
+export async function issueApiKey(
+  accessToken: string,
+  userId: string,
+): Promise<ApiKeyIssueResponse> {
+  const res = await fetch(apiUrl(`/api/v1/users/${userId}/api-key`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<ApiKeyIssueResponse>(res);
 }
 
 export async function disconnectGitHub(accessToken: string): Promise<void> {
@@ -733,4 +781,63 @@ export interface AgentReleaseResponse {
 export async function getAgentReleases(): Promise<AgentReleaseResponse> {
   const res = await fetch(apiUrl("/api/v1/agent/releases"), { cache: "no-store" });
   return parseResponse<AgentReleaseResponse>(res);
+}
+
+export interface GptSessionItem {
+  id: string;
+  project_id: string;
+  provider: string;
+  query_text: string;
+  response_summary?: string | null;
+  status: string;
+  sync_method?: string | null;
+  created_at: string;
+  completed_at?: string | null;
+}
+
+export interface GptSessionListResponse {
+  items: GptSessionItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface GptSessionFilters {
+  status?: string;
+  provider?: string;
+  project_id?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function listGptSessions(
+  accessToken: string,
+  filters: GptSessionFilters = {},
+): Promise<GptSessionListResponse> {
+  const params = new URLSearchParams();
+  if (filters.status) params.set("status", filters.status);
+  if (filters.provider) params.set("provider", filters.provider);
+  if (filters.project_id) params.set("project_id", filters.project_id);
+  if (filters.q) params.set("q", filters.q);
+  params.set("limit", String(filters.limit ?? 20));
+  params.set("offset", String(filters.offset ?? 0));
+
+  const res = await fetch(apiUrl(`/api/v1/gpt/sessions?${params.toString()}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<GptSessionListResponse>(res);
+}
+
+export async function manualCompleteGptSession(
+  accessToken: string,
+  body: { session_id?: string; project_id?: string; query_text?: string; response_summary: string },
+): Promise<{ session_id: string; status: string; completed_at: string | null }> {
+  const res = await fetch(apiUrl("/api/v1/gpt/sessions/manual-complete"), {
+    method: "POST",
+    headers: { ...authHeaders(accessToken), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse(res);
 }

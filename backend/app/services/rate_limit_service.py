@@ -80,6 +80,10 @@ def build_rate_limit_policies() -> dict[str, RateLimitPolicy]:
             max_requests=settings.rate_limit_auth_write_max,
             window_seconds=settings.rate_limit_auth_write_window_sec,
         ),
+        "gpt_action": RateLimitPolicy.gpt_action(
+            max_requests=settings.rate_limit_gpt_action_max,
+            window_seconds=settings.rate_limit_gpt_action_window_sec,
+        ),
     }
 
 

@@ -119,27 +119,27 @@ class VectorStore:
         limit: int = 20,
         doc_type: str | None = None,
     ) -> list[tuple[str, float]]:
-        must = [
+        must_conditions = [
             qmodels.FieldCondition(
                 key="project_id",
                 match=qmodels.MatchValue(value=str(project_id)),
             )
         ]
-        if doc_type:
-            must.append(
+        if doc_type is not None:
+            must_conditions.append(
                 qmodels.FieldCondition(
                     key="doc_type",
                     match=qmodels.MatchValue(value=doc_type),
                 )
             )
-        results = self._client.search(
+        response = self._client.query_points(
             collection_name=self._collection,
-            query_vector=query_vector,
+            query=query_vector,
             limit=limit,
-            query_filter=qmodels.Filter(must=must),
+            query_filter=qmodels.Filter(must=must_conditions),
         )
         hits: list[tuple[str, float]] = []
-        for hit in results:
+        for hit in response.points:
             payload = hit.payload or {}
             point_id = str(hit.id)
             if payload.get("doc_type") == "code_chunk" and payload.get("chunk_id"):

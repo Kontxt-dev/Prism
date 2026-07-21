@@ -6,16 +6,21 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from app.api.dependencies import get_db, get_user_service
 from app.core.exceptions import ForbiddenError, UnauthorizedError
 from app.db.models.agent_device import AgentDevice
+from app.db.models.extension_device import ExtensionDevice
 from app.db.models.user import User
 from app.intelligence.dependencies import get_intelligence_repository
 from app.intelligence.repository import IntelligenceRepository
 from app.intelligence.services import QueryService
 from app.repositories.agent_device_repository import AgentDeviceRepository
+from app.repositories.chatbot_session_repository import ChatbotSessionRepository
+from app.repositories.extension_device_repository import ExtensionDeviceRepository
 from app.repositories.oauth_connection_repository import OAuthConnectionRepository
 from app.repositories.project_repository import ProjectRepository
 from app.services.agent_device_service import AgentDeviceService
 from app.services.connector_service import ConnectorService
+from app.services.extension_device_service import ExtensionDeviceService
 from app.services.github_service import GitHubService
+from app.services.gpt_integration_service import GPTIntegrationService
 from app.services.project_service import ProjectService
 from app.services.user_service import UserService
 from app.work.adapters.jira.service import JiraService
@@ -43,6 +48,18 @@ def get_github_service(
     return GitHubService(oauth_repository, project_repository)
 
 
+def get_extension_device_repository(
+    session: AsyncSession = Depends(get_db),
+) -> ExtensionDeviceRepository:
+    return ExtensionDeviceRepository(session)
+
+
+def get_extension_device_service(
+    device_repository: ExtensionDeviceRepository = Depends(get_extension_device_repository),
+) -> ExtensionDeviceService:
+    return ExtensionDeviceService(device_repository)
+
+
 def get_jira_service(
     oauth_repository: OAuthConnectionRepository = Depends(get_oauth_connection_repository),
 ) -> JiraService:
@@ -53,11 +70,13 @@ def get_connector_service(
     github_service: GitHubService = Depends(get_github_service),
     jira_service: JiraService = Depends(get_jira_service),
     project_repository: ProjectRepository = Depends(get_project_repository),
+    extension_device_repository: ExtensionDeviceRepository = Depends(get_extension_device_repository),
 ) -> ConnectorService:
     return ConnectorService(
         github_service=github_service,
         jira_service=jira_service,
         project_repository=project_repository,
+        extension_device_repository=extension_device_repository,
     )
 
 
@@ -79,6 +98,24 @@ def get_query_service(
     return QueryService(repository)
 
 
+def get_chatbot_session_repository(
+    session: AsyncSession = Depends(get_db),
+) -> ChatbotSessionRepository:
+    return ChatbotSessionRepository(session)
+
+
+def get_gpt_integration_service(
+    project_repository: ProjectRepository = Depends(get_project_repository),
+    session_repository: ChatbotSessionRepository = Depends(get_chatbot_session_repository),
+    query_service: QueryService = Depends(get_query_service),
+) -> GPTIntegrationService:
+    return GPTIntegrationService(
+        project_repository=project_repository,
+        session_repository=session_repository,
+        query_service=query_service,
+    )
+
+
 async def get_current_agent_device(
     credentials: HTTPAuthorizationCredentials | None = Depends(_device_bearer),
     device_service: AgentDeviceService = Depends(get_agent_device_service),
@@ -96,3 +133,12 @@ async def get_agent_user(
     if user is None or not user.is_active:
         raise ForbiddenError("Device owner account is inactive")
     return user
+
+
+async def get_current_extension_device(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_device_bearer),
+    device_service: ExtensionDeviceService = Depends(get_extension_device_service),
+) -> ExtensionDevice:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise UnauthorizedError("Device token required")
+    return await device_service.authenticate(credentials.credentials)

@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+import secrets
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+from app.core.exceptions import NotFoundError, UnauthorizedError
+from app.core.logging import get_logger
+from app.core.security import extract_stored_prefix, hash_api_key, verify_api_key
+from app.db.models.extension_device import ExtensionDevice
+from app.repositories.extension_device_repository import ExtensionDeviceRepository
+from app.services.pairing_service import PairingService
+
+logger = get_logger(__name__)
+
+EXTENSION_TOKEN_PREFIX = "prism_ext_"
+ONLINE_THRESHOLD_SEC = 90
+
+
+class ExtensionDeviceService:
+    def __init__(
+        self,
+        device_repository: ExtensionDeviceRepository,
+        pairing_service: PairingService | None = None,
+    ) -> None:
+        self._devices = device_repository
+        self._pairing = pairing_service or PairingService()
+
+    async def claim_pairing_code(
+        self,
+        *,
+        code: str,
+        provider: str,
+        browser: str | None,
+        extension_version: str | None,
+    ) -> tuple[ExtensionDevice, str]:
+        user_id = await self._pairing.consume_pairing_code(code)
+        token = f"{EXTENSION_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+        prefix = extract_stored_prefix(token)
+        provider_label = {"chatgpt": "ChatGPT", "claude": "Claude"}.get(provider, provider.capitalize())
+        display_name = f"{provider_label} ({(browser or 'browser').capitalize()})"
+        device = ExtensionDevice(
+            user_id=user_id,
+            name=display_name,
+            provider=provider,
+            token_hash=hash_api_key(token),
+            token_prefix=prefix,
+            browser=browser,
+            extension_version=extension_version,
+            last_seen_at=datetime.now(UTC),
+        )
+        device = await self._devices.add(device)
+        logger.info(
+            "extension.paired_via_code",
+            device_id=str(device.id),
+            user_id=str(user_id),
+            provider=provider,
+        )
+        return device, token
+
+    async def authenticate(self, token: str) -> ExtensionDevice:
+        if not token.startswith(EXTENSION_TOKEN_PREFIX):
+            raise UnauthorizedError("Invalid device token")
+        prefix = extract_stored_prefix(token)
+        device = await self._devices.get_by_token_prefix(prefix)
+        if device is None or not verify_api_key(token, device.token_hash):
+            raise UnauthorizedError("Invalid device token")
+        if not device.is_active:
+            raise UnauthorizedError("Device is inactive")
+        device.last_seen_at = datetime.now(UTC)
+        await self._devices.session.flush()
+        return device
+
+    async def list_for_user(self, user_id: UUID) -> list[ExtensionDevice]:
+        return await self._devices.list_for_user(user_id)
+
+    async def get_for_user(self, user_id: UUID, device_id: UUID) -> ExtensionDevice:
+        device = await self._devices.get_by_id_for_user(device_id, user_id)
+        if device is None:
+            raise NotFoundError("ExtensionDevice", str(device_id))
+        return device
+
+    async def revoke_device(self, user_id: UUID, device_id: UUID) -> None:
+        device = await self.get_for_user(user_id, device_id)
+        device.is_active = False
+        await self._devices.session.flush()
+
+    def is_online(self, device: ExtensionDevice) -> bool:
+        if device.last_seen_at is None:
+            return False
+        threshold = datetime.now(UTC) - timedelta(seconds=ONLINE_THRESHOLD_SEC)
+        last_seen = device.last_seen_at
+        if last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=UTC)
+        return last_seen >= threshold

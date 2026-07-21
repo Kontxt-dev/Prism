@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.routes import agent_releases, auth, connectors, health, intelligence, work
+from app.api.routes import agent_releases, auth, connectors, extension, gpt, health, intelligence, work
 from app.config import settings
 
 api_router = APIRouter(prefix="/api/v1")
@@ -12,6 +12,8 @@ api_router.include_router(connectors.router)
 api_router.include_router(intelligence.router)
 api_router.include_router(intelligence.agent_router)
 api_router.include_router(intelligence.intelligence_router)
+api_router.include_router(gpt.router)
+api_router.include_router(extension.router)
 api_router.include_router(work.router)
 api_router.include_router(work.webhooks_router)
 

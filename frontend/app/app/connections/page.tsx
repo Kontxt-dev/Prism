@@ -2,20 +2,24 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { Check, ExternalLink, Plug, RefreshCw } from "lucide-react";
+import { Check, ExternalLink, MessageSquare, Plug, RefreshCw, Sparkles } from "lucide-react";
 import { PageHeader } from "@/components/app/app-shell";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import { GithubIcon } from "@/components/ui/github-icon";
 import {
+  createPairingCode,
   disconnectGitHub,
   disconnectJira,
   formatApiError,
   getGitHubAuthorizeUrl,
   getJiraAuthorizeUrl,
   listConnectors,
+  listExtensionDevices,
+  revokeExtensionDevice,
   type ConnectorStatus,
+  type ExtensionDeviceDetail,
 } from "@/lib/api";
 import { getStoredSession } from "@/lib/auth-storage";
 import { cn } from "@/lib/utils";
@@ -30,6 +34,18 @@ const PROVIDER_META: Record<
       "Index committed code from any repository. Hybrid mode merges remote commits with your local WIP.",
     href: "/app/connections/github",
     color: "white",
+  },
+  chatgpt: {
+    label: "ChatGPT",
+    description:
+      "Install the Prism browser extension to get project-aware ChatGPT answers, automatically logged back into Prism.",
+    color: "emerald",
+  },
+  claude: {
+    label: "Claude",
+    description:
+      "Install the Prism browser extension to get project-aware Claude answers, automatically logged back into Prism.",
+    color: "emerald",
   },
   sentry: {
     label: "Sentry",
@@ -49,16 +65,119 @@ const PROVIDER_META: Record<
   },
 };
 
+function ExtensionConnectorPanel({
+  provider,
+  label,
+  accessToken,
+}: {
+  provider: "chatgpt" | "claude";
+  label: string;
+  accessToken: string;
+}) {
+  const [code, setCode] = useState<string | null>(null);
+  const [expiresAt, setExpiresAt] = useState<string | null>(null);
+  const [devices, setDevices] = useState<ExtensionDeviceDetail[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const refreshDevices = useCallback(async () => {
+    try {
+      const all = await listExtensionDevices(accessToken);
+      setDevices(all.filter((d) => d.provider === provider));
+    } catch {
+      // ignore — panel falls back to the "not paired" state
+    }
+  }, [accessToken, provider]);
+
+  useEffect(() => {
+    void refreshDevices();
+  }, [refreshDevices]);
+
+  const generateCode = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await createPairingCode(accessToken);
+      setCode(result.code);
+      setExpiresAt(new Date(result.expires_at).toLocaleTimeString());
+    } catch (err) {
+      setError(formatApiError(err, "Could not create pairing code"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disconnect = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await Promise.all(devices.map((d) => revokeExtensionDevice(accessToken, d.id)));
+      setCode(null);
+      await refreshDevices();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const paired = devices.length > 0;
+
+  return (
+    <div className="space-y-3 border-t border-white/[0.06] pt-4">
+      {error && <p className="text-xs text-red-300/90">{error}</p>}
+
+      {paired ? (
+        <div className="space-y-2">
+          <div className="rounded-lg border border-emerald-400/20 bg-emerald-400/[0.05] px-3 py-2">
+            <p className="text-[11px] text-emerald-300/90">
+              Extension paired — {devices[0].name}
+              {devices[0].is_online ? " (online)" : ""}. Ask {label} anything on a connected
+              project; Prism context is injected automatically.
+            </p>
+          </div>
+          <Button variant="ghost" size="sm" onClick={() => void disconnect()} disabled={busy}>
+            Disconnect
+          </Button>
+        </div>
+      ) : code ? (
+        <div className="space-y-2">
+          <p className="text-xs text-white/35">Enter this code in the Prism extension popup:</p>
+          <div className="rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-2 text-center font-mono text-lg tracking-widest text-white">
+            {code}
+          </div>
+          <p className="text-[11px] text-white/30">Expires at {expiresAt}. Then click Refresh below.</p>
+          <Button variant="ghost" size="sm" onClick={() => void refreshDevices()}>
+            Refresh
+          </Button>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <p className="text-xs text-white/35">
+            Install the Prism browser extension for {label}, then click below to get a pairing
+            code — no subscription or manual setup required.
+          </p>
+          <Button variant="cyan" size="sm" onClick={() => void generateCode()} disabled={busy}>
+            {busy ? "Generating…" : `Connect ${label}`}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ConnectorCard({
   connector,
   onConnect,
   onDisconnect,
   busy,
+  accessToken,
 }: {
   connector: ConnectorStatus;
   onConnect?: () => void;
   onDisconnect?: () => void;
   busy: boolean;
+  accessToken?: string;
 }) {
   const meta = PROVIDER_META[connector.provider] ?? {
     label: connector.provider,
@@ -66,6 +185,9 @@ function ConnectorCard({
     color: "default",
   };
   const isGitHub = connector.provider === "github";
+  const isChatGPT = connector.provider === "chatgpt";
+  const isClaude = connector.provider === "claude";
+  const isExtensionConnector = isChatGPT || isClaude;
   const available = connector.configured || connector.connected;
 
   return (
@@ -91,6 +213,20 @@ function ConnectorCard({
             {isGitHub ? (
               <GithubIcon
                 className={cn(connector.connected ? "text-white" : "text-white/50")}
+              />
+            ) : isChatGPT ? (
+              <MessageSquare
+                className={cn(
+                  "h-5 w-5",
+                  connector.connected ? "text-emerald-300" : "text-white/50",
+                )}
+              />
+            ) : isClaude ? (
+              <Sparkles
+                className={cn(
+                  "h-5 w-5",
+                  connector.connected ? "text-emerald-300" : "text-white/50",
+                )}
               />
             ) : (
               <Plug
@@ -172,7 +308,15 @@ function ConnectorCard({
         </div>
       )}
 
-      {!isGitHub && !available && (
+      {isExtensionConnector && accessToken && (
+        <ExtensionConnectorPanel
+          provider={isChatGPT ? "chatgpt" : "claude"}
+          label={meta.label}
+          accessToken={accessToken}
+        />
+      )}
+
+      {!isGitHub && !isExtensionConnector && !available && (
         <div className="border-t border-white/[0.06] pt-4">
           <p className="text-xs text-white/25">Coming in a future release</p>
         </div>
@@ -309,6 +453,7 @@ export default function ConnectionsPage() {
                     : undefined
               }
               busy={busy}
+              accessToken={accessToken ?? undefined}
             />
           ))}
         </div>

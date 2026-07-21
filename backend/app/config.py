@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     rate_limit_auth_read_window_sec: int = 60
     rate_limit_auth_write_max: int = 30
     rate_limit_auth_write_window_sec: int = 60
+    rate_limit_gpt_action_max: int = 60
+    rate_limit_gpt_action_window_sec: int = 60
 
     intelligence_db_path: str = "/data/intelligence.db"
     workspace_mount_path: str = "/workspace"

@@ -20,8 +20,20 @@ class OAuthConnectionRepository(UserScopedRepository[OAuthConnection]):
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def get_any_by_provider(self, user_id: UUID, provider: str) -> OAuthConnection | None:
+        stmt = select(OAuthConnection).where(
+            OAuthConnection.user_id == user_id,
+            OAuthConnection.provider == provider,
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
     async def upsert_connection(self, connection: OAuthConnection) -> OAuthConnection:
-        existing = await self.get_by_provider(connection.user_id, connection.provider)
+        # The unique constraint is on (user_id, provider) regardless of
+        # is_active, so a previously-disconnected row must be reactivated
+        # in place rather than inserted again, or this violates that
+        # constraint the moment a user reconnects after disconnecting.
+        existing = await self.get_any_by_provider(connection.user_id, connection.provider)
         if existing is not None:
             existing.access_token_enc = connection.access_token_enc
             existing.refresh_token_enc = connection.refresh_token_enc
