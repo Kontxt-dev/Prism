@@ -2,6 +2,7 @@
   "name": "prism-frontend",
   "version": "0.1.0",
   "private": true,
+  "description": "Kontxt product app — login, dashboard, projects (marketing is in the web repo)",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
