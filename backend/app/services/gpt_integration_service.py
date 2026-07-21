@@ -202,10 +202,19 @@ class GPTIntegrationService:
 
 
 def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
+    # Semantic search can surface "code_chunk" hits (raw code slices from the
+    # vector store, not parsed symbols) which legitimately have no
+    # qualified_name — fall back to the file path so these still render
+    # sensibly in the extension's injected context block instead of crashing
+    # GPTContextSymbol's required-string validation.
+    qualified_name = hit.get("qualified_name") or hit.get("file_path") or "unknown"
+    start_line = hit.get("start_line")
+    end_line = hit.get("end_line")
+    lines = f"{start_line}-{end_line}" if start_line is not None and end_line is not None else "?"
     return {
-        "qualified_name": hit["qualified_name"],
+        "qualified_name": qualified_name,
         "file_path": hit["file_path"],
-        "lines": f"{hit['start_line']}-{hit['end_line']}",
+        "lines": lines,
         "signature": hit.get("signature"),
         "summary": (hit.get("summary") or "")[:200] or None,
     }

@@ -1114,7 +1114,6 @@ class IntelligenceRepository:
         return dict(row) if row else None
 
     def search_fts(self, project_id: str, query: str, limit: int = 20) -> list[dict[str, Any]]:
-        safe_query = _sanitize_fts_query(query)
         from app.intelligence.fts import normalize_fts_query
 
         fts_query = normalize_fts_query(query)
@@ -1129,7 +1128,7 @@ class IntelligenceRepository:
             ORDER BY score
             LIMIT ?
             """,
-            (safe_fts_query, project_id, limit),
+            (fts_query, project_id, limit),
         )
         return [dict(r) for r in rows]
 

@@ -31,5 +31,4 @@ __all__ = [
     "User",
     "WorkEntity",
     "WorkRelation",
-,
 ]

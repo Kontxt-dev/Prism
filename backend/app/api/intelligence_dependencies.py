@@ -73,13 +73,10 @@ def get_connector_service(
     extension_device_repository: ExtensionDeviceRepository = Depends(get_extension_device_repository),
 ) -> ConnectorService:
     return ConnectorService(
-        
         github_service=github_service,
-       
         jira_service=jira_service,
         project_repository=project_repository,
         extension_device_repository=extension_device_repository,
-    ,
     )
 
 

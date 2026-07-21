@@ -119,18 +119,24 @@ class VectorStore:
         limit: int = 20,
         doc_type: str | None = None,
     ) -> list[tuple[str, float]]:
-        results = self._client.search(
-            collection_name=COLLECTION,
-            query_vector=query_vector,
+        must_conditions = [
+            qmodels.FieldCondition(
+                key="project_id",
+                match=qmodels.MatchValue(value=str(project_id)),
+            )
+        ]
+        if doc_type is not None:
+            must_conditions.append(
+                qmodels.FieldCondition(
+                    key="doc_type",
+                    match=qmodels.MatchValue(value=doc_type),
+                )
+            )
+        response = self._client.query_points(
+            collection_name=self._collection,
+            query=query_vector,
             limit=limit,
-            query_filter=qmodels.Filter(
-                must=[
-                    qmodels.FieldCondition(
-                        key="project_id",
-                        match=qmodels.MatchValue(value=str(project_id)),
-                    )
-                ]
-            ),
+            query_filter=qmodels.Filter(must=must_conditions),
         )
         hits: list[tuple[str, float]] = []
         for hit in response.points:

@@ -43,9 +43,8 @@ class ConnectorService:
             "scopes": conn.scopes if conn else None,
         }
 
-<<<<<<<<< Temporary merge branch 1
-    async def chatgpt_status(self, user_id: UUID) -> dict:
-        devices = await self._extension_devices.list_for_user(user_id)
+    async def _extension_status(self, user_id: UUID, provider: str) -> dict:
+        devices = await self._extension_devices.list_for_user_and_provider(user_id, provider)
         active = [d for d in devices if d.is_active]
         return {
             "provider": provider,
@@ -82,7 +81,6 @@ class ConnectorService:
             github,
             chatgpt,
             claude,
-            chatgpt,
             jira,
             {"provider": "sentry", "configured": False, "connected": False},
             {"provider": "cursor", "configured": False, "connected": False},
