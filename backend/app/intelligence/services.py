@@ -1081,7 +1081,7 @@ class IngestService:
             summary_hashes = {}
             for sym in batch:
                 summary_hashes[sym["symbol_id"]] = sha256_text(
-                    f"summary-v1|{settings.llm_model}|{settings.gemini_model}|"
+                    f"summary-v2|{settings.llm_model}|"
                     f"{sym['qualified_name']}|{sym.get('signature') or ''}"
                 )
 
@@ -1106,29 +1106,51 @@ class IngestService:
                     }
                 )
 
+            def _apply_summary(sym: dict[str, Any], summary: str) -> None:
+                sym["summary"] = summary
+                self._repo.update_symbol_summary(pid, sym["symbol_id"], summary)
+                cached_entries.append((summary_hashes[sym["symbol_id"]], summary))
+
             if items:
                 summaries = await gateway.summarize_symbols_batch(items)
                 if summaries:
                     for sym in batch:
+                        if sym.get("summary"):
+                            continue
                         summary = summaries.get(sym["symbol_id"])
                         if summary:
-                            sym["summary"] = summary
-                            self._repo.update_symbol_summary(pid, sym["symbol_id"], summary)
-                            cached_entries.append((summary_hashes[sym["symbol_id"]], summary))
+                            _apply_summary(sym, summary)
                 else:
                     logger.warning(
                         "llm.summary_batch_empty",
                         project_id=pid,
-                        batch_size=len(batch),
+                        batch_size=len(items),
                         offset=cursor,
                     )
-                    raise RuntimeError("LLM summary batch returned no summaries")
+
+                # Quality-preserving backstop: fill any omitted IDs one-by-one.
+                unresolved_syms = [sym for sym in batch if not sym.get("summary")]
+                if unresolved_syms:
+                    logger.info(
+                        "llm.summary_single_fill",
+                        project_id=pid,
+                        count=len(unresolved_syms),
+                    )
+                    for sym in unresolved_syms:
+                        summary = await gateway.summarize_symbol(
+                            qualified_name=sym["qualified_name"],
+                            signature=sym.get("signature") or "",
+                            docstring=sym.get("docstring"),
+                        )
+                        if summary:
+                            _apply_summary(sym, summary)
+
             if cached_entries:
                 self._repo.set_summary_cache(cached_entries)
             unresolved = [sym["symbol_id"] for sym in batch if not sym.get("summary")]
             if unresolved:
                 raise RuntimeError(
-                    f"LLM summary batch omitted {len(unresolved)} symbol(s)"
+                    f"LLM summary incomplete after single-fill for {len(unresolved)} symbol(s)"
                 )
 
             offset = cursor + len(batch)

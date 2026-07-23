@@ -28,11 +28,14 @@ class ProjectRepository(UserScopedRepository[Project]):
         return result.scalar_one_or_none()
 
     async def get_by_github_repo(self, user_id: UUID, repo_full_name: str) -> Project | None:
-        from sqlalchemy import select
+        from sqlalchemy import func, select
 
+        needle = repo_full_name.strip().lower()
+        if not needle:
+            return None
         stmt = select(Project).where(
             Project.user_id == user_id,
-            Project.github_repo_full_name == repo_full_name,
+            func.lower(Project.github_repo_full_name) == needle,
         )
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
@@ -42,14 +45,16 @@ class ProjectRepository(UserScopedRepository[Project]):
         user_id: UUID,
         remote_url: str,
     ) -> Project | None:
-        from sqlalchemy import select
+        from sqlalchemy import func, select
 
         normalized = _normalize_github_remote(remote_url)
         if not normalized:
             return None
+        # Case-insensitive: GitHub API may store Kontxt-dev/Prism while remotes
+        # normalize to kontxt-dev/prism.
         stmt = select(Project).where(
             Project.user_id == user_id,
-            Project.github_repo_full_name == normalized,
+            func.lower(Project.github_repo_full_name) == normalized,
         )
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()

@@ -724,6 +724,8 @@ function ProjectsPageInner() {
         repo_full_name: repo.full_name,
         branch: repo.default_branch,
         name: repo.name,
+        // Link selected local agent at create time so index_mode becomes hybrid.
+        ...(selectedDeviceId ? { device_id: selectedDeviceId } : {}),
       });
       setProjects((prev) => [project, ...prev]);
       setSelectedId(project.id);
