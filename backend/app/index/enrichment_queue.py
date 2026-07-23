@@ -950,7 +950,23 @@ async def _process_summary_job(payload: dict) -> None:
         )
         return
     ingest = IngestService(intel_repo)
-    summarized = await ingest.summarize_symbols_subset(project_id=project_id, symbols=symbols)
+    try:
+        summarized = await ingest.summarize_symbols_subset(
+            project_id=project_id, symbols=symbols
+        )
+    except Exception:
+        # Keep unresolved IDs in the pending set; free completed ones for progress.
+        refreshed = intel_repo.list_symbols_by_ids(str(project_id), symbol_ids)
+        done_ids = [sym["symbol_id"] for sym in refreshed if sym.get("summary")]
+        if done_ids:
+            await get_redis().srem(
+                _pending_set_key(ENRICH_SUMMARY_QUEUE, project_id), *done_ids
+            )
+            await enqueue_symbol_embeddings(project_id, done_ids)
+            await update_enrichment_progress(
+                project_id, stage="summaries", delta=len(done_ids)
+            )
+        raise
     if summarized:
         await update_enrichment_progress(project_id, stage="summaries", delta=summarized)
         refreshed = [sym["symbol_id"] for sym in symbols if sym.get("summary")]
@@ -958,6 +974,42 @@ async def _process_summary_job(payload: dict) -> None:
     await get_redis().srem(
         _pending_set_key(ENRICH_SUMMARY_QUEUE, project_id), *symbol_ids
     )
+
+
+def _is_transient_infra_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    transient_needles = (
+        "timeout reading from redis",
+        "connection reset by peer",
+        "connection refused",
+        "temporarily unavailable",
+        "broken pipe",
+        "socket timeout",
+        "timed out",
+    )
+    if "llm summary" in text:
+        return False
+    return any(needle in text for needle in transient_needles)
+
+
+async def _narrow_summary_retry_payload(payload: dict) -> dict:
+    """Retry only symbols that still need a summary."""
+    project_id = payload.get("project_id")
+    symbol_ids = list(payload.get("symbol_ids") or [])
+    if not project_id or not symbol_ids:
+        return payload
+    intel_repo = get_intelligence_repository()
+    symbols = intel_repo.list_symbols_by_ids(str(project_id), symbol_ids)
+    still = [
+        sym["symbol_id"]
+        for sym in symbols
+        if not sym.get("summary")
+        and not sym.get("docstring")
+        and len(sym.get("signature") or "") >= 80
+    ]
+    narrowed = dict(payload)
+    narrowed["symbol_ids"] = still or symbol_ids
+    return narrowed
 
 
 async def _process_graph_job(payload: dict) -> None:
@@ -1059,15 +1111,24 @@ async def process_enrichment_queues_once(queues: list[str] | None = None) -> boo
             retry_count=retry_count,
             error=str(exc),
         )
-        if retry_count < MAX_RETRIES:
+        transient = _is_transient_infra_error(exc)
+        max_retries = MAX_RETRIES + 2 if transient else MAX_RETRIES
+        if retry_count < max_retries:
             delay = RETRY_DELAYS_SEC[min(retry_count, len(RETRY_DELAYS_SEC) - 1)]
+            if transient:
+                delay = min(delay + 5, 120)
             await asyncio.sleep(delay)
-            payload["retry_count"] = retry_count + 1
-            await redis.xadd(queue, {"payload": json.dumps(payload)})
+            retry_payload = dict(payload)
+            retry_payload["retry_count"] = retry_count + 1
+            if queue == ENRICH_SUMMARY_QUEUE:
+                retry_payload = await _narrow_summary_retry_payload(retry_payload)
+            await redis.xadd(queue, {"payload": json.dumps(retry_payload)})
             logger.info(
                 "index.enrich.requeued",
                 project_id=project_id,
-                retry_count=payload["retry_count"],
+                retry_count=retry_payload["retry_count"],
+                transient=transient,
+                symbol_count=len(retry_payload.get("symbol_ids") or []),
             )
         else:
             payload["final_error"] = str(exc)[:2000]
