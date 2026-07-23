@@ -61,10 +61,12 @@ class Settings(BaseSettings):
     llm_api_key: str | None = None
     llm_model: str = "groq/llama-3.3-70b-versatile"
     llm_max_rpm: int = 60
-    llm_max_concurrent: int = 12
+    # Keep concurrency modest for free-tier Groq; reliability > throughput.
+    llm_max_concurrent: int = 6
     llm_retry_max: int = 3
     llm_timeout_sec: int = 90
-    llm_summary_batch_size: int = 20
+    # Smaller batches avoid truncation / omitted IDs on Groq json_object mode.
+    llm_summary_batch_size: int = 8
 
     enrich_watchdog_interval_sec: int = 30
     enrich_stale_after_sec: int = 180
