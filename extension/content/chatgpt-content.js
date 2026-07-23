@@ -187,8 +187,21 @@ function insertIntoComposeBox(box, text) {
   }
 }
 
+// Strips a previously-injected Prism context block out of captured text.
+// Guards against that block ending up inside query_text — e.g. if the
+// compose box still contains a just-injected block when a query is
+// captured a second time (near-simultaneous/duplicate send triggers) —
+// which otherwise pollutes query_text (and its embedding) with file-path
+// noise instead of the user's actual question.
+const CONTEXT_BLOCK_RE = /\n*\[Prism context — [\s\S]*?\[\/Prism context\]\n*/g;
+
+function stripInjectedContextBlock(text) {
+  return text.replace(CONTEXT_BLOCK_RE, "").trim();
+}
+
 function readDraftText(box) {
-  return (box.innerText || box.value || "").trim();
+  const raw = (box.innerText || box.value || "").trim();
+  return stripInjectedContextBlock(raw);
 }
 
 function formatContextBlock(data) {

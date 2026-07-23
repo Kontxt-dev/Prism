@@ -13,6 +13,7 @@ from app.intelligence.services import QueryService
 from app.repositories.chatbot_session_repository import ChatbotSessionRepository
 from app.repositories.project_repository import ProjectRepository
 from app.schemas.gpt import GPTManualCompleteRequest
+from app.services.chat_memory_service import ChatMemoryService
 
 logger = get_logger(__name__)
 
@@ -26,10 +27,12 @@ class GPTIntegrationService:
         project_repository: ProjectRepository,
         session_repository: ChatbotSessionRepository,
         query_service: QueryService,
+        memory_service: ChatMemoryService | None = None,
     ) -> None:
         self._projects = project_repository
         self._sessions = session_repository
         self._query = query_service
+        self._memory = memory_service
 
     async def resolve_project(
         self,
@@ -114,6 +117,8 @@ class GPTIntegrationService:
             session_id=str(session_id),
             sync_method="auto",
         )
+        if self._memory:
+            await self._memory.index_session(session)
         return session
 
     async def list_sessions(
@@ -170,6 +175,8 @@ class GPTIntegrationService:
                 session_id=str(session.id),
                 sync_method="manual",
             )
+            if self._memory:
+                await self._memory.index_session(session)
             return session
 
         if body.project_id is None:
@@ -198,7 +205,23 @@ class GPTIntegrationService:
             sync_method="manual",
             standalone=True,
         )
+        if self._memory:
+            await self._memory.index_session(session)
         return session
+
+    async def search_chat_memory(
+        self,
+        user_id: UUID,
+        *,
+        project_id: UUID,
+        query: str,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        if not self._memory:
+            return []
+        return await self._memory.search(
+            user_id=user_id, project_id=project_id, query=query, limit=limit
+        )
 
 
 def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:

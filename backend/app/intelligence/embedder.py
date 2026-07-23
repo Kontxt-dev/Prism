@@ -120,6 +120,48 @@ async def embed_texts_async(
     return out
 
 
+@lru_cache(maxsize=1)
+def get_chat_memory_embedder_state() -> EmbedderState:
+    """Separate embedder for conversational chat-memory text (general English,
+    not code) — kept independent from the code-search embedder singleton so the
+    two can run different models/dimensions concurrently."""
+    model_name = (settings.chat_memory_embed_model or "BAAI/bge-small-en-v1.5").strip()
+    dimension = get_embed_dimension(model_name)
+    try:
+        embedder = FastEmbedder(model_name)
+        logger.info("chat_memory_embedder.initialized", model=model_name, dimension=dimension)
+        return EmbedderState(embedder=embedder, model_name=model_name, dimension=dimension)
+    except Exception as exc:
+        logger.error("chat_memory_embedder.unavailable", model=model_name, error=str(exc))
+        raise EmbeddingUnavailable(f"Embedding model unavailable: {model_name}") from exc
+
+
+def get_chat_memory_embed_dimension() -> int:
+    return get_chat_memory_embedder_state().dimension
+
+
+async def embed_chat_memory_texts_async(
+    texts: list[str],
+    *,
+    batch_size: int | None = None,
+) -> list[list[float]]:
+    """Embed texts with the chat-memory embedder, in small micro-batches."""
+    if not texts:
+        return []
+    embedder = get_chat_memory_embedder_state().embedder
+    size = max(1, batch_size or settings.enrich_embed_micro_batch)
+    if len(texts) <= size:
+        return await asyncio.to_thread(embedder.embed_texts, texts)
+
+    out: list[list[float]] = []
+    total = len(texts)
+    for start in range(0, total, size):
+        chunk = texts[start : start + size]
+        vectors = await asyncio.to_thread(embedder.embed_texts, chunk)
+        out.extend(vectors)
+    return out
+
+
 def build_embed_text(
     *,
     qualified_name: str,

@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     gemini_summary_daily_cap: int = 500
 
     embed_model: str = "jinaai/jina-embeddings-v2-base-code"
+    chat_memory_embed_model: str = "BAAI/bge-small-en-v1.5"
 
     github_client_id: str | None = None
     github_client_secret: str | None = None

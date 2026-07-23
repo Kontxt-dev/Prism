@@ -114,3 +114,20 @@ async def manual_complete_session(
     return GPTSessionResponse(
         session_id=session.id, status=session.status, completed_at=session.completed_at
     )
+
+
+@router.get("/sessions/memory-search")
+async def search_session_memory(
+    project_id: UUID = Query(...),
+    query: str = Query(..., min_length=1, max_length=500),
+    limit: int = Query(default=10, ge=1, le=50),
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    current_user: User = Depends(get_current_user),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+) -> list[dict]:
+    """Experimental: semantic search over completed session memory stored in
+    Qdrant, for validating the vector-memory write path before it becomes
+    the real RAG retrieval API."""
+    return await gpt_service.search_chat_memory(
+        current_user.id, project_id=project_id, query=query, limit=limit
+    )
