@@ -72,7 +72,7 @@ export default function JiraConnectionsPage() {
     <Container className="py-8">
       <Link
         href="/app/connections"
-        className="mb-6 inline-flex items-center gap-2 text-sm text-white/45 hover:text-white/70"
+        className="mb-6 inline-flex items-center gap-2 text-sm text-ink-muted hover:text-ink-soft"
       >
         <ArrowLeft className="h-4 w-4" />
         Back to connections
@@ -80,17 +80,17 @@ export default function JiraConnectionsPage() {
 
       <PageHeader
         title="Jira"
-        description="Connect your Atlassian site. Link Jira projects to Prism projects for deep work context."
+        description="Connect your Atlassian site. Link Jira projects to Kontxt projects for deep work context."
       />
 
       {justConnected && (
-        <div className="mb-6 rounded-lg border border-emerald-400/20 bg-emerald-400/5 px-4 py-3 text-sm text-emerald-300">
+        <div className="mb-6 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
           Jira connected successfully. Select a site below, then link projects from the Projects page.
         </div>
       )}
 
       {error && (
-        <div className="mb-6 rounded-lg border border-red-400/20 bg-red-400/5 px-4 py-3 text-sm text-red-300">
+        <div className="mb-6 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           {error}
         </div>
       )}
@@ -106,9 +106,9 @@ export default function JiraConnectionsPage() {
       </div>
 
       <div className="grid gap-6 lg:grid-cols-2">
-        <section className="rounded-xl border border-white/[0.06] bg-white/[0.02]">
-          <div className="border-b border-white/[0.06] px-5 py-4">
-            <h2 className="text-sm font-medium text-white/80">Atlassian sites</h2>
+        <section className="rounded-xl border border-line bg-surface">
+          <div className="border-b border-line px-5 py-4">
+            <h2 className="text-sm font-medium text-ink-soft">Atlassian sites</h2>
           </div>
           <ul>
             {sites.map((site) => (
@@ -117,55 +117,55 @@ export default function JiraConnectionsPage() {
                   type="button"
                   onClick={() => void loadProjects(site)}
                   className={cn(
-                    "flex w-full items-center justify-between px-5 py-4 text-left transition-colors hover:bg-white/[0.03]",
-                    selectedSite?.id === site.id && "bg-white/[0.04]",
+                    "flex w-full items-center justify-between px-5 py-4 text-left transition-colors hover:bg-canvas",
+                    selectedSite?.id === site.id && "bg-canvas",
                   )}
                 >
                   <div>
-                    <p className="text-sm text-white/85">{site.name}</p>
-                    <p className="font-mono text-[10px] text-white/30">{site.url}</p>
+                    <p className="text-sm text-ink">{site.name}</p>
+                    <p className="text-[11px] text-ink-muted">{site.url}</p>
                   </div>
                   <Check
                     className={cn(
                       "h-4 w-4",
-                      selectedSite?.id === site.id ? "text-cyan-300" : "text-transparent",
+                      selectedSite?.id === site.id ? "text-brand" : "text-transparent",
                     )}
                   />
                 </button>
               </li>
             ))}
             {!loading && sites.length === 0 && (
-              <li className="px-5 py-8 text-center text-sm text-white/35">
+              <li className="px-5 py-8 text-center text-sm text-ink-muted">
                 No sites found. Connect Jira from the Connections page first.
               </li>
             )}
           </ul>
         </section>
 
-        <section className="rounded-xl border border-white/[0.06] bg-white/[0.02]">
-          <div className="border-b border-white/[0.06] px-5 py-4">
-            <h2 className="text-sm font-medium text-white/80">Jira projects</h2>
-            <p className="mt-1 text-xs text-white/35">
-              Link these to a Prism project from the Projects page.
+        <section className="rounded-xl border border-line bg-surface">
+          <div className="border-b border-line px-5 py-4">
+            <h2 className="text-sm font-medium text-ink-soft">Jira projects</h2>
+            <p className="mt-1 text-xs text-ink-muted">
+              Link these to a Kontxt project from the Projects page.
             </p>
           </div>
           <ul>
             {projects.map((project) => (
               <li
                 key={project.key}
-                className="border-b border-white/[0.05] px-5 py-4 last:border-0"
+                className="border-b border-line px-5 py-4 last:border-0"
               >
-                <p className="font-mono text-sm text-white/85">
+                <p className="text-sm text-ink">
                   {project.key}
                   {project.name ? ` — ${project.name}` : ""}
                 </p>
               </li>
             ))}
             {selectedSite && projects.length === 0 && (
-              <li className="px-5 py-8 text-center text-sm text-white/35">No projects in this site.</li>
+              <li className="px-5 py-8 text-center text-sm text-ink-muted">No projects in this site.</li>
             )}
             {!selectedSite && (
-              <li className="px-5 py-8 text-center text-sm text-white/35">Select a site to view projects.</li>
+              <li className="px-5 py-8 text-center text-sm text-ink-muted">Select a site to view projects.</li>
             )}
           </ul>
         </section>
