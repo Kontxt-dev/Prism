@@ -1,48 +1,106 @@
 import type { Config } from "tailwindcss";
 
 const config: Config = {
+  darkMode: "class",
   content: ["./app/**/*.{ts,tsx}", "./components/**/*.{ts,tsx}"],
   theme: {
     extend: {
       colors: {
-        void: { DEFAULT: "#030303", 50: "#0a0a0a", 100: "#111111", 200: "#181818" },
-        kontxt: { 
-          navy: "#1e3a8a", 
-          blue: "#3b82f6", 
-          lightBlue: "#60a5fa", 
-          accent: "#93c5fd" 
+        elevated: "rgb(var(--elevated) / <alpha-value>)",
+        canvas: "rgb(var(--canvas) / <alpha-value>)",
+        surface: "rgb(var(--surface) / <alpha-value>)",
+        ink: {
+          DEFAULT: "rgb(var(--ink) / <alpha-value>)",
+          soft: "rgb(var(--ink-soft) / <alpha-value>)",
+          muted: "rgb(var(--ink-muted) / <alpha-value>)",
+          faint: "rgb(var(--ink-faint) / <alpha-value>)",
         },
-        prism: { cyan: "#22d3ee", violet: "#a78bfa", magenta: "#f472b6", blue: "#60a5fa" },
+        line: {
+          DEFAULT: "rgb(var(--line) / <alpha-value>)",
+          strong: "rgb(var(--line-strong) / <alpha-value>)",
+        },
+        brand: {
+          DEFAULT: "rgb(var(--brand) / <alpha-value>)",
+          mid: "rgb(var(--brand-mid) / <alpha-value>)",
+          hover: "rgb(var(--brand-hover) / <alpha-value>)",
+          soft: "rgb(var(--brand-soft) / <alpha-value>)",
+          muted: "rgb(var(--brand-muted) / <alpha-value>)",
+        },
+        accent: {
+          DEFAULT: "rgb(var(--accent) / <alpha-value>)",
+          soft: "rgb(var(--accent-soft) / <alpha-value>)",
+        },
+        void: {
+          DEFAULT: "#0A0F1A",
+          50: "#F5F7FA",
+          100: "#EBEEF4",
+          200: "#E2E8F0",
+        },
+        kontxt: {
+          navy: "#0F3A68",
+          blue: "#1B5A96",
+          lightBlue: "#3B82C4",
+          accent: "#0D9488",
+        },
+        prism: {
+          cyan: "#1B5A96",
+          violet: "#0F3A68",
+          magenta: "#0F3A68",
+          blue: "#1B5A96",
+        },
       },
       fontFamily: {
-        sans: ["var(--font-body)", "system-ui", "sans-serif"],
-        display: ["var(--font-display)", "system-ui", "sans-serif"],
-        mono: ["var(--font-mono)", "monospace"],
+        sans: ["var(--font-geist-sans)", "system-ui", "sans-serif"],
+        display: ["var(--font-display)", "var(--font-geist-sans)", "system-ui", "sans-serif"],
+        mono: ["var(--font-geist-mono)", "ui-monospace", "monospace"],
       },
-      transitionTimingFunction: { premium: "cubic-bezier(0.16, 1, 0.3, 1)" },
+      fontSize: {
+        "display-xl": ["2.5rem", { lineHeight: "1.12", letterSpacing: "-0.04em", fontWeight: "600" }],
+        "display-lg": ["2rem", { lineHeight: "1.18", letterSpacing: "-0.035em", fontWeight: "600" }],
+        "display-md": ["1.5rem", { lineHeight: "1.25", letterSpacing: "-0.03em", fontWeight: "600" }],
+        "display-sm": ["1.25rem", { lineHeight: "1.3", letterSpacing: "-0.025em", fontWeight: "600" }],
+      },
+      borderRadius: {
+        "2lg": "0.75rem",
+        "2.5xl": "1.25rem",
+        "3xl": "1.25rem",
+        "4xl": "1.5rem",
+      },
+      transitionTimingFunction: {
+        premium: "cubic-bezier(0.16, 1, 0.3, 1)",
+      },
+      boxShadow: {
+        glass: "var(--shadow-glass)",
+        "glass-lg": "var(--shadow-panel)",
+        card: "var(--shadow-card)",
+        "card-hover": "var(--shadow-card-hover)",
+        panel: "var(--shadow-panel)",
+        float: "var(--shadow-float)",
+        focus: "0 0 0 3px rgb(var(--brand) / 0.28)",
+        btn: "var(--shadow-btn)",
+        soft: "var(--shadow-card)",
+        glow: "0 0 36px rgb(var(--brand) / 0.28)",
+      },
       backgroundImage: {
-        "gradient-radial": "radial-gradient(var(--tw-gradient-stops))",
-        "gradient-conic": "conic-gradient(var(--tw-gradient-stops))",
+        "canvas-glow": "var(--bg-glow)",
+        "auth-glow": "var(--bg-glow)",
+        mesh: "var(--bg-mesh)",
+        "grad-navy": "var(--grad-navy)",
+        "grad-sky": "var(--grad-sky)",
+        "grad-mint": "var(--grad-mint)",
+        "grad-warm": "var(--grad-warm)",
+        "grad-hero": "var(--bg-hero)",
+        "grad-glass": "linear-gradient(155deg, rgb(var(--surface) / 0.9) 0%, rgb(var(--surface) / 0.65) 100%)",
       },
       animation: {
         shimmer: "shimmer 1.8s ease infinite",
-        "pulse-ring": "pulse-ring 2s ease-in-out infinite",
-        "pulse-ring-fast": "pulse-ring 1.2s ease-in-out infinite",
-        "slide-up": "slide-up 0.35s cubic-bezier(0.16,1,0.3,1) forwards",
-        "fade-in": "fade-in 0.25s ease forwards",
-        "spin-slow": "spin 3s linear infinite",
-        float: "float 3.5s ease-in-out infinite",
-        "gradient-shift": "gradient-shift 4s ease infinite",
-        "bounce-subtle": "bounce-subtle 2s ease-in-out infinite",
+        "slide-up": "slide-up 0.45s cubic-bezier(0.16,1,0.3,1) forwards",
+        "fade-in": "fade-in 0.35s ease forwards",
       },
       keyframes: {
         shimmer: {
           "0%": { transform: "translateX(-150%)" },
           "100%": { transform: "translateX(150%)" },
-        },
-        "pulse-ring": {
-          "0%, 100%": { boxShadow: "0 0 0 0 rgba(59,130,246,0.5)" },
-          "50%": { boxShadow: "0 0 0 6px rgba(59,130,246,0)" },
         },
         "slide-up": {
           from: { opacity: "0", transform: "translateY(14px)" },
@@ -52,28 +110,10 @@ const config: Config = {
           from: { opacity: "0" },
           to: { opacity: "1" },
         },
-        float: {
-          "0%, 100%": { transform: "translateY(0px)" },
-          "50%": { transform: "translateY(-5px)" },
-        },
-        "gradient-shift": {
-          "0%, 100%": { backgroundPosition: "0% 50%" },
-          "50%": { backgroundPosition: "100% 50%" },
-        },
-        "bounce-subtle": {
-          "0%, 100%": { transform: "translateY(0)" },
-          "50%": { transform: "translateY(-3px)" },
-        },
       },
-      boxShadow: {
-        "glow-cyan": "0 0 16px rgba(59,130,246,0.35), 0 0 48px rgba(59,130,246,0.12)",
-        "glow-violet": "0 0 16px rgba(167,139,250,0.35), 0 0 48px rgba(167,139,250,0.12)",
-        "glow-emerald": "0 0 16px rgba(52,211,153,0.35), 0 0 48px rgba(52,211,153,0.12)",
-        "glow-sm-cyan": "0 0 8px rgba(59,130,246,0.4)",
-        "glow-sm-emerald": "0 0 8px rgba(52,211,153,0.4)",
-        card: "0 4px 24px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.06)",
-        "card-hover": "0 8px 40px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.08), 0 0 48px rgba(59,130,246,0.04)",
-        "inner-glow": "inset 0 1px 0 rgba(255,255,255,0.1)",
+      backdropBlur: {
+        glass: "24px",
+        "glass-lg": "40px",
       },
     },
   },
