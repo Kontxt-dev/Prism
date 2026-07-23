@@ -21,7 +21,7 @@ export function SectionHeading({ eyebrow, title, description, className }: Secti
       className={cn("mx-auto max-w-2xl text-center", className)}
     >
       {eyebrow && (
-        <span className="eyebrow glass mb-4 inline-flex rounded-full px-3 py-1.5">{eyebrow}</span>
+        <span className="mb-4 inline-flex rounded-full border border-brand/20 bg-brand-soft px-3 py-1.5 text-[13px] font-medium text-brand">{eyebrow}</span>
       )}
       <h2 className="heading-display text-3xl sm:text-4xl lg:text-[2.75rem] lg:leading-[1.12]">
         {title}

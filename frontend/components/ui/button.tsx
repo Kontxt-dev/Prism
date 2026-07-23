@@ -11,20 +11,19 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variantClasses: Record<Variant, string> = {
   default:
-    "border border-white/[0.1] bg-white/[0.06] text-white/70 hover:bg-white/[0.1] hover:border-white/20 hover:text-white",
-  primary:
-    "bg-white text-void hover:bg-white/90 shadow-[0_0_0_1px_rgba(255,255,255,0.1),0_8px_24px_rgba(255,255,255,0.08)]",
-  cyan: "border border-cyan-400/30 bg-cyan-400/10 text-cyan-200 hover:bg-cyan-400/20 hover:border-cyan-400/40 shadow-[0_0_20px_rgba(34,211,238,0.08)]",
+    "border border-line bg-surface text-ink-soft shadow-card hover:bg-elevated hover:text-ink",
+  primary: "bg-brand text-white shadow-btn hover:bg-brand-hover",
+  cyan: "bg-brand text-white shadow-btn hover:bg-brand-hover",
   danger:
-    "border border-red-400/20 bg-red-400/[0.08] text-red-300/80 hover:bg-red-400/15 hover:border-red-400/30",
-  ghost: "text-white/50 hover:text-white hover:bg-white/[0.06]",
-  subtle: "text-white/35 hover:text-white/65 hover:bg-white/[0.04]",
+    "border border-red-500/25 bg-red-500/10 text-red-700 hover:bg-red-500/15 dark:text-red-300",
+  ghost: "text-ink-muted hover:bg-elevated hover:text-ink",
+  subtle: "text-ink-faint hover:bg-elevated hover:text-ink-muted",
 };
 
 const sizeClasses: Record<Size, string> = {
-  sm: "h-8 px-3.5 text-xs gap-1.5 rounded-lg",
-  md: "h-10 px-4 text-sm gap-2 rounded-xl",
-  lg: "h-12 px-6 text-[15px] gap-2.5 rounded-xl",
+  sm: "h-8 px-3 text-[12px] gap-1.5 rounded-lg tracking-[-0.01em]",
+  md: "h-10 px-4 text-[13px] gap-2 rounded-xl tracking-[-0.01em]",
+  lg: "h-11 px-5 text-[14px] gap-2 rounded-xl tracking-[-0.011em]",
 };
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
@@ -33,10 +32,10 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       ref={ref}
       className={cn(
         "inline-flex items-center justify-center font-medium",
-        "transition-all duration-200 ease-premium active:scale-[0.96]",
+        "transition-all duration-150 ease-premium active:scale-[0.98]",
         "disabled:pointer-events-none disabled:opacity-40",
         "select-none outline-none",
-        "focus-visible:ring-2 focus-visible:ring-cyan-400/50 focus-visible:ring-offset-1 focus-visible:ring-offset-void",
+        "focus-visible:shadow-focus",
         variantClasses[variant],
         sizeClasses[size],
         className,
