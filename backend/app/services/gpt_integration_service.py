@@ -224,6 +224,9 @@ class GPTIntegrationService:
         )
 
 
+_MAX_CODE_CHARS_IN_CONTEXT = 1200
+
+
 def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
     # Semantic search can surface "code_chunk" hits (raw code slices from the
     # vector store, not parsed symbols) which legitimately have no
@@ -234,12 +237,21 @@ def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
     start_line = hit.get("start_line")
     end_line = hit.get("end_line")
     lines = f"{start_line}-{end_line}" if start_line is not None and end_line is not None else "?"
+    # Prefer chunk_text (real multi-line source, preserves formatting) over
+    # body_snippet (whitespace-collapsed to one line at parse time) — both are
+    # real code, chunk_text is just more readable when available. Without
+    # this, the chatbot only ever sees a name and a line range, never the
+    # code itself, and has to guess at what the symbol actually does.
+    code = hit.get("chunk_text") or hit.get("body_snippet")
+    if code:
+        code = code[:_MAX_CODE_CHARS_IN_CONTEXT]
     return {
         "qualified_name": qualified_name,
         "file_path": hit["file_path"],
         "lines": lines,
         "signature": hit.get("signature"),
         "summary": (hit.get("summary") or "")[:200] or None,
+        "code": code,
     }
 
 

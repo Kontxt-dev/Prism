@@ -208,12 +208,17 @@ function formatContextBlock(data) {
   if (!data.symbols?.length) {
     return "";
   }
-  const lines = data.symbols
-    .slice(0, 6)
-    .map((s) => `- ${s.qualified_name} (${s.file_path}:${s.lines})${s.summary ? " — " + s.summary : ""}`);
+  // Each entry includes the actual retrieved code (when available), not just
+  // a name and line range — without this the chatbot only ever sees a
+  // pointer to where something lives and has to guess what it does instead
+  // of reading it.
+  const entries = data.symbols.slice(0, 6).map((s) => {
+    const header = `- ${s.qualified_name} (${s.file_path}:${s.lines})${s.summary ? " — " + s.summary : ""}`;
+    return s.code ? `${header}\n\`\`\`\n${s.code}\n\`\`\`` : header;
+  });
   return (
     `\n\n[Prism context — ${data.project_name}]\n` +
-    lines.join("\n") +
+    entries.join("\n\n") +
     "\n[/Prism context]\n\n"
   );
 }
