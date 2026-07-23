@@ -58,7 +58,7 @@ export function AgentDownload({ compact = false }: AgentDownloadProps) {
 
   if (loading) {
     return (
-      <div className="flex items-center gap-2 text-sm text-white/45">
+      <div className="flex items-center gap-2 text-sm text-ink-muted">
         <Loader2 className="h-4 w-4 animate-spin" />
         Checking downloads…
       </div>
@@ -67,8 +67,8 @@ export function AgentDownload({ compact = false }: AgentDownloadProps) {
 
   if (error) {
     return (
-      <p className="text-sm text-amber-200/80">
-        {error}. Build locally with <code className="text-cyan-200/70">scripts/build-agent.ps1</code>.
+      <p className="text-sm text-amber-800">
+        {error}. Build locally with <code className="text-brand">scripts/build-agent.ps1</code>.
       </p>
     );
   }
@@ -79,13 +79,13 @@ export function AgentDownload({ compact = false }: AgentDownloadProps) {
         <a
           href={primary.download_url}
           download={primary.filename}
-          className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-cyan-500/20 px-5 text-sm font-medium text-cyan-100 transition-all duration-300 hover:bg-cyan-500/30"
+          className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-brand px-4 text-sm font-medium text-white shadow-btn transition hover:bg-brand-hover dark:text-[#0a0a0c]"
         >
           <Download className="h-4 w-4" />
           Download for {PLATFORM_LABELS[primary.platform as AgentPlatform] ?? primary.platform}
         </a>
         {release?.version && (
-          <p className="font-mono text-[11px] text-white/35">
+          <p className="text-[12px] text-ink-faint">
             v{release.version}
             {release.released_at ? ` · ${release.released_at}` : ""}
           </p>
@@ -99,22 +99,18 @@ export function AgentDownload({ compact = false }: AgentDownloadProps) {
 
   return (
     <div className="space-y-3">
-      <p className="text-sm text-white/45">
+      <p className="text-sm text-ink-muted">
         Installers are not hosted yet for your platform. Build from source on this machine:
       </p>
-      <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 font-mono text-[11px] text-white/50">
+      <div className="rounded-lg border border-line bg-canvas p-4 font-mono text-[11px] text-ink-soft">
         <p>cd agent</p>
         <p>go mod tidy</p>
         <p>wails build</p>
       </div>
       {detected && (
-        <p className="text-xs text-white/35">
-          Detected: {PLATFORM_LABELS[detected] ?? detected}
-        </p>
+        <p className="text-xs text-ink-faint">Detected: {PLATFORM_LABELS[detected] ?? detected}</p>
       )}
-      {available.length > 0 && (
-        <OtherPlatforms artifacts={available} />
-      )}
+      {available.length > 0 && <OtherPlatforms artifacts={available} />}
     </div>
   );
 }
@@ -131,7 +127,7 @@ function OtherPlatforms({
 
   return (
     <div className="space-y-2">
-      <p className="font-mono text-[10px] uppercase tracking-wider text-white/35">Other platforms</p>
+      <p className="text-[12px] font-medium text-ink-muted">Other platforms</p>
       <ul className="space-y-2">
         {others.map((artifact) => (
           <li key={artifact.platform}>
@@ -139,15 +135,16 @@ function OtherPlatforms({
               <a
                 href={artifact.download_url}
                 download={artifact.filename}
-                className="inline-flex items-center gap-2 text-sm text-cyan-200/80 hover:text-cyan-100"
+                className="inline-flex items-center gap-2 text-sm text-brand hover:text-brand-hover"
               >
                 <HardDrive className="h-3.5 w-3.5" />
                 {PLATFORM_LABELS[artifact.platform as AgentPlatform] ?? artifact.platform}
               </a>
             ) : (
-              <span className="inline-flex items-center gap-2 text-sm text-white/35">
+              <span className="inline-flex items-center gap-2 text-sm text-ink-faint">
                 <Monitor className="h-3.5 w-3.5" />
-                {PLATFORM_LABELS[artifact.platform as AgentPlatform] ?? artifact.platform} — not available
+                {PLATFORM_LABELS[artifact.platform as AgentPlatform] ?? artifact.platform} — not
+                available
               </span>
             )}
           </li>

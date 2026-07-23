@@ -158,12 +158,12 @@ export function WorkContextPanel({
     <section className="mt-10">
       <div className="mb-4 flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-blue-400/20 bg-blue-400/10">
-            <Ticket className="h-4 w-4 text-blue-300" />
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-brand/20 bg-brand/5">
+            <Ticket className="h-4 w-4 text-brand" />
           </div>
           <div>
-            <h2 className="font-display text-lg font-semibold text-white">Work context</h2>
-            <p className="text-[12px] text-white/35">Jira issues linked to this codebase</p>
+            <h2 className="font-display text-lg font-semibold text-ink">Work context</h2>
+            <p className="text-[12px] text-ink-muted">Jira issues linked to this codebase</p>
           </div>
         </div>
         <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
@@ -172,28 +172,28 @@ export function WorkContextPanel({
       </div>
 
       {error && (
-        <div className="mb-4 rounded-xl border border-red-400/20 bg-red-400/[0.06] px-4 py-3 text-sm text-red-200/90">
+        <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           {error}
         </div>
       )}
 
       <div className="card-elevated space-y-6 p-6">
         <div>
-          <p className="font-mono text-[10px] uppercase tracking-wider text-white/30">Linked sources</p>
+          <p className="text-[12px] font-medium text-ink-muted">Linked sources</p>
           {bindings.length === 0 ? (
-            <p className="mt-2 text-sm text-white/40">No Jira project linked yet.</p>
+            <p className="mt-2 text-sm text-ink-soft">No Jira project linked yet.</p>
           ) : (
             <ul className="mt-3 space-y-2">
               {bindings.map((b) => (
                 <li
                   key={b.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/[0.06] px-4 py-3"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line px-4 py-3"
                 >
                   <div>
-                    <p className="font-mono text-sm text-white/85">
+                    <p className="text-sm text-ink">
                       {b.provider.toUpperCase()} · {b.external_resource_id}
                     </p>
-                    <p className="font-mono text-[10px] text-white/30">
+                    <p className="text-[11px] text-ink-muted">
                       {b.entity_count} items · {b.sync_status}
                       {b.last_synced_at ? ` · synced ${new Date(b.last_synced_at).toLocaleString()}` : ""}
                     </p>
@@ -210,9 +210,9 @@ export function WorkContextPanel({
         {sites.length > 0 && (
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
-              <p className="mb-2 text-xs text-white/40">Atlassian site</p>
+              <p className="mb-2 text-[12px] font-medium text-ink-muted">Atlassian site</p>
               <select
-                className="w-full rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-sm text-white/80"
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink-soft"
                 value={selectedSite?.id ?? ""}
                 onChange={(e) => {
                   const site = sites.find((s) => s.id === e.target.value);
@@ -228,9 +228,9 @@ export function WorkContextPanel({
               </select>
             </div>
             <div>
-              <p className="mb-2 text-xs text-white/40">Jira project</p>
+              <p className="mb-2 text-[12px] font-medium text-ink-muted">Jira project</p>
               <select
-                className="w-full rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-sm text-white/80"
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink-soft"
                 value={selectedJiraProject?.key ?? ""}
                 onChange={(e) => {
                   const proj = jiraProjects.find((p) => p.key === e.target.value);
@@ -250,7 +250,7 @@ export function WorkContextPanel({
         )}
 
         {selectedJiraProject && (
-          <Button variant="cyan" size="sm" onClick={() => void linkJiraProject()} disabled={busy}>
+          <Button variant="primary" size="sm" onClick={() => void linkJiraProject()} disabled={busy}>
             <Link2 className="h-3.5 w-3.5" />
             Link {selectedJiraProject.key}
           </Button>
@@ -258,16 +258,16 @@ export function WorkContextPanel({
 
         {workItems.length > 0 && (
           <div>
-            <p className="font-mono text-[10px] uppercase tracking-wider text-white/30">Synced tickets</p>
+            <p className="text-[12px] font-medium text-ink-muted">Synced tickets</p>
             <ul className="mt-3 max-h-48 space-y-1 overflow-y-auto">
               {workItems.slice(0, 20).map((item) => (
                 <li key={item.id}>
                   <button
                     type="button"
                     onClick={() => void inspectTicket(item.external_id.replace("jira:", ""))}
-                    className="w-full rounded-lg px-3 py-2 text-left text-sm text-white/70 hover:bg-white/[0.04]"
+                    className="w-full rounded-lg px-3 py-2 text-left text-sm text-ink-soft hover:bg-canvas"
                   >
-                    <span className="font-mono text-white/50">{item.external_id.replace("jira:", "")}</span>
+                    <span className="text-ink-muted">{item.external_id.replace("jira:", "")}</span>
                     {item.title ? ` — ${item.title}` : ""}
                   </button>
                 </li>
@@ -289,22 +289,22 @@ export function WorkContextPanel({
             placeholder="Or describe the task in natural language"
           />
         </div>
-        <Button variant="cyan" onClick={() => void inspectTicket()} disabled={busy}>
+        <Button variant="primary" onClick={() => void inspectTicket()} disabled={busy}>
           Inspect context
         </Button>
 
         {snapshot && (
-          <div className="space-y-4 rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 text-sm">
-            <p className="font-mono text-[10px] text-white/35">
+          <div className="space-y-4 rounded-xl border border-line bg-surface p-4 text-sm">
+            <p className="text-[11px] text-ink-muted">
               Confidence {(snapshot.overall_confidence * 100).toFixed(0)}%
               {snapshot.context_incomplete ? " · incomplete context" : ""}
             </p>
-            <p className="text-white/80">{String(workContext?.title ?? snapshot.work_key)}</p>
+            <p className="text-ink-soft">{String(workContext?.title ?? snapshot.work_key)}</p>
 
             {requirements.length > 0 && (
               <div>
-                <p className="font-mono text-[10px] uppercase text-white/30">Requirements</p>
-                <ul className="mt-1 space-y-1 text-white/70">
+                <p className="text-[12px] font-medium text-ink-muted">Requirements</p>
+                <ul className="mt-1 space-y-1 text-ink-soft">
                   {requirements.map((req) => (
                     <li key={req}>• {req}</li>
                   ))}
@@ -314,8 +314,8 @@ export function WorkContextPanel({
 
             {comments.length > 0 && (
               <div>
-                <p className="font-mono text-[10px] uppercase text-white/30">Comments ({comments.length})</p>
-                <ul className="mt-1 max-h-32 space-y-1 overflow-y-auto text-white/60">
+                <p className="text-[12px] font-medium text-ink-muted">Comments ({comments.length})</p>
+                <ul className="mt-1 max-h-32 space-y-1 overflow-y-auto text-ink-muted">
                   {comments.slice(0, 5).map((c, i) => (
                     <li key={i} className="truncate">
                       {c}
@@ -326,7 +326,7 @@ export function WorkContextPanel({
             )}
 
             {snapshot.gaps.length > 0 && (
-              <ul className="space-y-1 text-amber-200/80">
+              <ul className="space-y-1 text-amber-800">
                 {snapshot.gaps.map((gap) => (
                   <li key={gap}>• {gap}</li>
                 ))}
@@ -334,7 +334,7 @@ export function WorkContextPanel({
             )}
 
             {(snapshot.contradictions || []).length > 0 && (
-              <ul className="space-y-1 text-red-200/80">
+              <ul className="space-y-1 text-red-700">
                 {(snapshot.contradictions || []).map((c) => (
                   <li key={c}>⚠ {c}</li>
                 ))}
@@ -343,12 +343,12 @@ export function WorkContextPanel({
 
             {inferred.length > 0 && (
               <div>
-                <p className="font-mono text-[10px] uppercase text-white/30">Inferred context</p>
-                <ul className="mt-1 space-y-1 text-white/65">
+                <p className="text-[12px] font-medium text-ink-muted">Inferred context</p>
+                <ul className="mt-1 space-y-1 text-ink-soft">
                   {inferred.slice(0, 6).map((claim, i) => (
                     <li key={i}>
                       • {String(claim.claim)}{" "}
-                      <span className="text-white/35">
+                      <span className="text-ink-muted">
                         ({((claim.confidence as number) * 100).toFixed(0)}%)
                       </span>
                     </li>
@@ -360,7 +360,7 @@ export function WorkContextPanel({
             {snapshot.code_targets.length > 0 && (
               <ul className="space-y-2">
                 {snapshot.code_targets.slice(0, 5).map((t, i) => (
-                  <li key={i} className="font-mono text-[11px] text-cyan-200/80">
+                  <li key={i} className="text-[11px] text-brand">
                     {(t.qualified_name as string) || (t.file_path as string)} ·{" "}
                     {((t.confidence as number) * 100).toFixed(0)}%
                   </li>
@@ -370,8 +370,8 @@ export function WorkContextPanel({
 
             {(snapshot.related_tests || []).length > 0 && (
               <div>
-                <p className="font-mono text-[10px] uppercase text-white/30">Related tests</p>
-                <ul className="mt-1 space-y-1 font-mono text-[11px] text-emerald-200/70">
+                <p className="text-[12px] font-medium text-ink-muted">Related tests</p>
+                <ul className="mt-1 space-y-1 text-[11px] text-emerald-600">
                   {(snapshot.related_tests || []).slice(0, 4).map((t, i) => (
                     <li key={i}>{(t.qualified_name as string) || (t.file_path as string)}</li>
                   ))}
@@ -381,16 +381,16 @@ export function WorkContextPanel({
 
             {pending.length > 0 && (
               <div>
-                <p className="font-mono text-[10px] uppercase text-white/30">
+                <p className="text-[12px] font-medium text-ink-muted">
                   Review suggested links ({pending.length})
                 </p>
                 <ul className="mt-2 space-y-2">
                   {pending.map((rel) => (
                     <li
                       key={rel.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] px-3 py-2"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line px-3 py-2"
                     >
-                      <span className="font-mono text-[11px] text-white/70">
+                      <span className="text-[11px] text-ink-soft">
                         {rel.to_target_id} · {(rel.confidence * 100).toFixed(0)}% ({rel.source})
                       </span>
                       <div className="flex gap-1">
@@ -400,7 +400,7 @@ export function WorkContextPanel({
                           onClick={() => void handleConfirmRelation(rel.id)}
                           disabled={busy}
                         >
-                          <Check className="h-3.5 w-3.5 text-emerald-300" />
+                          <Check className="h-3.5 w-3.5 text-emerald-600" />
                         </Button>
                         <Button
                           variant="ghost"
@@ -408,7 +408,7 @@ export function WorkContextPanel({
                           onClick={() => void handleRejectRelation(rel.id)}
                           disabled={busy}
                         >
-                          <X className="h-3.5 w-3.5 text-red-300" />
+                          <X className="h-3.5 w-3.5 text-red-600" />
                         </Button>
                       </div>
                     </li>
