@@ -62,7 +62,7 @@ async def github_callback(
 ) -> RedirectResponse:
     user_id = await github_service.consume_oauth_state(state)
     await github_service.exchange_code(user_id=user_id, code=code, state=state)
-    return RedirectResponse(url=f"{settings.frontend_url}/app/connections/github?connected=1")
+    return RedirectResponse(url=f"{settings.frontend_url}/app/projects?github=connected")
 
 
 @router.delete("/github", status_code=status.HTTP_204_NO_CONTENT)
