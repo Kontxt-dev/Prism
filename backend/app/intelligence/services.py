@@ -1662,6 +1662,7 @@ def _format_symbol_hit(
         "chunk_start_line": row.get("chunk_start_line"),
         "chunk_end_line": row.get("chunk_end_line"),
         "chunk_text": row.get("chunk_text"),
+        "body_snippet": row.get("body_snippet"),
         "evidence_id": row.get("evidence_id"),
         "evidence_json": row.get("evidence_json"),
     }

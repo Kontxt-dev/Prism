@@ -187,20 +187,38 @@ function insertIntoComposeBox(box, text) {
   }
 }
 
+// Strips a previously-injected Prism context block out of captured text.
+// Guards against that block ending up inside query_text — e.g. if the
+// compose box still contains a just-injected block when a query is
+// captured a second time (near-simultaneous/duplicate send triggers) —
+// which otherwise pollutes query_text (and its embedding) with file-path
+// noise instead of the user's actual question.
+const CONTEXT_BLOCK_RE = /\n*\[Prism context — [\s\S]*?\[\/Prism context\]\n*/g;
+
+function stripInjectedContextBlock(text) {
+  return text.replace(CONTEXT_BLOCK_RE, "").trim();
+}
+
 function readDraftText(box) {
-  return (box.innerText || box.value || "").trim();
+  const raw = (box.innerText || box.value || "").trim();
+  return stripInjectedContextBlock(raw);
 }
 
 function formatContextBlock(data) {
   if (!data.symbols?.length) {
     return "";
   }
-  const lines = data.symbols
-    .slice(0, 6)
-    .map((s) => `- ${s.qualified_name} (${s.file_path}:${s.lines})${s.summary ? " — " + s.summary : ""}`);
+  // Each entry includes the actual retrieved code (when available), not just
+  // a name and line range — without this the chatbot only ever sees a
+  // pointer to where something lives and has to guess what it does instead
+  // of reading it.
+  const entries = data.symbols.slice(0, 6).map((s) => {
+    const header = `- ${s.qualified_name} (${s.file_path}:${s.lines})${s.summary ? " — " + s.summary : ""}`;
+    return s.code ? `${header}\n\`\`\`\n${s.code}\n\`\`\`` : header;
+  });
   return (
     `\n\n[Prism context — ${data.project_name}]\n` +
-    lines.join("\n") +
+    entries.join("\n\n") +
     "\n[/Prism context]\n\n"
   );
 }

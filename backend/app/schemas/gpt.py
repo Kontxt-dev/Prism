@@ -26,6 +26,7 @@ class GPTContextSymbol(BaseModel):
     lines: str
     signature: str | None = None
     summary: str | None = None
+    code: str | None = None
 
 
 class GPTContextResponse(BaseModel):

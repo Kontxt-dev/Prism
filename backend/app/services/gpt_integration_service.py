@@ -13,6 +13,7 @@ from app.intelligence.services import QueryService
 from app.repositories.chatbot_session_repository import ChatbotSessionRepository
 from app.repositories.project_repository import ProjectRepository
 from app.schemas.gpt import GPTManualCompleteRequest
+from app.services.chat_memory_service import ChatMemoryService
 
 logger = get_logger(__name__)
 
@@ -26,10 +27,12 @@ class GPTIntegrationService:
         project_repository: ProjectRepository,
         session_repository: ChatbotSessionRepository,
         query_service: QueryService,
+        memory_service: ChatMemoryService | None = None,
     ) -> None:
         self._projects = project_repository
         self._sessions = session_repository
         self._query = query_service
+        self._memory = memory_service
 
     async def resolve_project(
         self,
@@ -114,6 +117,8 @@ class GPTIntegrationService:
             session_id=str(session_id),
             sync_method="auto",
         )
+        if self._memory:
+            await self._memory.index_session(session)
         return session
 
     async def list_sessions(
@@ -170,6 +175,8 @@ class GPTIntegrationService:
                 session_id=str(session.id),
                 sync_method="manual",
             )
+            if self._memory:
+                await self._memory.index_session(session)
             return session
 
         if body.project_id is None:
@@ -198,7 +205,26 @@ class GPTIntegrationService:
             sync_method="manual",
             standalone=True,
         )
+        if self._memory:
+            await self._memory.index_session(session)
         return session
+
+    async def search_chat_memory(
+        self,
+        user_id: UUID,
+        *,
+        project_id: UUID,
+        query: str,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        if not self._memory:
+            return []
+        return await self._memory.search(
+            user_id=user_id, project_id=project_id, query=query, limit=limit
+        )
+
+
+_MAX_CODE_CHARS_IN_CONTEXT = 1200
 
 
 def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
@@ -211,12 +237,21 @@ def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
     start_line = hit.get("start_line")
     end_line = hit.get("end_line")
     lines = f"{start_line}-{end_line}" if start_line is not None and end_line is not None else "?"
+    # Prefer chunk_text (real multi-line source, preserves formatting) over
+    # body_snippet (whitespace-collapsed to one line at parse time) — both are
+    # real code, chunk_text is just more readable when available. Without
+    # this, the chatbot only ever sees a name and a line range, never the
+    # code itself, and has to guess at what the symbol actually does.
+    code = hit.get("chunk_text") or hit.get("body_snippet")
+    if code:
+        code = code[:_MAX_CODE_CHARS_IN_CONTEXT]
     return {
         "qualified_name": qualified_name,
         "file_path": hit["file_path"],
         "lines": lines,
         "signature": hit.get("signature"),
         "summary": (hit.get("summary") or "")[:200] or None,
+        "code": code,
     }
 
 
