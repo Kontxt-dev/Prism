@@ -830,6 +830,92 @@ export async function listGptSessions(
   return parseResponse<GptSessionListResponse>(res);
 }
 
+export interface GptSessionFact {
+  id: string;
+  fact_text: string;
+  file_path?: string | null;
+  symbol_name?: string | null;
+  status: string;
+  provider: string;
+  importance?: string;
+}
+
+export interface GptSessionDetail {
+  id: string;
+  project_id: string;
+  provider: string;
+  query_text: string;
+  response_summary?: string | null;
+  status: string;
+  sync_method?: string | null;
+  created_at?: string | null;
+  completed_at?: string | null;
+  retrieved_context?: {
+    symbols?: Array<{
+      qualified_name?: string;
+      file_path?: string;
+      lines?: string;
+      summary?: string | null;
+      match_channels?: string[];
+      kind?: string;
+    }>;
+    confidence?: number;
+    warnings?: string[];
+    query_class?: string;
+    memories?: unknown[];
+    pack?: {
+      primary_evidence?: Array<{
+        file_path?: string;
+        qualified_name?: string;
+        start_line?: number;
+        end_line?: number;
+        match_channels?: string[];
+      }>;
+      definitions?: Array<{
+        file_path?: string;
+        qualified_name?: string;
+        start_line?: number;
+        end_line?: number;
+        definition_reason?: string;
+      }>;
+      coverage?: {
+        grounded_entities?: string[];
+        uncovered_entities?: string[];
+        answerable?: boolean;
+      };
+    };
+    answerability?: {
+      answerable?: boolean;
+      missing_entities?: string[];
+      grounded_entities?: string[];
+      reason?: string;
+    };
+    retrieval_trace?: {
+      pack_hash?: string;
+      rounds?: unknown[];
+      channel_diagnostics?: Array<{
+        name?: string;
+        path?: string;
+        channels?: string[];
+        score?: number;
+      }>;
+    };
+    instructions?: string;
+  } | null;
+  facts?: GptSessionFact[];
+}
+
+export async function getGptSessionDetail(
+  accessToken: string,
+  sessionId: string,
+): Promise<GptSessionDetail> {
+  const res = await fetch(apiUrl(`/api/v1/gpt/sessions/${sessionId}/detail`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<GptSessionDetail>(res);
+}
+
 export async function manualCompleteGptSession(
   accessToken: string,
   body: { session_id?: string; project_id?: string; query_text?: string; response_summary: string },
