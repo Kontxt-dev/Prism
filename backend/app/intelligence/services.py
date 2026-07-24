@@ -1241,6 +1241,9 @@ class QueryService:
         hits: list[dict[str, Any]],
         *,
         token_budget: int | None = None,
+        definition_hits: list[dict[str, Any]] | None = None,
+        grounded_entities: list[str] | None = None,
+        uncovered_entities: list[str] | None = None,
     ) -> dict[str, Any]:
         from app.intelligence.context_packer import pack_evidence_context
         from app.intelligence.query_planner import plan_retrieval
@@ -1255,6 +1258,9 @@ class QueryService:
             repo_map=repo_map,
             query_class=plan.classification.query_class.value,
             token_budget=token_budget or plan.pack_token_budget,
+            definition_hits=definition_hits,
+            grounded_entities=grounded_entities,
+            uncovered_entities=uncovered_entities,
         )
 
     def get_language_capabilities(self, project_id: UUID) -> dict[str, Any]:
@@ -1349,7 +1355,17 @@ class QueryService:
             channel_weights=channel_weights,
         )
         classification = plan.classification
-        channel_limit = max(limit * 2, 20)
+        from app.config import settings
+        from app.intelligence.query_literals import extract_query_literals
+
+        select_limit = max(limit, 1)
+        gen_limit = max(settings.retrieval_gen_limit, select_limit * 8, 80)
+        dense_limit = max(settings.retrieval_dense_gen_limit, select_limit * 4)
+        graph_limit = max(settings.retrieval_graph_gen_limit, select_limit * 3)
+        channel_limit = gen_limit
+        pin_slots = settings.retrieval_literal_pin_slots
+        literals = extract_query_literals(query)
+        pin_terms = literals.pin_terms()
         disabled = {c.lower() for c in (disabled_channels or set())}
         if "bm25" in disabled:
             disabled.add("sparse")
@@ -1362,6 +1378,7 @@ class QueryService:
                 pid, list(classification.identifiers), limit=channel_limit
             )
         zoekt_rows: list[dict[str, Any]] = []
+        literal_pin_rows: list[dict[str, Any]] = []
         zoekt_client = get_zoekt_client()
         if plan.run_zoekt and zoekt_client is not None:
             try:
@@ -1377,47 +1394,94 @@ class QueryService:
                         limit=channel_limit,
                         repo_filter=f"repo:^{pid}$",
                     )
+                if pin_terms:
+                    literal_matches = await zoekt_client.search_literals(
+                        pin_terms,
+                        limit=max(pin_slots * 4, 16),
+                        repo_filter=zoekt_repo_filter(pid),
+                    )
+                    if not literal_matches:
+                        literal_matches = await zoekt_client.search_literals(
+                            pin_terms,
+                            limit=max(pin_slots * 4, 16),
+                            repo_filter=f"repo:^{pid}$",
+                        )
+                else:
+                    literal_matches = []
             except Exception as exc:  # pragma: no cover - best-effort safeguard
                 logger.warning("zoekt.search_error", error=str(exc))
                 zoekt_matches = []
-            seen: set[str] = set()
-            for match in zoekt_matches:
-                row = self._repo.resolve_symbol_at_line(pid, match.file_path, match.line)
-                if row:
-                    symbol_id_value = row.get("symbol_id")
-                    hit_key = symbol_id_value or f"zoekt:{match.file_path}:{match.line}"
-                    if hit_key in seen:
-                        continue
-                    seen.add(hit_key)
-                    row = dict(row)
-                    row["score"] = match.score
-                    row["zoekt_preview"] = match.preview
-                    if match.preview and not row.get("chunk_text"):
-                        row["chunk_text"] = match.preview
-                        row["chunk_kind"] = "zoekt_match"
-                        row["chunk_start_line"] = match.line
-                        row["chunk_end_line"] = match.line
-                    zoekt_rows.append(row)
-                else:
-                    hit_key = f"zoekt:{match.file_path}:{match.line}"
-                    if hit_key in seen:
-                        continue
-                    seen.add(hit_key)
-                    zoekt_rows.append(
-                        {
-                            "hit_id": hit_key,
+                literal_matches = []
+
+            def _ingest_zoekt(matches: list[Any], *, pin: bool) -> None:
+                seen_local: set[str] = set()
+                target = literal_pin_rows if pin else zoekt_rows
+                for match in matches:
+                    row = self._repo.resolve_symbol_at_line(pid, match.file_path, match.line)
+                    if row:
+                        symbol_id_value = row.get("symbol_id")
+                        hit_key = symbol_id_value or f"zoekt:{match.file_path}:{match.line}"
+                        if hit_key in seen_local:
+                            continue
+                        seen_local.add(hit_key)
+                        row = dict(row)
+                        row["score"] = match.score + (2.0 if pin else 0.0)
+                        row["zoekt_preview"] = match.preview
+                        if match.preview and not row.get("chunk_text"):
+                            row["chunk_text"] = match.preview
+                            row["chunk_kind"] = "zoekt_match"
+                            row["chunk_start_line"] = match.line
+                            row["chunk_end_line"] = match.line
+                        if pin:
+                            row["match_channels"] = ["exact_code", "literal_pin"]
+                            row["hit_id"] = f"pin:{hit_key}"
+                        target.append(row)
+                    else:
+                        hit_key = f"zoekt:{match.file_path}:{match.line}"
+                        if hit_key in seen_local:
+                            continue
+                        seen_local.add(hit_key)
+                        row = {
+                            "hit_id": hit_key if not pin else f"pin:{hit_key}",
                             "file_path": match.file_path,
                             "start_line": match.line,
                             "end_line": match.line,
-                            "score": match.score,
+                            "score": match.score + (2.0 if pin else 0.0),
                             "zoekt_preview": match.preview,
                             "chunk_text": match.preview,
                             "chunk_kind": "zoekt_match",
                             "chunk_start_line": match.line,
                             "chunk_end_line": match.line,
                         }
+                        if pin:
+                            row["match_channels"] = ["exact_code", "literal_pin"]
+                        target.append(row)
+                    if len(target) >= (pin_slots * 3 if pin else channel_limit):
+                        break
+
+            _ingest_zoekt(zoekt_matches, pin=False)
+            _ingest_zoekt(literal_matches, pin=True)
+
+        # FTS/exact fallback for literal pins when Zoekt is off or empty.
+        if pin_terms and len(literal_pin_rows) < pin_slots:
+            for term in pin_terms:
+                for row in self._repo.search_exact_identifiers(pid, [term], limit=4):
+                    hit = dict(row)
+                    hit["score"] = float(hit.get("score") or 0.0) + 1.5
+                    hit["match_channels"] = sorted(
+                        set(hit.get("match_channels") or []) | {"exact", "literal_pin"}
                     )
-                if len(zoekt_rows) >= channel_limit:
+                    hit["hit_id"] = hit.get("hit_id") or f"pin:exact:{hit.get('symbol_id')}"
+                    literal_pin_rows.append(hit)
+                for row in self._repo.search_chunks_fts(pid, term, limit=4):
+                    hit = dict(row)
+                    hit["score"] = float(hit.get("score") or 0.0) + 1.25
+                    hit["match_channels"] = sorted(
+                        set(hit.get("match_channels") or []) | {"sparse", "literal_pin"}
+                    )
+                    hit["hit_id"] = hit.get("hit_id") or f"pin:chunk:{hit.get('chunk_id')}"
+                    literal_pin_rows.append(hit)
+                if len(literal_pin_rows) >= pin_slots * 3:
                     break
         path_rows = []
         if "path" not in disabled:
@@ -1497,17 +1561,22 @@ class QueryService:
             fused = weighted_rrf_merge(
                 {
                     "exact": exact_rows,
-                    "exact_code": zoekt_rows,
+                    "exact_code": zoekt_rows + literal_pin_rows,
                     "path": path_rows,
                     "sparse": sparse_rows,
                     "lexical": lexical,
                 },
                 weights=weights,
-                limit=limit * 3,
+                limit=gen_limit,
             )
             fused = hierarchical_boost(fused, preferred_paths=preferred_paths)
             fused = feature_rerank(fused, query=query, classification=classification)
-            fused = diversify_hits(fused, limit=limit)
+            from app.intelligence.retrieval import preserve_and_merge_pins
+
+            fused = preserve_and_merge_pins(
+                fused, literal_pin_rows, limit=select_limit, pin_slots=pin_slots
+            )
+            fused = diversify_hits(fused, limit=select_limit, reserved_pins=pin_slots)
             return [_format_symbol_hit(row, "lexical", classification.query_class.value) for row in fused]
 
         vector_store = get_vector_store()
@@ -1524,7 +1593,7 @@ class QueryService:
                     semantic_hits = vector_store.search(
                         project_id=project_id,
                         query_vector=vectors[0],
-                        limit=channel_limit,
+                        limit=dense_limit,
                         doc_type=doc_type,
                     )
                     for symbol_id_value, score in semantic_hits:
@@ -1557,15 +1626,15 @@ class QueryService:
                         if row.get("file_path") in file_classes:
                             row["file_class"] = file_classes[row["file_path"]]
                         semantic_rows.append(row)
-                        if len(semantic_rows) >= channel_limit:
+                        if len(semantic_rows) >= dense_limit:
                             break
-                    if len(semantic_rows) >= channel_limit:
+                    if len(semantic_rows) >= dense_limit:
                         break
 
         if mode == "semantic":
             if semantic_rows:
                 fused = feature_rerank(semantic_rows, query=query, classification=classification)
-                fused = diversify_hits(fused, limit=limit)
+                fused = diversify_hits(fused, limit=select_limit, reserved_pins=pin_slots)
                 return [
                     _format_symbol_hit(row, "semantic", classification.query_class.value)
                     for row in fused
@@ -1573,27 +1642,38 @@ class QueryService:
             fused = weighted_rrf_merge(
                 {
                     "exact": exact_rows,
-                    "exact_code": zoekt_rows,
+                    "exact_code": zoekt_rows + literal_pin_rows,
                     "path": path_rows,
                     "sparse": sparse_rows,
                     "lexical": lexical,
                     "map": map_rows,
                 },
                 weights=weights,
-                limit=limit * 3,
+                limit=gen_limit,
             )
             fused = hierarchical_boost(fused, preferred_paths=preferred_paths)
             fused = feature_rerank(fused, query=query, classification=classification)
-            fused = diversify_hits(fused, limit=limit)
+            from app.intelligence.retrieval import preserve_and_merge_pins
+
+            fused = preserve_and_merge_pins(
+                fused, literal_pin_rows, limit=select_limit, pin_slots=pin_slots
+            )
+            fused = diversify_hits(fused, limit=select_limit, reserved_pins=pin_slots)
             return [_format_symbol_hit(row, "lexical", classification.query_class.value) for row in fused]
 
-        seed_for_graph = (exact_rows + zoekt_rows + lexical + sparse_rows + semantic_rows + map_rows)[:8]
+        seed_for_graph = (
+            exact_rows + zoekt_rows + literal_pin_rows + lexical + sparse_rows + semantic_rows + map_rows
+        )[:12]
         graph_rows: list[dict[str, Any]] = []
         if plan.run_graph:
             neighbor_map = self._repo.list_neighbor_symbols(
-                pid, [r["symbol_id"] for r in seed_for_graph if r.get("symbol_id")]
+                pid,
+                [r["symbol_id"] for r in seed_for_graph if r.get("symbol_id")],
+                limit_per=4,
             )
-            graph_rows = expand_graph_neighbors(seed_for_graph, neighbor_map=neighbor_map)
+            graph_rows = expand_graph_neighbors(seed_for_graph, neighbor_map=neighbor_map)[
+                :graph_limit
+            ]
         for row in graph_rows:
             if row.get("file_path") in file_classes:
                 row["file_class"] = file_classes[row["file_path"]]
@@ -1601,7 +1681,7 @@ class QueryService:
         fused = weighted_rrf_merge(
             {
                 "exact": exact_rows,
-                "exact_code": zoekt_rows,
+                "exact_code": zoekt_rows + literal_pin_rows,
                 "path": path_rows,
                 "sparse": sparse_rows,
                 "lexical": lexical,
@@ -1610,11 +1690,64 @@ class QueryService:
                 "map": map_rows,
             },
             weights=weights,
-            limit=limit * 4,
+            limit=gen_limit,
         )
         fused = hierarchical_boost(fused, preferred_paths=preferred_paths)
         fused = feature_rerank(fused, query=query, classification=classification)
-        fused = diversify_hits(fused, limit=limit)
+        from app.intelligence.cross_encoder_rerank import cross_encode_rerank
+        from app.intelligence.definition_follow import follow_definitions
+        from app.intelligence.retrieval import preserve_and_merge_pins
+
+        fused = cross_encode_rerank(fused, query=query, limit=max(select_limit * 8, 80))
+
+        # Optional Groq listwise rerank on a bounded shortlist.
+        if settings.retrieval_listwise_enabled:
+            try:
+                gateway = get_llm_gateway()
+                if gateway is not None and getattr(gateway, "is_configured", lambda: False)():
+                    shortlist = fused[: settings.retrieval_listwise_candidates]
+                    order = await gateway.listwise_rerank(query, shortlist)
+                    if order:
+                        by_key = {
+                            str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id") or i): h
+                            for i, h in enumerate(shortlist)
+                        }
+                        reordered: list[dict[str, Any]] = []
+                        seen_k: set[str] = set()
+                        for key in order:
+                            row = by_key.get(str(key))
+                            if row is None:
+                                continue
+                            k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
+                            if k in seen_k:
+                                continue
+                            seen_k.add(k)
+                            hit = dict(row)
+                            channels = set(hit.get("match_channels") or [])
+                            channels.add("listwise")
+                            hit["match_channels"] = sorted(channels)
+                            reordered.append(hit)
+                        for row in shortlist:
+                            k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
+                            if k not in seen_k:
+                                reordered.append(row)
+                        fused = reordered + fused[len(shortlist) :]
+            except Exception as exc:  # pragma: no cover
+                logger.warning("search.listwise_failed", error=str(exc))
+
+        definition_hits = follow_definitions(
+            self._repo,
+            pid,
+            fused[: max(select_limit, 12)],
+            budget=settings.retrieval_definition_budget,
+        )
+
+        fused = preserve_and_merge_pins(
+            fused, literal_pin_rows, limit=max(select_limit * 2, 24), pin_slots=pin_slots
+        )
+        fused = diversify_hits(
+            fused, limit=select_limit, reserved_pins=pin_slots
+        )
 
         if plan.allow_iterative and should_iterate(fused):
             expansions = build_expansion_queries(fused, original_query=query, limit=3)
@@ -1628,11 +1761,28 @@ class QueryService:
                 secondary.extend(self._repo.search_chunks_fts(pid, expansion, limit=8))
                 secondary.extend(self._repo.search_fts(pid, expansion, limit=8))
             if secondary:
-                fused = merge_iterative_hits(fused, secondary, limit=limit * 2)
+                fused = merge_iterative_hits(fused, secondary, limit=select_limit * 2)
                 fused = feature_rerank(fused, query=query, classification=classification)
-                fused = diversify_hits(fused, limit=limit)
+                fused = cross_encode_rerank(fused, query=query, limit=max(select_limit * 3, 30))
+                fused = preserve_and_merge_pins(
+                    fused, literal_pin_rows, limit=select_limit, pin_slots=pin_slots
+                )
+                fused = diversify_hits(fused, limit=select_limit, reserved_pins=pin_slots)
 
-        return [_format_symbol_hit(row, "hybrid", classification.query_class.value) for row in fused]
+        # Attach definition hits as trailing metadata (assembler/packer use separately).
+        formatted = [
+            _format_symbol_hit(row, "hybrid", classification.query_class.value) for row in fused
+        ]
+        for dhit in definition_hits:
+            formatted.append(
+                _format_symbol_hit(dhit, "hybrid", classification.query_class.value)
+            )
+        # Keep primary select_limit first; definitions follow.
+        primary = formatted[:select_limit]
+        defs = formatted[select_limit:]
+        for d in defs:
+            d["_zone"] = "definitions"
+        return primary + defs
 
 
 def _format_symbol_hit(
@@ -1642,6 +1792,9 @@ def _format_symbol_hit(
 ) -> dict[str, Any]:
     return {
         "symbol_id": row.get("symbol_id"),
+        "hit_id": row.get("hit_id"),
+        "name": row.get("name"),
+        "kind": row.get("kind"),
         "qualified_name": row.get("qualified_name"),
         "file_path": row.get("file_path"),
         "start_line": row.get("start_line"),
@@ -1657,6 +1810,10 @@ def _format_symbol_hit(
         ]
         if row.get("match_channels")
         else None,
+        "channel_scores": row.get("channel_scores"),
+        "channel_ranks": row.get("channel_ranks"),
+        "rerank_features": row.get("rerank_features"),
+        "definition_reason": row.get("definition_reason"),
         "chunk_id": row.get("chunk_id"),
         "chunk_kind": row.get("chunk_kind"),
         "chunk_start_line": row.get("chunk_start_line"),
@@ -1665,6 +1822,7 @@ def _format_symbol_hit(
         "body_snippet": row.get("body_snippet"),
         "evidence_id": row.get("evidence_id"),
         "evidence_json": row.get("evidence_json"),
+        "_zone": row.get("_zone"),
     }
 
 
