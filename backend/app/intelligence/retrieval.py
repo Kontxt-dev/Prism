@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from typing import Any
 
 from app.intelligence.query_classify import QueryClass, QueryClassification
+from app.intelligence.query_literals import extract_query_literals
 
 
 def weighted_rrf_merge(
@@ -20,6 +22,8 @@ def weighted_rrf_merge(
     scores: dict[str, float] = {}
     meta: dict[str, dict[str, Any]] = {}
     sources: dict[str, set[str]] = {}
+    channel_contrib: dict[str, dict[str, float]] = {}
+    channel_ranks: dict[str, dict[str, int]] = {}
 
     for channel, rows in channels.items():
         weight = float(weights.get(channel, 1.0))
@@ -31,6 +35,10 @@ def weighted_rrf_merge(
                 continue
             contrib = weight * (1.0 / (k + rank))
             scores[sid] = scores.get(sid, 0.0) + contrib
+            channel_contrib.setdefault(sid, {})[channel] = (
+                channel_contrib.get(sid, {}).get(channel, 0.0) + contrib
+            )
+            channel_ranks.setdefault(sid, {})[channel] = rank
             # Prefer richer symbol rows
             prev = meta.get(sid)
             if prev is None or (row.get("qualified_name") and not prev.get("qualified_name")):
@@ -46,13 +54,17 @@ def weighted_rrf_merge(
 
     ordered = sorted(scores.items(), key=lambda item: item[1], reverse=True)
     out: list[dict[str, Any]] = []
-    for sid, score in ordered[: limit * 3]:
+    for sid, score in ordered[: max(limit, limit * 3)]:
         row = meta.get(sid)
         if not row:
             continue
         hit = dict(row)
         hit["score"] = score
         hit["match_channels"] = sorted(sources.get(sid, set()))
+        hit["channel_scores"] = {
+            ch: round(v, 6) for ch, v in (channel_contrib.get(sid) or {}).items()
+        }
+        hit["channel_ranks"] = dict(channel_ranks.get(sid) or {})
         out.append(hit)
     return out
 
@@ -107,17 +119,84 @@ def expand_graph_neighbors(
     return out
 
 
+def _corpus_df(rows: list[dict[str, Any]], tokens: list[str]) -> dict[str, int]:
+    df: Counter[str] = Counter()
+    for row in rows:
+        blob = " ".join(
+            str(row.get(k) or "")
+            for k in (
+                "qualified_name",
+                "name",
+                "file_path",
+                "signature",
+                "summary",
+                "chunk_text",
+                "body_snippet",
+            )
+        ).lower()
+        for tok in tokens:
+            if tok in blob:
+                df[tok] += 1
+    return dict(df)
+
+
+def _role_features(path: str, kind: str, name: str, query_idents: set[str]) -> dict[str, float]:
+    p = path.lower()
+    k = (kind or "").lower()
+    is_test = "/test" in p or p.startswith("test") or "/tests/" in p or name.startswith("test_")
+    is_example = (
+        "/example" in p
+        or "/demo/" in p
+        or "/demos/" in p
+        or p.startswith("demo/")
+        or p.startswith("demos/")
+        or "/samples/" in p
+    )
+    is_landing = any(
+        x in p
+        for x in (
+            "/landing/",
+            "/marketing/",
+            "/website/",
+            "/apps/admin",
+            "howitworks",
+            "next.config",
+        )
+    )
+    is_impl = any(
+        x in p
+        for x in ("/src/", "/lib/", "/packages/", "/backend/", "/core/", "/runtime/")
+    ) and not is_test and not is_example and not is_landing
+    is_definition = k in {"function", "method", "class", "constant", "interface"} and not is_test
+    name_only_usage = 0.0
+    if name and name.lower() in query_idents and (is_test or is_example or is_landing):
+        name_only_usage = 1.0
+    return {
+        "is_test": 1.0 if is_test else 0.0,
+        "is_example": 1.0 if is_example else 0.0,
+        "is_landing": 1.0 if is_landing else 0.0,
+        "is_impl": 1.0 if is_impl else 0.0,
+        "is_definition": 1.0 if is_definition else 0.0,
+        "is_constant": 1.0 if k == "constant" else 0.0,
+        "name_only_usage": name_only_usage,
+    }
+
+
 def feature_rerank(
     rows: list[dict[str, Any]],
     *,
     query: str,
     classification: QueryClassification,
 ) -> list[dict[str, Any]]:
-    """Cheap feature reranker on fused shortlist (no cross-encoder dependency)."""
-    tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_.]+", query) if len(t) > 1]
+    """Feature reranker with IDF, definition-vs-usage, and literal co-occurrence."""
+    tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_.:/-]+", query) if len(t) > 1]
     token_set = set(tokens)
     ident_set = {i.lower() for i in classification.identifiers}
     path_needles = [p.lower().replace("\\", "/") for p in classification.paths]
+    literals = extract_query_literals(query)
+    pin_terms = [t.lower() for t in literals.pin_terms()]
+    n_docs = max(1, len(rows))
+    df = _corpus_df(rows, tokens)
 
     reranked: list[dict[str, Any]] = []
     for row in rows:
@@ -127,16 +206,25 @@ def feature_rerank(
         path = (row.get("file_path") or "").replace("\\", "/").lower()
         summary = (row.get("summary") or "").lower()
         signature = (row.get("signature") or "").lower()
+        body = (row.get("chunk_text") or row.get("body_snippet") or "").lower()
+        kind = (row.get("kind") or "").lower()
         file_class = (row.get("file_class") or row.get("domain") or "").lower()
+        blob = " ".join([qname, name, path, summary, signature, body])
 
+        # IDF-weighted token overlap
         overlap = 0.0
+        weight_sum = 0.0
         for tok in token_set:
+            idf = math.log(1.0 + n_docs / (1.0 + df.get(tok, 0)))
+            weight_sum += idf
             if tok in qname or tok in name or tok in path:
-                overlap += 1.0
+                overlap += idf
+            elif tok in body:
+                overlap += 0.7 * idf
             elif tok in summary or tok in signature:
-                overlap += 0.35
-        if token_set:
-            overlap /= max(1, len(token_set))
+                overlap += 0.35 * idf
+        if weight_sum:
+            overlap /= weight_sum
 
         exact_ident = 0.0
         for ident in ident_set:
@@ -146,11 +234,21 @@ def feature_rerank(
             if ident in qname:
                 exact_ident = max(exact_ident, 0.6)
 
+        # Literal co-occurrence: both send_email and email:send in same body.
+        literal_hits = sum(1 for t in pin_terms if t in blob)
+        literal_cooccur = 0.0
+        if len(pin_terms) >= 2 and literal_hits >= 2:
+            literal_cooccur = 1.0
+        elif literal_hits >= 1:
+            literal_cooccur = 0.45
+
         path_boost = 0.0
         for needle in path_needles:
             if needle and (needle in path or path.endswith(needle) or needle.endswith(path)):
                 path_boost = 1.0
                 break
+
+        roles = _role_features(path, kind, name, ident_set)
 
         diversify_penalty = 0.0
         if classification.query_class != QueryClass.STACK_TRACE:
@@ -162,14 +260,88 @@ def feature_rerank(
             }:
                 diversify_penalty = 0.08
 
-        channel_bonus = 0.04 * len(row.get("match_channels") or [])
+        doc_penalty = 0.0
+        ql = (query or "").lower()
+        docs_intent = any(
+            x in ql
+            for x in (
+                " vs ",
+                "versus",
+                "compare",
+                "difference between",
+                "when to use",
+                "readme",
+            )
+        )
+        if classification.query_class in {
+            QueryClass.ARCHITECTURE,
+            QueryClass.FEATURE,
+            QueryClass.GENERAL,
+            QueryClass.IDENTIFIER,
+        }:
+            doc_needles = (
+                "/landing/",
+                "/docs/",
+                "/marketing/",
+                "/website/",
+                "/content/",
+                "/demo/",
+                "/demos/",
+                "/apps/admin",
+                "howitworks",
+                "next.config",
+                "readme",
+                "testing_guide",
+                "api-reference",
+                "api_reference",
+                "/guides/",
+                ".md",
+            )
+            if any(n in path for n in doc_needles) or roles.get("is_landing"):
+                # Harder demotion so docs/landing cannot outrank implementation.
+                from app.config import settings as _settings
+
+                doc_penalty = float(getattr(_settings, "retrieval_doc_demotion", 0.55))
+                # Landing / marketing frontend is almost never the answer for code questions.
+                if roles.get("is_landing") or "/landing/" in path or "next.config" in path:
+                    doc_penalty = max(doc_penalty, 0.85)
+                if "/demos/" in path or "/demo/" in path:
+                    doc_penalty = max(doc_penalty, 0.65)
+                # Extra penalty when the hit is markdown/docs without an impl kind.
+                if path.endswith(".md") or "/docs/" in path:
+                    doc_penalty = max(doc_penalty, 0.7)
+                    # Comparison / intent questions may need README claims.
+                    if docs_intent and "readme" in path:
+                        doc_penalty *= 0.25
+                if kind in {"function", "method", "class", "constant"} and "/docs/" not in path:
+                    if not roles.get("is_landing"):
+                        doc_penalty *= 0.4
+
+        # Soften exact-name domination for examples/tests that share the query identifier.
+        exact_weight = 0.28 if roles["name_only_usage"] else 0.38
+        role_boost = (
+            0.22 * roles["is_definition"]
+            + 0.18 * roles["is_constant"]
+            + 0.12 * roles["is_impl"]
+            - 0.18 * roles["is_example"]
+            - 0.22 * roles.get("is_landing", 0.0)
+            - 0.10 * roles["is_test"]
+            - 0.25 * roles["name_only_usage"]
+        )
+
+        pin_bonus = 0.35 if "literal_pin" in (row.get("match_channels") or []) else 0.0
+        channel_bonus = 0.03 * len(row.get("match_channels") or [])
         adjusted = (
             score
-            + 0.35 * overlap
-            + 0.45 * exact_ident
-            + 0.4 * path_boost
+            + 0.40 * overlap
+            + exact_weight * exact_ident
+            + 0.35 * path_boost
+            + 0.55 * literal_cooccur
+            + role_boost
+            + pin_bonus
             + channel_bonus
             - diversify_penalty
+            - doc_penalty
         )
         hit = dict(row)
         hit["score"] = adjusted
@@ -177,6 +349,9 @@ def feature_rerank(
             "overlap": round(overlap, 3),
             "exact_ident": exact_ident,
             "path_boost": path_boost,
+            "literal_cooccur": literal_cooccur,
+            "role_boost": round(role_boost, 3),
+            **{k: v for k, v in roles.items()},
         }
         reranked.append(hit)
 
@@ -190,12 +365,31 @@ def diversify_hits(
     limit: int,
     max_per_file: int = 3,
     lambda_mmr: float = 0.7,
+    reserved_pins: int = 0,
 ) -> list[dict[str, Any]]:
-    """MMR-ish diversity with a hard per-file cap."""
+    """MMR-ish diversity with a hard per-file cap; preserve literal pins."""
     if not rows:
         return []
+
+    pins = [r for r in rows if "literal_pin" in (r.get("match_channels") or [])]
+    pin_budget = min(len(pins), max(0, reserved_pins))
     selected: list[dict[str, Any]] = []
+    selected_keys: set[str] = set()
     per_file: dict[str, int] = {}
+
+    def _key(row: dict[str, Any]) -> str:
+        return str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id") or id(row))
+
+    for pin in pins[:pin_budget]:
+        key = _key(pin)
+        if key in selected_keys:
+            continue
+        selected.append(pin)
+        selected_keys.add(key)
+        path = pin.get("file_path") or ""
+        per_file[path] = per_file.get(path, 0) + 1
+        if len(selected) >= limit:
+            return selected
 
     def _sim(a: dict[str, Any], b: dict[str, Any]) -> float:
         pa = (a.get("file_path") or "").lower()
@@ -208,7 +402,7 @@ def diversify_hits(
             return 0.5
         return 0.0
 
-    candidates = list(rows)
+    candidates = [r for r in rows if _key(r) not in selected_keys]
     while candidates and len(selected) < limit:
         best_idx = 0
         best_score = -math.inf
@@ -228,7 +422,44 @@ def diversify_hits(
             break
         chosen = candidates.pop(best_idx)
         selected.append(chosen)
+        selected_keys.add(_key(chosen))
         path = chosen.get("file_path") or ""
         per_file[path] = per_file.get(path, 0) + 1
     return selected
 
+
+def preserve_and_merge_pins(
+    ranked: list[dict[str, Any]],
+    pins: list[dict[str, Any]],
+    *,
+    limit: int,
+    pin_slots: int,
+) -> list[dict[str, Any]]:
+    """Ensure pinned literal hits occupy reserved slots in the final shortlist."""
+    if not pins:
+        return ranked[:limit]
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _key(row: dict[str, Any]) -> str:
+        return str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id") or id(row))
+
+    for pin in pins[:pin_slots]:
+        key = _key(pin)
+        if key in seen:
+            continue
+        hit = dict(pin)
+        channels = set(hit.get("match_channels") or [])
+        channels.add("literal_pin")
+        hit["match_channels"] = sorted(channels)
+        out.append(hit)
+        seen.add(key)
+    for row in ranked:
+        key = _key(row)
+        if key in seen:
+            continue
+        out.append(row)
+        seen.add(key)
+        if len(out) >= limit:
+            break
+    return out[:limit]
