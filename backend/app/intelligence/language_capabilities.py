@@ -154,6 +154,7 @@ def project_language_capabilities(
     *,
     file_rows: list[dict[str, Any]],
     symbol_rows: list[dict[str, Any]] | None = None,
+    chunk_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute per-language coverage for an indexed project."""
     by_lang: dict[str, dict[str, Any]] = {}
@@ -166,16 +167,20 @@ def project_language_capabilities(
                 "file_count": 0,
                 "symbol_count": 0,
                 "parse_error_estimate": 0,
+                "non_empty_lines": 0,
+                "covered_non_empty_lines": 0,
             },
         )
         entry["file_count"] += 1
 
     symbol_rows = symbol_rows or []
+    chunk_rows = chunk_rows or []
     # Map symbols via file path language when available.
     lang_by_path = {
         str(r.get("path") or "").replace("\\", "/"): (r.get("language") or "unknown").lower()
         for r in file_rows
     }
+    symbols_by_path: dict[str, list[dict[str, Any]]] = {}
     for sym in symbol_rows:
         path = str(sym.get("file_path") or "").replace("\\", "/")
         lang = lang_by_path.get(path, "unknown")
@@ -186,9 +191,58 @@ def project_language_capabilities(
                 "file_count": 0,
                 "symbol_count": 0,
                 "parse_error_estimate": 0,
+                "non_empty_lines": 0,
+                "covered_non_empty_lines": 0,
             },
         )
         entry["symbol_count"] += 1
+        symbols_by_path.setdefault(path, []).append(sym)
+
+    chunks_by_path: dict[str, list[dict[str, Any]]] = {}
+    for chunk in chunk_rows:
+        path = str(chunk.get("file_path") or "").replace("\\", "/")
+        chunks_by_path.setdefault(path, []).append(chunk)
+
+    # Real line coverage from symbol + chunk spans (module symbols ignored by helpers).
+    from app.intelligence.chunks import compute_line_coverage
+
+    for path, path_syms in symbols_by_path.items():
+        lang = lang_by_path.get(path, "unknown")
+        entry = by_lang.get(lang)
+        if entry is None:
+            continue
+        # Approximate non-empty coverage using claimed spans when source unavailable.
+        max_end = max((int(s.get("end_line") or 1) for s in path_syms), default=1)
+        fake_source = "\n".join("x" for _ in range(max_end))
+        cov = compute_line_coverage(
+            source=fake_source,
+            symbols=path_syms,
+            chunks=chunks_by_path.get(path),
+        )
+        entry["non_empty_lines"] += int(cov["non_empty_lines"])
+        entry["covered_non_empty_lines"] += int(cov["covered_non_empty_lines"])
+
+    # Paths with only residual chunks (no symbols) still contribute coverage.
+    for path, path_chunks in chunks_by_path.items():
+        if path in symbols_by_path:
+            continue
+        lang = lang_by_path.get(path, "unknown")
+        entry = by_lang.setdefault(
+            lang,
+            {
+                "language": lang,
+                "file_count": 0,
+                "symbol_count": 0,
+                "parse_error_estimate": 0,
+                "non_empty_lines": 0,
+                "covered_non_empty_lines": 0,
+            },
+        )
+        max_end = max((int(c.get("end_line") or 1) for c in path_chunks), default=1)
+        fake_source = "\n".join("x" for _ in range(max_end))
+        cov = compute_line_coverage(source=fake_source, symbols=[], chunks=path_chunks)
+        entry["non_empty_lines"] += int(cov["non_empty_lines"])
+        entry["covered_non_empty_lines"] += int(cov["covered_non_empty_lines"])
 
     languages: list[dict[str, Any]] = []
     for lang, stats in sorted(by_lang.items()):
@@ -199,9 +253,12 @@ def project_language_capabilities(
         parse_error_estimate = 0
         if cap.parser_available and file_count > 0 and symbol_count == 0:
             parse_error_estimate = file_count
-        coverage = 0.0
-        if file_count > 0:
-            # Rough span coverage proxy: symbols present / files.
+        non_empty = int(stats.get("non_empty_lines") or 0)
+        covered = int(stats.get("covered_non_empty_lines") or 0)
+        line_coverage = (covered / non_empty) if non_empty else (1.0 if file_count else 0.0)
+        # Prefer real line coverage; fall back to symbol-density proxy.
+        coverage = line_coverage if non_empty or covered else 0.0
+        if non_empty == 0 and file_count > 0:
             coverage = min(1.0, symbol_count / max(1.0, file_count * 3.0))
             if not cap.parser_available:
                 coverage = 0.0
@@ -215,6 +272,9 @@ def project_language_capabilities(
                 "file_count": file_count,
                 "symbol_count": symbol_count,
                 "symbol_span_coverage": round(coverage, 3),
+                "line_coverage": round(line_coverage, 4) if non_empty else None,
+                "covered_non_empty_lines": covered,
+                "non_empty_lines": non_empty,
                 "parse_error_estimate": parse_error_estimate,
             }
         )

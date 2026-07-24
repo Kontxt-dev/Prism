@@ -108,6 +108,168 @@ def _body_snippet(source: bytes, node: Node, max_len: int = 500) -> str | None:
     return collapsed
 
 
+_CALLABLE_VALUE_TYPES = frozenset(
+    {
+        "arrow_function",
+        "function",
+        "function_expression",
+        "function_definition",
+        "lambda",
+        "func_literal",
+    }
+)
+
+_CONSTANT_VALUE_TYPES = frozenset(
+    {
+        "dictionary",
+        "dict",
+        "list",
+        "tuple",
+        "set",
+        "string",
+        "integer",
+        "float",
+        "true",
+        "false",
+        "none",
+        "null",
+        "true",
+        "false",
+        "object",
+        "array",
+        "template_string",
+        "number",
+        "binary_expression",
+        "unary_expression",
+        "call_expression",  # e.g. frozenset({...}) — still useful as named constant
+        "parenthesized_expression",
+        "identifier",
+        "attribute",
+        "subscript",
+        "conditional_expression",
+        "as_expression",
+        "type_assertion",
+        "new_expression",
+        "await_expression",
+    }
+)
+
+
+def _looks_like_constant_name(name: str) -> bool:
+    if not name or not name[0].isalpha() and name[0] != "_":
+        return False
+    # ALL_CAPS, or camelCase config-like names ending with Map/Config/etc.
+    letters = [c for c in name if c.isalpha()]
+    if letters and all(c.isupper() for c in letters) and any(c.isupper() for c in name):
+        return True
+    lower = name.lower()
+    return any(
+        lower.endswith(suffix)
+        for suffix in (
+            "map",
+            "maps",
+            "config",
+            "configs",
+            "settings",
+            "options",
+            "defaults",
+            "constants",
+            "scopes",
+            "permissions",
+            "roles",
+            "routes",
+            "table",
+            "schema",
+            "enum",
+            "flags",
+        )
+    )
+
+
+def _is_constant_value(value_node: Node | None) -> bool:
+    if value_node is None:
+        return False
+    if value_node.type in _CALLABLE_VALUE_TYPES:
+        return False
+    if value_node.type in _CONSTANT_VALUE_TYPES:
+        return True
+    # Nested: assignment of a dict/list wrapped in parentheses etc.
+    if value_node.child_count > 0:
+        for child in value_node.children:
+            if child.type in _CALLABLE_VALUE_TYPES:
+                return False
+            if child.type in {"dictionary", "list", "object", "array", "tuple", "set"}:
+                return True
+    return False
+
+
+def _add_constant_symbol(
+    parsed: ParsedFile,
+    *,
+    name: str,
+    qname: str,
+    node: Node,
+    source: bytes,
+    exported: bool = False,
+    scope: str | None = None,
+) -> ParsedSymbol | None:
+    if not name or name.startswith("__"):
+        return None
+    # Avoid duplicates with already-registered callables/classes of same qname.
+    if any(s.qualified_name == qname for s in parsed.symbols):
+        return None
+    sym = _add_symbol(
+        parsed,
+        kind="constant",
+        name=name,
+        qname=qname,
+        node=node,
+        source=source,
+        scope=scope,
+    )
+    if exported:
+        parsed.exports.append(qname)
+    return sym
+
+
+def _python_assignment_targets(node: Node, source: bytes) -> list[tuple[str, Node]]:
+    """Return (name, assignment_node) for simple module-level targets."""
+    targets: list[tuple[str, Node]] = []
+    left = node.child_by_field_name("left")
+    if left is None:
+        # expression_statement wrapping assignment
+        for child in node.children:
+            if child.type in {"assignment", "augmented_assignment"}:
+                return _python_assignment_targets(child, source)
+        return targets
+    if left.type == "identifier":
+        targets.append((_node_text(source, left), node))
+    elif left.type == "pattern_list":
+        for child in left.children:
+            if child.type == "identifier":
+                targets.append((_node_text(source, child), node))
+    return targets
+
+
+def _js_const_kind(node: Node) -> str | None:
+    """Return 'const'/'let'/'var' keyword for a lexical/variable declaration."""
+    for child in node.children:
+        if child.type in {"const", "let", "var"}:
+            return child.type
+        text = child.type
+        if text in {"const", "let", "var"}:
+            return text
+    # Keyword tokens may appear as anonymous nodes
+    for child in node.children:
+        try:
+            t = child.text.decode("utf-8", errors="replace") if child.text else ""
+        except Exception:
+            t = ""
+        if t in {"const", "let", "var"}:
+            return t
+    return None
+
+
 def _add_symbol(
     parsed: ParsedFile,
     *,
@@ -389,6 +551,45 @@ class TreeSitterParser:
                 for child in node.children:
                     walk(child)
                 return
+            elif node.type in {"assignment", "augmented_assignment"} and not stack:
+                # Module-level constants / config maps (e.g. ACTION_SCOPE_MAP).
+                right = node.child_by_field_name("right")
+                if _is_constant_value(right):
+                    for name, assign_node in _python_assignment_targets(node, source):
+                        if _looks_like_constant_name(name) or (
+                            right is not None
+                            and right.type in {"dictionary", "list", "tuple", "set"}
+                        ):
+                            qname = name
+                            sym = _add_constant_symbol(
+                                parsed,
+                                name=name,
+                                qname=qname,
+                                node=assign_node,
+                                source=source,
+                                scope=module,
+                            )
+                            if sym is not None:
+                                parsed.contains.append((module, qname))
+                return
+            elif node.type == "expression_statement" and not stack:
+                for child in node.children:
+                    if child.type in {"assignment", "augmented_assignment"}:
+                        walk(child)
+                return
+            elif node.type == "type_alias_statement" and not stack:
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    name = _node_text(source, name_node)
+                    _add_constant_symbol(
+                        parsed,
+                        name=name,
+                        qname=name,
+                        node=node,
+                        source=source,
+                        scope=module,
+                    )
+                return
             for child in node.children:
                 walk(child)
 
@@ -464,6 +665,7 @@ class TreeSitterParser:
                 _register_js_function(node, func_name, exported=in_export)
                 return
             elif node.type == "lexical_declaration":
+                kind_kw = _js_const_kind(node)
                 for child in node.children:
                     if child.type != "variable_declarator":
                         continue
@@ -471,19 +673,52 @@ class TreeSitterParser:
                     value_node = child.child_by_field_name("value")
                     if name_node is None or value_node is None:
                         continue
-                    if value_node.type in {"arrow_function", "function"}:
+                    if value_node.type in {"arrow_function", "function", "function_expression"}:
                         _register_js_function(
                             value_node, _node_text(source, name_node), exported=in_export
                         )
+                        continue
+                    # Module-level const maps / configs (ACTION_SCOPE_MAP, etc.).
+                    if not stack and kind_kw == "const" and (
+                        _is_constant_value(value_node)
+                        or _looks_like_constant_name(_node_text(source, name_node))
+                    ):
+                        name = _node_text(source, name_node)
+                        qname = name
+                        sym = _add_constant_symbol(
+                            parsed,
+                            name=name,
+                            qname=qname,
+                            node=child,
+                            source=source,
+                            exported=in_export,
+                            scope=module,
+                        )
+                        if sym is not None:
+                            parsed.contains.append((module, qname))
                 return
             elif node.type == "variable_declarator":
                 name_node = node.child_by_field_name("name")
                 value_node = node.child_by_field_name("value")
                 if name_node is not None and value_node is not None:
-                    if value_node.type in {"arrow_function", "function"}:
+                    if value_node.type in {"arrow_function", "function", "function_expression"}:
                         _register_js_function(
                             value_node, _node_text(source, name_node), exported=in_export
                         )
+                return
+            elif node.type == "enum_declaration" and not stack:
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    name = _node_text(source, name_node)
+                    _add_constant_symbol(
+                        parsed,
+                        name=name,
+                        qname=name,
+                        node=node,
+                        source=source,
+                        exported=in_export,
+                        scope=module,
+                    )
                 return
             elif node.type == "export_statement":
                 for child in node.children:
@@ -572,6 +807,37 @@ class TreeSitterParser:
                             )
                             parsed.contains.append((package_name, type_name))
                 return
+            elif node.type == "const_declaration":
+                for child in node.children:
+                    if child.type != "const_spec":
+                        continue
+                    name_node = child.child_by_field_name("name")
+                    if name_node is None:
+                        # Multiple names under const_spec
+                        for part in child.children:
+                            if part.type == "identifier":
+                                name = _node_text(source, part)
+                                _add_constant_symbol(
+                                    parsed,
+                                    name=name,
+                                    qname=name,
+                                    node=child,
+                                    source=source,
+                                    scope=package_name,
+                                )
+                                parsed.contains.append((package_name, name))
+                        continue
+                    name = _node_text(source, name_node)
+                    _add_constant_symbol(
+                        parsed,
+                        name=name,
+                        qname=name,
+                        node=child,
+                        source=source,
+                        scope=package_name,
+                    )
+                    parsed.contains.append((package_name, name))
+                return
             for child in node.children:
                 walk(child)
 
@@ -605,6 +871,20 @@ class TreeSitterParser:
                     body = node.child_by_field_name("body")
                     if body:
                         generic_bodies.append((qname, body))
+                return
+            elif node.type in {"const_item", "static_item"} and impl_ctx is None:
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    name = _node_text(source, name_node)
+                    _add_constant_symbol(
+                        parsed,
+                        name=name,
+                        qname=name,
+                        node=node,
+                        source=source,
+                        scope=module,
+                    )
+                    parsed.contains.append((module, name))
                 return
             elif node.type == "impl_item":
                 type_node = node.child_by_field_name("type")
@@ -677,6 +957,30 @@ class TreeSitterParser:
                 body = node.child_by_field_name("body")
                 if body:
                     generic_bodies.append((qname, body))
+                return
+            elif node.type == "field_declaration":
+                # static final / public static constants
+                modifiers = " ".join(
+                    _node_text(source, c)
+                    for c in node.children
+                    if c.type == "modifiers"
+                ).lower()
+                if "static" in modifiers or "final" in modifiers:
+                    for child in node.children:
+                        if child.type == "variable_declarator":
+                            name_node = child.child_by_field_name("name")
+                            if name_node is None:
+                                continue
+                            name = _node_text(source, name_node)
+                            qname = ".".join(stack + [name]) if stack else name
+                            _add_constant_symbol(
+                                parsed,
+                                name=name,
+                                qname=qname,
+                                node=child,
+                                source=source,
+                                scope=".".join(stack) if stack else module,
+                            )
                 return
             for child in node.children:
                 walk(child)

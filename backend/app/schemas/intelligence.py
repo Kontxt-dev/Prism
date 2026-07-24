@@ -117,6 +117,9 @@ class LanguageCapabilityItem(BaseModel):
     file_count: int = 0
     symbol_count: int = 0
     symbol_span_coverage: float = 0.0
+    line_coverage: float | None = None
+    covered_non_empty_lines: int = 0
+    non_empty_lines: int = 0
     parse_error_estimate: int = 0
 
 
