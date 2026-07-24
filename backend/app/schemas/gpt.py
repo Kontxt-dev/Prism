@@ -16,7 +16,7 @@ class GPTContextRequest(BaseModel):
     project_id: UUID | None = None
     project_name: str | None = Field(default=None, max_length=255)
     query: str = Field(..., min_length=1, max_length=1000)
-    limit: int = Field(default=8, ge=1, le=15)
+    limit: int = Field(default=12, ge=1, le=20)
     external_conversation_id: str | None = Field(default=None, max_length=128)
 
 
@@ -27,6 +27,33 @@ class GPTContextSymbol(BaseModel):
     signature: str | None = None
     summary: str | None = None
     code: str | None = None
+    score: float | None = None
+    match_channels: list[str] | None = None
+    channel_scores: dict[str, float] | None = None
+    kind: str | None = None
+
+
+class GPTMemoryHit(BaseModel):
+    kind: str = "episode"
+    session_id: str | None = None
+    provider: str | None = None
+    query_text: str | None = None
+    response_summary: str | None = None
+    fact_text: str | None = None
+    score: float | None = None
+    completed_at: str | None = None
+    file_path: str | None = None
+
+
+class GPTWorkItem(BaseModel):
+    kind: str
+    key: str | None = None
+    title: str | None = None
+    status: str | None = None
+    url: str | None = None
+    file_path: str | None = None
+    score: float | None = None
+    reason: str | None = None
 
 
 class GPTContextResponse(BaseModel):
@@ -35,10 +62,18 @@ class GPTContextResponse(BaseModel):
     project_name: str
     query: str
     symbols: list[GPTContextSymbol]
+    memories: list[GPTMemoryHit] = Field(default_factory=list)
+    work_items: list[GPTWorkItem] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    confidence: float = 0.0
+    query_class: str | None = None
+    pack: dict | None = None
+    answerability: dict | None = None
+    retrieval_trace: dict | None = None
     architecture_note: str | None = None
     instructions: str = (
-        "After answering the user, call completeGptSession with this session_id "
-        "and a short summary of your answer."
+        "Answer ONLY using the Prism evidence below. Cite file paths and line ranges. "
+        "If evidence is thin or missing, say so — do not invent modules or APIs."
     )
 
 
