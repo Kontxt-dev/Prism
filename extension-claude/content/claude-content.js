@@ -232,20 +232,80 @@ function readDraftText(box) {
 }
 
 function formatContextBlock(data) {
-  if (!data.symbols?.length) {
+  if (!data.symbols?.length && !data.memories?.length && !data.pack?.definitions?.length) {
     return "";
   }
-  // Each entry includes the actual retrieved code (when available), not just
-  // a name and line range — without this the chatbot only ever sees a
-  // pointer to where something lives and has to guess what it does instead
-  // of reading it.
-  const lines = data.symbols.slice(0, 6).map((s) => {
+  const instructions =
+    data.instructions ||
+    "Answer ONLY using the Prism evidence below. Cite file paths and line ranges. If evidence is thin, say so — do not invent modules.";
+  const conf =
+    typeof data.confidence === "number"
+      ? `confidence=${data.confidence.toFixed(2)}`
+      : null;
+  const headerBits = [
+    data.project_name,
+    data.query_class ? `class=${data.query_class}` : null,
+    conf,
+    data.answerability && data.answerability.answerable === false ? "insufficient" : null,
+  ].filter(Boolean);
+
+  const evidence = (data.symbols || []).slice(0, 10).map((s) => {
     const header = `- ${s.qualified_name} (${s.file_path}:${s.lines})${s.summary ? " — " + s.summary : ""}`;
     return s.code ? `${header}\n\`\`\`\n${s.code}\n\`\`\`` : header;
   });
+
+  const definitions = (data.pack?.definitions || []).slice(0, 8).map((d) => {
+    const header = `- ${d.qualified_name || d.kind || "def"} (${d.file_path}:${d.start_line}-${d.end_line})`;
+    return d.chunk_text ? `${header}\n\`\`\`\n${d.chunk_text}\n\`\`\`` : header;
+  });
+
+  const uncovered = (data.pack?.coverage?.uncovered_entities || data.answerability?.missing_entities || [])
+    .slice(0, 6)
+    .map((u) => `- ${u}`);
+
+  const uncoveredObl = (data.pack?.coverage?.uncovered_obligations || data.answerability?.uncovered_obligations || [])
+    .slice(0, 6)
+    .map((u) => {
+      if (typeof u === "string") return `- ${u}`;
+      return `- ${u.id || "?"}${u.description ? `: ${u.description}` : ""}`;
+    });
+
+  const memories = (data.memories || []).slice(0, 5).map((m) => {
+    const who = m.provider ? `[${m.provider}] ` : "";
+    if (m.kind === "fact" || m.fact_text) {
+      return `- FACT: ${who}${m.fact_text || m.text || ""}`;
+    }
+    const body = m.response_summary || m.query_text || "";
+    return `- prior Q: ${who}${body}`;
+  });
+
+  const work = (data.work_items || []).slice(0, 4).map((w) => {
+    if (w.kind === "work_code_target") {
+      return `- code target: ${w.file_path || "?"}${w.reason ? ` (${w.reason})` : ""}`;
+    }
+    return `- ${w.key || "work"}: ${w.title || ""}${w.status ? ` [${w.status}]` : ""}`;
+  });
+
+  const warnings = (data.warnings || []).slice(0, 4).map((w) => `- ${w}`);
+
+  const factLines = memories.filter((m) => m.includes("FACT:"));
+  const priorLines = memories.filter((m) => !m.includes("FACT:"));
+
+  const sections = [
+    `RULES: ${instructions}`,
+    evidence.length ? `PRIMARY EVIDENCE:\n${evidence.join("\n\n")}` : null,
+    definitions.length ? `DEFINITIONS (followed):\n${definitions.join("\n\n")}` : null,
+    uncovered.length ? `UNCOVERED ENTITIES:\n${uncovered.join("\n")}` : null,
+    uncoveredObl.length ? `UNCOVERED OBLIGATIONS:\n${uncoveredObl.join("\n")}` : null,
+    factLines.length ? `VERIFIED FACTS (Prism memory):\n${factLines.join("\n")}` : null,
+    priorLines.length ? `RELATED PRIOR QUERIES (not authoritative):\n${priorLines.join("\n")}` : null,
+    work.length ? `RELATED WORK:\n${work.join("\n")}` : null,
+    warnings.length ? `WARNINGS:\n${warnings.join("\n")}` : null,
+  ].filter(Boolean);
+
   return (
-    `\n\n[Prism context — ${data.project_name}]\n` +
-    lines.join("\n\n") +
+    `\n\n[Prism context — ${headerBits.join(" | ")}]\n` +
+    sections.join("\n\n") +
     "\n[/Prism context]\n\n"
   );
 }
@@ -531,37 +591,6 @@ async function maybeCompleteSession(tracked, reason) {
   // cached node never gets used to extract text here.
   const anchorEl = resolveAnchorForSession(tracked);
   const summary = extractAnswerText(anchorEl);
-  // TEMP DIAGNOSTIC — remove once the sidebar-capture root cause is
-  // confirmed against real DOM structure (the excludedLandmarks filter in
-  // findLongestTextBlock isn't matching Claude's actual sidebar markup).
-  console.info(
-    "[PRISM-SYNC-DIAG] anchorIsFallback:",
-    tracked.anchorIsFallback,
-    "| anchor tag/class:",
-    anchorEl?.tagName,
-    anchorEl?.className,
-    "| anchor.innerText.length:",
-    (anchorEl?.innerText || "").length
-  );
-  console.info("[PRISM-SYNC-DIAG] anchor outerHTML (first 1500 chars):", (anchorEl?.outerHTML || "").slice(0, 1500));
-  if (anchorEl) {
-    let ancestor = anchorEl.parentElement;
-    let depth = 0;
-    while (ancestor && depth < 6) {
-      console.info(
-        `[PRISM-SYNC-DIAG] ancestor[${depth}]:`,
-        ancestor.tagName,
-        "| class:",
-        ancestor.className,
-        "| role:",
-        ancestor.getAttribute?.("role"),
-        "| innerText.length:",
-        (ancestor.innerText || "").length
-      );
-      ancestor = ancestor.parentElement;
-      depth++;
-    }
-  }
   if (!summary && !isForceCeiling) {
     tracked.completing = false; // nothing to sync yet — retry on a later tick
     return;

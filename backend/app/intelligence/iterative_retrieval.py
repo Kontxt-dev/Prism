@@ -1,8 +1,19 @@
-"""RepoCoder-style iterative second-pass retrieval expansion."""
+"""RepoCoder-style iterative second-pass retrieval expansion + answerability."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
+
+
+@dataclass
+class AnswerabilityResult:
+    answerable: bool
+    grounded_entities: list[str] = field(default_factory=list)
+    missing_entities: list[str] = field(default_factory=list)
+    followup_searches: list[str] = field(default_factory=list)
+    reason: str = ""
+    source: str = "heuristic"  # heuristic | llm
 
 
 def should_iterate(
@@ -12,7 +23,7 @@ def should_iterate(
     min_best_score: float = 0.08,
     require_symbol_diversity: int = 2,
 ) -> bool:
-    """Return True when first-pass evidence coverage looks weak."""
+    """Return True when first-pass evidence coverage looks weak (shape heuristic)."""
     if len(hits) < min_hits:
         return True
     best = max((float(h.get("score") or 0.0) for h in hits), default=0.0)
@@ -25,13 +36,101 @@ def should_iterate(
     return False
 
 
+def heuristic_answerability(
+    query: str,
+    hits: list[dict[str, Any]],
+    *,
+    pack: dict[str, Any] | None = None,
+) -> AnswerabilityResult:
+    """Deterministic answerability when LLM is unavailable."""
+    from app.intelligence.query_literals import extract_query_literals
+
+    literals = extract_query_literals(query)
+    terms = literals.pin_terms(limit=10)
+    blob_parts: list[str] = []
+    for h in hits[:16]:
+        blob_parts.append(
+            " ".join(
+                str(h.get(k) or "")
+                for k in (
+                    "qualified_name",
+                    "name",
+                    "file_path",
+                    "signature",
+                    "chunk_text",
+                    "body_snippet",
+                    "summary",
+                )
+            )
+        )
+    for zone in ("primary_evidence", "definitions", "related_evidence"):
+        for item in ((pack or {}).get(zone) or []):
+            blob_parts.append(
+                " ".join(
+                    str(item.get(k) or "")
+                    for k in ("qualified_name", "file_path", "chunk_text", "signature")
+                )
+            )
+    blob = "\n".join(blob_parts).lower()
+    grounded: list[str] = []
+    missing: list[str] = []
+    for term in terms:
+        if term.lower() in blob:
+            grounded.append(term)
+        else:
+            missing.append(term)
+
+    # Prefer packs that include at least one non-test definition/constant.
+    has_impl_def = False
+    for h in hits[:12]:
+        path = (h.get("file_path") or "").lower()
+        kind = (h.get("kind") or "").lower()
+        if "/test" in path or "/example" in path or "/demo" in path:
+            continue
+        if kind in {"function", "method", "class", "constant"} or "definition" in (
+            h.get("match_channels") or []
+        ):
+            has_impl_def = True
+            break
+    for item in ((pack or {}).get("definitions") or [])[:8]:
+        path = (item.get("file_path") or "").lower()
+        if "/test" not in path:
+            has_impl_def = True
+            break
+
+    answerable = bool(hits) and (not missing or (len(grounded) >= max(1, len(terms) // 2) and has_impl_def))
+    if missing and not has_impl_def:
+        answerable = False
+    followups = list(missing[:6])
+    if not followups and not answerable:
+        followups = terms[:4]
+    return AnswerabilityResult(
+        answerable=answerable,
+        grounded_entities=grounded,
+        missing_entities=missing,
+        followup_searches=followups,
+        reason="heuristic_entity_coverage",
+        source="heuristic",
+    )
+
+
+def _path_leaf(path: str) -> str:
+    cleaned = (path or "").replace("\\", "/").rstrip("/")
+    return cleaned.rsplit("/", 1)[-1] if cleaned else ""
+
+
 def build_expansion_queries(
     hits: list[dict[str, Any]],
     *,
     original_query: str,
     limit: int = 4,
+    missing_entities: list[str] | None = None,
+    followup_searches: list[str] | None = None,
 ) -> list[str]:
-    """Build focused follow-up queries from discovered symbols and files."""
+    """Build focused follow-up queries from discovered symbols and missing entities."""
+    from app.context.concept_expand import expansion_terms
+    from app.context.obligations import sanitize_search_terms
+
     queries: list[str] = []
     seen: set[str] = set()
 
@@ -43,19 +142,27 @@ def build_expansion_queries(
         seen.add(key)
         queries.append(cleaned)
 
+    # Prefer identifier/path/regex follow-ups only — never English prose phrases.
+    sanitized = sanitize_search_terms(
+        list(followup_searches or []) + list(missing_entities or []),
+        limit=max(limit * 2, 8),
+    )
+    for term in sanitized:
+        _add(term)
+
+    for term in sanitize_search_terms(expansion_terms(original_query)[:6], limit=4):
+        _add(term)
+
     for hit in hits[:12]:
         qname = hit.get("qualified_name")
         if qname:
-            _add(str(qname))
+            leaf = str(qname).split(".")[-1]
+            for term in sanitize_search_terms([leaf, str(qname)], limit=2):
+                _add(term)
         path = hit.get("file_path")
         if path:
-            _add(str(path))
-        preview = hit.get("chunk_text") or hit.get("signature")
-        if preview:
-            # Keep short distinctive phrases from the passage.
-            tokens = [t for t in str(preview).replace("\n", " ").split() if len(t) > 3][:6]
-            if tokens:
-                _add(" ".join(tokens))
+            for term in sanitize_search_terms([str(path), _path_leaf(str(path))], limit=2):
+                _add(term)
         if len(queries) >= limit:
             break
     return queries[:limit]
@@ -68,12 +175,22 @@ def merge_iterative_hits(
     limit: int,
     secondary_boost: float = 0.85,
 ) -> list[dict[str, Any]]:
-    """Merge second-pass hits without discarding first-pass ranking dominance."""
+    """Merge second-pass / obligation hits while preserving real secondary scores.
+
+    Previously secondary-only hits were scored as ~boost/(60+rank) (~0.017), so
+    obligation fan-out evidence sank below the top-12 window. New hits keep
+    max(own_score * boost, tiny rank contrib); existing keys take the max.
+    """
     scores: dict[str, float] = {}
     meta: dict[str, dict[str, Any]] = {}
 
     def _key(row: dict[str, Any]) -> str | None:
         return row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id")
+
+    def _merge_channels(row: dict[str, Any], *extra: str) -> None:
+        channels = set(row.get("match_channels") or [])
+        channels.update(extra)
+        row["match_channels"] = sorted(channels)
 
     for rank, row in enumerate(primary, start=1):
         key = _key(row)
@@ -86,17 +203,44 @@ def merge_iterative_hits(
         key = _key(row)
         if not key:
             continue
-        contrib = secondary_boost * (1.0 / (60 + rank))
-        scores[key] = scores.get(key, 0.0) + contrib
+        own = float(row.get("score") or 0.0)
+        rank_contrib = secondary_boost * (1.0 / (60 + rank))
+        # Preserve retrieval quality of obligation / expansion hits.
+        if own > 0:
+            candidate = max(own * max(secondary_boost, 1.0), rank_contrib)
+        else:
+            candidate = rank_contrib
+        channels = set(row.get("match_channels") or [])
+        if "obligation" in channels:
+            # Mild pin so obligation evidence survives diversify/top-k.
+            candidate = max(candidate, own * 1.05 if own > 0 else rank_contrib * 2.0)
+
+        if key in scores:
+            scores[key] = max(scores[key], candidate)
+        else:
+            scores[key] = candidate
+
         if key not in meta:
             meta[key] = dict(row)
-            channels = set(meta[key].get("match_channels") or [])
-            channels.add("iterative")
-            meta[key]["match_channels"] = sorted(channels)
+            _merge_channels(meta[key], "iterative")
         else:
-            channels = set(meta[key].get("match_channels") or [])
-            channels.add("iterative")
-            meta[key]["match_channels"] = sorted(channels)
+            _merge_channels(meta[key], "iterative")
+            # Prefer richer body text from the higher-scoring representation.
+            if own >= float(meta[key].get("score") or 0.0):
+                for field in (
+                    "chunk_text",
+                    "body_snippet",
+                    "signature",
+                    "summary",
+                    "qualified_name",
+                    "name",
+                    "kind",
+                    "file_path",
+                ):
+                    if row.get(field) and not meta[key].get(field):
+                        meta[key][field] = row[field]
+            for ch in channels:
+                _merge_channels(meta[key], ch)
 
     ordered = sorted(scores.items(), key=lambda item: item[1], reverse=True)
     out: list[dict[str, Any]] = []

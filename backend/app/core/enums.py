@@ -22,6 +22,7 @@ class SymbolKind(StrEnum):
     METHOD = "method"
     INTERFACE = "interface"
     VARIABLE = "variable"
+    CONSTANT = "constant"
     MODULE = "module"
 
 

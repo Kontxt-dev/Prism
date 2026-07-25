@@ -1397,10 +1397,45 @@ class IntelligenceRepository:
                 if not symbol:
                     continue
                 seen.add(other)
-                result[sid].append(dict(symbol))
+                row = dict(symbol)
+                row["edge_type"] = edge["edge_type"]
+                result[sid].append(row)
                 if len(result[sid]) >= limit_per:
                     break
         return result
+
+    def list_symbols_in_file(
+        self,
+        project_id: str,
+        file_path: str,
+        *,
+        kinds: list[str] | None = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        """Return active symbols in a file, optionally filtered by kind."""
+        if kinds:
+            placeholders = ",".join("?" for _ in kinds)
+            rows = self._store.fetchall(
+                f"""
+                SELECT * FROM symbols
+                WHERE project_id = ? AND file_path = ? AND status = 'active'
+                  AND lower(kind) IN ({placeholders})
+                ORDER BY start_line ASC
+                LIMIT ?
+                """,
+                (project_id, file_path, *[k.lower() for k in kinds], limit),
+            )
+        else:
+            rows = self._store.fetchall(
+                """
+                SELECT * FROM symbols
+                WHERE project_id = ? AND file_path = ? AND status = 'active'
+                ORDER BY start_line ASC
+                LIMIT ?
+                """,
+                (project_id, file_path, limit),
+            )
+        return [dict(r) for r in rows]
 
     def get_file_classes(self, project_id: str, paths: list[str]) -> dict[str, str]:
         if not paths:

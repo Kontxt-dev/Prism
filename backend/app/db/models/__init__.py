@@ -4,6 +4,7 @@ from app.db.models.extension_device import ExtensionDevice
 from app.db.models.context_relation import ContextRelation
 from app.db.models.entity_timeline import EntityTimeline
 from app.db.models.index_job import IndexJob
+from app.db.models.memory_fact import MemoryFact
 from app.db.models.oauth_connection import OAuthConnection
 from app.db.models.project import Project
 from app.db.models.project_binding import ProjectBinding
@@ -22,6 +23,7 @@ __all__ = [
     "ContextRelation",
     "EntityTimeline",
     "IndexJob",
+    "MemoryFact",
     "OAuthConnection",
    
     "Project",

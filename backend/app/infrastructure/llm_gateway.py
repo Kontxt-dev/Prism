@@ -340,6 +340,167 @@ class LLMGateway:
 
         return await self._complete_with_retry(model=model, api_key=api_key, prompt=prompt)
 
+    async def listwise_rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        timeout_sec: float | None = None,
+    ) -> list[str]:
+        """Return ordered candidate keys (hit_id/symbol_id/chunk_id) best-first."""
+        if not candidates or not self.is_configured():
+            return []
+        items: list[dict[str, str]] = []
+        key_order: list[str] = []
+        for i, row in enumerate(candidates[:80]):
+            key = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id") or i)
+            key_order.append(key)
+            preview = (
+                str(row.get("chunk_text") or row.get("body_snippet") or row.get("signature") or "")
+            )[:220]
+            items.append(
+                {
+                    "id": key,
+                    "name": str(row.get("qualified_name") or row.get("name") or ""),
+                    "path": str(row.get("file_path") or ""),
+                    "kind": str(row.get("kind") or ""),
+                    "preview": preview,
+                }
+            )
+        prompt = (
+            "You are a code-search reranker. Rank candidates by how well they answer the query.\n"
+            "Prefer implementation definitions and constant maps over examples/tests/docs.\n"
+            "Return ONLY JSON: {\"ordered_ids\":[\"id1\",\"id2\",...]} using the given ids.\n\n"
+            f"Query: {query}\n\nCandidates:\n{json.dumps(items, ensure_ascii=False)}"
+        )
+        try:
+            raw = await asyncio.wait_for(
+                self.complete(prompt),
+                timeout=timeout_sec or min(12.0, float(settings.llm_timeout_sec)),
+            )
+        except Exception as exc:
+            logger.warning("llm.listwise_timeout", error=str(exc))
+            return []
+        if not raw:
+            return []
+        try:
+            data = json.loads(_strip_json_fence(raw))
+        except json.JSONDecodeError:
+            # Repair once
+            repair = (
+                "Fix this into valid JSON with key ordered_ids (array of strings).\n"
+                f"Raw:\n{raw[:2000]}"
+            )
+            try:
+                raw2 = await self.complete(repair)
+                data = json.loads(_strip_json_fence(raw2 or "")) if raw2 else {}
+            except Exception:
+                return []
+        ordered = data.get("ordered_ids") if isinstance(data, dict) else None
+        if not isinstance(ordered, list):
+            return []
+        valid = set(key_order)
+        out = [str(x) for x in ordered if str(x) in valid]
+        return out
+
+    async def judge_answerability(
+        self,
+        query: str,
+        evidence: list[dict[str, Any]],
+        *,
+        timeout_sec: float | None = None,
+        obligations: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Judge whether evidence can answer the query with citations.
+        Returns {answerable, grounded_entities, missing_entities, followup_searches, reason}.
+        """
+        empty = {
+            "answerable": False,
+            "grounded_entities": [],
+            "missing_entities": [],
+            "followup_searches": [],
+            "reason": "llm_unavailable",
+        }
+        if not self.is_configured():
+            return empty
+        compact = []
+        for row in evidence[:16]:
+            compact.append(
+                {
+                    "path": row.get("file_path"),
+                    "name": row.get("qualified_name") or row.get("name"),
+                    "lines": f"{row.get('start_line')}-{row.get('end_line')}",
+                    "text": str(row.get("chunk_text") or row.get("body_snippet") or "")[:400],
+                }
+            )
+        obl_block = ""
+        if obligations:
+            obl_block = (
+                "\nRequired obligations (each must be grounded in evidence; "
+                "answerable=false if any missing):\n"
+                f"{json.dumps(obligations[:8], ensure_ascii=False)}\n"
+            )
+        prompt = (
+            "You judge whether Prism evidence is sufficient to answer a code question.\n"
+            "Use ONLY the evidence. Do not invent files or APIs.\n"
+            "Prefer implementation files over docs/README/guides.\n"
+            "CRITICAL: followup_searches and missing_entities MUST be searchable "
+            "identifiers, file paths, or regex: patterns — NEVER English phrases "
+            "(bad: 'DB write operation'; good: 'revoke_token').\n"
+            "answerable must be false unless EVERY obligation (if provided) is grounded "
+            "by a matching identifier or path in evidence.\n"
+            "Return ONLY JSON with keys:\n"
+            "answerable (bool), grounded_entities (string[]), missing_entities (string[]),\n"
+            "followup_searches (string[] of exact identifiers/paths/regexes to search next),\n"
+            "reason (short string).\n\n"
+            f"Query: {query}\n"
+            f"{obl_block}\n"
+            f"Evidence:\n{json.dumps(compact, ensure_ascii=False)}"
+        )
+        try:
+            raw = await asyncio.wait_for(
+                self.complete(prompt),
+                timeout=timeout_sec
+                or float(getattr(settings, "retrieval_answerability_timeout_sec", 12)),
+            )
+        except Exception as exc:
+            logger.warning("llm.answerability_timeout", error=str(exc))
+            return empty
+        if not raw:
+            return empty
+        try:
+            data = json.loads(_strip_json_fence(raw))
+        except json.JSONDecodeError:
+            try:
+                raw2 = await self.complete(
+                    "Fix into valid JSON with keys answerable, grounded_entities, "
+                    f"missing_entities, followup_searches, reason.\nRaw:\n{raw[:2000]}"
+                )
+                data = json.loads(_strip_json_fence(raw2 or "")) if raw2 else {}
+            except Exception:
+                return empty
+        if not isinstance(data, dict):
+            return empty
+        from app.context.obligations import sanitize_search_terms
+
+        followups = sanitize_search_terms(
+            [str(x) for x in (data.get("followup_searches") or [])], limit=8
+        )
+        missing = sanitize_search_terms(
+            [str(x) for x in (data.get("missing_entities") or [])], limit=12
+        )
+        # If LLM returned only prose, keep raw missing labels for diagnostics but empty followups.
+        if not missing:
+            missing = [str(x) for x in (data.get("missing_entities") or []) if str(x).strip()][:12]
+        return {
+            "answerable": bool(data.get("answerable")),
+            "grounded_entities": [str(x) for x in (data.get("grounded_entities") or [])][:12],
+            "missing_entities": missing[:12],
+            "followup_searches": followups,
+            "reason": str(data.get("reason") or "")[:300],
+        }
+
 
 _gateway: LLMGateway | None = None
 

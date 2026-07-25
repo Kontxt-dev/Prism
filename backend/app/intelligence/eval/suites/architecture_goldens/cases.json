@@ -1,0 +1,109 @@
+{
+  "name": "prism-architecture-goldens",
+  "version": "3",
+  "cases": [
+    {
+      "id": "action-scope-map",
+      "query": "How does the SDK map an action name like send_email to a required scope like email:send?",
+      "query_class": "feature",
+      "expected_paths": [
+        "packages/enforcement_py/alloist_enforce/policy.py",
+        "packages/enforcement/src/policy.js",
+        "ACTION_SCOPE_MAP"
+      ],
+      "expected_symbols": ["ACTION_SCOPE_MAP", "check_policy", "checkPolicy"],
+      "k": 12,
+      "source_type": "fixture",
+      "notes": "Must retrieve ACTION_SCOPE_MAP / check_policy, not only examples"
+    },
+    {
+      "id": "literal-email-send",
+      "query": "Where is the literal scope email:send defined?",
+      "query_class": "identifier",
+      "expected_paths": ["policy.py", "policy.js"],
+      "k": 8,
+      "source_type": "fixture"
+    },
+    {
+      "id": "gating-layer",
+      "query": "What is the layer thats being used gating?",
+      "query_class": "architecture",
+      "expected_paths": ["policy.py", "policy.js", "enforcement"],
+      "k": 8,
+      "source_type": "fixture",
+      "notes": "Must prefer enforcement/policy over landing/docs"
+    },
+    {
+      "id": "policy-evaluate",
+      "query": "How does check_policy decide if send_email is allowed?",
+      "query_class": "feature",
+      "expected_paths": ["policy.py"],
+      "expected_symbols": ["check_policy", "ACTION_SCOPE_MAP"],
+      "k": 8,
+      "source_type": "fixture"
+    },
+    {
+      "id": "noise-required-scope",
+      "query": "required scope mapping for actions",
+      "query_class": "feature",
+      "expected_paths": ["policy.py", "policy.js"],
+      "k": 8,
+      "source_type": "fixture",
+      "notes": "Generic words should not drown the mapping definition"
+    },
+    {
+      "id": "concept-expand-gate",
+      "query": "gating layer",
+      "query_class": "architecture",
+      "expected_paths": ["enforcement", "policy"],
+      "k": 8,
+      "source_type": "fixture",
+      "notes": "Concept expansion should surface enforcement synonyms"
+    },
+    {
+      "id": "token-revocation-flow",
+      "query": "How does token revocation work end to end — DB write, signed payload, Redis pub/sub, and SDK cache update via WebSocket?",
+      "query_class": "feature",
+      "expected_paths": [
+        "token_service.py",
+        "revoke_token",
+        "sign_revocation",
+        "publish_revocation",
+        "websocket.js",
+        "revokedTokens"
+      ],
+      "expected_symbols": [
+        "revoke_token",
+        "sign_revocation",
+        "publish_revocation",
+        "onRevoked",
+        "revokedTokens"
+      ],
+      "k": 16,
+      "source_type": "fixture",
+      "notes": "Multi-hop revocation must surface impl symbols, not docs prose"
+    },
+    {
+      "id": "require-consent-flow",
+      "query": "Trace require_consent from evaluate through UI delivery and POST consent decision — does re-evaluate consume prior approval?",
+      "query_class": "feature",
+      "expected_paths": [
+        "consent.py",
+        "evaluator.py",
+        "set_decision",
+        "create_consent_request",
+        "pending_consent"
+      ],
+      "expected_symbols": [
+        "evaluate",
+        "create_consent_request",
+        "set_decision",
+        "submit_consent_decision",
+        "require_consent"
+      ],
+      "k": 16,
+      "source_type": "fixture",
+      "notes": "Must prefer consent.py/evaluator.py over TESTING_GUIDE claims"
+    }
+  ]
+}

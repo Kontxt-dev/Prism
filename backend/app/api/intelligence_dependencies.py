@@ -106,21 +106,35 @@ def get_chatbot_session_repository(
     return ChatbotSessionRepository(session)
 
 
-def get_chat_memory_service() -> ChatMemoryService:
-    return ChatMemoryService(get_chat_memory_vector_store())
+def get_chat_memory_service(
+    session: AsyncSession = Depends(get_db),
+) -> ChatMemoryService:
+    return ChatMemoryService(get_chat_memory_vector_store(), db=session)
 
 
 def get_gpt_integration_service(
+    session: AsyncSession = Depends(get_db),
     project_repository: ProjectRepository = Depends(get_project_repository),
     session_repository: ChatbotSessionRepository = Depends(get_chatbot_session_repository),
     query_service: QueryService = Depends(get_query_service),
     memory_service: ChatMemoryService = Depends(get_chat_memory_service),
 ) -> GPTIntegrationService:
+    from app.context.assembler import ContextAssembler
+
+    assembler = ContextAssembler(
+        query_service=query_service,
+        memory_service=memory_service,
+        work_recall_factory=lambda s: __import__(
+            "app.work.recall.service", fromlist=["WorkRecallService"]
+        ).WorkRecallService(s),
+    )
     return GPTIntegrationService(
         project_repository=project_repository,
         session_repository=session_repository,
         query_service=query_service,
         memory_service=memory_service,
+        assembler=assembler,
+        db_session=session,
     )
 
 

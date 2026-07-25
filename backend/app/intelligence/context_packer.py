@@ -25,7 +25,7 @@ def _hit_text(hit: dict[str, Any]) -> str:
     parts = [
         hit.get("qualified_name"),
         hit.get("signature"),
-        hit.get("chunk_text"),
+        hit.get("chunk_text") or hit.get("body_snippet"),
         hit.get("summary"),
         hit.get("file_path"),
     ]
@@ -41,6 +41,10 @@ def pack_evidence_context(
     token_budget: int = 6000,
     max_primary: int = 12,
     max_related: int = 8,
+    definition_hits: list[dict[str, Any]] | None = None,
+    max_definitions: int = 8,
+    grounded_entities: list[str] | None = None,
+    uncovered_entities: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     Build a structured evidence pack:
@@ -49,6 +53,7 @@ def pack_evidence_context(
     - compact repository map
     - primary passages (exact spans preferred)
     - related symbols/files
+    - definition zone (callees / constants)
     - unresolved ambiguities / coverage warnings
     """
     budget = max(800, token_budget)
@@ -81,7 +86,28 @@ def pack_evidence_context(
 
     primary: list[dict[str, Any]] = []
     related: list[dict[str, Any]] = []
+    definitions: list[dict[str, Any]] = []
     path_counts: dict[str, int] = {}
+
+    def _entry_from_hit(hit: dict[str, Any], *, cost: int) -> dict[str, Any]:
+        return {
+            "symbol_id": hit.get("symbol_id"),
+            "qualified_name": hit.get("qualified_name"),
+            "file_path": hit.get("file_path"),
+            "start_line": hit.get("chunk_start_line") or hit.get("start_line"),
+            "end_line": hit.get("chunk_end_line") or hit.get("end_line"),
+            "chunk_id": hit.get("chunk_id"),
+            "chunk_kind": hit.get("chunk_kind"),
+            "chunk_text": (hit.get("chunk_text") or hit.get("body_snippet") or "")[:1200] or None,
+            "signature": hit.get("signature"),
+            "kind": hit.get("kind"),
+            "evidence_id": hit.get("evidence_id"),
+            "score": hit.get("score"),
+            "match_channels": hit.get("match_channels"),
+            "channel_scores": hit.get("channel_scores"),
+            "definition_reason": hit.get("definition_reason"),
+            "tokens": cost,
+        }
 
     for hit in hits:
         key = _hit_key(hit)
@@ -93,27 +119,11 @@ def pack_evidence_context(
             continue
         cost = _estimate_tokens(text) + 24
         path = hit.get("file_path") or ""
-        # Diversity: avoid packing too many rows from one file early.
         if path_counts.get(path, 0) >= 3 and len(primary) < max_primary:
-            # Still allow later if budget remains for related.
             if len(related) >= max_related:
                 continue
 
-        entry = {
-            "symbol_id": hit.get("symbol_id"),
-            "qualified_name": hit.get("qualified_name"),
-            "file_path": hit.get("file_path"),
-            "start_line": hit.get("chunk_start_line") or hit.get("start_line"),
-            "end_line": hit.get("chunk_end_line") or hit.get("end_line"),
-            "chunk_id": hit.get("chunk_id"),
-            "chunk_kind": hit.get("chunk_kind"),
-            "chunk_text": (hit.get("chunk_text") or "")[:1200] or None,
-            "signature": hit.get("signature"),
-            "evidence_id": hit.get("evidence_id"),
-            "score": hit.get("score"),
-            "match_channels": hit.get("match_channels"),
-            "tokens": cost,
-        }
+        entry = _entry_from_hit(hit, cost=cost)
 
         if len(primary) < max_primary and used + cost <= budget:
             primary.append(entry)
@@ -142,17 +152,37 @@ def pack_evidence_context(
         else:
             break
 
+    def_budget = min(int(budget * 0.25), max(200, budget - used))
+    def_used = 0
+    for hit in definition_hits or []:
+        if len(definitions) >= max_definitions:
+            break
+        key = _hit_key(hit)
+        if key in seen_keys:
+            continue
+        text = _hit_text(hit)
+        cost = min(_estimate_tokens(text) + 16, 160)
+        if def_used + cost > def_budget:
+            break
+        definitions.append(_entry_from_hit(hit, cost=cost))
+        def_used += cost
+        used += cost
+        seen_keys.add(key)
+
     if not primary:
         warnings.append("No primary evidence passages packed; index may be incomplete for this query")
     if len({p.get("file_path") for p in primary if p.get("file_path")}) < 2 and len(hits) > 4:
         warnings.append("Low file diversity in packed evidence")
     ambiguous = [
-        h for h in hits[:10]
+        h
+        for h in hits[:10]
         if h.get("qualified_name")
         and sum(1 for x in hits if x.get("qualified_name") == h.get("qualified_name")) > 1
     ]
     if ambiguous:
         warnings.append("Ambiguous symbol names present; cite exact file spans")
+    if uncovered_entities:
+        warnings.append("Uncovered query entities: " + ", ".join(uncovered_entities[:8]))
 
     duplicate_ratio = 0.0
     if hits:
@@ -164,14 +194,18 @@ def pack_evidence_context(
         "repository_map": map_section,
         "primary_evidence": primary,
         "related_evidence": related,
+        "definitions": definitions,
         "warnings": warnings,
         "token_estimate": used,
         "token_budget": budget,
         "coverage": {
             "packed_primary": len(primary),
             "packed_related": len(related),
+            "packed_definitions": len(definitions),
             "input_hits": len(hits),
             "duplicate_hit_ratio": round(duplicate_ratio, 3),
             "unique_files": len({p.get("file_path") for p in primary if p.get("file_path")}),
+            "grounded_entities": list(grounded_entities or []),
+            "uncovered_entities": list(uncovered_entities or []),
         },
     }

@@ -19,7 +19,14 @@ from app.schemas.extension import (
     ExtensionDeviceDetailResponse,
     ExtensionDeviceResponse,
 )
-from app.schemas.gpt import GPTCompleteSessionRequest, GPTContextSymbol, GPTProjectSummary, GPTSessionResponse
+from app.schemas.gpt import (
+    GPTCompleteSessionRequest,
+    GPTContextSymbol,
+    GPTMemoryHit,
+    GPTProjectSummary,
+    GPTSessionResponse,
+    GPTWorkItem,
+)
 from app.services.extension_device_service import ExtensionDeviceService
 from app.services.gpt_integration_service import GPTIntegrationService
 
@@ -109,7 +116,31 @@ async def get_extension_context(
         project_name=result["project"].name,
         query=body.query,
         symbols=[GPTContextSymbol(**s) for s in result["symbols"]],
+        memories=[GPTMemoryHit(**_memory_payload(m)) for m in result.get("memories") or []],
+        work_items=[GPTWorkItem(**w) for w in result.get("work_items") or []],
+        warnings=result.get("warnings") or [],
+        confidence=float(result.get("confidence") or 0.0),
+        query_class=result.get("query_class"),
+        pack=result.get("pack"),
+        answerability=result.get("answerability"),
+        retrieval_trace=result.get("retrieval_trace"),
+        instructions=result.get("instructions")
+        or ExtensionContextResponse.model_fields["instructions"].default,
     )
+
+
+def _memory_payload(m: dict) -> dict:
+    return {
+        "kind": m.get("kind") or ("fact" if m.get("fact_text") else "episode"),
+        "session_id": str(m["session_id"]) if m.get("session_id") else None,
+        "provider": m.get("provider"),
+        "query_text": m.get("query_text"),
+        "response_summary": m.get("response_summary"),
+        "fact_text": m.get("fact_text") or m.get("text"),
+        "score": m.get("score"),
+        "completed_at": m.get("completed_at"),
+        "file_path": m.get("file_path"),
+    }
 
 
 @router.post("/sessions/{session_id}/complete", response_model=GPTSessionResponse)

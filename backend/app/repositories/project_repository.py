@@ -59,6 +59,57 @@ class ProjectRepository(UserScopedRepository[Project]):
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def list_agent_projects_for_device(
+        self, user_id: UUID, device_id: UUID
+    ) -> list[Project]:
+        from sqlalchemy import select
+
+        stmt = (
+            select(Project)
+            .where(Project.user_id == user_id, Project.device_id == device_id)
+            .order_by(Project.created_at.desc())
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def list_duplicate_candidates(self, user_id: UUID) -> list[dict]:
+        """Detect likely local+GitHub duplicate pairs for the same repo/path."""
+        from sqlalchemy import select
+
+        stmt = select(Project).where(Project.user_id == user_id).order_by(Project.created_at.desc())
+        result = await self._session.execute(stmt)
+        projects = list(result.scalars().all())
+        by_github: dict[str, list[Project]] = {}
+        by_host: dict[str, list[Project]] = {}
+        for p in projects:
+            if p.github_repo_full_name:
+                key = p.github_repo_full_name.lower()
+                by_github.setdefault(key, []).append(p)
+            if p.host_root_path:
+                by_host.setdefault(p.host_root_path.lower(), []).append(p)
+        out: list[dict] = []
+        for key, group in by_github.items():
+            if len(group) > 1:
+                out.append(
+                    {
+                        "kind": "github_repo",
+                        "key": key,
+                        "project_ids": [str(p.id) for p in group],
+                        "guidance": "Keep one project and link hybrid; do not merge indexes silently",
+                    }
+                )
+        for key, group in by_host.items():
+            if len(group) > 1:
+                out.append(
+                    {
+                        "kind": "host_path",
+                        "key": key,
+                        "project_ids": [str(p.id) for p in group],
+                        "guidance": "Multiple projects share the same host path; prefer one hybrid project",
+                    }
+                )
+        return out
+
     async def list_github_for_user(self, user_id: UUID) -> list[Project]:
         from sqlalchemy import select
 

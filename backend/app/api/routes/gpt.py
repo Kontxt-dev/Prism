@@ -12,10 +12,12 @@ from app.schemas.gpt import (
     GPTContextResponse,
     GPTContextSymbol,
     GPTManualCompleteRequest,
+    GPTMemoryHit,
     GPTProjectSummary,
     GPTSessionListItem,
     GPTSessionListResponse,
     GPTSessionResponse,
+    GPTWorkItem,
 )
 from app.services.gpt_integration_service import GPTIntegrationService
 
@@ -53,6 +55,16 @@ async def get_context(
         project_name=result["project"].name,
         query=body.query,
         symbols=[GPTContextSymbol(**s) for s in result["symbols"]],
+        memories=[GPTMemoryHit(**_memory_payload(m)) for m in result.get("memories") or []],
+        work_items=[GPTWorkItem(**w) for w in result.get("work_items") or []],
+        warnings=result.get("warnings") or [],
+        confidence=float(result.get("confidence") or 0.0),
+        query_class=result.get("query_class"),
+        pack=result.get("pack"),
+        answerability=result.get("answerability"),
+        retrieval_trace=result.get("retrieval_trace"),
+        instructions=result.get("instructions")
+        or GPTContextResponse.model_fields["instructions"].default,
     )
 
 
@@ -125,9 +137,58 @@ async def search_session_memory(
     current_user: User = Depends(get_current_user),
     gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
 ) -> list[dict]:
-    """Experimental: semantic search over completed session memory stored in
-    Qdrant, for validating the vector-memory write path before it becomes
-    the real RAG retrieval API."""
+    """Semantic search over completed session memory + facts."""
     return await gpt_service.search_chat_memory(
         current_user.id, project_id=project_id, query=query, limit=limit
     )
+
+
+@router.get("/sessions/{session_id}", response_model=GPTSessionListItem)
+async def get_session_detail(
+    session_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+) -> GPTSessionListItem:
+    session = await gpt_service.get_session(current_user.id, session_id)
+    return GPTSessionListItem.model_validate(session)
+
+
+@router.get("/sessions/{session_id}/detail")
+async def get_session_full_detail(
+    session_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+) -> dict:
+    session = await gpt_service.get_session(current_user.id, session_id)
+    facts: list[dict] = []
+    if gpt_service._memory and hasattr(gpt_service._memory, "list_facts_for_session"):
+        facts = await gpt_service._memory.list_facts_for_session(session.id)
+    return {
+        "id": str(session.id),
+        "project_id": str(session.project_id),
+        "provider": session.provider,
+        "query_text": session.query_text,
+        "response_summary": session.response_summary,
+        "status": session.status,
+        "sync_method": session.sync_method,
+        "created_at": session.created_at.isoformat() if session.created_at else None,
+        "completed_at": session.completed_at.isoformat() if session.completed_at else None,
+        "retrieved_context": session.retrieved_context,
+        "facts": facts,
+    }
+
+
+def _memory_payload(m: dict) -> dict:
+    return {
+        "kind": m.get("kind") or ("fact" if m.get("fact_text") else "episode"),
+        "session_id": str(m["session_id"]) if m.get("session_id") else None,
+        "provider": m.get("provider"),
+        "query_text": m.get("query_text"),
+        "response_summary": m.get("response_summary"),
+        "fact_text": m.get("fact_text") or m.get("text"),
+        "score": m.get("score"),
+        "completed_at": m.get("completed_at"),
+        "file_path": m.get("file_path"),
+    }
