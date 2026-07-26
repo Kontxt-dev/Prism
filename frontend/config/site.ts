@@ -1,8 +1,8 @@
 export const siteConfig = {
-  name: "Kontxt",
+  name: "Kontxt.dev",
   tagline: "Nothing starts from zero.",
   description:
-    "The continuum beneath every intelligence. Kontxt remembers everything across your entire dev stack—Jira, Sentry, Slack, logs, codebase, and more. Get one perfect prompt. Save 70% of your tokens. Ship faster.",
+    "The continuum beneath every intelligence. Kontxt.dev remembers everything across your entire dev stack—Jira, Sentry, Slack, logs, codebase, and more. Get one perfect prompt. Save 70% of your tokens. Ship faster.",
   /** Product app origin for metadata. Override with NEXT_PUBLIC_APP_URL if needed. */
   url: "http://localhost:3001",
   contactEmail: "contact@kontxt.co.in",
@@ -11,11 +11,11 @@ export const siteConfig = {
 
 export const authContent = {
   termsVersion: "2025-06-21",
-  termsTitle: "Kontxt Terms of Service & Privacy Consent",
+  termsTitle: "Kontxt.dev Terms of Service & Privacy Consent",
   termsSections: [
     {
       title: "1. Service description",
-      body: "Kontxt is a prompt orchestration platform that helps you gather context, scope changes, and export structured prompts to AI assistants you choose.",
+      body: "Kontxt.dev is a prompt orchestration platform that helps you gather context, scope changes, and export structured prompts to AI assistants you choose.",
     },
     {
       title: "2. Account & security",
@@ -23,7 +23,7 @@ export const authContent = {
     },
     {
       title: "3. Acceptable use",
-      body: "You agree not to misuse the service, attempt unauthorized access, upload malicious content, or use Kontxt in ways that violate applicable law or third-party rights.",
+      body: "You agree not to misuse the service, attempt unauthorized access, upload malicious content, or use Kontxt.dev in ways that violate applicable law or third-party rights.",
     },
     {
       title: "4. Data & privacy",
@@ -31,7 +31,7 @@ export const authContent = {
     },
     {
       title: "5. Early access",
-      body: "Kontxt is in early access. Features may change, and availability is not guaranteed. We may suspend accounts that violate these terms.",
+      body: "Kontxt.dev is in early access. Features may change, and availability is not guaranteed. We may suspend accounts that violate these terms.",
     },
     {
       title: "6. Consent",

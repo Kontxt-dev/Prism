@@ -9,6 +9,13 @@ from app.intelligence.hashing import chunk_id, sha256_text
 MAX_CHUNK_CHARS = 1800
 OVERLAP_CHARS = 200
 
+# Reserved chunk_index bands:
+# 0..9999     — symbol body parts
+# 10000       — file overview
+# 20000+      — source residuals (unclaimed spans)
+FILE_OVERVIEW_CHUNK_INDEX = 10_000
+RESIDUAL_CHUNK_INDEX_BASE = 20_000
+
 
 def _header_parts(sym: dict[str, Any], path: str) -> list[str]:
     parts = [
@@ -77,6 +84,149 @@ def _line_spans_for_parts(
     return spans
 
 
+def _non_module_spans(symbols: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for sym in symbols:
+        if (sym.get("kind") or "").lower() == "module":
+            continue
+        start = max(1, int(sym.get("start_line") or 1))
+        end = max(start, int(sym.get("end_line") or start))
+        spans.append((start, end))
+    spans.sort()
+    return spans
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    merged: list[tuple[int, int]] = [spans[0]]
+    for start, end in spans[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + 1:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _unclaimed_ranges(total_lines: int, claimed: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if total_lines <= 0:
+        return []
+    merged = _merge_spans(claimed)
+    gaps: list[tuple[int, int]] = []
+    cursor = 1
+    for start, end in merged:
+        if cursor < start:
+            gaps.append((cursor, start - 1))
+        cursor = max(cursor, end + 1)
+    if cursor <= total_lines:
+        gaps.append((cursor, total_lines))
+    return gaps
+
+
+def compute_line_coverage(
+    *,
+    source: str,
+    symbols: list[dict[str, Any]],
+    chunks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Return real line-coverage stats for a source file."""
+    lines = source.splitlines()
+    total = len(lines)
+    non_empty = {i + 1 for i, line in enumerate(lines) if line.strip()}
+    covered: set[int] = set()
+    for start, end in _non_module_spans(symbols):
+        covered.update(range(start, end + 1))
+    if chunks:
+        for chunk in chunks:
+            kind = (chunk.get("kind") or "").lower()
+            if kind in {"file_overview"}:
+                continue
+            start = int(chunk.get("start_line") or 0)
+            end = int(chunk.get("end_line") or start)
+            if start > 0:
+                covered.update(range(start, max(start, end) + 1))
+    covered_non_empty = non_empty & covered
+    uncovered = sorted(non_empty - covered)
+    ratio = (len(covered_non_empty) / len(non_empty)) if non_empty else 1.0
+    return {
+        "total_lines": total,
+        "non_empty_lines": len(non_empty),
+        "covered_non_empty_lines": len(covered_non_empty),
+        "uncovered_non_empty_lines": len(uncovered),
+        "line_coverage": round(ratio, 4),
+        "uncovered_line_numbers": uncovered[:50],
+    }
+
+
+def _build_residual_chunks(
+    *,
+    project_id: str,
+    path: str,
+    source: str,
+    symbols: list[dict[str, Any]],
+    language: str | None,
+    source_stream: str | None,
+) -> list[dict[str, Any]]:
+    lines = source.splitlines()
+    if not lines:
+        return []
+    claimed = _non_module_spans(symbols)
+    gaps = _unclaimed_ranges(len(lines), claimed)
+    chunks: list[dict[str, Any]] = []
+    residual_index = 0
+    for gap_start, gap_end in gaps:
+        # Skip pure-whitespace gaps.
+        body_lines = lines[gap_start - 1 : gap_end]
+        if not any(line.strip() for line in body_lines):
+            continue
+        body = "\n".join(body_lines)
+        header = "\n".join(
+            [
+                f"File: {path}",
+                "Kind: source_residual",
+                f"Lines: {gap_start}-{gap_end}",
+                "Note: Unclaimed source span (imports, constants, or module-level code)",
+            ]
+        )
+        body_parts = _split_body(body) if body else [""]
+        part_spans = (
+            _line_spans_for_parts(body, [p for p in body_parts if p], start_line=gap_start)
+            if body
+            else [(gap_start, gap_end)]
+        )
+        for part_i, part in enumerate(body_parts):
+            text = "\n".join([header, part] if part else [header])
+            content_hash = sha256_text(text)
+            if part_i < len(part_spans):
+                part_start, part_end = part_spans[part_i]
+            else:
+                part_start, part_end = gap_start, gap_end
+            chunks.append(
+                {
+                    "chunk_id": chunk_id(
+                        project_id,
+                        path,
+                        symbol_id_value=None,
+                        chunk_index=RESIDUAL_CHUNK_INDEX_BASE + residual_index,
+                        content_hash=content_hash,
+                    ),
+                    "file_path": path,
+                    "symbol_id": None,
+                    "chunk_index": RESIDUAL_CHUNK_INDEX_BASE + residual_index,
+                    "kind": "source_residual",
+                    "language": language,
+                    "source_stream": source_stream,
+                    "start_line": part_start,
+                    "end_line": max(part_start, part_end),
+                    "content_hash": content_hash,
+                    "text": text,
+                }
+            )
+            residual_index += 1
+    return chunks
+
+
 def build_chunks_for_symbols(
     *,
     project_id: str,
@@ -85,7 +235,7 @@ def build_chunks_for_symbols(
     file_sources: dict[str, str] | None = None,
     source_stream_by_path: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Create contextualized symbol-body chunks (split large bodies) + file overviews."""
+    """Create contextualized symbol-body chunks, residuals, and file overviews."""
     language_by_path = language_by_path or {}
     file_sources = file_sources or {}
     source_stream_by_path = source_stream_by_path or {}
@@ -152,6 +302,28 @@ def build_chunks_for_symbols(
                 }
             )
 
+    # Residual chunks for unclaimed source spans (module-level constants, imports, etc.).
+    all_paths = set(by_path.keys()) | set(file_sources.keys())
+    for path in sorted(all_paths):
+        source_text = file_sources.get(path)
+        if not source_text:
+            continue
+        path_syms = by_path.get(path, [])
+        # Also include symbols that had empty body but still claim spans.
+        if not path_syms:
+            path_syms = [s for s in symbols if s.get("file_path") == path]
+        residuals = _build_residual_chunks(
+            project_id=project_id,
+            path=path,
+            source=source_text,
+            symbols=path_syms,
+            language=language_by_path.get(path),
+            source_stream=source_stream_by_path.get(path),
+        )
+        chunks.extend(residuals)
+        if path not in by_path and (path_syms or residuals):
+            by_path[path] = path_syms
+
     # File overview chunks for hierarchical localization
     for path, syms in by_path.items():
         declarations = [
@@ -169,17 +341,17 @@ def build_chunks_for_symbols(
                     project_id,
                     path,
                     symbol_id_value=None,
-                    chunk_index=10_000,
+                    chunk_index=FILE_OVERVIEW_CHUNK_INDEX,
                     content_hash=content_hash,
                 ),
                 "file_path": path,
                 "symbol_id": None,
-                "chunk_index": 10_000,
+                "chunk_index": FILE_OVERVIEW_CHUNK_INDEX,
                 "kind": "file_overview",
                 "language": language_by_path.get(path),
                 "source_stream": source_stream_by_path.get(path),
                 "start_line": 1,
-                "end_line": max(int(s.get("end_line") or 1) for s in syms),
+                "end_line": max(int(s.get("end_line") or 1) for s in syms) if syms else 1,
                 "content_hash": content_hash,
                 "text": text,
             }

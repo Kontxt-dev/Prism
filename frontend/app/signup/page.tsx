@@ -127,7 +127,7 @@ function SignupForm() {
       footer={
         <>
           Already have an account?{" "}
-          <Link href="/login" className="text-white/60 hover:text-white transition-colors">
+          <Link href="/login" className="text-ink-soft hover:text-brand transition-colors">
             Sign in
           </Link>
         </>
@@ -143,20 +143,20 @@ function SignupForm() {
               <div className="flex flex-1 flex-col items-center gap-1">
                 <div
                   className={cn(
-                    "flex h-5 w-5 items-center justify-center rounded-full font-mono text-[9px] font-bold transition-all",
-                    done && "bg-emerald-400/20 text-emerald-300 ring-1 ring-emerald-400/30",
-                    active && "bg-prism-cyan text-void shadow-[0_0_10px_rgba(34,211,238,0.5)]",
-                    !done && !active && "bg-white/[0.05] text-white/20 ring-1 ring-white/10",
+                    "flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold transition-all",
+                    done && "bg-emerald-50 text-emerald-600 ring-1 ring-emerald-200",
+                    active && "bg-brand text-white shadow-sm",
+                    !done && !active && "bg-canvas border border-line text-ink-faint",
                   )}
                 >
                   {done ? <Check className="h-2.5 w-2.5" /> : i + 1}
                 </div>
                 <span
                   className={cn(
-                    "font-mono text-[8px] uppercase tracking-wider",
-                    active && "text-white/70",
-                    done && "text-white/35",
-                    !done && !active && "text-white/15",
+                    "text-[11px] font-medium",
+                    active && "text-ink-soft",
+                    done && "text-ink-muted",
+                    !done && !active && "text-ink-faint",
                   )}
                 >
                   {STEP_LABELS[s]}
@@ -166,7 +166,7 @@ function SignupForm() {
                 <div
                   className={cn(
                     "mb-4 h-px w-6 shrink-0 rounded-full transition-colors",
-                    done ? "bg-emerald-400/30" : "bg-white/[0.07]",
+                    done ? "bg-emerald-200" : "bg-line",
                   )}
                 />
               )}
@@ -205,7 +205,7 @@ function SignupForm() {
                 <button
                   type="button"
                   onClick={() => setShowPw((v) => !v)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-white/25 hover:text-white/60 transition-colors"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-ink-muted hover:text-ink-soft transition-colors"
                   tabIndex={-1}
                 >
                   {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -265,26 +265,26 @@ function SignupForm() {
 
         {step === "terms" && (
           <>
-            <div className="max-h-52 overflow-y-auto rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 scrollbar-thin">
-              <p className="font-display text-sm font-semibold text-white/90">
+            <div className="max-h-52 overflow-y-auto rounded-xl border border-line bg-surface p-4 scrollbar-thin">
+              <p className="font-display text-sm font-semibold text-ink">
                 {authContent.termsTitle}
               </p>
               <div className="mt-4 space-y-4">
                 {authContent.termsSections.map((section) => (
                   <div key={section.title}>
-                    <p className="text-xs font-medium text-white/65">{section.title}</p>
-                    <p className="mt-1 text-xs leading-relaxed text-white/40">{section.body}</p>
+                    <p className="text-xs font-medium text-ink-soft">{section.title}</p>
+                    <p className="mt-1 text-xs leading-relaxed text-ink-muted">{section.body}</p>
                   </div>
                 ))}
               </div>
             </div>
-            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 transition hover:border-white/[0.13]">
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-surface p-4 transition hover:border-line-strong">
               <div
                 className={cn(
                   "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-all",
                   termsAccepted
-                    ? "border-prism-cyan bg-prism-cyan/20"
-                    : "border-white/20 bg-transparent",
+                    ? "border-brand bg-brand/10"
+                    : "border-line-strong bg-transparent",
                 )}
               >
                 <input
@@ -293,10 +293,10 @@ function SignupForm() {
                   onChange={(e) => setTermsAccepted(e.target.checked)}
                   className="sr-only"
                 />
-                {termsAccepted && <Check className="h-2.5 w-2.5 text-prism-cyan" />}
+                {termsAccepted && <Check className="h-2.5 w-2.5 text-brand" />}
               </div>
-              <span className="text-sm leading-relaxed text-white/55">
-                I have read and agree to the Prism Terms of Service & Privacy Consent (v
+              <span className="text-sm leading-relaxed text-ink-soft">
+                I have read and agree to the Kontxt.dev Terms of Service & Privacy Consent (v
                 {authContent.termsVersion}).
               </span>
             </label>
@@ -304,8 +304,8 @@ function SignupForm() {
         )}
 
         {error && (
-          <div className="rounded-xl border border-red-400/20 bg-red-400/[0.06] px-4 py-3">
-            <p className="text-sm text-red-200/90">{error}</p>
+          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3">
+            <p className="text-sm text-red-700">{error}</p>
           </div>
         )}
 
@@ -358,7 +358,7 @@ function Field({
     <div>
       <label
         htmlFor={htmlFor}
-        className="mb-2 block font-mono text-[10px] uppercase tracking-widest text-white/30"
+        className="mb-2 block text-[13px] font-medium text-ink-soft"
       >
         {label}
       </label>

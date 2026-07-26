@@ -13,23 +13,35 @@ from app.intelligence.embedder import EmbeddingUnavailable, get_effective_embed_
 logger = get_logger(__name__)
 
 COLLECTION = "prism_symbols"
+CHAT_MEMORY_COLLECTION = "prism_chat_memory"
 
 
 class VectorStore:
-    def __init__(self, client: QdrantClient) -> None:
+    def __init__(
+        self,
+        client: QdrantClient,
+        *,
+        collection_prefix: str = COLLECTION,
+        dimension: int | None = None,
+    ) -> None:
         self._client = client
+        self._collection_prefix = collection_prefix
+        self._dimension = dimension
         self._collection = self._resolve_collection_name()
         self._ensure_collection()
 
+    def _effective_dimension(self) -> int:
+        return self._dimension if self._dimension is not None else get_effective_embed_dimension()
+
     def _resolve_collection_name(self) -> str:
-        dim = get_effective_embed_dimension()
-        return f"{COLLECTION}_d{dim}"
+        dim = self._effective_dimension()
+        return f"{self._collection_prefix}_d{dim}"
 
     def _ensure_collection(self) -> None:
-        dim = get_effective_embed_dimension()
+        dim = self._effective_dimension()
         # Prefer versioned collection; fall back to legacy name if present and dim matches.
         preferred = self._collection
-        legacy = COLLECTION
+        legacy = self._collection_prefix
         for name in (preferred, legacy):
             exists = self._client.collection_exists(name)
             if not exists:
@@ -152,8 +164,44 @@ class VectorStore:
                 hits.append((point_id, float(hit.score)))
         return hits
 
+    def search_with_payload(
+        self,
+        *,
+        project_id: UUID,
+        query_vector: list[float],
+        limit: int = 20,
+        doc_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Like search(), but returns the full payload per hit instead of
+        resolving down to a single id — needed for doc types (e.g. chat
+        memory) that have nothing else to look the id back up against."""
+        must_conditions = [
+            qmodels.FieldCondition(
+                key="project_id",
+                match=qmodels.MatchValue(value=str(project_id)),
+            )
+        ]
+        if doc_type is not None:
+            must_conditions.append(
+                qmodels.FieldCondition(
+                    key="doc_type",
+                    match=qmodels.MatchValue(value=doc_type),
+                )
+            )
+        response = self._client.query_points(
+            collection_name=self._collection,
+            query=query_vector,
+            limit=limit,
+            query_filter=qmodels.Filter(must=must_conditions),
+        )
+        return [
+            {"id": str(hit.id), "score": float(hit.score), "payload": hit.payload or {}}
+            for hit in response.points
+        ]
+
 
 _vector_store: VectorStore | None = None
+_chat_memory_vector_store: VectorStore | None = None
 
 
 def init_vector_store() -> VectorStore | None:
@@ -173,6 +221,36 @@ def init_vector_store() -> VectorStore | None:
 
 def get_vector_store() -> VectorStore | None:
     return _vector_store
+
+
+def init_chat_memory_vector_store() -> VectorStore | None:
+    global _chat_memory_vector_store
+    if not settings.qdrant_enabled:
+        _chat_memory_vector_store = None
+        return None
+    from app.intelligence.embedder import get_chat_memory_embed_dimension
+
+    try:
+        client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key or None)
+        _chat_memory_vector_store = VectorStore(
+            client,
+            collection_prefix=CHAT_MEMORY_COLLECTION,
+            dimension=get_chat_memory_embed_dimension(),
+        )
+        return _chat_memory_vector_store
+    except EmbeddingUnavailable as exc:
+        logger.error("qdrant.chat_memory_embedder_unavailable", error=str(exc))
+        _chat_memory_vector_store = None
+        return None
+
+
+def get_chat_memory_vector_store() -> VectorStore | None:
+    return _chat_memory_vector_store
+
+
+def close_chat_memory_vector_store() -> None:
+    global _chat_memory_vector_store
+    _chat_memory_vector_store = None
 
 
 def close_vector_store() -> None:

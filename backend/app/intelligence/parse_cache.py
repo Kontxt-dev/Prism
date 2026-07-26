@@ -7,11 +7,18 @@ import json
 from pathlib import Path
 from typing import Any
 
+# Bump when parser/chunk semantics change so stale caches are ignored.
+PARSE_CACHE_VERSION = "v2-constants-residuals"
+
 
 def file_content_hash(content: bytes) -> str:
     if b"\r" in content:
         content = content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     return hashlib.sha256(content).hexdigest()
+
+
+def cache_key(content_hash: str) -> str:
+    return f"{PARSE_CACHE_VERSION}:{content_hash}"
 
 
 def cache_dir(base: Path) -> Path:
@@ -21,18 +28,24 @@ def cache_dir(base: Path) -> Path:
 
 
 def load_cached(base: Path, content_hash: str) -> dict[str, Any] | None:
-    entry = cache_dir(base) / f"{content_hash}.json"
+    entry = cache_dir(base) / f"{cache_key(content_hash)}.json"
     if not entry.exists():
+        # Legacy unversioned entries are intentionally ignored after parser changes.
         return None
     try:
-        return json.loads(entry.read_text(encoding="utf-8"))
+        payload = json.loads(entry.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
+    if isinstance(payload, dict) and payload.get("cache_version") != PARSE_CACHE_VERSION:
+        return None
+    return payload
 
 
 def save_cached(base: Path, content_hash: str, result: dict[str, Any]) -> None:
-    entry = cache_dir(base) / f"{content_hash}.json"
-    entry.write_text(json.dumps(result), encoding="utf-8")
+    entry = cache_dir(base) / f"{cache_key(content_hash)}.json"
+    payload = dict(result)
+    payload["cache_version"] = PARSE_CACHE_VERSION
+    entry.write_text(json.dumps(payload), encoding="utf-8")
 
 
 def clear_project_cache(base: Path) -> None:

@@ -187,20 +187,98 @@ function insertIntoComposeBox(box, text) {
   }
 }
 
+// Strips a previously-injected Prism context block out of captured text.
+// Guards against that block ending up inside query_text — e.g. if the
+// compose box still contains a just-injected block when a query is
+// captured a second time (near-simultaneous/duplicate send triggers) —
+// which otherwise pollutes query_text (and its embedding) with file-path
+// noise instead of the user's actual question.
+const CONTEXT_BLOCK_RE = /\n*\[Prism context — [\s\S]*?\[\/Prism context\]\n*/g;
+
+function stripInjectedContextBlock(text) {
+  return text.replace(CONTEXT_BLOCK_RE, "").trim();
+}
+
 function readDraftText(box) {
-  return (box.innerText || box.value || "").trim();
+  const raw = (box.innerText || box.value || "").trim();
+  return stripInjectedContextBlock(raw);
 }
 
 function formatContextBlock(data) {
-  if (!data.symbols?.length) {
+  if (!data.symbols?.length && !data.memories?.length && !data.pack?.definitions?.length) {
     return "";
   }
-  const lines = data.symbols
+  const instructions =
+    data.instructions ||
+    "Answer ONLY using the Prism evidence below. Cite file paths and line ranges. If evidence is thin, say so — do not invent modules.";
+  const conf =
+    typeof data.confidence === "number"
+      ? `confidence=${data.confidence.toFixed(2)}`
+      : null;
+  const headerBits = [
+    data.project_name,
+    data.query_class ? `class=${data.query_class}` : null,
+    conf,
+    data.answerability && data.answerability.answerable === false ? "insufficient" : null,
+  ].filter(Boolean);
+
+  const evidence = (data.symbols || []).slice(0, 10).map((s) => {
+    const header = `- ${s.qualified_name} (${s.file_path}:${s.lines})${s.summary ? " — " + s.summary : ""}`;
+    return s.code ? `${header}\n\`\`\`\n${s.code}\n\`\`\`` : header;
+  });
+
+  const definitions = (data.pack?.definitions || []).slice(0, 8).map((d) => {
+    const header = `- ${d.qualified_name || d.kind || "def"} (${d.file_path}:${d.start_line}-${d.end_line})`;
+    return d.chunk_text ? `${header}\n\`\`\`\n${d.chunk_text}\n\`\`\`` : header;
+  });
+
+  const uncovered = (data.pack?.coverage?.uncovered_entities || data.answerability?.missing_entities || [])
     .slice(0, 6)
-    .map((s) => `- ${s.qualified_name} (${s.file_path}:${s.lines})${s.summary ? " — " + s.summary : ""}`);
+    .map((u) => `- ${u}`);
+
+  const uncoveredObl = (data.pack?.coverage?.uncovered_obligations || data.answerability?.uncovered_obligations || [])
+    .slice(0, 6)
+    .map((u) => {
+      if (typeof u === "string") return `- ${u}`;
+      return `- ${u.id || "?"}${u.description ? `: ${u.description}` : ""}`;
+    });
+
+  const memories = (data.memories || []).slice(0, 5).map((m) => {
+    const who = m.provider ? `[${m.provider}] ` : "";
+    if (m.kind === "fact" || m.fact_text) {
+      return `- FACT: ${who}${m.fact_text || m.text || ""}`;
+    }
+    const body = m.response_summary || m.query_text || "";
+    return `- prior Q: ${who}${body}`;
+  });
+
+  const work = (data.work_items || []).slice(0, 4).map((w) => {
+    if (w.kind === "work_code_target") {
+      return `- code target: ${w.file_path || "?"}${w.reason ? ` (${w.reason})` : ""}`;
+    }
+    return `- ${w.key || "work"}: ${w.title || ""}${w.status ? ` [${w.status}]` : ""}`;
+  });
+
+  const warnings = (data.warnings || []).slice(0, 4).map((w) => `- ${w}`);
+
+  const factLines = memories.filter((m) => m.includes("FACT:"));
+  const priorLines = memories.filter((m) => !m.includes("FACT:"));
+
+  const sections = [
+    `RULES: ${instructions}`,
+    evidence.length ? `PRIMARY EVIDENCE:\n${evidence.join("\n\n")}` : null,
+    definitions.length ? `DEFINITIONS (followed):\n${definitions.join("\n\n")}` : null,
+    uncovered.length ? `UNCOVERED ENTITIES:\n${uncovered.join("\n")}` : null,
+    uncoveredObl.length ? `UNCOVERED OBLIGATIONS:\n${uncoveredObl.join("\n")}` : null,
+    factLines.length ? `VERIFIED FACTS (Prism memory):\n${factLines.join("\n")}` : null,
+    priorLines.length ? `RELATED PRIOR QUERIES (not authoritative):\n${priorLines.join("\n")}` : null,
+    work.length ? `RELATED WORK:\n${work.join("\n")}` : null,
+    warnings.length ? `WARNINGS:\n${warnings.join("\n")}` : null,
+  ].filter(Boolean);
+
   return (
-    `\n\n[Prism context — ${data.project_name}]\n` +
-    lines.join("\n") +
+    `\n\n[Prism context — ${headerBits.join(" | ")}]\n` +
+    sections.join("\n\n") +
     "\n[/Prism context]\n\n"
   );
 }

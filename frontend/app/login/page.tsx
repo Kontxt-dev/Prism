@@ -44,11 +44,11 @@ function LoginForm() {
   return (
     <AuthShell
       title="Welcome back"
-      subtitle="Sign in to your Prism account to continue."
+      subtitle="Sign in to your Kontxt.dev account to continue."
       footer={
         <>
           New here?{" "}
-          <Link href="/signup" className="text-white/60 hover:text-white transition-colors">
+          <Link href="/signup" className="font-medium text-brand hover:text-brand-hover transition-colors">
             Create an account
           </Link>
         </>
@@ -56,10 +56,7 @@ function LoginForm() {
     >
       <form onSubmit={onSubmit} className="space-y-4">
         <div>
-          <label
-            htmlFor="email"
-            className="mb-2 block font-mono text-[10px] uppercase tracking-widest text-white/30"
-          >
+          <label htmlFor="email" className="mb-1.5 block text-[13px] font-medium text-ink-soft">
             Email
           </label>
           <Input
@@ -74,10 +71,7 @@ function LoginForm() {
         </div>
 
         <div>
-          <label
-            htmlFor="password"
-            className="mb-2 block font-mono text-[10px] uppercase tracking-widest text-white/30"
-          >
+          <label htmlFor="password" className="mb-1.5 block text-[13px] font-medium text-ink-soft">
             Password
           </label>
           <div className="relative">
@@ -94,7 +88,7 @@ function LoginForm() {
             <button
               type="button"
               onClick={() => setShowPw((v) => !v)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-white/25 hover:text-white/60 transition-colors"
+              className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-ink-faint hover:text-ink-muted transition-colors"
               tabIndex={-1}
               aria-label={showPw ? "Hide password" : "Show password"}
             >
@@ -104,8 +98,8 @@ function LoginForm() {
         </div>
 
         {error && (
-          <div className="rounded-xl border border-red-400/20 bg-red-400/[0.06] px-4 py-3">
-            <p className="text-sm text-red-200/90">{error}</p>
+          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3">
+            <p className="text-sm text-red-700">{error}</p>
           </div>
         )}
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response, status
 
 from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
 from app.api.intelligence_dependencies import get_project_repository
@@ -160,7 +160,11 @@ async def get_context_snapshot(
     return ContextSnapshotResponse(**snapshot)
 
 
-@router.post("/{project_id}/context/relations/confirm", status_code=status.HTTP_204_NO_CONTENT)
+@router.post(
+    "/{project_id}/context/relations/confirm",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
 async def confirm_context_relation(
     project_id: UUID,
     body: ConfirmRelationRequest,
@@ -168,7 +172,7 @@ async def confirm_context_relation(
     current_user: User = Depends(get_current_user),
     project_repo: ProjectRepository = Depends(get_project_repository),
     session: AsyncSession = Depends(get_db),
-) -> None:
+) -> Response:
     project = await project_repo.get_by_id_for_user(project_id, current_user.id)
     if project is None:
         from app.core.exceptions import NotFoundError
@@ -183,9 +187,14 @@ async def confirm_context_relation(
     flywheel = FeedbackFlywheel(session)
     await flywheel.confirm_relation(body.relation_id)
     await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post("/{project_id}/context/relations/reject", status_code=status.HTTP_204_NO_CONTENT)
+@router.post(
+    "/{project_id}/context/relations/reject",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
 async def reject_context_relation(
     project_id: UUID,
     body: RejectRelationRequest,
@@ -193,7 +202,7 @@ async def reject_context_relation(
     current_user: User = Depends(get_current_user),
     project_repo: ProjectRepository = Depends(get_project_repository),
     session: AsyncSession = Depends(get_db),
-) -> None:
+) -> Response:
     project = await project_repo.get_by_id_for_user(project_id, current_user.id)
     if project is None:
         from app.core.exceptions import NotFoundError
@@ -208,7 +217,7 @@ async def reject_context_relation(
     flywheel = FeedbackFlywheel(session)
     await flywheel.reject_relation(body.relation_id)
     await session.commit()
-
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 @router.post("/{project_id}/context/feedback/dev-artifact")
 async def record_dev_artifact_feedback(

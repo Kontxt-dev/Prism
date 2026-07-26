@@ -95,6 +95,17 @@ class ConnectorService:
         name: str | None = None,
         device_id: UUID | None = None,
     ) -> Project:
+        # Prefer upgrading an existing agent-only project into hybrid instead of
+        # creating a second index for the same codebase.
+        existing = await self._projects.get_by_github_repo(user_id, repo_full_name)
+        if existing is not None:
+            if device_id and existing.device_id is None:
+                existing.device_id = device_id
+                existing.index_mode = ProjectMode.HYBRID.value
+                existing.updated_at = datetime.now(UTC)
+                await self._projects.session.flush()
+            return await self._loaded_project(existing)
+
         await self._github.ensure_unique_repo(user_id, repo_full_name)
         repos = await self._github.list_repos(user_id, per_page=100)
         repo_meta = next((r for r in repos if r["full_name"] == repo_full_name), None)
@@ -104,6 +115,30 @@ class ConnectorService:
             raise NotFoundError("GitHubRepository", repo_full_name)
 
         default_branch = branch or repo_meta["default_branch"]
+
+        if device_id is not None:
+            agent_projects = await self._projects.list_agent_projects_for_device(user_id, device_id)
+            for candidate in agent_projects:
+                if candidate.github_repo_full_name:
+                    continue
+                # Upgrade local agent project → hybrid github.
+                candidate.github_repo_full_name = repo_full_name
+                candidate.github_default_branch = default_branch
+                candidate.github_remote_url = repo_meta.get("clone_url")
+                candidate.source = ProjectSource.GITHUB.value
+                candidate.index_mode = ProjectMode.HYBRID.value
+                candidate.index_status = IndexStatus.INDEXING_STRUCTURAL.value
+                candidate.updated_at = datetime.now(UTC)
+                if not candidate.root_path or candidate.root_path == candidate.host_root_path:
+                    candidate.root_path = str(self._github.clone_path(user_id, candidate.id))
+                await self._projects.session.flush()
+                logger.info(
+                    "project.upgraded_to_hybrid",
+                    project_id=str(candidate.id),
+                    repo=repo_full_name,
+                )
+                return await self._loaded_project(candidate)
+
         project = Project(
             user_id=user_id,
             device_id=device_id,

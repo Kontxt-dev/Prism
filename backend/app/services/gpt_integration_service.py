@@ -5,6 +5,9 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.context.assembler import ContextAssembler
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.db.models.chatbot_session import ChatbotSession
@@ -13,6 +16,7 @@ from app.intelligence.services import QueryService
 from app.repositories.chatbot_session_repository import ChatbotSessionRepository
 from app.repositories.project_repository import ProjectRepository
 from app.schemas.gpt import GPTManualCompleteRequest
+from app.services.chat_memory_service import ChatMemoryService
 
 logger = get_logger(__name__)
 
@@ -26,10 +30,20 @@ class GPTIntegrationService:
         project_repository: ProjectRepository,
         session_repository: ChatbotSessionRepository,
         query_service: QueryService,
+        memory_service: ChatMemoryService | None = None,
+        assembler: ContextAssembler | None = None,
+        db_session: AsyncSession | None = None,
     ) -> None:
         self._projects = project_repository
         self._sessions = session_repository
         self._query = query_service
+        self._memory = memory_service
+        self._db = db_session
+        self._assembler = assembler or ContextAssembler(
+            query_service=query_service,
+            memory_service=memory_service,
+            work_recall_factory=_work_recall_factory,
+        )
 
     async def resolve_project(
         self,
@@ -60,15 +74,20 @@ class GPTIntegrationService:
         project_id: UUID | None,
         project_name: str | None,
         query: str,
-        limit: int = 8,
+        limit: int = 12,
         external_conversation_id: str | None = None,
         provider: str = "chatgpt",
     ) -> dict[str, Any]:
         project = await self.resolve_project(
             user_id, project_id=project_id, project_name=project_name
         )
-        hits = await self._query.search(project.id, query, limit=limit, mode="hybrid")
-        symbols = [_compact_symbol(hit) for hit in hits]
+        assembled = await self._assembler.assemble(
+            user_id=user_id,
+            project_id=project.id,
+            query=query,
+            limit=limit,
+            db_session=self._db,
+        )
 
         session = await self._sessions.add(
             ChatbotSession(
@@ -77,7 +96,7 @@ class GPTIntegrationService:
                 provider=provider,
                 external_conversation_id=external_conversation_id,
                 query_text=query,
-                retrieved_context={"symbols": symbols},
+                retrieved_context=assembled.to_retrieved_context(),
                 status="open",
             )
         )
@@ -86,12 +105,30 @@ class GPTIntegrationService:
             user_id=str(user_id),
             project_id=str(project.id),
             session_id=str(session.id),
-            hit_count=len(symbols),
+            hit_count=len(assembled.symbols),
+            confidence=assembled.confidence,
+            memory_count=len(assembled.memories),
+            pack_hash=(assembled.retrieval_trace or {}).get("pack_hash"),
+            answerable=bool((assembled.answerability or {}).get("answerable")),
+            uncovered=((assembled.answerability or {}).get("missing_entities") or [])[:6],
+            primary_paths=[
+                p.get("file_path")
+                for p in ((assembled.pack or {}).get("primary_evidence") or [])[:8]
+            ],
         )
         return {
             "session": session,
             "project": project,
-            "symbols": symbols,
+            "symbols": assembled.symbols,
+            "memories": assembled.memories,
+            "work_items": assembled.work_items,
+            "warnings": assembled.warnings,
+            "confidence": assembled.confidence,
+            "query_class": assembled.query_class,
+            "pack": assembled.pack,
+            "instructions": assembled.instructions,
+            "answerability": assembled.answerability,
+            "retrieval_trace": assembled.retrieval_trace,
         }
 
     async def complete_session(
@@ -114,6 +151,10 @@ class GPTIntegrationService:
             session_id=str(session_id),
             sync_method="auto",
         )
+        if self._memory:
+            await self._memory.index_session(session)
+            if hasattr(self._memory, "extract_and_store_facts"):
+                await self._memory.extract_and_store_facts(session)
         return session
 
     async def list_sessions(
@@ -150,6 +191,16 @@ class GPTIntegrationService:
         )
         return items, total
 
+    async def get_session(
+        self,
+        user_id: UUID,
+        session_id: UUID,
+    ) -> ChatbotSession:
+        session = await self._sessions.get_by_id_for_user(session_id, user_id)
+        if session is None:
+            raise NotFoundError("ChatbotSession", str(session_id))
+        return session
+
     async def manual_complete(
         self,
         user_id: UUID,
@@ -170,6 +221,10 @@ class GPTIntegrationService:
                 session_id=str(session.id),
                 sync_method="manual",
             )
+            if self._memory:
+                await self._memory.index_session(session)
+                if hasattr(self._memory, "extract_and_store_facts"):
+                    await self._memory.extract_and_store_facts(session)
             return session
 
         if body.project_id is None:
@@ -198,26 +253,54 @@ class GPTIntegrationService:
             sync_method="manual",
             standalone=True,
         )
+        if self._memory:
+            await self._memory.index_session(session)
+            if hasattr(self._memory, "extract_and_store_facts"):
+                await self._memory.extract_and_store_facts(session)
         return session
 
+    async def search_chat_memory(
+        self,
+        user_id: UUID,
+        *,
+        project_id: UUID,
+        query: str,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        if not self._memory:
+            return []
+        return await self._memory.search(
+            user_id=user_id, project_id=project_id, query=query, limit=limit
+        )
 
-def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
-    # Semantic search can surface "code_chunk" hits (raw code slices from the
-    # vector store, not parsed symbols) which legitimately have no
-    # qualified_name — fall back to the file path so these still render
-    # sensibly in the extension's injected context block instead of crashing
-    # GPTContextSymbol's required-string validation.
-    qualified_name = hit.get("qualified_name") or hit.get("file_path") or "unknown"
-    start_line = hit.get("start_line")
-    end_line = hit.get("end_line")
-    lines = f"{start_line}-{end_line}" if start_line is not None and end_line is not None else "?"
-    return {
-        "qualified_name": qualified_name,
-        "file_path": hit["file_path"],
-        "lines": lines,
-        "signature": hit.get("signature"),
-        "summary": (hit.get("summary") or "")[:200] or None,
-    }
+    async def remember(
+        self,
+        user_id: UUID,
+        *,
+        project_id: UUID,
+        text: str,
+        provider: str = "mcp",
+        file_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicit memory write used by MCP remember tool."""
+        if not self._memory or not hasattr(self._memory, "remember_fact"):
+            raise ValidationError("Memory service unavailable")
+        project = await self._projects.get_by_id_for_user(project_id, user_id)
+        if project is None:
+            raise NotFoundError("Project", str(project_id))
+        return await self._memory.remember_fact(
+            user_id=user_id,
+            project_id=project_id,
+            text=text,
+            provider=provider,
+            file_path=file_path,
+        )
+
+
+def _work_recall_factory(session: AsyncSession):
+    from app.work.recall.service import WorkRecallService
+
+    return WorkRecallService(session)
 
 
 def _best_name_match(query: str, projects: list[Project]) -> Project | None:

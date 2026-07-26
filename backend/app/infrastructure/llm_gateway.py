@@ -5,17 +5,104 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from app.config import settings
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
 
+_SUMMARY_MAX_WORDS = 25
+
 
 @dataclass
 class LlmRateState:
     tokens: float
     last_refill: float
+
+
+def _clip_summary(text: str) -> str:
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return ""
+    words = cleaned.split(" ")
+    if len(words) > _SUMMARY_MAX_WORDS:
+        cleaned = " ".join(words[:_SUMMARY_MAX_WORDS])
+    return cleaned
+
+
+def _strip_json_fence(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+def _parse_summary_payload(raw: str, expected_ids: set[str]) -> dict[str, str]:
+    """Parse map or {summaries:[{symbol_id,summary}]} payloads; keep only expected IDs."""
+    text = _strip_json_fence(raw)
+    data: Any = None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        # Balanced-object fallback before regex.
+        start = text.find("{")
+        end = text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                data = json.loads(text[start : end + 1])
+            except json.JSONDecodeError:
+                data = None
+        if data is None:
+            parsed: dict[str, str] = {}
+            for match in re.finditer(
+                r'"symbol_id"\s*:\s*"([^"]+)"\s*,\s*"summary"\s*:\s*"((?:\\.|[^"\\])*)"',
+                text,
+            ):
+                sid = match.group(1)
+                if sid in expected_ids:
+                    parsed[sid] = _clip_summary(match.group(2).replace('\\"', '"'))
+            for match in re.finditer(r'"([^"]+)"\s*:\s*"((?:\\.|[^"\\])*)"', text):
+                key = match.group(1)
+                if key in expected_ids and key not in parsed:
+                    parsed[key] = _clip_summary(match.group(2).replace('\\"', '"'))
+            return {k: v for k, v in parsed.items() if v}
+
+    parsed_out: dict[str, str] = {}
+    if isinstance(data, dict):
+        if isinstance(data.get("summaries"), list):
+            for entry in data["summaries"]:
+                if not isinstance(entry, dict):
+                    continue
+                sid = str(entry.get("symbol_id") or "").strip()
+                summary = _clip_summary(str(entry.get("summary") or ""))
+                if sid in expected_ids and summary:
+                    parsed_out[sid] = summary
+        elif "symbol_id" in data and "summary" in data:
+            sid = str(data.get("symbol_id") or "").strip()
+            summary = _clip_summary(str(data.get("summary") or ""))
+            if sid in expected_ids and summary:
+                parsed_out[sid] = summary
+        else:
+            for key, value in data.items():
+                if key in {"summaries", "results"}:
+                    continue
+                sid = str(key).strip()
+                if sid not in expected_ids:
+                    continue
+                summary = _clip_summary(str(value or ""))
+                if summary:
+                    parsed_out[sid] = summary
+    elif isinstance(data, list):
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            sid = str(entry.get("symbol_id") or "").strip()
+            summary = _clip_summary(str(entry.get("summary") or ""))
+            if sid in expected_ids and summary:
+                parsed_out[sid] = summary
+    return parsed_out
 
 
 class LLMGateway:
@@ -48,6 +135,7 @@ class LLMGateway:
         return None, None
 
     def _fallback_config(self) -> tuple[str | None, str | None]:
+        # Optional secondary provider; unused when Gemini is not configured.
         if settings.gemini_api_key:
             return settings.gemini_model, settings.gemini_api_key
         return None, None
@@ -59,35 +147,74 @@ class LLMGateway:
         fallback_model, fallback_key = self._fallback_config()
         return bool(fallback_model and fallback_key)
 
-    async def _call_llm(self, *, model: str, api_key: str, prompt: str, max_tokens: int = 120) -> str | None:
+    def _resolve_model(self) -> tuple[str | None, str | None]:
+        model, api_key = self._primary_config()
+        if model and api_key:
+            return model, api_key
+        return self._fallback_config()
+
+    async def _call_llm(
+        self,
+        *,
+        model: str,
+        api_key: str,
+        prompt: str,
+        max_tokens: int = 120,
+        response_format: dict[str, Any] | None = None,
+    ) -> str | None:
         try:
             from litellm import acompletion
 
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "api_key": api_key,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+                "temperature": 0.1,
+                "timeout": settings.llm_timeout_sec,
+            }
+            if response_format is not None:
+                kwargs["response_format"] = response_format
+
             response = await asyncio.wait_for(
-                acompletion(
-                    model=model,
-                    api_key=api_key,
-                    messages=[{"role": "user", "content": prompt}],
-                    max_tokens=max_tokens,
-                    temperature=0.1,
-                    timeout=settings.llm_timeout_sec,
-                ),
+                acompletion(**kwargs),
                 timeout=settings.llm_timeout_sec,
             )
             content = response.choices[0].message.content
             return content.strip() if content else None
         except Exception as exc:
             logger.warning("llm.request_failed", model=model, error=str(exc))
+            # Retry without response_format if the provider rejects it.
+            if response_format is not None and "response_format" in str(exc).lower():
+                return await self._call_llm(
+                    model=model,
+                    api_key=api_key,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    response_format=None,
+                )
             return None
 
-    async def _complete_with_retry(self, *, model: str, api_key: str, prompt: str, max_tokens: int = 120) -> str | None:
+    async def _complete_with_retry(
+        self,
+        *,
+        model: str,
+        api_key: str,
+        prompt: str,
+        max_tokens: int = 120,
+        response_format: dict[str, Any] | None = None,
+    ) -> str | None:
         async with self._semaphore:
             if not await self._acquire():
                 logger.warning("llm.rate_limited", model=model)
                 return None
             for attempt in range(settings.llm_retry_max):
                 result = await self._call_llm(
-                    model=model, api_key=api_key, prompt=prompt, max_tokens=max_tokens
+                    model=model,
+                    api_key=api_key,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
                 )
                 if result is not None:
                     return result
@@ -102,9 +229,7 @@ class LLMGateway:
         signature: str,
         docstring: str | None,
     ) -> str | None:
-        model, api_key = self._primary_config()
-        if not model or not api_key:
-            model, api_key = self._fallback_config()
+        model, api_key = self._resolve_model()
         if not model or not api_key:
             return None
 
@@ -116,7 +241,39 @@ class LLMGateway:
             f"Docstring: {docstring or 'none'}"
         )
 
-        return await self._complete_with_retry(model=model, api_key=api_key, prompt=prompt)
+        raw = await self._complete_with_retry(model=model, api_key=api_key, prompt=prompt)
+        return _clip_summary(raw) if raw else None
+
+    def _batch_max_tokens(self, item_count: int) -> int:
+        # ~80 completion tokens per summary keeps free-tier Groq from truncating.
+        return min(4096, max(256, 80 * max(1, item_count)))
+
+    def _batch_prompt(
+        self,
+        items: list[dict[str, str]],
+        *,
+        missing_ids: list[str] | None = None,
+        previous_error: str | None = None,
+    ) -> str:
+        lines = []
+        for idx, item in enumerate(items, start=1):
+            lines.append(
+                f'{idx}. symbol_id={item["symbol_id"]} name={item["qualified_name"]}\n'
+                f'   signature: {item["signature"]}\n'
+                f'   docstring: {item.get("docstring") or "none"}'
+            )
+        required = missing_ids or [item["symbol_id"] for item in items]
+        prompt = (
+            "For each listed code symbol, write one concise technical summary (max 25 words). "
+            "Return ONLY valid JSON (no markdown) in this exact shape:\n"
+            '{"summaries":[{"symbol_id":"<id>","summary":"<text>"}]}\n'
+            "Include every required symbol_id exactly once. JSON must be complete.\n"
+            f"Required symbol_ids: {json.dumps(required)}\n"
+        )
+        if previous_error:
+            prompt += f"Previous response was invalid: {previous_error}. Fix and resend full JSON.\n"
+        prompt += "\n" + "\n\n".join(lines)
+        return prompt
 
     async def summarize_symbols_batch(
         self,
@@ -124,46 +281,225 @@ class LLMGateway:
     ) -> dict[str, str]:
         if not items:
             return {}
-        model, api_key = self._primary_config()
-        if not model or not api_key:
-            model, api_key = self._fallback_config()
+        model, api_key = self._resolve_model()
         if not model or not api_key:
             return {}
 
-        lines = []
-        for idx, item in enumerate(items, start=1):
-            lines.append(
-                f'{idx}. id={item["symbol_id"]} name={item["qualified_name"]}\n'
-                f'   signature: {item["signature"]}\n'
-                f'   docstring: {item.get("docstring") or "none"}'
-            )
-        prompt = (
-            "For each numbered symbol, write one concise technical summary (max 25 words). "
-            "Return ONLY valid JSON object mapping symbol_id to summary string. No markdown.\n\n"
-            + "\n\n".join(lines)
+        expected_ids = {str(item["symbol_id"]) for item in items}
+        response_format = {"type": "json_object"}
+        max_tokens = self._batch_max_tokens(len(items))
+        collected: dict[str, str] = {}
+
+        prompt = self._batch_prompt(items)
+        raw = await self._complete_with_retry(
+            model=model,
+            api_key=api_key,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            response_format=response_format,
         )
-        raw = await self._complete_with_retry(model=model, api_key=api_key, prompt=prompt, max_tokens=800)
-        if not raw:
-            return {}
+        if raw:
+            collected.update(_parse_summary_payload(raw, expected_ids))
 
-        parsed: dict[str, str] = {}
-        try:
-            data = json.loads(raw)
-            if isinstance(data, dict):
-                parsed = {str(k): str(v).strip() for k, v in data.items() if v}
-        except json.JSONDecodeError:
-            for match in re.finditer(r'"([^"]+)"\s*:\s*"([^"]+)"', raw):
-                parsed[match.group(1)] = match.group(2).strip()
-        return parsed
+        missing = sorted(expected_ids - set(collected))
+        if missing:
+            logger.warning(
+                "llm.summary_batch_incomplete",
+                requested=len(expected_ids),
+                returned=len(collected),
+                missing=len(missing),
+            )
+            repair_items = [item for item in items if item["symbol_id"] in set(missing)]
+            repair_prompt = self._batch_prompt(
+                repair_items,
+                missing_ids=missing,
+                previous_error=f"omitted {len(missing)} symbol_id(s)",
+            )
+            repaired_raw = await self._complete_with_retry(
+                model=model,
+                api_key=api_key,
+                prompt=repair_prompt,
+                max_tokens=self._batch_max_tokens(len(repair_items)),
+                response_format=response_format,
+            )
+            if repaired_raw:
+                collected.update(_parse_summary_payload(repaired_raw, set(missing)))
+
+        logger.info(
+            "llm.summary_batch_done",
+            requested=len(expected_ids),
+            returned=len(collected),
+            missing=len(expected_ids - set(collected)),
+        )
+        return collected
 
     async def complete(self, prompt: str) -> str | None:
-        model, api_key = self._primary_config()
-        if not model or not api_key:
-            model, api_key = self._fallback_config()
+        model, api_key = self._resolve_model()
         if not model or not api_key:
             return None
 
         return await self._complete_with_retry(model=model, api_key=api_key, prompt=prompt)
+
+    async def listwise_rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        timeout_sec: float | None = None,
+    ) -> list[str]:
+        """Return ordered candidate keys (hit_id/symbol_id/chunk_id) best-first."""
+        if not candidates or not self.is_configured():
+            return []
+        items: list[dict[str, str]] = []
+        key_order: list[str] = []
+        for i, row in enumerate(candidates[:80]):
+            key = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id") or i)
+            key_order.append(key)
+            preview = (
+                str(row.get("chunk_text") or row.get("body_snippet") or row.get("signature") or "")
+            )[:220]
+            items.append(
+                {
+                    "id": key,
+                    "name": str(row.get("qualified_name") or row.get("name") or ""),
+                    "path": str(row.get("file_path") or ""),
+                    "kind": str(row.get("kind") or ""),
+                    "preview": preview,
+                }
+            )
+        prompt = (
+            "You are a code-search reranker. Rank candidates by how well they answer the query.\n"
+            "Prefer implementation definitions and constant maps over examples/tests/docs.\n"
+            "Return ONLY JSON: {\"ordered_ids\":[\"id1\",\"id2\",...]} using the given ids.\n\n"
+            f"Query: {query}\n\nCandidates:\n{json.dumps(items, ensure_ascii=False)}"
+        )
+        try:
+            raw = await asyncio.wait_for(
+                self.complete(prompt),
+                timeout=timeout_sec or min(12.0, float(settings.llm_timeout_sec)),
+            )
+        except Exception as exc:
+            logger.warning("llm.listwise_timeout", error=str(exc))
+            return []
+        if not raw:
+            return []
+        try:
+            data = json.loads(_strip_json_fence(raw))
+        except json.JSONDecodeError:
+            # Repair once
+            repair = (
+                "Fix this into valid JSON with key ordered_ids (array of strings).\n"
+                f"Raw:\n{raw[:2000]}"
+            )
+            try:
+                raw2 = await self.complete(repair)
+                data = json.loads(_strip_json_fence(raw2 or "")) if raw2 else {}
+            except Exception:
+                return []
+        ordered = data.get("ordered_ids") if isinstance(data, dict) else None
+        if not isinstance(ordered, list):
+            return []
+        valid = set(key_order)
+        out = [str(x) for x in ordered if str(x) in valid]
+        return out
+
+    async def judge_answerability(
+        self,
+        query: str,
+        evidence: list[dict[str, Any]],
+        *,
+        timeout_sec: float | None = None,
+        obligations: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Judge whether evidence can answer the query with citations.
+        Returns {answerable, grounded_entities, missing_entities, followup_searches, reason}.
+        """
+        empty = {
+            "answerable": False,
+            "grounded_entities": [],
+            "missing_entities": [],
+            "followup_searches": [],
+            "reason": "llm_unavailable",
+        }
+        if not self.is_configured():
+            return empty
+        compact = []
+        for row in evidence[:16]:
+            compact.append(
+                {
+                    "path": row.get("file_path"),
+                    "name": row.get("qualified_name") or row.get("name"),
+                    "lines": f"{row.get('start_line')}-{row.get('end_line')}",
+                    "text": str(row.get("chunk_text") or row.get("body_snippet") or "")[:400],
+                }
+            )
+        obl_block = ""
+        if obligations:
+            obl_block = (
+                "\nRequired obligations (each must be grounded in evidence; "
+                "answerable=false if any missing):\n"
+                f"{json.dumps(obligations[:8], ensure_ascii=False)}\n"
+            )
+        prompt = (
+            "You judge whether Prism evidence is sufficient to answer a code question.\n"
+            "Use ONLY the evidence. Do not invent files or APIs.\n"
+            "Prefer implementation files over docs/README/guides.\n"
+            "CRITICAL: followup_searches and missing_entities MUST be searchable "
+            "identifiers, file paths, or regex: patterns — NEVER English phrases "
+            "(bad: 'DB write operation'; good: 'revoke_token').\n"
+            "answerable must be false unless EVERY obligation (if provided) is grounded "
+            "by a matching identifier or path in evidence.\n"
+            "Return ONLY JSON with keys:\n"
+            "answerable (bool), grounded_entities (string[]), missing_entities (string[]),\n"
+            "followup_searches (string[] of exact identifiers/paths/regexes to search next),\n"
+            "reason (short string).\n\n"
+            f"Query: {query}\n"
+            f"{obl_block}\n"
+            f"Evidence:\n{json.dumps(compact, ensure_ascii=False)}"
+        )
+        try:
+            raw = await asyncio.wait_for(
+                self.complete(prompt),
+                timeout=timeout_sec
+                or float(getattr(settings, "retrieval_answerability_timeout_sec", 12)),
+            )
+        except Exception as exc:
+            logger.warning("llm.answerability_timeout", error=str(exc))
+            return empty
+        if not raw:
+            return empty
+        try:
+            data = json.loads(_strip_json_fence(raw))
+        except json.JSONDecodeError:
+            try:
+                raw2 = await self.complete(
+                    "Fix into valid JSON with keys answerable, grounded_entities, "
+                    f"missing_entities, followup_searches, reason.\nRaw:\n{raw[:2000]}"
+                )
+                data = json.loads(_strip_json_fence(raw2 or "")) if raw2 else {}
+            except Exception:
+                return empty
+        if not isinstance(data, dict):
+            return empty
+        from app.context.obligations import sanitize_search_terms
+
+        followups = sanitize_search_terms(
+            [str(x) for x in (data.get("followup_searches") or [])], limit=8
+        )
+        missing = sanitize_search_terms(
+            [str(x) for x in (data.get("missing_entities") or [])], limit=12
+        )
+        # If LLM returned only prose, keep raw missing labels for diagnostics but empty followups.
+        if not missing:
+            missing = [str(x) for x in (data.get("missing_entities") or []) if str(x).strip()][:12]
+        return {
+            "answerable": bool(data.get("answerable")),
+            "grounded_entities": [str(x) for x in (data.get("grounded_entities") or [])][:12],
+            "missing_entities": missing[:12],
+            "followup_searches": followups,
+            "reason": str(data.get("reason") or "")[:300],
+        }
 
 
 _gateway: LLMGateway | None = None

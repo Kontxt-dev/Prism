@@ -3,9 +3,9 @@ import { siteConfig } from "@/config/site";
 import { cn } from "@/lib/utils";
 
 const sizes = {
-  sm: { box: "h-10 w-10 rounded-[10px]", img: 32 },
-  md: { box: "h-11 w-11 rounded-xl", img: 36 },
-  lg: { box: "h-12 w-12 rounded-xl", img: 40 },
+  sm: { box: "h-9 w-9 rounded-lg", img: 28 },
+  md: { box: "h-10 w-10 rounded-lg", img: 32 },
+  lg: { box: "h-11 w-11 rounded-xl", img: 36 },
 } as const;
 
 type LogoMarkProps = {
@@ -14,14 +14,14 @@ type LogoMarkProps = {
   priority?: boolean;
 };
 
-/** Minimal logo tile — white surface matches L1.png */
+/** Minimal logo tile — white surface matches logo art */
 export function LogoMark({ size = "sm", className, priority }: LogoMarkProps) {
   const s = sizes[size];
 
   return (
     <div
       className={cn(
-        "logo-mark flex shrink-0 items-center justify-center overflow-hidden border border-white/10 bg-white",
+        "logo-mark flex shrink-0 items-center justify-center overflow-hidden border border-line/80 bg-white shadow-card",
         s.box,
         className,
       )}

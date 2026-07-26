@@ -8,6 +8,7 @@ from app.core.exceptions import ForbiddenError, UnauthorizedError
 from app.db.models.agent_device import AgentDevice
 from app.db.models.extension_device import ExtensionDevice
 from app.db.models.user import User
+from app.infrastructure.qdrant_client import get_chat_memory_vector_store
 from app.intelligence.dependencies import get_intelligence_repository
 from app.intelligence.repository import IntelligenceRepository
 from app.intelligence.services import QueryService
@@ -17,6 +18,7 @@ from app.repositories.extension_device_repository import ExtensionDeviceReposito
 from app.repositories.oauth_connection_repository import OAuthConnectionRepository
 from app.repositories.project_repository import ProjectRepository
 from app.services.agent_device_service import AgentDeviceService
+from app.services.chat_memory_service import ChatMemoryService
 from app.services.connector_service import ConnectorService
 from app.services.extension_device_service import ExtensionDeviceService
 from app.services.github_service import GitHubService
@@ -104,15 +106,35 @@ def get_chatbot_session_repository(
     return ChatbotSessionRepository(session)
 
 
+def get_chat_memory_service(
+    session: AsyncSession = Depends(get_db),
+) -> ChatMemoryService:
+    return ChatMemoryService(get_chat_memory_vector_store(), db=session)
+
+
 def get_gpt_integration_service(
+    session: AsyncSession = Depends(get_db),
     project_repository: ProjectRepository = Depends(get_project_repository),
     session_repository: ChatbotSessionRepository = Depends(get_chatbot_session_repository),
     query_service: QueryService = Depends(get_query_service),
+    memory_service: ChatMemoryService = Depends(get_chat_memory_service),
 ) -> GPTIntegrationService:
+    from app.context.assembler import ContextAssembler
+
+    assembler = ContextAssembler(
+        query_service=query_service,
+        memory_service=memory_service,
+        work_recall_factory=lambda s: __import__(
+            "app.work.recall.service", fromlist=["WorkRecallService"]
+        ).WorkRecallService(s),
+    )
     return GPTIntegrationService(
         project_repository=project_repository,
         session_repository=session_repository,
         query_service=query_service,
+        memory_service=memory_service,
+        assembler=assembler,
+        db_session=session,
     )
 
 

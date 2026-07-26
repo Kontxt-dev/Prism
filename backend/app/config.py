@@ -54,17 +54,36 @@ class Settings(BaseSettings):
     qdrant_enabled: bool = True
 
     zoekt_url: str = "http://zoekt-webserver:6070"
-    zoekt_enabled: bool = False
+    zoekt_enabled: bool = True
     zoekt_timeout_sec: int = 5
-    zoekt_num_context_lines: int = 0
+    zoekt_num_context_lines: int = 2
+
+    # Retrieval hardening (Layers 1–5)
+    retrieval_gen_limit: int = 320
+    retrieval_dense_gen_limit: int = 120
+    retrieval_graph_gen_limit: int = 80
+    retrieval_literal_pin_slots: int = 4
+    retrieval_definition_budget: int = 8
+    retrieval_listwise_enabled: bool = True
+    retrieval_listwise_candidates: int = 40
+    retrieval_answerability_enabled: bool = True
+    retrieval_answerability_max_rounds: int = 2
+    retrieval_answerability_timeout_sec: int = 12
+    retrieval_llm_budget_ms: int = 18000
+    retrieval_obligation_loop_enabled: bool = True
+    retrieval_obligation_max_searches: int = 12
+    retrieval_obligation_reserve_slots: int = 6
+    retrieval_doc_demotion: float = 0.55
 
     llm_api_key: str | None = None
     llm_model: str = "groq/llama-3.3-70b-versatile"
     llm_max_rpm: int = 60
-    llm_max_concurrent: int = 12
+    # Keep concurrency modest for free-tier Groq; reliability > throughput.
+    llm_max_concurrent: int = 6
     llm_retry_max: int = 3
     llm_timeout_sec: int = 90
-    llm_summary_batch_size: int = 20
+    # Smaller batches avoid truncation / omitted IDs on Groq json_object mode.
+    llm_summary_batch_size: int = 8
 
     enrich_watchdog_interval_sec: int = 30
     enrich_stale_after_sec: int = 180
@@ -86,6 +105,7 @@ class Settings(BaseSettings):
     gemini_summary_daily_cap: int = 500
 
     embed_model: str = "jinaai/jina-embeddings-v2-base-code"
+    chat_memory_embed_model: str = "BAAI/bge-small-en-v1.5"
 
     github_client_id: str | None = None
     github_client_secret: str | None = None
