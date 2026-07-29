@@ -277,21 +277,26 @@ class JiraService:
             jql += f' AND updated >= "{self._format_jql_cursor(cursor)}"'
         jql += " ORDER BY updated ASC"
 
-        start_at = 0
+        next_page_token: str | None = None
         all_entities: list[Any] = []
         latest_cursor = cursor
 
         async with httpx.AsyncClient(timeout=60) as client:
             while True:
-                api_url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/search"
+                # /rest/api/3/search was removed by Atlassian (410 Gone) — the
+                # replacement /search/jql endpoint uses token-based pagination
+                # (nextPageToken/isLast), not startAt/total.
+                api_url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/search/jql"
+                payload: dict[str, Any] = {
+                    "jql": jql,
+                    "maxResults": max_results,
+                    "fields": _ISSUE_FIELDS,
+                }
+                if next_page_token:
+                    payload["nextPageToken"] = next_page_token
                 resp = await client.post(
                     api_url,
-                    json={
-                        "jql": jql,
-                        "startAt": start_at,
-                        "maxResults": max_results,
-                        "fields": _ISSUE_FIELDS,
-                    },
+                    json=payload,
                     headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
                 )
                 if resp.status_code >= 300:
@@ -319,9 +324,9 @@ class JiraService:
                     if updated:
                         latest_cursor = updated
 
-                if len(issues) < max_results:
+                next_page_token = data.get("nextPageToken")
+                if data.get("isLast", not next_page_token) or not next_page_token:
                     break
-                start_at += max_results
 
         return all_entities, latest_cursor
 

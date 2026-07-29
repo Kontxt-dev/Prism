@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Check, Link2, RefreshCw, Ticket, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Link2, RefreshCw, Ticket, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -36,6 +36,9 @@ export function WorkContextPanel({
   const [selectedSite, setSelectedSite] = useState<JiraSite | null>(null);
   const [selectedJiraProject, setSelectedJiraProject] = useState<JiraProject | null>(null);
   const [workItems, setWorkItems] = useState<WorkEntitySummary[]>([]);
+  const [workItemsTotal, setWorkItemsTotal] = useState(0);
+  const [workItemsOffset, setWorkItemsOffset] = useState(0);
+  const WORK_ITEMS_PAGE_SIZE = 20;
   const [snapshot, setSnapshot] = useState<ContextSnapshot | null>(null);
   const [workKey, setWorkKey] = useState("");
   const [messageQuery, setMessageQuery] = useState("");
@@ -43,24 +46,41 @@ export function WorkContextPanel({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const loadWorkItemsPage = useCallback(
+    async (offset: number) => {
+      try {
+        const page = await listWorkItems(accessToken, projectId, {
+          limit: WORK_ITEMS_PAGE_SIZE,
+          offset,
+        });
+        setWorkItems(page.items);
+        setWorkItemsTotal(page.total);
+        setWorkItemsOffset(page.offset);
+      } catch {
+        setWorkItems([]);
+        setWorkItemsTotal(0);
+      }
+    },
+    [accessToken, projectId],
+  );
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [bindingData, siteData, items] = await Promise.all([
+      const [bindingData, siteData] = await Promise.all([
         listProjectBindings(accessToken, projectId),
         listJiraSites(accessToken).catch(() => []),
-        listWorkItems(accessToken, projectId).catch(() => []),
       ]);
       setBindings(bindingData);
       setSites(siteData);
-      setWorkItems(items);
+      await loadWorkItemsPage(0);
     } catch (err) {
       setError(formatApiError(err, "Failed to load work context"));
     } finally {
       setLoading(false);
     }
-  }, [accessToken, projectId]);
+  }, [accessToken, projectId, loadWorkItemsPage]);
 
   useEffect(() => {
     void load();
@@ -258,9 +278,21 @@ export function WorkContextPanel({
 
         {workItems.length > 0 && (
           <div>
-            <p className="text-[12px] font-medium text-ink-muted">Synced tickets</p>
-            <ul className="mt-3 max-h-48 space-y-1 overflow-y-auto">
-              {workItems.slice(0, 20).map((item) => (
+            <div className="flex items-center justify-between">
+              <p className="text-[12px] font-medium text-ink-muted">
+                Synced tickets ({workItemsTotal})
+              </p>
+              <p className="text-[11px] text-ink-muted">
+                {workItemsTotal === 0
+                  ? "0 of 0"
+                  : `${workItemsOffset + 1}–${Math.min(
+                      workItemsOffset + workItems.length,
+                      workItemsTotal,
+                    )} of ${workItemsTotal}`}
+              </p>
+            </div>
+            <ul className="mt-3 max-h-64 space-y-1 overflow-y-auto">
+              {workItems.map((item) => (
                 <li key={item.id}>
                   <button
                     type="button"
@@ -268,11 +300,34 @@ export function WorkContextPanel({
                     className="w-full rounded-lg px-3 py-2 text-left text-sm text-ink-soft hover:bg-canvas"
                   >
                     <span className="text-ink-muted">{item.external_id.replace("jira:", "")}</span>
+                    {item.entity_type === "epic" ? " (epic)" : ""}
                     {item.title ? ` — ${item.title}` : ""}
                   </button>
                 </li>
               ))}
             </ul>
+            <div className="mt-2 flex items-center justify-end gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={workItemsOffset === 0}
+                onClick={() =>
+                  void loadWorkItemsPage(Math.max(0, workItemsOffset - WORK_ITEMS_PAGE_SIZE))
+                }
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                Prev
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={workItemsOffset + workItems.length >= workItemsTotal}
+                onClick={() => void loadWorkItemsPage(workItemsOffset + WORK_ITEMS_PAGE_SIZE)}
+              >
+                Next
+                <ChevronRight className="h-3.5 w-3.5" />
+              </Button>
+            </div>
           </div>
         )}
 
