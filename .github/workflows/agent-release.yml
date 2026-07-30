@@ -64,9 +64,16 @@ jobs:
 
       - name: Build agent
         working-directory: agent
+        shell: bash
         run: |
           go mod tidy
           wails build -clean -platform ${{ matrix.wails_platform }}
+          GOOS="$(echo '${{ matrix.wails_platform }}' | cut -d/ -f1)"
+          GOARCH="$(echo '${{ matrix.wails_platform }}' | cut -d/ -f2)"
+          EXT=""
+          if [[ "$GOOS" == "windows" ]]; then EXT=".exe"; fi
+          CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -o "build/bin/prism-agent${EXT}" ./cmd/prism-agent
+          CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -o "build/bin/prism-mcp${EXT}" ./cmd/prism-mcp
 
       - name: Package zip
         shell: bash

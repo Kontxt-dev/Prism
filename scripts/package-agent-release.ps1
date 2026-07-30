@@ -32,6 +32,18 @@ Push-Location $agentDir
 try {
     go mod tidy
     wails build -clean -platform $platformMap[$Platform].Wails
+    $goos = ($platformMap[$Platform].Wails -split "/")[0]
+    $goarch = ($platformMap[$Platform].Wails -split "/")[1]
+    $ext = ""
+    if ($goos -eq "windows") { $ext = ".exe" }
+    $env:GOOS = $goos
+    $env:GOARCH = $goarch
+    $env:CGO_ENABLED = "0"
+    go build -o (Join-Path "build\bin" "prism-agent$ext") ./cmd/prism-agent
+    go build -o (Join-Path "build\bin" "prism-mcp$ext") ./cmd/prism-mcp
+    Remove-Item Env:GOOS -ErrorAction SilentlyContinue
+    Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
+    Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
 } finally {
     Pop-Location
 }

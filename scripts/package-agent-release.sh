@@ -39,6 +39,13 @@ cd "$AGENT_DIR"
 go mod tidy
 wails build -clean -platform "$WAILS_PLATFORM"
 
+GOOS="$(echo "$WAILS_PLATFORM" | cut -d/ -f1)"
+GOARCH="$(echo "$WAILS_PLATFORM" | cut -d/ -f2)"
+EXT=""
+if [[ "$GOOS" == "windows" ]]; then EXT=".exe"; fi
+CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -o "build/bin/prism-agent${EXT}" ./cmd/prism-agent
+CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -o "build/bin/prism-mcp${EXT}" ./cmd/prism-mcp
+
 BIN_DIR="$AGENT_DIR/build/bin"
 if [[ ! -d "$BIN_DIR" ]]; then
   echo "Build output not found: $BIN_DIR"
