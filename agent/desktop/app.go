@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/prism-app/prism-agent/internal/agent"
+	"github.com/prism-app/prism-agent/internal/hotkey"
+	"github.com/prism-app/prism-agent/internal/integrations"
 	"github.com/prism-app/prism-agent/internal/store"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -27,9 +29,19 @@ func (a *App) Startup(ctx context.Context) {
 	if a.rt.IsConnected() {
 		a.rt.StartDaemon()
 	}
+	_ = hotkey.StartCtrlAltP(func() {
+		enabled, err := a.ToggleAutoAttach()
+		if err != nil {
+			return
+		}
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "prism:auto-attach", enabled)
+		}
+	})
 }
 
 func (a *App) Shutdown(ctx context.Context) {
+	hotkey.Stop()
 	a.rt.StopDaemon()
 }
 
@@ -95,7 +107,82 @@ func (a *App) DiscoverRepos() []map[string]string {
 	return out
 }
 
-// LoadConfig exposes config for tests.
 func (a *App) LoadConfig() (store.Config, error) {
 	return store.LoadConfig()
+}
+
+func (a *App) GetAutoAttach() bool {
+	s, err := store.LoadSettings()
+	if err != nil {
+		return true
+	}
+	return s.AutoAttach
+}
+
+func (a *App) SetAutoAttach(enabled bool) error {
+	s, err := store.LoadSettings()
+	if err != nil {
+		s = store.DefaultSettings()
+	}
+	s.AutoAttach = enabled
+	return store.SaveSettings(s)
+}
+
+func (a *App) ToggleAutoAttach() (bool, error) {
+	s, err := store.LoadSettings()
+	if err != nil {
+		s = store.DefaultSettings()
+	}
+	s.AutoAttach = !s.AutoAttach
+	if err := store.SaveSettings(s); err != nil {
+		return s.AutoAttach, err
+	}
+	return s.AutoAttach, nil
+}
+
+func (a *App) GetIntegrationsStatus() map[string]any {
+	return integrations.Status()
+}
+
+func (a *App) SetActiveProject(projectID string) error {
+	s, err := store.LoadSettings()
+	if err != nil {
+		s = store.DefaultSettings()
+	}
+	s.ProjectID = strings.TrimSpace(projectID)
+	if err := store.SaveSettings(s); err != nil {
+		return err
+	}
+	// Also persist on agent-config for indexing continuity.
+	cfg, err := store.LoadConfig()
+	if err != nil {
+		return nil
+	}
+	cfg.ProjectID = s.ProjectID
+	return store.SaveConfig(cfg)
+}
+
+func (a *App) GetActiveProject() string {
+	s, _ := store.LoadSettings()
+	if s.ProjectID != "" {
+		return s.ProjectID
+	}
+	cfg, _ := store.LoadConfig()
+	return cfg.ProjectID
+}
+
+func (a *App) EnableCursor() (string, error) {
+	return integrations.EnableCursor()
+}
+
+func (a *App) DisableCursor() (string, error) {
+	return integrations.DisableCursor()
+}
+
+func (a *App) EnableClaudeCode() (string, error) {
+	return integrations.EnableClaudeCode()
+}
+
+func (a *App) DisableClaudeCode() (string, error) {
+	return integrations.DisableClaudeCode()
 }

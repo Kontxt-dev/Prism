@@ -274,3 +274,106 @@ func (c *Client) ReportIndexComplete(projectID string, indexGeneration int, merk
 	}
 	return nil
 }
+
+type ContextRequest struct {
+	ProjectID               string `json:"project_id,omitempty"`
+	Query                   string `json:"query"`
+	Limit                   int    `json:"limit,omitempty"`
+	Provider                string `json:"provider,omitempty"`
+	ExternalConversationID  string `json:"external_conversation_id,omitempty"`
+}
+
+type ContextResponse struct {
+	SessionID       string         `json:"session_id"`
+	ProjectID       string         `json:"project_id"`
+	ProjectName     string         `json:"project_name"`
+	Query           string         `json:"query"`
+	FormattedPrompt string         `json:"formatted_prompt"`
+	Confidence      float64        `json:"confidence"`
+	QueryClass      string         `json:"query_class"`
+	Answerability   map[string]any `json:"answerability"`
+	Pack            map[string]any `json:"pack"`
+	RetrievalTrace  map[string]any `json:"retrieval_trace"`
+}
+
+// AnswerablePtr returns answerability.answerable when present.
+func (r *ContextResponse) AnswerablePtr() *bool {
+	if r == nil || r.Answerability == nil {
+		return nil
+	}
+	v, ok := r.Answerability["answerable"]
+	if !ok || v == nil {
+		return nil
+	}
+	b, ok := v.(bool)
+	if !ok {
+		return nil
+	}
+	return &b
+}
+
+// PrimaryPaths extracts up to 12 file paths from pack.primary_evidence.
+func (r *ContextResponse) PrimaryPaths() []string {
+	if r == nil || r.Pack == nil {
+		return nil
+	}
+	raw, _ := r.Pack["primary_evidence"].([]any)
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		p, _ := m["file_path"].(string)
+		if p == "" {
+			p, _ = m["path"].(string)
+		}
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// PackHash returns retrieval_trace.pack_hash when present.
+func (r *ContextResponse) PackHash() string {
+	if r == nil || r.RetrievalTrace == nil {
+		return ""
+	}
+	h, _ := r.RetrievalTrace["pack_hash"].(string)
+	return h
+}
+
+func (c *Client) FetchContext(req ContextRequest) (*ContextResponse, error) {
+	if req.Limit == 0 {
+		req.Limit = 12
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("%s/api/v1/agent/context", c.baseURL)
+	httpReq, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("context failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var parsed ContextResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	return &parsed, nil
+}
