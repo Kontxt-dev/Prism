@@ -1,5 +1,6 @@
-"""Prism Context Brain — assembly, memory, and confidence."""
+"""Prism Context Brain — assembly, memory, confidence, and prompt formatting."""
 
-from app.context.assembler import ContextAssembler, AssembledContext
+from app.context.assembler import AssembledContext, ContextAssembler
+from app.context.prompt_formatter import format_context_block
 
-__all__ = ["ContextAssembler", "AssembledContext"]
+__all__ = ["AssembledContext", "ContextAssembler", "format_context_block"]
