@@ -14,7 +14,7 @@ from app.context.concept_expand import expand_query_concepts, expansion_terms
 from app.context.confidence import is_low_confidence, score_pack_confidence
 from app.context.obligations import (
     ground_obligations,
-    plan_obligations_heuristic,
+    plan_obligations_hybrid,
     sanitize_search_terms,
 )
 from app.core.logging import get_logger
@@ -110,12 +110,22 @@ class ContextAssembler:
         query_class = plan.classification.query_class.value
         expanded = expand_query_concepts(query)
         search_query = expanded if expanded != query.strip() else query
-        obl_plan = plan_obligations_heuristic(query)
+        llm_plan_ms = 0
+        plan_started = time.perf_counter()
+        obl_plan = await plan_obligations_hybrid(query, query_class=query_class)
+        llm_plan_ms = int((time.perf_counter() - plan_started) * 1000)
+        if obl_plan.source == "heuristic":
+            llm_plan_ms = 0
         trace: dict[str, Any] = {
             "version": 2,
             "query": query,
             "search_query": search_query,
             "query_class": query_class,
+            "obligation_source": obl_plan.source,
+            "llm_plan_ms": llm_plan_ms,
+            "early_exit": None,
+            "forced_pack_slots": 0,
+            "pack_tokens_est": 0,
             "obligations": [
                 {
                     "id": o.id,
@@ -139,8 +149,10 @@ class ContextAssembler:
 
         # Per-obligation retrieval: coverage-first (1 term/obligation), then deepen.
         obligation_hits: list[dict[str, Any]] = []
+        max_searches = max(1, int(settings.retrieval_obligation_max_searches))
+        if llm_plan_ms:
+            max_searches = max(4, max_searches // 2)
         if settings.retrieval_obligation_loop_enabled and obl_plan.obligations:
-            max_searches = max(1, int(settings.retrieval_obligation_max_searches))
             obligation_queries = obl_plan.all_search_queries(
                 limit_per=2, coverage_first=True
             )[:max_searches]
@@ -179,6 +191,7 @@ class ContextAssembler:
             primary_hits,
             token_budget=plan.pack_token_budget,
             definition_hits=definition_hits,
+            obligation_plan=obl_plan,
         )
         answer = await self._judge(
             query, primary_hits + definition_hits, pack, obl_plan=obl_plan
@@ -193,6 +206,9 @@ class ContextAssembler:
         soft_retried = False
         rounds_used = 0
         llm_budget_ms = settings.retrieval_llm_budget_ms
+        # Reserve budget spent on obligation LLM planning.
+        if llm_plan_ms:
+            llm_budget_ms = max(4000, llm_budget_ms - llm_plan_ms)
         deadline = started + (llm_budget_ms / 1000.0)
 
         max_rounds = (
@@ -200,6 +216,19 @@ class ContextAssembler:
             if settings.retrieval_answerability_enabled
             else 0
         )
+        # Early-exit: skip iterative rounds when already answerable + confident,
+        # or hop coverage is already strong.
+        hop_ratio = float(answer.get("hop_ratio") or 0.0)
+        if settings.retrieval_early_exit_enabled and (
+            (
+                answer.get("answerable")
+                and not is_low_confidence(confidence)
+            )
+            or (hop_ratio >= 0.85 and not is_low_confidence(confidence))
+        ):
+            trace["early_exit"] = "round0_sufficient"
+            max_rounds = 0
+
         while (
             rounds_used < max_rounds
             and not answer.get("answerable")
@@ -256,6 +285,7 @@ class ContextAssembler:
                 primary_hits,
                 token_budget=plan.pack_token_budget,
                 definition_hits=definition_hits,
+                obligation_plan=obl_plan,
             )
             answer = await self._judge(
                 query, primary_hits + definition_hits, pack, obl_plan=obl_plan
@@ -315,6 +345,7 @@ class ContextAssembler:
                         primary_hits,
                         token_budget=plan.pack_token_budget,
                         definition_hits=definition_hits,
+                        obligation_plan=obl_plan,
                     )
                     answer = await self._judge(
                         query, primary_hits + definition_hits, pack, obl_plan=obl_plan
@@ -329,7 +360,8 @@ class ContextAssembler:
                     soft_retried = True
                     search_query = retry_q
 
-        symbols = [_compact_symbol(h) for h in primary_hits[: max(limit, 8)]]
+        # Align symbols with pack primary order (lost-in-the-middle: best first).
+        symbols = _symbols_from_pack(pack, primary_hits, limit=max(limit, 8))
         memories: list[dict[str, Any]] = []
         if include_memory and self._memory is not None:
             try:
@@ -375,6 +407,11 @@ class ContextAssembler:
         trace["timings_ms"]["assemble"] = elapsed_ms
         trace["confidence"] = confidence
         trace["answerability"] = answer
+        trace["forced_pack_slots"] = int((pack.get("coverage") or {}).get("forced_slots") or 0)
+        trace["pack_tokens_est"] = int(pack.get("token_estimate") or 0)
+        if soft_retried and not trace.get("early_exit"):
+            if answer.get("answerable") and not is_low_confidence(confidence):
+                trace["early_exit"] = "after_iteration_sufficient"
         trace["pins"] = [
             {
                 "path": h.get("file_path"),
@@ -854,6 +891,67 @@ def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
         "channel_scores": hit.get("channel_scores"),
         "kind": hit.get("kind"),
     }
+
+
+def _symbols_from_pack(
+    pack: dict[str, Any],
+    hits: list[dict[str, Any]],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Emit compact symbols in pack primary order so formatter matches pack."""
+    by_key: dict[str, dict[str, Any]] = {}
+    for h in hits:
+        key = str(
+            h.get("hit_id")
+            or h.get("chunk_id")
+            or h.get("symbol_id")
+            or f"{h.get('file_path')}:{h.get('start_line')}"
+        )
+        by_key[key] = h
+        # Also index by path:lines for pack entries.
+        fp = h.get("file_path")
+        sl = h.get("chunk_start_line") or h.get("start_line")
+        el = h.get("chunk_end_line") or h.get("end_line")
+        if fp is not None:
+            by_key[f"{fp}:{sl}-{el}"] = h
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for pe in (pack.get("primary_evidence") or [])[:limit]:
+        key = str(
+            pe.get("chunk_id")
+            or pe.get("symbol_id")
+            or f"{pe.get('file_path')}:{pe.get('start_line')}"
+        )
+        alt = f"{pe.get('file_path')}:{pe.get('start_line')}-{pe.get('end_line')}"
+        hit = by_key.get(key) or by_key.get(alt)
+        if hit is None:
+            # Synthesize from pack entry (already extractively trimmed).
+            hit = {
+                "qualified_name": pe.get("qualified_name"),
+                "file_path": pe.get("file_path"),
+                "chunk_start_line": pe.get("start_line"),
+                "chunk_end_line": pe.get("end_line"),
+                "chunk_text": pe.get("chunk_text"),
+                "signature": pe.get("signature"),
+                "score": pe.get("score"),
+                "match_channels": pe.get("match_channels"),
+                "channel_scores": pe.get("channel_scores"),
+                "kind": pe.get("kind"),
+            }
+        sid = key
+        if sid in seen:
+            continue
+        seen.add(sid)
+        compact = _compact_symbol(hit)
+        # Prefer pack's trimmed chunk when present.
+        if pe.get("chunk_text"):
+            compact["code"] = str(pe["chunk_text"])[:_MAX_CODE_CHARS]
+        out.append(compact)
+    if not out:
+        return [_compact_symbol(h) for h in hits[:limit]]
+    return out
 
 
 def _extract_work_key(query: str) -> str | None:
