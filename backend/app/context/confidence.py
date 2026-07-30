@@ -169,6 +169,13 @@ def score_pack_confidence(
     elif grounded_obls and answerability and answerability.get("answerable") is True:
         confidence += 0.06
 
+    # Coverage-aware pack: all obligations forced into primary → small bonus.
+    forced_slots = int(coverage.get("forced_slots") or 0)
+    if forced_slots > 0 and hop_ratio is not None and hop_ratio >= 1.0:
+        confidence = min(1.0, confidence + 0.05)
+    elif forced_slots > 0 and hop_ratio is not None and hop_ratio >= 0.85:
+        confidence = min(1.0, confidence + 0.03)
+
     if answerability and answerability.get("answerable") is False:
         confidence = min(confidence, 0.42)
         reason = answerability.get("reason") or "answerability_failed"

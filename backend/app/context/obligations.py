@@ -783,3 +783,108 @@ def evidence_blob_has_impl(hits: list[dict[str, Any]], pack: dict[str, Any] | No
     has_impl = any(any(n in p for n in impl_needles) for p in paths if p)
     only_docs = paths and all(any(n in p for n in doc_needles) or not p for p in paths)
     return has_impl and not only_docs
+
+
+async def plan_obligations_hybrid(
+    query: str,
+    *,
+    query_class: str | None = None,
+) -> ObligationPlan:
+    """Heuristic plan + optional LLM term additions (fail-open to heuristic)."""
+    base = plan_obligations_heuristic(query)
+    from app.config import settings
+
+    if not getattr(settings, "retrieval_obligation_llm_plan_enabled", False):
+        return base
+    qc = (query_class or "").lower()
+    if qc in {"identifier", "stack_trace", "config"}:
+        return base
+    try:
+        from app.infrastructure.llm_gateway import get_llm_gateway
+
+        gateway = get_llm_gateway()
+        if gateway is None or not gateway.is_configured():
+            return base
+        prompt = (
+            "Plan searchable code-retrieval obligations for this developer question.\n"
+            "Return ONLY JSON: {\"obligations\":[{\"id\":\"snake\",\"description\":\"short\","
+            "\"search_terms\":[\"identOrPath\"],\"path_hints\":[\"file.py\"]}],\"intent\":\"impl\"}.\n"
+            "search_terms MUST be identifiers, paths, or routes — NEVER English phrases.\n"
+            "Add at most 6 obligations. Prefer concrete symbols over prose.\n\n"
+            f"Query: {query[:4000]}"
+        )
+        timeout = float(getattr(settings, "retrieval_obligation_llm_plan_timeout_sec", 8) or 8)
+        import asyncio
+        import json
+
+        raw = await asyncio.wait_for(gateway.complete(prompt), timeout=timeout)
+        if not raw:
+            return base
+        text = raw.strip()
+        if text.startswith("```"):
+            text = text.strip("`")
+            if text.lower().startswith("json"):
+                text = text[4:].strip()
+        data = json.loads(text)
+        extras: list[Obligation] = []
+        for item in (data.get("obligations") or [])[:6]:
+            if not isinstance(item, dict):
+                continue
+            oid = str(item.get("id") or f"llm_{len(extras)}").strip()[:64]
+            desc = str(item.get("description") or oid).strip()[:200]
+            terms = sanitize_search_terms(
+                [str(t) for t in (item.get("search_terms") or [])], limit=6
+            )
+            paths = sanitize_search_terms(
+                [str(t) for t in (item.get("path_hints") or [])], limit=4
+            )
+            if not terms and not paths:
+                continue
+            extras.append(
+                Obligation(
+                    id=oid if not any(o.id == oid for o in base.obligations) else f"llm_{oid}",
+                    description=desc,
+                    search_terms=tuple(terms),
+                    path_hints=tuple(paths),
+                    must_ground=True,
+                    proof_terms=tuple(terms[:4]),
+                    min_proof_matches=1,
+                    role="impl",
+                )
+            )
+        if not extras:
+            return base
+        # Heuristic wins on id conflicts; LLM only adds new obligations / terms.
+        existing_ids = {o.id for o in base.obligations}
+        merged = list(base.obligations)
+        for ex in extras:
+            if ex.id in existing_ids:
+                # Merge searchable terms into matching heuristic obligation.
+                for i, o in enumerate(merged):
+                    if o.id == ex.id or o.id == ex.id.removeprefix("llm_"):
+                        terms = tuple(
+                            dict.fromkeys(list(o.search_terms) + list(ex.search_terms))
+                        )[:8]
+                        paths = tuple(
+                            dict.fromkeys(list(o.path_hints) + list(ex.path_hints))
+                        )[:4]
+                        merged[i] = Obligation(
+                            id=o.id,
+                            description=o.description,
+                            search_terms=terms,
+                            path_hints=paths,
+                            must_ground=o.must_ground,
+                            proof_terms=o.proof_terms or terms[:4],
+                            min_proof_matches=o.min_proof_matches,
+                            role=o.role,
+                        )
+                        break
+            else:
+                merged.append(ex)
+                existing_ids.add(ex.id)
+        intent = str(data.get("intent") or base.intent).strip().lower()
+        if intent not in {"impl", "compare", "docs"}:
+            intent = base.intent
+        return ObligationPlan(obligations=merged, source="hybrid", intent=intent)
+    except Exception:
+        return base
