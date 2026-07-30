@@ -46,7 +46,7 @@ class McpRememberRequest(BaseModel):
 
 class McpSearchRequest(BaseModel):
     project_id: UUID
-    query: str = Field(..., min_length=1, max_length=1000)
+    query: str = Field(..., min_length=1, max_length=8000)
     limit: int = Field(default=12, ge=1, le=20)
 
 
@@ -54,7 +54,7 @@ class McpFetchRequest(BaseModel):
     project_id: UUID
     symbol_id: str | None = None
     file_path: str | None = None
-    query: str | None = Field(default=None, max_length=1000)
+    query: str | None = Field(default=None, max_length=8000)
 
 
 @router.get("/tools")
@@ -164,6 +164,7 @@ async def call_tool(
                 "memories": result.get("memories") or [],
                 "work_items": result.get("work_items") or [],
                 "pack": result.get("pack"),
+                "formatted_prompt": result.get("formatted_prompt") or "",
             },
         }
 

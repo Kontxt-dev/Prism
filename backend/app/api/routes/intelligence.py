@@ -2,13 +2,21 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, status
 
-from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
+from app.api.dependencies import (
+    enforce_auth_read_rate_limit,
+    enforce_auth_write_rate_limit,
+    enforce_gpt_rate_limit,
+    get_current_user,
+    get_db,
+)
 from app.core.enums import IndexStatus, ProjectSource
+from app.core.exceptions import ValidationError
 from app.core.paths import normalize_agent_host_path
 from app.api.intelligence_dependencies import (
     get_agent_device_service,
     get_agent_user,
     get_current_agent_device,
+    get_gpt_integration_service,
     get_project_service,
     get_query_service,
 )
@@ -16,6 +24,7 @@ from app.db.models.agent_device import AgentDevice
 from app.db.models.user import User
 from app.schemas.intelligence import (
     AgentClaimRequest,
+    AgentContextRequest,
     AgentDeviceDetailResponse,
     AgentDeviceResponse,
     AgentHeartbeatRequest,
@@ -40,7 +49,10 @@ from app.schemas.intelligence import (
     LanguageCapabilitiesResponse,
     RepoMapResponse,
 )
+from app.schemas.extension import ExtensionContextResponse
+from app.schemas.gpt import GPTContextSymbol, GPTMemoryHit, GPTWorkItem
 from app.services.agent_device_service import AgentDeviceService
+from app.services.gpt_integration_service import GPTIntegrationService
 from app.services.project_service import ProjectService
 from app.index.structural_queue import enqueue_structural_batch, mark_structural_upload_complete
 from app.intelligence.services import QueryService
@@ -276,6 +288,64 @@ async def agent_heartbeat(
             "root_path": normalize_agent_host_path(project.host_root_path or project.root_path),
         }
     return AgentHeartbeatResponse(device_id=device.id, online=True, command=command)
+
+
+def _memory_payload_for_agent(m: dict) -> dict:
+    return {
+        "kind": m.get("kind") or ("fact" if m.get("fact_text") else "episode"),
+        "session_id": str(m["session_id"]) if m.get("session_id") else None,
+        "provider": m.get("provider"),
+        "query_text": m.get("query_text"),
+        "response_summary": m.get("response_summary"),
+        "fact_text": m.get("fact_text") or m.get("text"),
+        "score": m.get("score"),
+        "completed_at": m.get("completed_at"),
+        "file_path": m.get("file_path"),
+    }
+
+
+@agent_router.post("/context", response_model=ExtensionContextResponse)
+async def agent_context(
+    body: AgentContextRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: AgentDevice = Depends(get_current_agent_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+) -> ExtensionContextResponse:
+    """Assemble query-relevant Prism context for Cursor / Claude Code via the paired agent."""
+    project_id = body.project_id or device.last_project_id
+    if project_id is None:
+        raise ValidationError("project_id is required (set active project in Prism Agent)")
+    provider = (body.provider or "cursor").strip().lower() or "cursor"
+    if provider not in {"cursor", "claude-code", "agent"}:
+        provider = "cursor"
+    result = await gpt_service.get_context(
+        device.user_id,
+        project_id=project_id,
+        project_name=None,
+        query=body.query,
+        limit=body.limit,
+        external_conversation_id=body.external_conversation_id,
+        provider=provider,
+    )
+    device.last_project_id = result["project"].id
+    return ExtensionContextResponse(
+        session_id=result["session"].id,
+        project_id=result["project"].id,
+        project_name=result["project"].name,
+        query=body.query,
+        symbols=[GPTContextSymbol(**s) for s in result["symbols"]],
+        memories=[GPTMemoryHit(**_memory_payload_for_agent(m)) for m in result.get("memories") or []],
+        work_items=[GPTWorkItem(**w) for w in result.get("work_items") or []],
+        warnings=result.get("warnings") or [],
+        confidence=float(result.get("confidence") or 0.0),
+        query_class=result.get("query_class"),
+        pack=result.get("pack"),
+        answerability=result.get("answerability"),
+        retrieval_trace=result.get("retrieval_trace"),
+        instructions=result.get("instructions")
+        or ExtensionContextResponse.model_fields["instructions"].default,
+        formatted_prompt=result.get("formatted_prompt") or "",
+    )
 
 
 @agent_router.get("/projects/{project_id}/remote-hashes")

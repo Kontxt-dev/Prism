@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.context.assembler import ContextAssembler
+from app.context.prompt_formatter import format_context_block
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.db.models.chatbot_session import ChatbotSession
@@ -116,6 +117,18 @@ class GPTIntegrationService:
                 for p in ((assembled.pack or {}).get("primary_evidence") or [])[:8]
             ],
         )
+        formatted = format_context_block(
+            project_name=project.name,
+            symbols=assembled.symbols,
+            memories=assembled.memories,
+            work_items=assembled.work_items,
+            warnings=assembled.warnings,
+            confidence=assembled.confidence,
+            query_class=assembled.query_class,
+            pack=assembled.pack,
+            answerability=assembled.answerability,
+            instructions=assembled.instructions,
+        )
         return {
             "session": session,
             "project": project,
@@ -129,6 +142,7 @@ class GPTIntegrationService:
             "instructions": assembled.instructions,
             "answerability": assembled.answerability,
             "retrieval_trace": assembled.retrieval_trace,
+            "formatted_prompt": formatted,
         }
 
     async def complete_session(

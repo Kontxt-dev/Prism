@@ -126,6 +126,7 @@ async def get_extension_context(
         retrieval_trace=result.get("retrieval_trace"),
         instructions=result.get("instructions")
         or ExtensionContextResponse.model_fields["instructions"].default,
+        formatted_prompt=result.get("formatted_prompt") or "",
     )
 
 

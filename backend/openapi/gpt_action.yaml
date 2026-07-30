@@ -113,13 +113,14 @@ components:
             either project_id or project_name.
         query:
           type: string
+          maxLength: 8000
           description: The user's natural-language question about the codebase.
             Pass it through as asked — do not summarize or modify it.
         limit:
           type: integer
           minimum: 1
-          maximum: 15
-          default: 8
+          maximum: 20
+          default: 12
         external_conversation_id:
           type: string
           nullable: true
@@ -164,6 +165,9 @@ components:
           nullable: true
         instructions:
           type: string
+        formatted_prompt:
+          type: string
+          description: Ready-to-inject Prism context block (same text used by extensions and MCP).
 
     GPTCompleteSessionRequest:
       type: object
