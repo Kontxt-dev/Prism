@@ -169,6 +169,14 @@ class AgentHeartbeatResponse(BaseModel):
     command: dict | None = None
 
 
+class AgentContextRequest(BaseModel):
+    project_id: UUID | None = None
+    query: str = Field(..., min_length=1, max_length=8000)
+    limit: int = Field(default=12, ge=1, le=20)
+    provider: str = Field(default="cursor", max_length=32)
+    external_conversation_id: str | None = Field(default=None, max_length=128)
+
+
 class AgentIndexFailureRequest(BaseModel):
     project_id: UUID
     error: str = Field(..., min_length=1, max_length=4096)

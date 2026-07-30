@@ -41,7 +41,7 @@ class ExtensionDeviceDetailResponse(BaseModel):
 class ExtensionContextRequest(BaseModel):
     project_id: UUID | None = None
     project_name: str | None = Field(default=None, max_length=255)
-    query: str = Field(..., min_length=1, max_length=1000)
+    query: str = Field(..., min_length=1, max_length=8000)
     limit: int = Field(default=12, ge=1, le=20)
     external_conversation_id: str | None = Field(default=None, max_length=128)
 
@@ -65,3 +65,4 @@ class ExtensionContextResponse(BaseModel):
         "Answer ONLY using the Prism evidence below. Cite file paths and line ranges. "
         "If evidence is thin or missing, say so — do not invent modules or APIs."
     )
+    formatted_prompt: str = ""
