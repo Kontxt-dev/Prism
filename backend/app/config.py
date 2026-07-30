@@ -74,6 +74,12 @@ class Settings(BaseSettings):
     retrieval_obligation_max_searches: int = 12
     retrieval_obligation_reserve_slots: int = 6
     retrieval_doc_demotion: float = 0.55
+    retrieval_obligation_llm_plan_enabled: bool = False
+    retrieval_obligation_llm_plan_timeout_sec: int = 8
+    retrieval_early_exit_enabled: bool = True
+    retrieval_skip_dense_on_literal_pins: bool = True
+    retrieval_pack_mmr_lambda: float = 0.7
+    retrieval_extractive_window_lines: int = 8
 
     llm_api_key: str | None = None
     llm_model: str = "groq/llama-3.3-70b-versatile"

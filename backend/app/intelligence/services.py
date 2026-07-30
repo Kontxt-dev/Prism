@@ -1244,6 +1244,7 @@ class QueryService:
         definition_hits: list[dict[str, Any]] | None = None,
         grounded_entities: list[str] | None = None,
         uncovered_entities: list[str] | None = None,
+        obligation_plan: Any | None = None,
     ) -> dict[str, Any]:
         from app.intelligence.context_packer import pack_evidence_context
         from app.intelligence.query_planner import plan_retrieval
@@ -1261,6 +1262,7 @@ class QueryService:
             definition_hits=definition_hits,
             grounded_entities=grounded_entities,
             uncovered_entities=uncovered_entities,
+            obligation_plan=obligation_plan,
         )
 
     def get_language_capabilities(self, project_id: UUID) -> dict[str, Any]:
@@ -1581,7 +1583,38 @@ class QueryService:
 
         vector_store = get_vector_store()
         semantic_rows: list[dict[str, Any]] = []
-        if plan.run_dense and vector_store is not None:
+        skip_dense = False
+        listwise_cap = settings.retrieval_listwise_candidates
+        early_search_exit: str | None = None
+        if (
+            settings.retrieval_early_exit_enabled
+            and settings.retrieval_skip_dense_on_literal_pins
+            and classification.query_class.value in {"identifier", "stack_trace"}
+            and literal_pin_rows
+            and pin_terms
+        ):
+            pin_blob = " ".join(
+                " ".join(
+                    str(r.get(k) or "")
+                    for k in ("qualified_name", "file_path", "chunk_text", "body_snippet", "zoekt_preview")
+                )
+                for r in literal_pin_rows[:12]
+            ).lower()
+            covered = sum(1 for t in pin_terms if t.lower() in pin_blob)
+            if covered >= max(1, min(2, len(pin_terms))) and (
+                exact_rows or literal_pin_rows
+            ):
+                skip_dense = True
+                listwise_cap = min(listwise_cap, 15)
+                early_search_exit = "literal_pins_sufficient"
+                logger.info(
+                    "search.early_exit",
+                    reason=early_search_exit,
+                    pin_rows=len(literal_pin_rows),
+                    covered_literals=covered,
+                )
+
+        if plan.run_dense and vector_store is not None and not skip_dense and "dense" not in disabled:
             try:
                 vectors = await embed_texts_async([query])
             except EmbeddingUnavailable as exc:
@@ -1701,11 +1734,11 @@ class QueryService:
         fused = cross_encode_rerank(fused, query=query, limit=max(select_limit * 8, 80))
 
         # Optional Groq listwise rerank on a bounded shortlist.
-        if settings.retrieval_listwise_enabled:
+        if settings.retrieval_listwise_enabled and "listwise" not in disabled:
             try:
                 gateway = get_llm_gateway()
                 if gateway is not None and getattr(gateway, "is_configured", lambda: False)():
-                    shortlist = fused[: settings.retrieval_listwise_candidates]
+                    shortlist = fused[: listwise_cap]
                     order = await gateway.listwise_rerank(query, shortlist)
                     if order:
                         by_key = {
