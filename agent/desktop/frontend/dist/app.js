@@ -21,12 +21,49 @@ function showSaved(msg) {
   el.textContent = msg || "";
 }
 
+function showIntegrationHint(msg) {
+  const el = $("integration-hint");
+  if (!el) return;
+  el.textContent = msg || "";
+}
+
 function setConnectedUI(connected) {
   $("pair-section").classList.toggle("hidden", connected);
   $("connected-section").classList.toggle("hidden", !connected);
+  $("integrations-section")?.classList.toggle("hidden", !connected);
   const pill = $("status-pill");
   pill.textContent = connected ? "Online" : "Offline";
   pill.className = "pill " + (connected ? "pill-online" : "pill-offline");
+}
+
+function setAutoAttachUI(enabled) {
+  const box = $("auto-attach");
+  const state = $("auto-attach-state");
+  if (box) box.checked = !!enabled;
+  if (state) {
+    state.textContent = enabled ? "ON" : "OFF";
+    state.className = "pill " + (enabled ? "pill-online" : "pill-offline");
+  }
+}
+
+async function refreshIntegrations() {
+  const api = app();
+  if (!api?.GetIntegrationsStatus) return;
+  try {
+    const st = await api.GetIntegrationsStatus();
+    setAutoAttachUI(st.auto_attach !== false);
+    if ($("active-project") && document.activeElement !== $("active-project")) {
+      $("active-project").value = st.project_id || (await api.GetActiveProject?.()) || "";
+    }
+    $("cursor-status").textContent = st.cursor_enabled
+      ? "Cursor: enabled (restart Cursor once after enable)"
+      : "Cursor: not enabled";
+    $("claude-status").textContent = st.claude_code_enabled
+      ? "Claude Code: enabled (restart Claude Code once after enable)"
+      : "Claude Code: not enabled";
+  } catch (err) {
+    showError(String(err));
+  }
 }
 
 async function refresh() {
@@ -38,7 +75,6 @@ async function refresh() {
   try {
     const status = await api.GetStatus();
     const input = $("api-url");
-    // Don't clobber the field while the user is editing or before they save.
     if (document.activeElement !== input) {
       input.value = status.api_url || "";
     }
@@ -49,6 +85,9 @@ async function refresh() {
     setConnectedUI(!!status.connected);
     if (status.indexing) {
       $("last-message").textContent = status.last_message || "Indexing…";
+    }
+    if (status.connected) {
+      await refreshIntegrations();
     }
   } catch (err) {
     showError(String(err));
@@ -84,6 +123,12 @@ async function init() {
   try {
     if (api.GetVersion) {
       $("agent-version").textContent = await api.GetVersion();
+    }
+    if (window.runtime?.EventsOn) {
+      window.runtime.EventsOn("prism:auto-attach", (enabled) => {
+        setAutoAttachUI(!!enabled);
+        showIntegrationHint(`Prism context: ${enabled ? "ON" : "OFF"}`);
+      });
     }
     await refresh();
     setInterval(refresh, 5000);
@@ -135,6 +180,79 @@ $("open-web").addEventListener("click", async () => {
   if (!api?.OpenDashboard) return;
   try {
     await api.OpenDashboard();
+  } catch (err) {
+    showError(String(err));
+  }
+});
+
+$("auto-attach")?.addEventListener("change", async () => {
+  const api = app();
+  if (!api?.SetAutoAttach) return;
+  try {
+    const enabled = $("auto-attach").checked;
+    await api.SetAutoAttach(enabled);
+    setAutoAttachUI(enabled);
+    showIntegrationHint(`Prism context: ${enabled ? "ON" : "OFF"}`);
+  } catch (err) {
+    showError(String(err));
+  }
+});
+
+$("save-project")?.addEventListener("click", async () => {
+  const api = app();
+  if (!api?.SetActiveProject) return;
+  try {
+    await api.SetActiveProject($("active-project").value.trim());
+    showIntegrationHint("Active project saved");
+    await refreshIntegrations();
+  } catch (err) {
+    showError(String(err));
+  }
+});
+
+$("enable-cursor")?.addEventListener("click", async () => {
+  const api = app();
+  if (!api?.EnableCursor) return;
+  try {
+    const msg = await api.EnableCursor();
+    showIntegrationHint(msg);
+    await refreshIntegrations();
+  } catch (err) {
+    showError(String(err));
+  }
+});
+
+$("disable-cursor")?.addEventListener("click", async () => {
+  const api = app();
+  if (!api?.DisableCursor) return;
+  try {
+    const msg = await api.DisableCursor();
+    showIntegrationHint(msg);
+    await refreshIntegrations();
+  } catch (err) {
+    showError(String(err));
+  }
+});
+
+$("enable-claude")?.addEventListener("click", async () => {
+  const api = app();
+  if (!api?.EnableClaudeCode) return;
+  try {
+    const msg = await api.EnableClaudeCode();
+    showIntegrationHint(msg);
+    await refreshIntegrations();
+  } catch (err) {
+    showError(String(err));
+  }
+});
+
+$("disable-claude")?.addEventListener("click", async () => {
+  const api = app();
+  if (!api?.DisableClaudeCode) return;
+  try {
+    const msg = await api.DisableClaudeCode();
+    showIntegrationHint(msg);
+    await refreshIntegrations();
   } catch (err) {
     showError(String(err));
   }

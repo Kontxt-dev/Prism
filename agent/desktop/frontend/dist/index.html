@@ -43,6 +43,32 @@
       <button id="disconnect-btn" class="btn btn-ghost">Disconnect</button>
     </section>
 
+    <section id="integrations-section" class="card hidden">
+      <h2>AI tools</h2>
+      <p class="hint">Auto-attach Prism context for Cursor and Claude Code. Hotkey: <strong>Ctrl+Alt+P</strong> (Windows) / <strong>Control+Option+P</strong> (macOS)</p>
+      <div class="row">
+        <label class="toggle-label">
+          <input type="checkbox" id="auto-attach" checked />
+          Auto-attach context
+        </label>
+        <span id="auto-attach-state" class="pill pill-online">ON</span>
+      </div>
+      <label class="label" for="active-project">Active project ID</label>
+      <input id="active-project" type="text" placeholder="UUID from Prism web" spellcheck="false" />
+      <button id="save-project" class="btn btn-secondary">Save active project</button>
+      <div class="btn-row">
+        <button id="enable-cursor" class="btn btn-primary">Enable Cursor</button>
+        <button id="disable-cursor" class="btn btn-ghost">Disable</button>
+      </div>
+      <p id="cursor-status" class="hint"></p>
+      <div class="btn-row">
+        <button id="enable-claude" class="btn btn-primary">Enable Claude Code</button>
+        <button id="disable-claude" class="btn btn-ghost">Disable</button>
+      </div>
+      <p id="claude-status" class="hint"></p>
+      <p id="integration-hint" class="hint save-hint"></p>
+    </section>
+
     <p id="error" class="error hidden"></p>
     <p class="footer">v<span id="agent-version">1.0.0</span></p>
   </div>

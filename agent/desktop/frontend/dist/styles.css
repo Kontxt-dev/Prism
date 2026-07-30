@@ -64,6 +64,13 @@ input:focus { outline: none; border-color: rgba(34, 211, 238, 0.45); }
 .btn-secondary { background: rgba(255,255,255,0.06); color: var(--text); border: 1px solid var(--border); width: 100%; }
 .btn-ghost { background: transparent; color: var(--muted); margin-top: 8px; width: 100%; }
 
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.toggle-label { display: flex; align-items: center; gap: 8px; font-size: 0.85rem; cursor: pointer; }
+.toggle-label input { width: auto; margin: 0; }
+.btn-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin: 8px 0; }
+.btn-row .btn { width: auto; margin: 0; }
+.btn-row .btn-primary { width: 100%; }
+
 .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
 .stat-label { display: block; font-size: 10px; color: var(--muted); text-transform: uppercase; }
 .stat-value { font-size: 1.1rem; font-weight: 600; }

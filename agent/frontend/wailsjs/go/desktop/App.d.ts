@@ -3,11 +3,25 @@
 import {agent} from '../models';
 import {store} from '../models';
 
+export function DisableClaudeCode():Promise<string>;
+
+export function DisableCursor():Promise<string>;
+
 export function Disconnect():Promise<void>;
 
 export function DiscoverRepos():Promise<Array<{[key: string]: string}>>;
 
+export function EnableClaudeCode():Promise<string>;
+
+export function EnableCursor():Promise<string>;
+
 export function GetAPIURL():Promise<string>;
+
+export function GetActiveProject():Promise<string>;
+
+export function GetAutoAttach():Promise<boolean>;
+
+export function GetIntegrationsStatus():Promise<{[key: string]: any}>;
 
 export function GetStatus():Promise<agent.Status>;
 
@@ -22,3 +36,9 @@ export function OpenDashboard():Promise<void>;
 export function PairWithCode(arg1:string):Promise<string>;
 
 export function SetAPIURL(arg1:string):Promise<void>;
+
+export function SetActiveProject(arg1:string):Promise<void>;
+
+export function SetAutoAttach(arg1:boolean):Promise<void>;
+
+export function ToggleAutoAttach():Promise<boolean>;
