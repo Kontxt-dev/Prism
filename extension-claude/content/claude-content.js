@@ -746,7 +746,7 @@ async function interceptAndSend(e) {
       completed: false,
     });
     console.info("[PRISM-SYNC] session tracked:", sessionId, "| openSessions size:", openSessions.size);
-    insertIntoComposeBox(box, formatContextBlock(res.data));
+    insertIntoComposeBox(box, res.data.formatted_prompt || formatContextBlock(res.data));
     setPillState("ready", "Context attached");
   } else {
     console.warn("[PRISM-SYNC] context fetch failed, no session tracked:", res?.error);
