@@ -1,0 +1,178 @@
+{
+  "name": "prism-pack-goldens",
+  "version": "1",
+  "baselines": {
+    "min_path_recall": 0.75,
+    "min_hop_ratio": 0.85,
+    "max_median_pack_tokens": 5000
+  },
+  "cases": [
+    {
+      "id": "force-revoke-proof",
+      "query": "How does token revocation reach the websocket check?",
+      "token_budget": 900,
+      "max_primary": 3,
+      "require_forced_slots": true,
+      "expected_paths": ["backend/tokens.py", "backend/ws_manager.py"],
+      "obligations": [
+        {
+          "id": "revoke_route",
+          "description": "revoke entry",
+          "search_terms": ["revoke_token", "/tokens/revoke"],
+          "proof_terms": ["revoke_token"],
+          "path_hints": ["tokens.py"]
+        },
+        {
+          "id": "ws_check",
+          "description": "websocket check",
+          "search_terms": ["check_token", "ws_manager"],
+          "proof_terms": ["check_token"],
+          "path_hints": ["ws_manager.py"]
+        }
+      ],
+      "hits": [
+        {
+          "hit_id": "noise1",
+          "qualified_name": "docs.overview",
+          "file_path": "docs/README.md",
+          "start_line": 1,
+          "end_line": 40,
+          "chunk_text": "Overview of the platform and marketing copy about tokens.",
+          "score": 0.99,
+          "match_channels": ["dense"]
+        },
+        {
+          "hit_id": "noise2",
+          "qualified_name": "docs.guide",
+          "file_path": "docs/GUIDE.md",
+          "start_line": 1,
+          "end_line": 80,
+          "chunk_text": "Long guide about product features unrelated to revocation internals.",
+          "score": 0.98,
+          "match_channels": ["dense"]
+        },
+        {
+          "hit_id": "noise3",
+          "qualified_name": "landing.hero",
+          "file_path": "landing/page.tsx",
+          "start_line": 1,
+          "end_line": 50,
+          "chunk_text": "Hero marketing section.",
+          "score": 0.97,
+          "match_channels": ["dense"]
+        },
+        {
+          "hit_id": "revoke",
+          "qualified_name": "backend.tokens.revoke_token",
+          "file_path": "backend/tokens.py",
+          "start_line": 10,
+          "end_line": 40,
+          "chunk_text": "async def revoke_token(token_id):\n    await redis.publish('revoke', token_id)\n",
+          "score": 0.4,
+          "match_channels": ["obligation"]
+        },
+        {
+          "hit_id": "ws",
+          "qualified_name": "backend.ws_manager.check_token",
+          "file_path": "backend/ws_manager.py",
+          "start_line": 20,
+          "end_line": 55,
+          "chunk_text": "def check_token(token):\n    if token in revoked:\n        return False\n",
+          "score": 0.35,
+          "match_channels": ["obligation"]
+        }
+      ]
+    },
+    {
+      "id": "policy-map",
+      "query": "Where is ACTION_SCOPE_MAP and check_policy for email:send?",
+      "token_budget": 2500,
+      "max_primary": 6,
+      "expected_paths": ["packages/enforcement/policy.py", "ACTION_SCOPE_MAP"],
+      "obligations": [
+        {
+          "id": "scope_map",
+          "search_terms": ["ACTION_SCOPE_MAP", "email:send"],
+          "proof_terms": ["ACTION_SCOPE_MAP"]
+        }
+      ],
+      "hits": [
+        {
+          "hit_id": "p1",
+          "qualified_name": "enforcement.policy.ACTION_SCOPE_MAP",
+          "file_path": "packages/enforcement/policy.py",
+          "start_line": 1,
+          "end_line": 30,
+          "chunk_text": "ACTION_SCOPE_MAP = {'send_email': 'email:send'}\n\ndef check_policy(action):\n    return ACTION_SCOPE_MAP.get(action)\n",
+          "score": 0.9,
+          "match_channels": ["exact", "literal_pin"]
+        },
+        {
+          "hit_id": "p2",
+          "qualified_name": "examples.agent",
+          "file_path": "examples/agent.py",
+          "start_line": 1,
+          "end_line": 20,
+          "chunk_text": "send_email example usage",
+          "score": 0.5,
+          "match_channels": ["sparse"]
+        }
+      ]
+    },
+    {
+      "id": "identifier-exact",
+      "query": "Where is revoke_token defined?",
+      "token_budget": 1500,
+      "expected_paths": ["backend/tokens.py", "revoke_token"],
+      "hits": [
+        {
+          "hit_id": "r1",
+          "qualified_name": "backend.tokens.revoke_token",
+          "file_path": "backend/tokens.py",
+          "start_line": 10,
+          "end_line": 25,
+          "chunk_text": "def revoke_token(id): ...",
+          "score": 1.0,
+          "match_channels": ["exact", "literal_pin"]
+        }
+      ]
+    },
+    {
+      "id": "tight-budget-keeps-proof",
+      "query": "revocation websocket check_token flow",
+      "token_budget": 700,
+      "max_primary": 2,
+      "require_forced_slots": true,
+      "expected_paths": ["backend/ws_manager.py"],
+      "obligations": [
+        {
+          "id": "ws_check",
+          "search_terms": ["check_token"],
+          "proof_terms": ["check_token"]
+        }
+      ],
+      "hits": [
+        {
+          "hit_id": "big",
+          "qualified_name": "noise.big",
+          "file_path": "docs/BIG.md",
+          "start_line": 1,
+          "end_line": 200,
+          "chunk_text": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+          "score": 0.95,
+          "match_channels": ["dense"]
+        },
+        {
+          "hit_id": "proof",
+          "qualified_name": "ws.check_token",
+          "file_path": "backend/ws_manager.py",
+          "start_line": 1,
+          "end_line": 20,
+          "chunk_text": "def check_token(t): return True",
+          "score": 0.2,
+          "match_channels": ["obligation"]
+        }
+      ]
+    }
+  ]
+}
