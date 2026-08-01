@@ -17,29 +17,29 @@ const cursorRuleBody = `---
 alwaysApply: true
 ---
 
-You have access to the Prism MCP tool prism_context.
+Prism MCP: call prism_context FIRST on codebase questions.
 
-For any codebase question (implementation, architecture, where something lives, how to change something):
-1. Your FIRST tool call MUST be prism_context with the user's exact question (not a long explore plan).
-2. Use only the evidence returned. Cite file paths and line ranges.
-3. After a strong Prism pack, Read/Edit those cited paths before Grep, Glob, or Task/Explore.
-4. If evidence is insufficient or Prism returns nothing useful, say so — do not invent modules or APIs.
-
-If Prism auto-attach is off, the tool may return an empty/off message; answer normally in that case.
+Contract rules (Caveman+Ponytail):
+1. Use returned formatted_prompt as execution contract.
+2. Locate/fix: evidence-first; cite paths; fail loud if thin.
+3. Implement: Ponytail ladder; invent files only on CREATE; MODIFY=emit/wire only.
+4. After strong pack: Read/Edit CHANGE SET / cited paths before Grep/Glob/Task.
+5. If prism_context tool errors: retry once; if still empty, fail-open explore.
+6. After a HEAVY ARCHITECT / implement contract: do NOT call prism_context again with a locate rewrite of the same task — Read CHANGE SET first; re-call only for a new user question or empty/failed pack.
+7. Terse status; code exact. If Prism empty/off → answer normally.
 `
 
 const claudeMdSnippet = `# Prism Context
 
-Prism may inject codebase evidence automatically before your turn (via UserPromptSubmit hook).
-Later turns may receive a short "pack unchanged" pointer instead of a full dump to save tokens.
+Prism injects an execution contract (UserPromptSubmit). Slim pointer = pack unchanged for same topic.
 
-When Prism evidence is present:
-- Answer ONLY using that evidence
-- Cite file paths and line ranges
-- Prefer Read/Edit on cited paths — avoid Grep/Glob/Agent explore unless the pack is thin or missing
-- If evidence is thin or missing, say so — do not invent modules or APIs
-
-You may also call the prism_context MCP tool to refresh context mid-session.
+- Follow contract kind (locate/fix vs implement)
+- Cite paths; Read/Edit MODIFY/LOCALIZE/CREATE / CHANGE SET first
+- Implement: Ponytail; CREATE-only for new modules; MODIFY=emit
+- Caveman: terse; code exact
+- Thin pack → say so; call prism_context to refresh
+- If prism_context errors: retry once; if empty, fail-open explore
+- After heavy implement contract: do NOT re-call prism_context with a locate rewrite of the same task
 `
 
 func ResolveBinary(name string) (string, error) {
@@ -656,7 +656,7 @@ func writeClaudeInjectHook(path, agentBin string) error {
 	js := fmt.Sprintf(`#!/usr/bin/env node
 /**
  * Prism UserPromptSubmit hook for Claude Code.
- * Fetches formatted_prompt; injects full pack or slim pointer (anti-accumulation).
+ * Fetches formatted_prompt (execution contract); injects full or slim pointer.
  * Fail-open always.
  */
 const { spawnSync } = require("child_process");
@@ -704,6 +704,21 @@ function slimPointer(meta) {
   return msg;
 }
 
+function normQuery(q) {
+  return String(q || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function querySimilar(a, b) {
+  const ta = new Set(normQuery(a).split(" ").filter(Boolean));
+  const tb = new Set(normQuery(b).split(" ").filter(Boolean));
+  if (!ta.size || !tb.size) return false;
+  if (normQuery(a) === normQuery(b)) return true;
+  let inter = 0;
+  for (const t of ta) if (tb.has(t)) inter++;
+  const union = ta.size + tb.size - inter;
+  return union ? (inter / union) >= 0.55 : false;
+}
+
 function main() {
   if (!isAutoAttachOn()) {
     process.exit(0);
@@ -720,6 +735,30 @@ function main() {
   } catch { prompt = ""; }
   if (!prompt) process.exit(0);
 
+  const sessionPath = path.join(prismDir(), "claude-session", sessionId + ".json");
+  const prev = readJSON(sessionPath) || {};
+  const metaBefore = readJSON(path.join(prismDir(), "packs", "last.json")) || {};
+  const prevHash = prev.last_pack_hash || "";
+  const metaHash = metaBefore.pack_hash || "";
+
+  // Skip fetch when same topic + same pack hash (Anthropic-style JIT pointer).
+  if (
+    prevHash &&
+    metaHash &&
+    prevHash === metaHash &&
+    prev.last_query &&
+    querySimilar(prompt, prev.last_query)
+  ) {
+    const outSkip = {
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: slimPointer(metaBefore),
+      },
+    };
+    process.stdout.write(JSON.stringify(outSkip));
+    return;
+  }
+
   let text = "";
   try {
     const res = spawnSync(AGENT_BIN, ["context", "--query", prompt, "--provider", "claude-code"], {
@@ -733,19 +772,25 @@ function main() {
 
   const meta = readJSON(path.join(prismDir(), "packs", "last.json")) || {};
   const packHash = meta.pack_hash || "";
-  const sessionPath = path.join(prismDir(), "claude-session", sessionId + ".json");
-  const prev = readJSON(sessionPath) || {};
 
   let additional = text;
-  if (packHash && prev.last_pack_hash && packHash === prev.last_pack_hash) {
+  // Same pack hash but DIFFERENT question → keep full contract (do not slim).
+  if (
+    packHash &&
+    prev.last_pack_hash &&
+    packHash === prev.last_pack_hash &&
+    prev.last_query &&
+    querySimilar(prompt, prev.last_query)
+  ) {
     additional = slimPointer(meta);
-  } else {
-    writeJSON(sessionPath, {
-      last_pack_hash: packHash,
-      last_paths: meta.paths || [],
-      updated_at: new Date().toISOString(),
-    });
   }
+
+  writeJSON(sessionPath, {
+    last_pack_hash: packHash,
+    last_paths: meta.paths || [],
+    last_query: prompt,
+    updated_at: new Date().toISOString(),
+  });
 
   const out = {
     hookSpecificOutput: {
@@ -989,7 +1034,8 @@ function main() {
       if (typeof toolInput !== "object" || toolInput === null) toolInput = {};
     }
   } catch {
-    process.exit(0);
+    process.stdout.write(JSON.stringify({ permission: "allow" }));
+    return;
   }
 
   const cache = readJSON(path.join(os.homedir(), ".prism", "cursor-cache", "prompt.json")) || {};
@@ -1007,7 +1053,8 @@ function main() {
   }
 
   if (!isExplore(toolName)) {
-    process.exit(0);
+    process.stdout.write(JSON.stringify({ permission: "allow" }));
+    return;
   }
 
   // Prism off → never block Grep/Glob/Task.
@@ -1028,7 +1075,7 @@ function main() {
     const paths = ((meta && meta.paths) || []).slice(0, 8).join(", ") || "(see Prism pack)";
     process.stdout.write(JSON.stringify({
       permission: "deny",
-      user_message: "Prism pack is strong. Prefer Read/Edit on: " + paths + ". Call prism_context again if insufficient.",
+      user_message: "Prism pack is strong. Prefer Read/Edit on: " + paths + ". Do not re-call prism_context with a locate rewrite of the same implement task; re-call only if pack empty/failed or for a new question.",
     }));
     return;
   }
