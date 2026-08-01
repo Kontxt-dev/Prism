@@ -51,12 +51,37 @@ Delivery remains the MCP tool result (not a pasted prompt block like the browser
 
 | Check | Expected |
 |-------|----------|
-| Claude turn 1 with attach on | Full Prism block in context |
+| Claude turn 1 with attach on | Full Prism **execution contract** in context (`formatted_prompt`) |
 | Claude turn 2 same topic | Slim “pack unchanged” pointer |
 | Claude Grep after strong pack | Denied with path hint |
-| Cursor `prism_context` | Query matches user text (not explore plan) |
+| Cursor `prism_context` | Query matches user text; result includes `contract_kind` + contract text |
 | Cursor Grep before Prism | Denied — call `prism_context` first |
 | Cursor Grep after weak pack | Allowed |
+| Cursor `preToolUse` non-explore / parse fail | Always stdout JSON `{permission:"allow"}` (never empty) |
+| Locate query (“where is X”) | `contract_kind=locate` — evidence-first RULES + LOCALIZE |
+| Implement query (“add feature Y”) | `contract_kind=implement_new` — heavy_architect: APPROACH + CREATE + EMIT |
+| Cursor locate / tiny fix | `contract_profile=slim` |
+| Cursor implement medium+ | `contract_profile=heavy_architect` (3–8k tok; hard cap ~10k) |
+| Cursor fix medium | `contract_profile=heavy_fix` |
+| Grill / conf < 0.55 | `contract_profile=full` |
+| Greenfield CREATE | Non-empty CREATE (candidates may be `?path`); never empty when needs_create |
+| Twin CHANGE SET | Evidence-sized create/emit/read/test — role budgets (emit≤8); never EMIT README/md/demos/admin; CREATE = sibling of pack seed (any repo); behavior twin prefers evaluator/enforce/handlers |
+| Hybrid inject | TWIN + CHANGE SET + SKELETONS + EXEMPLAR SNIPPETS (code only); host Reads listed paths before Grep |
+| After heavy implement | Do not re-call prism_context with a locate rewrite of the same task |
+| Sessions UI | `/app/sessions` → session detail → **Injected prompt** tab (exact `formatted_prompt`, Copy) |
+| Example user ask | `Implement risk scoring & adaptive policies… Prefer extending existing policy/consent/enforcement; add tests like neighboring policy tests.` |
+| Host tool tokens | Target ≤ −50% Grep/Glob/Explore vs skinny-digest baseline on implement fixtures |
+| MODIFY | Emit/wire only — demos/metrics/admin demoted to READ unless queried |
+| Architect LLM timeout | Heuristic heavy plan still injected (never block) |
+| `prism_context` tool error | Retry once; if empty, fail-open explore |
+| Claude turn-2 same topic + same pack_hash | Skip fetch → slim pointer (query fingerprint gate) |
+| Claude different query same pack_hash | Full contract (no false slim) |
+| Strong explore gate | confidence ≥ 0.65 and answerable |
+| `POST /api/v1/control/compose` | Returns intent, spec, anchors, formatted_prompt, create_count, architect_llm_ms |
+| `POST /api/v1/control/review-diff` | Returns delete_candidates / overbuild_score; optional decisions → session memory |
+| Server pack cache | Same project+query+mode+profile+intent (+ pack_hash) within TTL reuses compose |
+| CI SLOs | `empty_create_on_greenfield==0`; invented_modify_rate < 0.05; see `backend/tests/fixtures/control_goldens/slo_notes.md` |
+| Host tool tokens | Target ≤ −50% Grep/Glob/Read vs skinny-digest baseline on implement fixtures |
 | `auto_attach=false` | Empty MCP / no inject; Grep/Glob/Task/Explore gates **allow** (hooks read `settings.json`) |
 
 Re-click **Enable Cursor** / **Enable Claude Code** after upgrading the agent so hook scripts and rules regenerate.
