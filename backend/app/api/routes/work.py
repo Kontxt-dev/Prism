@@ -30,7 +30,7 @@ from app.work.adapters.jira.webhooks import JiraWebhookHandler
 from app.work.binding_service import BindingService
 from app.work.feedback import FeedbackFlywheel
 from app.work.permissions import PermissionFilter
-from app.work.recall.service import WorkRecallService
+from app.work.recall.live_snapshot import JiraLiveSnapshotService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/projects", tags=["work-context"])
@@ -164,7 +164,7 @@ async def get_context_snapshot(
         from app.core.exceptions import NotFoundError
 
         raise NotFoundError("Project", str(project_id))
-    recall = WorkRecallService(session)
+    recall = JiraLiveSnapshotService(session)
     snapshot = await recall.build_snapshot(
         project_id,
         user_id=str(current_user.id),
