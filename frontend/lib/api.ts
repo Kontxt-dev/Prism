@@ -901,6 +901,29 @@ export interface GptSessionDetail {
       }>;
     };
     instructions?: string;
+    formatted_prompt?: string;
+    contract_profile?: string;
+    contract_kind?: string;
+    create_count?: number;
+    architect_source?: string;
+    architect_llm_ms?: number;
+    validation_repairs?: number;
+    needs_create?: boolean;
+    uncovered?: boolean;
+    pack_hash?: string;
+    twin?: {
+      kind?: string;
+      label?: string;
+      why?: string;
+      seeds?: string[];
+    };
+    change_set?: {
+      twin_kind?: string;
+      twin_label?: string;
+      count?: number;
+      roles?: Record<string, number>;
+      paths?: Array<{ path?: string; role?: string; why?: string }>;
+    };
   } | null;
   facts?: GptSessionFact[];
 }

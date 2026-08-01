@@ -87,7 +87,7 @@ function SessionCard({
       <p className="text-[11px] text-ink-muted">
         {new Date(session.created_at).toLocaleString()}
         {session.completed_at ? ` → completed ${new Date(session.completed_at).toLocaleString()}` : ""}
-        <span className="ml-2 text-ink-faint">Click for evidence & facts</span>
+        <span className="ml-2 text-ink-faint">Click for evidence & injected prompt</span>
       </p>
     </button>
   );
@@ -104,6 +104,9 @@ function SessionDetailPanel({
   onClose: () => void;
   loading: boolean;
 }) {
+  const [tab, setTab] = useState<"evidence" | "inject">("evidence");
+  const [copied, setCopied] = useState(false);
+
   if (!detail && !loading) return null;
   const symbols = detail?.retrieved_context?.symbols ?? [];
   const warnings = detail?.retrieved_context?.warnings ?? [];
@@ -117,10 +120,29 @@ function SessionDetailPanel({
     [];
   const diagnostics = detail?.retrieved_context?.retrieval_trace?.channel_diagnostics ?? [];
   const answerable = detail?.retrieved_context?.answerability?.answerable;
+  const inject = detail?.retrieved_context?.formatted_prompt ?? "";
+  const profile = detail?.retrieved_context?.contract_profile;
+  const contractKind = detail?.retrieved_context?.contract_kind;
+  const twin = detail?.retrieved_context?.twin;
+  const changeSet = detail?.retrieved_context?.change_set;
+  const createCount = detail?.retrieved_context?.create_count;
+  const architectSource = detail?.retrieved_context?.architect_source;
+  const approxTok = inject ? Math.max(1, Math.round(inject.length / 4)) : 0;
+
+  const copyInject = async () => {
+    if (!inject) return;
+    try {
+      await navigator.clipboard.writeText(inject);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* ignore */
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/30 p-4 backdrop-blur-[1px]">
-      <div className="flex h-full w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-xl">
+      <div className="flex h-full w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-xl">
         <div className="flex items-center justify-between border-b border-line px-5 py-4">
           <div>
             <p className="text-sm font-medium text-ink">Session detail</p>
@@ -130,9 +152,74 @@ function SessionDetailPanel({
             <X className="h-4 w-4" />
           </Button>
         </div>
+        <div className="flex gap-2 border-b border-line px-5 pt-3">
+          <button
+            type="button"
+            onClick={() => setTab("evidence")}
+            className={cn(
+              "rounded-t-lg px-3 py-2 text-xs font-medium",
+              tab === "evidence" ? "bg-surface-2 text-ink" : "text-ink-muted hover:text-ink",
+            )}
+          >
+            Evidence
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("inject")}
+            className={cn(
+              "rounded-t-lg px-3 py-2 text-xs font-medium",
+              tab === "inject" ? "bg-surface-2 text-ink" : "text-ink-muted hover:text-ink",
+            )}
+          >
+            Injected prompt
+          </button>
+        </div>
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
           {loading || !detail ? (
             <div className="skeleton h-40 rounded-xl" />
+          ) : tab === "inject" ? (
+            <>
+              <p className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[11px] leading-relaxed text-ink-soft">
+                Tip: Prefer “Implement …” plus the seam to extend. Example: Implement risk scoring
+                &amp; adaptive policies… Prefer extending existing policy/consent/enforcement; add
+                tests like neighboring policy tests.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-muted">
+                {profile && <span className="badge-muted">{profile}</span>}
+                {contractKind && <span className="badge-muted">{contractKind}</span>}
+                {typeof createCount === "number" && (
+                  <span className="badge-muted">create {createCount}</span>
+                )}
+                {architectSource && <span className="badge-muted">{architectSource}</span>}
+                {twin?.kind && (
+                  <span className="badge-muted">
+                    twin {twin.kind}
+                    {twin.label ? `:${twin.label}` : ""}
+                  </span>
+                )}
+                {typeof changeSet?.count === "number" && (
+                  <span className="badge-muted">change set {changeSet.count}</span>
+                )}
+                {inject && (
+                  <span className="badge-muted">
+                    {inject.length} chars · ~{approxTok} tok
+                  </span>
+                )}
+                <Button variant="subtle" size="sm" onClick={() => void copyInject()} disabled={!inject}>
+                  {copied ? "Copied" : "Copy"}
+                </Button>
+              </div>
+              {inject ? (
+                <pre className="max-h-[70vh] overflow-auto whitespace-pre-wrap rounded-xl border border-line bg-surface-2 p-4 font-mono text-[11px] leading-relaxed text-ink">
+                  {inject}
+                </pre>
+              ) : (
+                <p className="text-sm text-ink-muted">
+                  No injected prompt stored for this session. Re-run prism_context / get context after
+                  upgrading the backend to capture the exact contract.
+                </p>
+              )}
+            </>
           ) : (
             <>
               <div>
