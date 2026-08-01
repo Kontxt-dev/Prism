@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	// StrongMinConfidence matches backend is_low_confidence threshold (0.45).
-	StrongMinConfidence = 0.45
+	// StrongMinConfidence: raise gate bar so mediocre packs do not block explore.
+	StrongMinConfidence = 0.65
 	// StrongTTL is how long a strong pack may gate explore tools.
 	StrongTTL = 10 * time.Minute
 	maxPaths  = 12
@@ -60,8 +60,8 @@ func HashText(s string) string {
 }
 
 // ComputeStrong implements the locked heuristic:
-// confidence >= 0.45 AND answerable==true when answerability is present;
-// else confidence >= 0.45 alone.
+// confidence >= 0.65 AND answerable==true when answerability is present;
+// else confidence >= 0.65 alone.
 func ComputeStrong(confidence float64, answerable *bool) bool {
 	if confidence < StrongMinConfidence {
 		return false

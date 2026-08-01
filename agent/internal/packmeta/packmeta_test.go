@@ -20,10 +20,13 @@ func TestComputeStrong(t *testing.T) {
 		want       bool
 	}{
 		{"low_conf", 0.3, &yes, false},
-		{"high_no_answer", 0.5, nil, true},
-		{"high_answerable", 0.5, &yes, true},
+		{"high_no_answer", 0.7, nil, true},
+		{"high_answerable", 0.7, &yes, true},
 		{"high_unanswerable", 0.9, &no, false},
-		{"edge_045", 0.45, nil, true},
+		{"edge_065", 0.65, nil, true},
+		{"below_065", 0.649, nil, false},
+		{"mid_050", 0.50, &yes, false},
+		{"edge_045", 0.45, nil, false},
 		{"below_045", 0.449, nil, false},
 	}
 	for _, tc := range cases {
