@@ -165,6 +165,12 @@ async def call_tool(
                 "work_items": result.get("work_items") or [],
                 "pack": result.get("pack"),
                 "formatted_prompt": result.get("formatted_prompt") or "",
+                "intent": result.get("intent"),
+                "spec": result.get("spec"),
+                "anchors": result.get("anchors"),
+                "contract_kind": result.get("contract_kind"),
+                "needs_grill": bool(result.get("needs_grill")),
+                "grill_questions": result.get("grill_questions") or [],
             },
         }
 

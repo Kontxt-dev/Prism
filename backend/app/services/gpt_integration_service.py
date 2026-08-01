@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.context.assembler import ContextAssembler
 from app.context.prompt_formatter import format_context_block
+from app.control.orchestrator import compose_from_assembler
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.db.models.chatbot_session import ChatbotSession
@@ -82,13 +83,58 @@ class GPTIntegrationService:
         project = await self.resolve_project(
             user_id, project_id=project_id, project_name=project_name
         )
-        assembled = await self._assembler.assemble(
+        llm = None
+        try:
+            from app.infrastructure.llm_gateway import get_llm_gateway
+
+            llm = get_llm_gateway()
+        except Exception:  # noqa: BLE001 — optional LLM for triage/spec
+            llm = None
+
+        assembled, contract = await compose_from_assembler(
+            assembler=self._assembler,
             user_id=user_id,
             project_id=project.id,
             query=query,
             limit=limit,
             db_session=self._db,
+            llm=llm,
+            project_name=project.name,
+            provider=provider,
+            query_service=self._query,
         )
+
+        retrieved = assembled.to_retrieved_context()
+        formatted = contract.get("formatted_prompt") or format_context_block(
+            project_name=project.name,
+            symbols=assembled.symbols,
+            memories=assembled.memories,
+            work_items=assembled.work_items,
+            warnings=assembled.warnings,
+            confidence=assembled.confidence,
+            query_class=assembled.query_class,
+            pack=assembled.pack,
+            answerability=assembled.answerability,
+            instructions=assembled.instructions,
+        )
+        retrieved["intent"] = contract.get("intent")
+        retrieved["contract_kind"] = contract.get("contract_kind")
+        retrieved["spec"] = contract.get("spec")
+        retrieved["needs_grill"] = contract.get("needs_grill")
+        retrieved["control_confidence"] = contract.get("confidence")
+        retrieved["contract_profile"] = contract.get("contract_profile")
+        retrieved["create_count"] = contract.get("create_count")
+        retrieved["architect_llm_ms"] = contract.get("architect_llm_ms")
+        retrieved["architect_source"] = contract.get("architect_source")
+        retrieved["validation_repairs"] = contract.get("validation_repairs")
+        retrieved["cache_hit"] = contract.get("cache_hit")
+        retrieved["pack_hash"] = contract.get("pack_hash")
+        retrieved["formatted_prompt"] = formatted
+        retrieved["needs_create"] = contract.get("needs_create")
+        retrieved["uncovered"] = contract.get("uncovered")
+        retrieved["twin"] = contract.get("twin")
+        retrieved["change_set"] = contract.get("change_set")
+        retrieved["anchors"] = contract.get("anchors")
 
         session = await self._sessions.add(
             ChatbotSession(
@@ -97,7 +143,7 @@ class GPTIntegrationService:
                 provider=provider,
                 external_conversation_id=external_conversation_id,
                 query_text=query,
-                retrieved_context=assembled.to_retrieved_context(),
+                retrieved_context=retrieved,
                 status="open",
             )
         )
@@ -116,33 +162,48 @@ class GPTIntegrationService:
                 p.get("file_path")
                 for p in ((assembled.pack or {}).get("primary_evidence") or [])[:8]
             ],
+            contract_kind=contract.get("contract_kind"),
+            intent_kind=(contract.get("intent") or {}).get("kind"),
+            retrieval_mode=contract.get("retrieval_mode"),
+            contract_profile=contract.get("contract_profile"),
+            create_count=int(contract.get("create_count") or 0),
+            architect_llm_ms=int(contract.get("architect_llm_ms") or 0),
+            cache_hit=bool(contract.get("cache_hit")),
+            validation_repairs=int(contract.get("validation_repairs") or 0),
+            twin_kind=(contract.get("twin") or {}).get("kind"),
+            change_set_count=(contract.get("change_set") or {}).get("count"),
         )
-        formatted = format_context_block(
-            project_name=project.name,
-            symbols=assembled.symbols,
-            memories=assembled.memories,
-            work_items=assembled.work_items,
-            warnings=assembled.warnings,
-            confidence=assembled.confidence,
-            query_class=assembled.query_class,
-            pack=assembled.pack,
-            answerability=assembled.answerability,
-            instructions=assembled.instructions,
-        )
+        warnings = list(assembled.warnings or [])
+        warnings.extend(contract.get("grounding_warnings") or [])
         return {
             "session": session,
             "project": project,
             "symbols": assembled.symbols,
             "memories": assembled.memories,
             "work_items": assembled.work_items,
-            "warnings": assembled.warnings,
-            "confidence": assembled.confidence,
+            "warnings": warnings,
+            "confidence": float(contract.get("confidence") or assembled.confidence),
             "query_class": assembled.query_class,
             "pack": assembled.pack,
             "instructions": assembled.instructions,
             "answerability": assembled.answerability,
             "retrieval_trace": assembled.retrieval_trace,
             "formatted_prompt": formatted,
+            "intent": contract.get("intent"),
+            "spec": contract.get("spec"),
+            "anchors": contract.get("anchors"),
+            "contract_kind": contract.get("contract_kind"),
+            "needs_grill": contract.get("needs_grill"),
+            "grill_questions": contract.get("grill_questions") or [],
+            "contract_profile": contract.get("contract_profile"),
+            "cache_hit": bool(contract.get("cache_hit")),
+            "create_count": int(contract.get("create_count") or 0),
+            "architect_llm_ms": int(contract.get("architect_llm_ms") or 0),
+            "architect_source": contract.get("architect_source"),
+            "validation_repairs": int(contract.get("validation_repairs") or 0),
+            "needs_create": bool(contract.get("needs_create")),
+            "uncovered": bool(contract.get("uncovered")),
+            "pack_hash": contract.get("pack_hash"),
         }
 
     async def complete_session(
@@ -150,20 +211,33 @@ class GPTIntegrationService:
         user_id: UUID,
         session_id: UUID,
         response_summary: str,
+        *,
+        decisions: list[str] | None = None,
     ) -> ChatbotSession:
         session = await self._sessions.get_by_id_for_user(session_id, user_id)
         if session is None:
             raise NotFoundError("ChatbotSession", str(session_id))
-        session.response_summary = response_summary
+        summary = response_summary
+        if decisions:
+            summary = (summary + "\nDecisions: " + "; ".join(decisions[:12])).strip()
+        session.response_summary = summary
         session.status = "completed"
         session.completed_at = datetime.now(UTC)
         session.sync_method = "auto"
+        # SpecStory: stash decisions on retrieved_context for memory extractors
+        ctx = dict(session.retrieved_context or {})
+        if decisions:
+            ctx["decisions"] = list(decisions)[:20]
+        if contract_bits := ctx.get("intent"):
+            ctx.setdefault("intent", contract_bits)
+        session.retrieved_context = ctx
         await self._sessions.session.flush()
         logger.info(
             "gpt.session.completed",
             user_id=str(user_id),
             session_id=str(session_id),
             sync_method="auto",
+            decision_count=len(decisions or []),
         )
         if self._memory:
             await self._memory.index_session(session)

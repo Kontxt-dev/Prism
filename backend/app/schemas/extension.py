@@ -66,3 +66,9 @@ class ExtensionContextResponse(BaseModel):
         "If evidence is thin or missing, say so — do not invent modules or APIs."
     )
     formatted_prompt: str = ""
+    intent: dict | None = None
+    spec: dict | None = None
+    anchors: dict | None = None
+    contract_kind: str | None = None
+    needs_grill: bool = False
+    grill_questions: list[str] = Field(default_factory=list)
