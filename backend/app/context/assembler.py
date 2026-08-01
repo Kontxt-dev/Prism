@@ -24,9 +24,12 @@ from app.intelligence.iterative_retrieval import (
     heuristic_answerability,
     merge_iterative_hits,
 )
-from app.intelligence.query_planner import plan_retrieval
+from app.intelligence.query_planner import plan_retrieval, plan_retrieval_for_intent
 from app.intelligence.services import QueryService
 from app.services.chat_memory_service import ChatMemoryService
+from app.control.anchors import ensure_anchor_pack_slots, expand_anchor_hits
+from app.control.llm_policy import should_skip_answerability_judge
+from app.schemas.task_intent import TaskIntent
 
 logger = get_logger(__name__)
 
@@ -104,12 +107,67 @@ class ContextAssembler:
         include_memory: bool = True,
         include_work: bool = True,
         db_session: Any | None = None,
+        retrieval_mode: str | None = None,
+        search_query_override: str | None = None,
+        task_intent: Any | None = None,
+        disabled_channels: set[str] | None = None,
+        max_obligation_searches: int | None = None,
+        skip_listwise: bool = False,
+        skip_judge: bool = False,
+        run_anchor_expansions: bool = False,
     ) -> AssembledContext:
+        from app.control.llm_policy import should_skip_answerability_judge
+
         started = time.perf_counter()
-        plan = plan_retrieval(query)
+        mode = (retrieval_mode or "exact").strip().lower()
+        knobs = None
+        if task_intent is not None:
+            plan, knobs = plan_retrieval_for_intent(
+                query,
+                task_kind=task_intent.kind.value,
+                blast_radius=task_intent.blast_radius.value,
+                retrieval_mode=mode,
+            )
+            disabled = set(knobs.disabled_channels)
+            if knobs.skip_listwise or skip_listwise:
+                disabled.add("listwise")
+            if disabled_channels:
+                disabled |= {c.lower() for c in disabled_channels}
+            pack_budget = int(knobs.pack_token_budget or plan.pack_token_budget or 6000)
+            max_searches = int(
+                max_obligation_searches
+                if max_obligation_searches is not None
+                else knobs.max_obligation_searches
+            )
+            run_anchors = bool(run_anchor_expansions or knobs.run_anchor_expansions)
+            skip_judge_flag = bool(skip_judge or knobs.skip_judge_if_confident)
+            search_mode = knobs.search_mode
+            force_graph = bool(knobs.force_graph)
+            force_map = bool(knobs.force_map)
+        else:
+            plan = plan_retrieval(query)
+            disabled = {c.lower() for c in (disabled_channels or set())}
+            if skip_listwise:
+                disabled.add("listwise")
+            pack_budget = int(plan.pack_token_budget or 6000)
+            if mode == "anchors":
+                pack_budget = max(pack_budget, 4500)
+            max_searches = int(
+                max_obligation_searches
+                if max_obligation_searches is not None
+                else max(1, int(settings.retrieval_obligation_max_searches))
+            )
+            run_anchors = bool(run_anchor_expansions or mode == "anchors")
+            skip_judge_flag = bool(skip_judge)
+            search_mode = "hybrid"
+            force_graph = mode == "anchors"
+            force_map = mode == "anchors"
+
         query_class = plan.classification.query_class.value
         expanded = expand_query_concepts(query)
         search_query = expanded if expanded != query.strip() else query
+        if search_query_override and str(search_query_override).strip():
+            search_query = str(search_query_override).strip()
         llm_plan_ms = 0
         plan_started = time.perf_counter()
         obl_plan = await plan_obligations_hybrid(query, query_class=query_class)
@@ -120,12 +178,17 @@ class ContextAssembler:
             "version": 2,
             "query": query,
             "search_query": search_query,
+            "retrieval_mode": mode,
             "query_class": query_class,
+            "disabled_channels": sorted(disabled),
+            "max_obligation_searches": max_searches,
+            "run_anchor_expansions": run_anchors,
             "obligation_source": obl_plan.source,
             "llm_plan_ms": llm_plan_ms,
             "early_exit": None,
             "forced_pack_slots": 0,
             "pack_tokens_est": 0,
+            "intent_knobs": list(knobs.notes) if knobs else [],
             "obligations": [
                 {
                     "id": o.id,
@@ -142,17 +205,34 @@ class ContextAssembler:
         }
 
         raw_hits = await self._query.search(
-            project_id, search_query, limit=max(limit, 12), mode="hybrid"
+            project_id,
+            search_query,
+            limit=max(limit, 12),
+            mode=search_mode,
+            disabled_channels=disabled or None,
+            force_graph=force_graph,
+            force_map=force_map,
         )
+
+        if run_anchors:
+            raw_hits = await expand_anchor_hits(
+                query_service=self._query,
+                project_id=project_id,
+                query=query,
+                seed_hits=raw_hits,
+                limit=limit,
+                disabled_channels=disabled or None,
+                max_expansions=6,
+                force_graph=force_graph,
+                force_map=force_map,
+            )
 
         reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
 
-        # Per-obligation retrieval: coverage-first (1 term/obligation), then deepen.
         obligation_hits: list[dict[str, Any]] = []
-        max_searches = max(1, int(settings.retrieval_obligation_max_searches))
         if llm_plan_ms:
-            max_searches = max(4, max_searches // 2)
-        if settings.retrieval_obligation_loop_enabled and obl_plan.obligations:
+            max_searches = max(2, min(max_searches, max(max_searches // 2, 2)))
+        if settings.retrieval_obligation_loop_enabled and obl_plan.obligations and max_searches > 0:
             obligation_queries = obl_plan.all_search_queries(
                 limit_per=2, coverage_first=True
             )[:max_searches]
@@ -162,7 +242,13 @@ class ContextAssembler:
                 if time.perf_counter() - started > (settings.retrieval_llm_budget_ms / 1000.0) * 0.55:
                     break
                 more = await self._query.search(
-                    project_id, oq, limit=max(8, limit // 2), mode="hybrid"
+                    project_id,
+                    oq,
+                    limit=max(8, limit // 2),
+                    mode=search_mode,
+                    disabled_channels=disabled or None,
+                    force_graph=force_graph,
+                    force_map=force_map,
                 )
                 for hit in more:
                     channels = set(hit.get("match_channels") or [])
@@ -189,13 +275,40 @@ class ContextAssembler:
             project_id,
             query,
             primary_hits,
-            token_budget=plan.pack_token_budget,
+            token_budget=pack_budget,
             definition_hits=definition_hits,
             obligation_plan=obl_plan,
         )
-        answer = await self._judge(
-            query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+        if run_anchors:
+            pack = ensure_anchor_pack_slots(pack)
+            trace["forced_pack_slots"] = int(
+                (pack.get("coverage") or {}).get("forced_anchor_slots") or 0
+            )
+
+        prelim_conf, _ = score_pack_confidence(
+            primary_hits,
+            pack=pack,
+            query=query,
+            answerability=None,
         )
+        if should_skip_answerability_judge(
+            intent=task_intent,
+            query_class=query_class,
+            confidence=prelim_conf,
+            knobs_skip=skip_judge_flag,
+        ):
+            answer = {
+                "answerable": prelim_conf >= 0.7,
+                "missing_entities": [],
+                "followup_searches": [],
+                "source": "skip_judge_policy",
+                "hop_ratio": 1.0,
+            }
+            trace["early_exit"] = "skip_judge_policy"
+        else:
+            answer = await self._judge(
+                query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+            )
         pack = self._apply_coverage(pack, answer)
         confidence, conf_warnings = score_pack_confidence(
             primary_hits,
@@ -206,7 +319,6 @@ class ContextAssembler:
         soft_retried = False
         rounds_used = 0
         llm_budget_ms = settings.retrieval_llm_budget_ms
-        # Reserve budget spent on obligation LLM planning.
         if llm_plan_ms:
             llm_budget_ms = max(4000, llm_budget_ms - llm_plan_ms)
         deadline = started + (llm_budget_ms / 1000.0)
@@ -216,8 +328,6 @@ class ContextAssembler:
             if settings.retrieval_answerability_enabled
             else 0
         )
-        # Early-exit: skip iterative rounds when already answerable + confident,
-        # or hop coverage is already strong.
         hop_ratio = float(answer.get("hop_ratio") or 0.0)
         if settings.retrieval_early_exit_enabled and (
             (
@@ -225,8 +335,10 @@ class ContextAssembler:
                 and not is_low_confidence(confidence)
             )
             or (hop_ratio >= 0.85 and not is_low_confidence(confidence))
+            or trace.get("early_exit") == "skip_judge_policy"
         ):
-            trace["early_exit"] = "round0_sufficient"
+            if not trace.get("early_exit"):
+                trace["early_exit"] = "round0_sufficient"
             max_rounds = 0
 
         while (
@@ -242,7 +354,6 @@ class ContextAssembler:
                 missing_entities=list(answer.get("missing_entities") or []),
                 followup_searches=list(answer.get("followup_searches") or []),
             )
-            # Always prefer sanitized obligation follow-ups.
             expansions = sanitize_search_terms(expansions, limit=6) or expansions
             if not expansions:
                 terms = sanitize_search_terms(expansion_terms(query), limit=4)
@@ -253,7 +364,13 @@ class ContextAssembler:
                 if time.perf_counter() >= deadline:
                     break
                 more = await self._query.search(
-                    project_id, expansion, limit=max(limit, 12), mode="hybrid"
+                    project_id,
+                    expansion,
+                    limit=max(limit, 12),
+                    mode=search_mode,
+                    disabled_channels=disabled or None,
+                    force_graph=force_graph,
+                    force_map=force_map,
                 )
                 secondary.extend(more)
 
@@ -283,7 +400,7 @@ class ContextAssembler:
                 project_id,
                 query,
                 primary_hits,
-                token_budget=plan.pack_token_budget,
+                token_budget=pack_budget,
                 definition_hits=definition_hits,
                 obligation_plan=obl_plan,
             )
@@ -328,7 +445,13 @@ class ContextAssembler:
             )
             if retry_q.lower() != search_query.lower():
                 retry_hits = await self._query.search(
-                    project_id, retry_q, limit=max(limit, 12), mode="hybrid"
+                    project_id,
+                    retry_q,
+                    limit=max(limit, 12),
+                    mode=search_mode,
+                    disabled_channels=disabled or None,
+                    force_graph=force_graph,
+                    force_map=force_map,
                 )
                 if retry_hits:
                     merged = merge_iterative_hits(
@@ -343,7 +466,7 @@ class ContextAssembler:
                         project_id,
                         query,
                         primary_hits,
-                        token_budget=plan.pack_token_budget,
+                        token_budget=pack_budget,
                         definition_hits=definition_hits,
                         obligation_plan=obl_plan,
                     )
