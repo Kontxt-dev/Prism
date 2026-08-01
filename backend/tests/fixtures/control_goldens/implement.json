@@ -1,0 +1,4 @@
+[
+  {"query": "Add review-diff wiring for decisions", "expect_create_or_modify": true},
+  {"query": "Implement digest contract profile for Cursor", "expect_ponytail": true}
+]

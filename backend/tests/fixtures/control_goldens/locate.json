@@ -1,0 +1,7 @@
+[
+  {"query": "Where is ContextAssembler.assemble defined?", "gold_paths": ["backend/app/context/assembler.py"]},
+  {"query": "Find GPTIntegrationService get_context", "gold_paths": ["backend/app/services/gpt_integration_service.py"]},
+  {"query": "Locate plan_retrieval_for_intent", "gold_paths": ["backend/app/intelligence/query_planner.py"]},
+  {"query": "Where does ground_change_plan live?", "gold_paths": ["backend/app/control/change_plan.py"]},
+  {"query": "Find compose_contract function", "gold_paths": ["backend/app/control/contracts.py"]}
+]

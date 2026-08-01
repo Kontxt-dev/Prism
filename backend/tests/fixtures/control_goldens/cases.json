@@ -1,0 +1,14 @@
+[
+  {"query": "Where is GPTIntegrationService.get_context?", "expected_kind": "locate", "expected_contract": "locate"},
+  {"query": "Find the file that owns Cursor preToolUse hooks", "expected_kind": "locate", "expected_contract": "locate"},
+  {"query": "Explain how ContextAssembler packs evidence", "expected_kind": "explain", "expected_contract": "locate"},
+  {"query": "Fix empty stdout in cursor-pretool when tool is not Grep", "expected_kind": "fix", "expected_contract": "fix"},
+  {"query": "Bug: preToolUse process.exit without JSON", "expected_kind": "fix", "expected_contract": "fix"},
+  {"query": "Add a review-diff endpoint for overbuild cleanup", "expected_kind": "implement_new", "expected_contract": "implement_new"},
+  {"query": "Implement Ponytail policy injection into contracts", "expected_kind": "implement_new", "expected_contract": "implement_new"},
+  {"query": "Create an intent triage module with golden tests", "expected_kind": "implement_new", "expected_contract": "implement_new"},
+  {"query": "Refactor contracts out of prompt_formatter", "expected_kind": "refactor", "expected_contract": "implement_new"},
+  {"query": "Write pytest coverage for change_plan grounding", "expected_kind": "test", "expected_contract": "implement_new"},
+  {"query": "Document control compose API in MCP.md", "expected_kind": "docs", "expected_contract": "docs"},
+  {"query": "Bump CI workflow dependency versions", "expected_kind": "chore", "expected_contract": "chore"}
+]

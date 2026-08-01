@@ -1,0 +1,58 @@
+[
+  {
+    "id": "greenfield_slack_alerts",
+    "query": "Add Slack and PagerDuty webhook alerts for real-time security events",
+    "expected_kind": "implement_new",
+    "expect_create_nonempty": true,
+    "expect_profile_cursor": "heavy_architect",
+    "expect_approach": true,
+    "pack": {
+      "primary_evidence": [
+        {
+          "file_path": "backend/token_service/app/services/billing_service.py",
+          "qualified_name": "BillingService",
+          "start_line": 1,
+          "end_line": 40,
+          "chunk_text": "class BillingService: ..."
+        },
+        {
+          "file_path": "demos/prometheus_metrics.py",
+          "qualified_name": "metrics",
+          "chunk_text": "demo metrics"
+        }
+      ],
+      "related_evidence": [
+        {
+          "file_path": "apps/admin/components/QuickstartOverlay.tsx",
+          "chunk_text": "overlay"
+        }
+      ],
+      "definitions": [],
+      "repository_map": [
+        {"file_path": "backend/token_service/app/api/router.py"}
+      ]
+    },
+    "demote_paths": ["demos/prometheus_metrics.py", "apps/admin/components/QuickstartOverlay.tsx"]
+  },
+  {
+    "id": "greenfield_phrasing_a",
+    "query": "Please implement a production-ready Slack webhook notifier for outbound alerts",
+    "expected_kind": "implement_new",
+    "expect_create_nonempty": true,
+    "expect_stable_with": "greenfield_phrasing_b"
+  },
+  {
+    "id": "greenfield_phrasing_b",
+    "query": "Add Slack webhook notifier for outbound alerts",
+    "expected_kind": "implement_new",
+    "expect_create_nonempty": true,
+    "expect_stable_with": "greenfield_phrasing_a"
+  },
+  {
+    "id": "locate_slim",
+    "query": "Where is BillingService defined?",
+    "expected_kind": "locate",
+    "expect_profile_cursor": "slim",
+    "expect_create_nonempty": false
+  }
+]

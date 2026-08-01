@@ -1,0 +1,4 @@
+[
+  {"query": "Where is ContextAssembler?", "false_paths": ["frontend/app/page.tsx", "docs/marketing.md"], "note": "docs/landing should not dominate"},
+  {"query": "Fix cursor preToolUse empty JSON", "false_paths": ["frontend/package.json", "README.md"]}
+]
