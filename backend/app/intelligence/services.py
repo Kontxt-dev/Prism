@@ -1334,6 +1334,8 @@ class QueryService:
         mode: str = "hybrid",
         disabled_channels: set[str] | None = None,
         channel_weights: dict[str, float] | None = None,
+        force_graph: bool = False,
+        force_map: bool = False,
     ) -> list[dict[str, Any]]:
         from app.intelligence.iterative_retrieval import (
             build_expansion_queries,
@@ -1355,6 +1357,8 @@ class QueryService:
             mode=mode,
             disabled_channels=disabled_channels,
             channel_weights=channel_weights,
+            force_graph=force_graph,
+            force_map=force_map,
         )
         classification = plan.classification
         from app.config import settings
