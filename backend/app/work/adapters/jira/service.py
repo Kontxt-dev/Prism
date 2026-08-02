@@ -458,9 +458,23 @@ class JiraService:
         return all_comments
 
     def _format_jql_cursor(self, cursor: str) -> str:
-        """Normalize Jira updated timestamp for JQL comparisons."""
-        normalized = cursor.replace("+0000", "+00:00").replace("Z", "+00:00")
-        return normalized
+        """Convert a stored ISO8601 "updated" timestamp into the date/time
+        literal format Jira's JQL parser actually accepts: "yyyy-MM-dd HH:mm".
+        A full ISO8601 string (with seconds/milliseconds/offset, e.g.
+        "2026-07-29T20:57:01.059+1000") is NOT a JQL date Jira recognizes —
+        it's accepted syntactically (200 OK) but silently matches zero
+        issues, which made incremental sync a permanent no-op instead of
+        erroring loudly. A 1-minute buffer is subtracted so an issue updated
+        exactly at the cursor boundary is never missed due to the loss of
+        sub-minute precision.
+        """
+        normalized = cursor.replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return cursor
+        parsed -= timedelta(minutes=1)
+        return parsed.strftime("%Y-%m-%d %H:%M")
 
     @property
     def normalizer(self) -> JiraNormalizer:
