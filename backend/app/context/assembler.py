@@ -160,6 +160,13 @@ class ContextAssembler:
         raw_hits = await self._query.search(
             project_id, search_query, limit=max(limit, 12), mode="hybrid"
         )
+        ticket_hit = _ticket_hit(resolved_work_snapshot)
+        if ticket_hit:
+            # Inject as a real hit (not just into the final symbols list) so
+            # it participates in packing/judging/obligation-grounding — an
+            # obligation looking for the ticket key itself (e.g. "KAN-120")
+            # can only ever be grounded here, never by code search results.
+            raw_hits = [ticket_hit] + raw_hits
 
         reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
 
@@ -356,9 +363,6 @@ class ContextAssembler:
                     search_query = retry_q
 
         symbols = [_compact_symbol(h) for h in primary_hits[: max(limit, 8)]]
-        ticket_symbol = _ticket_summary_symbol(resolved_work_snapshot)
-        if ticket_symbol:
-            symbols = [ticket_symbol] + symbols
         memories: list[dict[str, Any]] = []
         if include_memory and self._memory is not None:
             try:
@@ -907,11 +911,13 @@ def _looks_like_work_query(query: str) -> bool:
 _TICKET_CONTEXT_BODY_CHARS = 600
 
 
-def _ticket_summary_symbol(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Synthetic "symbol" carrying the resolved ticket's title/description, so
-    the extension's existing formatter (which renders any symbol's `code` field
-    as a fenced block) surfaces the ticket's actual content to the model —
-    not just file names biased by it during search."""
+def _ticket_hit(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Synthetic search "hit" carrying the resolved ticket's title/description,
+    shaped like a real QueryService.search() result so it flows through the
+    same packing/judging/obligation-grounding path as any other evidence —
+    not just appended to the final symbols list for display. Without this, an
+    obligation looking for the ticket key itself (e.g. "KAN-120") could never
+    be grounded, since no code search result would ever contain it."""
     if not snapshot:
         return None
     work_context = snapshot.get("work_context") or {}
@@ -925,14 +931,20 @@ def _ticket_summary_symbol(snapshot: dict[str, Any] | None) -> dict[str, Any] | 
     description = body
     if req_text:
         description = f"{description}\n\nRequirements:\n{req_text}" if description else f"Requirements:\n{req_text}"
+    qualified_name = f"{work_key}: {title}" if work_key else title
     return {
-        "qualified_name": f"{work_key}: {title}" if work_key else title,
+        "hit_id": f"ticket:{work_key or title}",
+        "symbol_id": None,
+        "qualified_name": qualified_name,
+        "name": work_key or title,
         "file_path": "jira-ticket",
-        "lines": "-",
+        "chunk_text": description or None,
+        "body_snippet": description or None,
+        "start_line": None,
+        "end_line": None,
         "signature": None,
         "summary": None,
-        "code": description or None,
-        "score": None,
+        "score": 1.0,
         "match_channels": ["work_ticket"],
         "channel_scores": None,
         "kind": "ticket",
