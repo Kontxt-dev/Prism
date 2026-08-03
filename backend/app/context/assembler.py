@@ -106,10 +106,36 @@ class ContextAssembler:
         db_session: Any | None = None,
     ) -> AssembledContext:
         started = time.perf_counter()
+
+        # If the query references a work item (ticket key, or looks like a
+        # work-related question), resolve it *before* building the search
+        # query so retrieval searches on the ticket's real title/description
+        # instead of only the raw chat text (e.g. "KAN-115 implement it" was
+        # otherwise searched literally, missing the ticket's actual content).
+        resolved_work_snapshot: dict[str, Any] | None = None
+        should_resolve_work = (
+            include_work and self._work_recall_factory is not None and db_session is not None
+        )
+        work_key_in_query = _extract_work_key(query) if should_resolve_work else None
+        if should_resolve_work and (work_key_in_query or _looks_like_work_query(query)):
+            try:
+                recall = self._work_recall_factory(db_session)
+                resolved_work_snapshot = await recall.build_snapshot(
+                    project_id,
+                    user_id=str(user_id),
+                    work_key=work_key_in_query,
+                    message=query if not work_key_in_query else None,
+                )
+            except Exception as exc:
+                logger.warning("assembler.work_resolve_failed", error=str(exc))
+
         plan = plan_retrieval(query)
         query_class = plan.classification.query_class.value
         expanded = expand_query_concepts(query)
         search_query = expanded if expanded != query.strip() else query
+        ticket_context_text = _ticket_context_text(resolved_work_snapshot)
+        if ticket_context_text:
+            search_query = f"{search_query} {ticket_context_text}".strip()
         obl_plan = plan_obligations_heuristic(query)
         trace: dict[str, Any] = {
             "version": 2,
@@ -134,6 +160,13 @@ class ContextAssembler:
         raw_hits = await self._query.search(
             project_id, search_query, limit=max(limit, 12), mode="hybrid"
         )
+        ticket_hit = _ticket_hit(resolved_work_snapshot)
+        if ticket_hit:
+            # Inject as a real hit (not just into the final symbols list) so
+            # it participates in packing/judging/obligation-grounding — an
+            # obligation looking for the ticket key itself (e.g. "KAN-120")
+            # can only ever be grounded here, never by code search results.
+            raw_hits = [ticket_hit] + raw_hits
 
         reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
 
@@ -343,7 +376,11 @@ class ContextAssembler:
         if include_work and self._work_recall_factory is not None and db_session is not None:
             try:
                 work_items = await self._fetch_work(
-                    db_session, project_id=project_id, user_id=user_id, query=query
+                    db_session,
+                    project_id=project_id,
+                    user_id=user_id,
+                    query=query,
+                    snapshot=resolved_work_snapshot,
                 )
             except Exception as exc:
                 logger.warning("assembler.work_failed", error=str(exc))
@@ -644,27 +681,29 @@ class ContextAssembler:
         project_id: UUID,
         user_id: UUID,
         query: str,
+        snapshot: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        recall = self._work_recall_factory(db_session)
-        work_key = _extract_work_key(query)
-        if not work_key and not _looks_like_work_query(query):
-            return []
-        snapshot = await recall.build_snapshot(
-            project_id,
-            user_id=str(user_id),
-            work_key=work_key,
-            message=query if not work_key else None,
-        )
+        if snapshot is None:
+            recall = self._work_recall_factory(db_session)
+            work_key = _extract_work_key(query)
+            if not work_key and not _looks_like_work_query(query):
+                return []
+            snapshot = await recall.build_snapshot(
+                project_id,
+                user_id=str(user_id),
+                work_key=work_key,
+                message=query if not work_key else None,
+            )
         items: list[dict[str, Any]] = []
-        entity = snapshot.get("entity") or snapshot.get("anchor") or {}
-        if entity:
+        work_context = snapshot.get("work_context") or {}
+        if work_context.get("title"):
             items.append(
                 {
                     "kind": "work_entity",
-                    "key": entity.get("key") or entity.get("external_id"),
-                    "title": entity.get("title") or entity.get("summary"),
-                    "status": entity.get("status"),
-                    "url": entity.get("url"),
+                    "key": snapshot.get("work_key"),
+                    "title": work_context.get("title"),
+                    "status": work_context.get("status"),
+                    "url": work_context.get("external_url"),
                 }
             )
         for target in (snapshot.get("ranked_targets") or snapshot.get("code_targets") or [])[:3]:
@@ -867,3 +906,62 @@ def _looks_like_work_query(query: str) -> bool:
     q = (query or "").lower()
     needles = ("jira", "ticket", "issue", "sprint", "epic", "story", "bug ", "incident")
     return any(n in q for n in needles)
+
+
+_TICKET_CONTEXT_BODY_CHARS = 600
+
+
+def _ticket_hit(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Synthetic search "hit" carrying the resolved ticket's title/description,
+    shaped like a real QueryService.search() result so it flows through the
+    same packing/judging/obligation-grounding path as any other evidence —
+    not just appended to the final symbols list for display. Without this, an
+    obligation looking for the ticket key itself (e.g. "KAN-120") could never
+    be grounded, since no code search result would ever contain it."""
+    if not snapshot:
+        return None
+    work_context = snapshot.get("work_context") or {}
+    title = work_context.get("title")
+    if not title:
+        return None
+    work_key = snapshot.get("work_key") or ""
+    body = (work_context.get("body_raw") or "").strip()[:1200]
+    requirements = work_context.get("requirements") or []
+    req_text = "\n".join(f"- {r}" for r in requirements[:8])
+    description = body
+    if req_text:
+        description = f"{description}\n\nRequirements:\n{req_text}" if description else f"Requirements:\n{req_text}"
+    qualified_name = f"{work_key}: {title}" if work_key else title
+    return {
+        "hit_id": f"ticket:{work_key or title}",
+        "symbol_id": None,
+        "qualified_name": qualified_name,
+        "name": work_key or title,
+        "file_path": "jira-ticket",
+        "chunk_text": description or None,
+        "body_snippet": description or None,
+        "start_line": None,
+        "end_line": None,
+        "signature": None,
+        "summary": None,
+        "score": 1.0,
+        "match_channels": ["work_ticket"],
+        "channel_scores": None,
+        "kind": "ticket",
+    }
+
+
+def _ticket_context_text(snapshot: dict[str, Any] | None) -> str:
+    """Extract the ticket's real title/requirements/description from a resolved
+    work snapshot, so the primary retrieval search can run on that instead of
+    only the raw chat text (which may be as thin as "KAN-115 implement it")."""
+    if not snapshot:
+        return ""
+    work_context = snapshot.get("work_context") or {}
+    requirements = work_context.get("requirements") or []
+    parts = [
+        work_context.get("title") or "",
+        " ".join(str(r) for r in requirements[:5]),
+        (work_context.get("body_raw") or "")[:_TICKET_CONTEXT_BODY_CHARS],
+    ]
+    return " ".join(p for p in parts if p).strip()

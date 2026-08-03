@@ -1187,7 +1187,11 @@ function ProjectsPageInner() {
             )}
 
             {workspaceTab === "context" && accessToken && (
-              <WorkContextPanel accessToken={accessToken} projectId={selected.id} />
+              <WorkContextPanel
+                accessToken={accessToken}
+                projectId={selected.id}
+                projectName={selected.name}
+              />
             )}
 
             {workspaceTab === "insights" && (

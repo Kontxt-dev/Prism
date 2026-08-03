@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -115,6 +116,7 @@ class WorkEntityRepository(BaseRepository[WorkEntity]):
         project_id: UUID,
         *,
         entity_type: str | None = None,
+        entity_types: Sequence[str] | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[WorkEntity]:
@@ -122,17 +124,23 @@ class WorkEntityRepository(BaseRepository[WorkEntity]):
             WorkEntity.project_id == project_id,
             WorkEntity.tombstoned_at.is_(None),
         )
-        if entity_type:
+        if entity_types:
+            stmt = stmt.where(WorkEntity.entity_type.in_(entity_types))
+        elif entity_type:
             stmt = stmt.where(WorkEntity.entity_type == entity_type)
         stmt = stmt.order_by(WorkEntity.source_updated_at.desc().nullslast()).limit(limit).offset(offset)
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def count_for_project(self, project_id: UUID) -> int:
+    async def count_for_project(
+        self, project_id: UUID, *, entity_types: Sequence[str] | None = None
+    ) -> int:
         stmt = select(func.count()).select_from(WorkEntity).where(
             WorkEntity.project_id == project_id,
             WorkEntity.tombstoned_at.is_(None),
         )
+        if entity_types:
+            stmt = stmt.where(WorkEntity.entity_type.in_(entity_types))
         result = await self._session.execute(stmt)
         return int(result.scalar_one())
 

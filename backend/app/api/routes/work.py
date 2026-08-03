@@ -23,13 +23,14 @@ from app.schemas.work import (
     ProjectBindingResponse,
     RejectRelationRequest,
     WorkEntitySummary,
+    WorkItemListResponse,
 )
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.jira.webhooks import JiraWebhookHandler
 from app.work.binding_service import BindingService
 from app.work.feedback import FeedbackFlywheel
 from app.work.permissions import PermissionFilter
-from app.work.recall.service import WorkRecallService
+from app.work.recall.live_snapshot import JiraLiveSnapshotService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/projects", tags=["work-context"])
@@ -106,33 +107,46 @@ async def trigger_binding_sync(
     return {"job_id": str(job_id), "status": "queued"}
 
 
-@router.get("/{project_id}/work-items", response_model=list[WorkEntitySummary])
+_TICKET_ENTITY_TYPES = ("work_item", "epic")
+
+
+@router.get("/{project_id}/work-items", response_model=WorkItemListResponse)
 async def list_work_items(
     project_id: UUID,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
     current_user: User = Depends(get_current_user),
     project_repo: ProjectRepository = Depends(get_project_repository),
     session: AsyncSession = Depends(get_db),
-) -> list[WorkEntitySummary]:
+) -> WorkItemListResponse:
     project = await project_repo.get_by_id_for_user(project_id, current_user.id)
     if project is None:
         from app.core.exceptions import NotFoundError
 
         raise NotFoundError("Project", str(project_id))
     entities = WorkEntityRepository(session)
-    rows = await entities.list_for_project(project_id, entity_type="work_item", limit=100)
+    rows = await entities.list_for_project(
+        project_id, entity_types=_TICKET_ENTITY_TYPES, limit=limit, offset=offset
+    )
     rows = PermissionFilter().filter_entities(rows, user_id=str(current_user.id))
-    return [
-        WorkEntitySummary(
-            id=row.id,
-            external_id=row.external_id,
-            title=row.title,
-            status=row.status,
-            entity_type=row.entity_type,
-            external_url=row.external_url,
-        )
-        for row in rows
-    ]
+    total = await entities.count_for_project(project_id, entity_types=_TICKET_ENTITY_TYPES)
+    return WorkItemListResponse(
+        items=[
+            WorkEntitySummary(
+                id=row.id,
+                external_id=row.external_id,
+                title=row.title,
+                status=row.status,
+                entity_type=row.entity_type,
+                external_url=row.external_url,
+            )
+            for row in rows
+        ],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/{project_id}/context/snapshot", response_model=ContextSnapshotResponse)
@@ -150,7 +164,7 @@ async def get_context_snapshot(
         from app.core.exceptions import NotFoundError
 
         raise NotFoundError("Project", str(project_id))
-    recall = WorkRecallService(session)
+    recall = JiraLiveSnapshotService(session)
     snapshot = await recall.build_snapshot(
         project_id,
         user_id=str(current_user.id),

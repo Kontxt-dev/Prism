@@ -57,6 +57,13 @@ class WorkEntitySummary(BaseModel):
     external_url: str | None = None
 
 
+class WorkItemListResponse(BaseModel):
+    items: list[WorkEntitySummary]
+    total: int
+    limit: int
+    offset: int
+
+
 class ContextSnapshotResponse(BaseModel):
     project_id: str
     work_key: str

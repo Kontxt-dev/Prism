@@ -57,6 +57,14 @@ class SyncOrchestrator:
         valid_types = {e.value for e in WorkEntityType}
         items = [n for n in normalized if n.entity_type in valid_types]
         if not items:
+            # Still a successful sync (just nothing new) — update tracking
+            # fields so the binding doesn't look permanently "stuck" on a
+            # legitimately-empty incremental diff.
+            binding.entity_count = await self._entities.count_for_project(binding.project_id)
+            binding.sync_status = SyncStatus.READY.value
+            binding.last_synced_at = datetime.now(UTC)
+            binding.last_error = None
+            await self._session.flush()
             return 0
 
         comment_map = self._build_comment_map(items)
