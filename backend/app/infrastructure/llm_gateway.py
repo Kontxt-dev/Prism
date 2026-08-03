@@ -382,6 +382,7 @@ class LLMGateway:
                 delta = chunk.choices[0].delta.content if chunk.choices else None
                 if delta:
                     yield delta
+                    await asyncio.sleep(0)
 
     async def listwise_rerank(
         self,

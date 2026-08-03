@@ -6,6 +6,7 @@ directly at this API with no Node proxy.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from uuid import UUID
@@ -158,6 +159,7 @@ async def post_message(
     async def event_stream():
         async for part in chat_service.stream_reply(current_user.id, conversation_id, user_text):
             yield f"data: {json.dumps(part)}\n\n"
+            await asyncio.sleep(0)
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
@@ -165,7 +167,8 @@ async def post_message(
         media_type="text/event-stream",
         headers={
             "x-vercel-ai-ui-message-stream": "v1",
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },

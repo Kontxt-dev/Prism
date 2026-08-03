@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -99,20 +100,23 @@ class ChatService:
 
         prior = await self._messages.list_for_conversation(conversation_id)
 
-        assembled = await self._assembler.assemble(
-            user_id=user_id,
-            project_id=project.id,
-            query=user_text,
-            db_session=self._db,
-        )
-        context_data = assembled.to_retrieved_context()
-        context_data["project_name"] = project.name
-        context_block = format_context_block(context_data)
-        if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
-            context_block = context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS] + "\n... (truncated)\n[/Prism context]"
-        system_prompt = (
-            f"{assembled.instructions}\n{context_block}" if context_block else assembled.instructions
-        )
+        # --- Context retrieval disabled: plain chatbot, no ContextAssembler / tools ---
+        # assembled = await self._assembler.assemble(
+        #     user_id=user_id,
+        #     project_id=project.id,
+        #     query=user_text,
+        #     db_session=self._db,
+        # )
+        # context_data = assembled.to_retrieved_context()
+        # context_data["project_name"] = project.name
+        # context_block = format_context_block(context_data)
+        # if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
+        #     context_block = context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS] + "\n... (truncated)\n[/Prism context]"
+        # system_prompt = (
+        #     f"{assembled.instructions}\n{context_block}" if context_block else assembled.instructions
+        # )
+        context_data: dict[str, Any] = {}
+        system_prompt = "You are a helpful assistant."
 
         litellm_messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
         for m in prior[-_CHAT_HISTORY_MAX_MESSAGES:]:
@@ -127,8 +131,11 @@ class ChatService:
 
         message_id = f"msg_{uuid.uuid4().hex}"
         yield {"type": "start", "messageId": message_id}
+        await asyncio.sleep(0)
         yield {"type": "start-step"}
+        await asyncio.sleep(0)
         yield {"type": "text-start", "id": message_id}
+        await asyncio.sleep(0)
 
         gateway = get_llm_gateway()
         full_text_parts: list[str] = []
@@ -136,11 +143,13 @@ class ChatService:
             fallback = "No LLM is configured on the server (llm_model / llm_api_key)."
             full_text_parts.append(fallback)
             yield {"type": "text-delta", "id": message_id, "delta": fallback}
+            await asyncio.sleep(0)
         else:
             try:
                 async for delta in gateway.stream_chat(litellm_messages, max_tokens=_CHAT_MAX_TOKENS):
                     full_text_parts.append(delta)
                     yield {"type": "text-delta", "id": message_id, "delta": delta}
+                    await asyncio.sleep(0)
             except Exception as exc:
                 logger.warning("chat.stream_failed", error=str(exc))
                 if "rate limit" in str(exc).lower() or "ratelimiterror" in str(exc).lower():
@@ -152,9 +161,12 @@ class ChatService:
                     fallback = "The model failed to respond. Please retry."
                 full_text_parts.append(fallback)
                 yield {"type": "text-delta", "id": message_id, "delta": fallback}
+                await asyncio.sleep(0)
 
         yield {"type": "text-end", "id": message_id}
+        await asyncio.sleep(0)
         yield {"type": "finish-step"}
+        await asyncio.sleep(0)
 
         assistant_text = "".join(full_text_parts) or "(no response)"
         await self._messages.add(
@@ -162,12 +174,12 @@ class ChatService:
                 conversation_id=conversation_id,
                 role="assistant",
                 content=assistant_text,
-                retrieved_context=context_data,
+                # retrieved_context=context_data,  # no retrieval in plain chatbot mode
             )
         )
         await self._conversations.touch(conversation)
 
-        yield {"type": "data-context", "data": context_data}
+        # yield {"type": "data-context", "data": context_data}  # no citations to send
         yield {"type": "finish"}
 
     async def enhance_prompt(
