@@ -1,0 +1,113 @@
+"""Renders an AssembledContext into the same '[Prism context ...]' evidence
+block the ChatGPT/Claude browser extensions inject into the compose box
+(ported from extension-claude/content/claude-content.js:formatContextBlock),
+so chat, enhance-prompt, and the extensions all present evidence identically.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+_DEFAULT_INSTRUCTIONS = (
+    "Answer ONLY using the Prism evidence below. Cite file paths and line ranges. "
+    "If evidence is thin, say so — do not invent modules."
+)
+
+
+def format_context_block(data: dict[str, Any]) -> str:
+    symbols = data.get("symbols") or []
+    memories = data.get("memories") or []
+    pack = data.get("pack") or {}
+    definitions_raw = pack.get("definitions") or []
+
+    if not symbols and not memories and not definitions_raw:
+        return ""
+
+    instructions = data.get("instructions") or _DEFAULT_INSTRUCTIONS
+    confidence = data.get("confidence")
+    answerability = data.get("answerability") or {}
+
+    conf = f"confidence={confidence:.2f}" if isinstance(confidence, (int, float)) else None
+    header_bits = [
+        b
+        for b in [
+            data.get("project_name"),
+            f"class={data['query_class']}" if data.get("query_class") else None,
+            conf,
+            "insufficient" if answerability.get("answerable") is False else None,
+        ]
+        if b
+    ]
+
+    evidence = []
+    for s in symbols[:10]:
+        header = (
+            f"- {s.get('qualified_name')} ({s.get('file_path')}:{s.get('lines')})"
+            + (f" — {s['summary']}" if s.get("summary") else "")
+        )
+        code = s.get("code")
+        evidence.append(f"{header}\n```\n{code}\n```" if code else header)
+
+    definitions = []
+    for d in definitions_raw[:8]:
+        header = (
+            f"- {d.get('qualified_name') or d.get('kind') or 'def'} "
+            f"({d.get('file_path')}:{d.get('start_line')}-{d.get('end_line')})"
+        )
+        chunk_text = d.get("chunk_text")
+        definitions.append(f"{header}\n```\n{chunk_text}\n```" if chunk_text else header)
+
+    coverage = pack.get("coverage") or {}
+    uncovered = [
+        f"- {u}"
+        for u in (coverage.get("uncovered_entities") or answerability.get("missing_entities") or [])[:6]
+    ]
+    uncovered_obl = []
+    for u in (coverage.get("uncovered_obligations") or answerability.get("uncovered_obligations") or [])[:6]:
+        if isinstance(u, str):
+            uncovered_obl.append(f"- {u}")
+        else:
+            desc = u.get("description")
+            uncovered_obl.append(f"- {u.get('id') or '?'}" + (f": {desc}" if desc else ""))
+
+    memory_lines = []
+    for m in memories[:5]:
+        who = f"[{m['provider']}] " if m.get("provider") else ""
+        if m.get("kind") == "fact" or m.get("fact_text"):
+            memory_lines.append(f"- FACT: {who}{m.get('fact_text') or m.get('text') or ''}")
+        else:
+            body = m.get("response_summary") or m.get("query_text") or ""
+            memory_lines.append(f"- prior Q: {who}{body}")
+
+    work_lines = []
+    for w in (data.get("work_items") or [])[:4]:
+        if w.get("kind") == "work_code_target":
+            reason = f" ({w['reason']})" if w.get("reason") else ""
+            work_lines.append(f"- code target: {w.get('file_path') or '?'}{reason}")
+        else:
+            status = f" [{w['status']}]" if w.get("status") else ""
+            work_lines.append(f"- {w.get('key') or 'work'}: {w.get('title') or ''}{status}")
+
+    warnings = [f"- {w}" for w in (data.get("warnings") or [])[:4]]
+
+    fact_lines = [m for m in memory_lines if "FACT:" in m]
+    prior_lines = [m for m in memory_lines if "FACT:" not in m]
+
+    sections = [
+        f"RULES: {instructions}",
+        f"PRIMARY EVIDENCE:\n" + "\n\n".join(evidence) if evidence else None,
+        f"DEFINITIONS (followed):\n" + "\n\n".join(definitions) if definitions else None,
+        f"UNCOVERED ENTITIES:\n" + "\n".join(uncovered) if uncovered else None,
+        f"UNCOVERED OBLIGATIONS:\n" + "\n".join(uncovered_obl) if uncovered_obl else None,
+        f"VERIFIED FACTS (Prism memory):\n" + "\n".join(fact_lines) if fact_lines else None,
+        f"RELATED PRIOR QUERIES (not authoritative):\n" + "\n".join(prior_lines) if prior_lines else None,
+        f"RELATED WORK:\n" + "\n".join(work_lines) if work_lines else None,
+        f"WARNINGS:\n" + "\n".join(warnings) if warnings else None,
+    ]
+    sections = [s for s in sections if s]
+
+    return (
+        f"\n\n[Prism context — {' | '.join(header_bits)}]\n"
+        + "\n\n".join(sections)
+        + "\n[/Prism context]\n\n"
+    )

@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -339,6 +340,48 @@ class LLMGateway:
             return None
 
         return await self._complete_with_retry(model=model, api_key=api_key, prompt=prompt)
+
+    async def stream_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = 2048,
+        temperature: float = 0.2,
+    ) -> AsyncIterator[str]:
+        """Yield text deltas for a multi-turn chat completion.
+
+        Reuses the same rate-limit gate as one-shot completions so chat
+        streaming can't bypass the existing RPM/concurrency budget.
+        """
+        model, api_key = self._resolve_model()
+        if not model or not api_key:
+            return
+
+        async with self._semaphore:
+            if not await self._acquire():
+                logger.warning("llm.rate_limited", model=model)
+                raise RuntimeError("Rate limited — too many requests to the LLM right now.")
+
+            from litellm import acompletion
+
+            try:
+                response = await acompletion(
+                    model=model,
+                    api_key=api_key,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    timeout=settings.llm_timeout_sec,
+                    stream=True,
+                )
+            except Exception as exc:
+                logger.warning("llm.stream_failed", model=model, error=str(exc))
+                raise
+
+            async for chunk in response:
+                delta = chunk.choices[0].delta.content if chunk.choices else None
+                if delta:
+                    yield delta
 
     async def listwise_rerank(
         self,
