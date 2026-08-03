@@ -172,9 +172,6 @@ def _adf_to_text(node: Any) -> str:
         return "\n"
 
     parts: list[str] = []
-    for key in ("text", "content", "attrs"):
-        if key == "content" and key in node:
-            parts.append(_adf_to_text(node["content"]))
     if "content" in node:
         parts.append(_adf_to_text(node["content"]))
     return " ".join(p for p in parts if p).strip()

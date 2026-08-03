@@ -584,6 +584,13 @@ export interface WorkEntitySummary {
   external_url?: string | null;
 }
 
+export interface WorkItemListResponse {
+  items: WorkEntitySummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
 export interface ContextSnapshot {
   project_id: string;
   work_key: string;
@@ -701,12 +708,20 @@ export async function triggerBindingSync(
 export async function listWorkItems(
   accessToken: string,
   projectId: string,
-): Promise<WorkEntitySummary[]> {
-  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/work-items`), {
-    headers: authHeaders(accessToken),
-    cache: "no-store",
-  });
-  return parseResponse<WorkEntitySummary[]>(res);
+  options?: { limit?: number; offset?: number },
+): Promise<WorkItemListResponse> {
+  const params = new URLSearchParams();
+  if (options?.limit != null) params.set("limit", String(options.limit));
+  if (options?.offset != null) params.set("offset", String(options.offset));
+  const qs = params.toString();
+  const res = await fetch(
+    apiUrl(`/api/v1/projects/${projectId}/work-items${qs ? `?${qs}` : ""}`),
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    },
+  );
+  return parseResponse<WorkItemListResponse>(res);
 }
 
 export async function getContextSnapshot(

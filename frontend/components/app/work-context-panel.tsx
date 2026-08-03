@@ -1,11 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Check, Link2, RefreshCw, Ticket, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Link2, RefreshCw, Ticket } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
-  confirmContextRelation,
   createProjectBinding,
   formatApiError,
   getContextSnapshot,
@@ -13,7 +12,6 @@ import {
   listJiraSites,
   listProjectBindings,
   listWorkItems,
-  rejectContextRelation,
   triggerBindingSync,
   type ContextSnapshot,
   type JiraProject,
@@ -23,12 +21,29 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+function formatPrismContextBlock(
+  header: string,
+  targets: Record<string, unknown>[],
+): string {
+  const lines = targets.map((t) => {
+    const name = (t.qualified_name as string) || (t.file_path as string) || "unknown";
+    const filePath = (t.file_path as string) || "";
+    const start = t.start_line;
+    const end = t.end_line;
+    const range = start != null && end != null ? `${filePath}:${start}-${end}` : filePath;
+    return `- ${name} (${range})`;
+  });
+  return `[Prism context — ${header}]\n${lines.join("\n")}\n[/Prism context]`;
+}
+
 export function WorkContextPanel({
   accessToken,
   projectId,
+  projectName,
 }: {
   accessToken: string;
   projectId: string;
+  projectName?: string;
 }) {
   const [bindings, setBindings] = useState<ProjectBinding[]>([]);
   const [sites, setSites] = useState<JiraSite[]>([]);
@@ -36,6 +51,9 @@ export function WorkContextPanel({
   const [selectedSite, setSelectedSite] = useState<JiraSite | null>(null);
   const [selectedJiraProject, setSelectedJiraProject] = useState<JiraProject | null>(null);
   const [workItems, setWorkItems] = useState<WorkEntitySummary[]>([]);
+  const [workItemsTotal, setWorkItemsTotal] = useState(0);
+  const [workItemsOffset, setWorkItemsOffset] = useState(0);
+  const WORK_ITEMS_PAGE_SIZE = 20;
   const [snapshot, setSnapshot] = useState<ContextSnapshot | null>(null);
   const [workKey, setWorkKey] = useState("");
   const [messageQuery, setMessageQuery] = useState("");
@@ -43,24 +61,41 @@ export function WorkContextPanel({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const loadWorkItemsPage = useCallback(
+    async (offset: number) => {
+      try {
+        const page = await listWorkItems(accessToken, projectId, {
+          limit: WORK_ITEMS_PAGE_SIZE,
+          offset,
+        });
+        setWorkItems(page.items);
+        setWorkItemsTotal(page.total);
+        setWorkItemsOffset(page.offset);
+      } catch {
+        setWorkItems([]);
+        setWorkItemsTotal(0);
+      }
+    },
+    [accessToken, projectId],
+  );
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [bindingData, siteData, items] = await Promise.all([
+      const [bindingData, siteData] = await Promise.all([
         listProjectBindings(accessToken, projectId),
         listJiraSites(accessToken).catch(() => []),
-        listWorkItems(accessToken, projectId).catch(() => []),
       ]);
       setBindings(bindingData);
       setSites(siteData);
-      setWorkItems(items);
+      await loadWorkItemsPage(0);
     } catch (err) {
       setError(formatApiError(err, "Failed to load work context"));
     } finally {
       setLoading(false);
     }
-  }, [accessToken, projectId]);
+  }, [accessToken, projectId, loadWorkItemsPage]);
 
   useEffect(() => {
     void load();
@@ -124,35 +159,9 @@ export function WorkContextPanel({
     }
   };
 
-  const handleConfirmRelation = async (relationId: string) => {
-    setBusy(true);
-    try {
-      await confirmContextRelation(accessToken, projectId, relationId);
-      await inspectTicket();
-    } catch (err) {
-      setError(formatApiError(err, "Failed to confirm relation"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRejectRelation = async (relationId: string) => {
-    setBusy(true);
-    try {
-      await rejectContextRelation(accessToken, projectId, relationId);
-      await inspectTicket();
-    } catch (err) {
-      setError(formatApiError(err, "Failed to reject relation"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const workContext = snapshot?.work_context as Record<string, unknown> | undefined;
   const requirements = (workContext?.requirements as string[]) || [];
   const comments = (workContext?.comments as string[]) || [];
-  const inferred = snapshot?.inferred_context || [];
-  const pending = snapshot?.pending_relations || [];
 
   return (
     <section className="mt-10">
@@ -258,9 +267,21 @@ export function WorkContextPanel({
 
         {workItems.length > 0 && (
           <div>
-            <p className="text-[12px] font-medium text-ink-muted">Synced tickets</p>
-            <ul className="mt-3 max-h-48 space-y-1 overflow-y-auto">
-              {workItems.slice(0, 20).map((item) => (
+            <div className="flex items-center justify-between">
+              <p className="text-[12px] font-medium text-ink-muted">
+                Synced tickets ({workItemsTotal})
+              </p>
+              <p className="text-[11px] text-ink-muted">
+                {workItemsTotal === 0
+                  ? "0 of 0"
+                  : `${workItemsOffset + 1}–${Math.min(
+                      workItemsOffset + workItems.length,
+                      workItemsTotal,
+                    )} of ${workItemsTotal}`}
+              </p>
+            </div>
+            <ul className="mt-3 max-h-64 space-y-1 overflow-y-auto">
+              {workItems.map((item) => (
                 <li key={item.id}>
                   <button
                     type="button"
@@ -268,11 +289,34 @@ export function WorkContextPanel({
                     className="w-full rounded-lg px-3 py-2 text-left text-sm text-ink-soft hover:bg-canvas"
                   >
                     <span className="text-ink-muted">{item.external_id.replace("jira:", "")}</span>
+                    {item.entity_type === "epic" ? " (epic)" : ""}
                     {item.title ? ` — ${item.title}` : ""}
                   </button>
                 </li>
               ))}
             </ul>
+            <div className="mt-2 flex items-center justify-end gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={workItemsOffset === 0}
+                onClick={() =>
+                  void loadWorkItemsPage(Math.max(0, workItemsOffset - WORK_ITEMS_PAGE_SIZE))
+                }
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+                Prev
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={workItemsOffset + workItems.length >= workItemsTotal}
+                onClick={() => void loadWorkItemsPage(workItemsOffset + WORK_ITEMS_PAGE_SIZE)}
+              >
+                Next
+                <ChevronRight className="h-3.5 w-3.5" />
+              </Button>
+            </div>
           </div>
         )}
 
@@ -325,96 +369,13 @@ export function WorkContextPanel({
               </div>
             )}
 
-            {snapshot.gaps.length > 0 && (
-              <ul className="space-y-1 text-amber-800">
-                {snapshot.gaps.map((gap) => (
-                  <li key={gap}>• {gap}</li>
-                ))}
-              </ul>
-            )}
-
-            {(snapshot.contradictions || []).length > 0 && (
-              <ul className="space-y-1 text-red-700">
-                {(snapshot.contradictions || []).map((c) => (
-                  <li key={c}>⚠ {c}</li>
-                ))}
-              </ul>
-            )}
-
-            {inferred.length > 0 && (
-              <div>
-                <p className="text-[12px] font-medium text-ink-muted">Inferred context</p>
-                <ul className="mt-1 space-y-1 text-ink-soft">
-                  {inferred.slice(0, 6).map((claim, i) => (
-                    <li key={i}>
-                      • {String(claim.claim)}{" "}
-                      <span className="text-ink-muted">
-                        ({((claim.confidence as number) * 100).toFixed(0)}%)
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
             {snapshot.code_targets.length > 0 && (
-              <ul className="space-y-2">
-                {snapshot.code_targets.slice(0, 5).map((t, i) => (
-                  <li key={i} className="text-[11px] text-brand">
-                    {(t.qualified_name as string) || (t.file_path as string)} ·{" "}
-                    {((t.confidence as number) * 100).toFixed(0)}%
-                  </li>
-                ))}
-              </ul>
-            )}
-
-            {(snapshot.related_tests || []).length > 0 && (
-              <div>
-                <p className="text-[12px] font-medium text-ink-muted">Related tests</p>
-                <ul className="mt-1 space-y-1 text-[11px] text-emerald-600">
-                  {(snapshot.related_tests || []).slice(0, 4).map((t, i) => (
-                    <li key={i}>{(t.qualified_name as string) || (t.file_path as string)}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {pending.length > 0 && (
-              <div>
-                <p className="text-[12px] font-medium text-ink-muted">
-                  Review suggested links ({pending.length})
-                </p>
-                <ul className="mt-2 space-y-2">
-                  {pending.map((rel) => (
-                    <li
-                      key={rel.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line px-3 py-2"
-                    >
-                      <span className="text-[11px] text-ink-soft">
-                        {rel.to_target_id} · {(rel.confidence * 100).toFixed(0)}% ({rel.source})
-                      </span>
-                      <div className="flex gap-1">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => void handleConfirmRelation(rel.id)}
-                          disabled={busy}
-                        >
-                          <Check className="h-3.5 w-3.5 text-emerald-600" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => void handleRejectRelation(rel.id)}
-                          disabled={busy}
-                        >
-                          <X className="h-3.5 w-3.5 text-red-600" />
-                        </Button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              </div>
+              <pre className="whitespace-pre-wrap rounded-lg bg-canvas p-3 font-mono text-[11px] text-ink-soft">
+                {formatPrismContextBlock(
+                  projectName ?? snapshot.work_key,
+                  snapshot.code_targets.slice(0, 10),
+                )}
+              </pre>
             )}
           </div>
         )}
