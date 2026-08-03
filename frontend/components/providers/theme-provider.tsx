@@ -19,6 +19,7 @@ type ThemeContextValue = {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 const STORAGE_KEY = "kontxt_theme";
+const THEME_TRANSITION_MS = 400;
 
 function applyTheme(theme: Theme) {
   const root = document.documentElement;
@@ -33,6 +34,10 @@ function readTheme(): Theme {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+function prefersReducedMotion() {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<Theme>("light");
 
@@ -41,9 +46,36 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setTheme = useCallback((next: Theme) => {
-    setThemeState(next);
-    applyTheme(next);
-    window.localStorage.setItem(STORAGE_KEY, next);
+    const commit = () => {
+      setThemeState(next);
+      applyTheme(next);
+      window.localStorage.setItem(STORAGE_KEY, next);
+    };
+
+    if (prefersReducedMotion()) {
+      commit();
+      return;
+    }
+
+    const root = document.documentElement;
+    root.classList.add("theme-animating");
+
+    const clear = () => {
+      window.setTimeout(() => root.classList.remove("theme-animating"), THEME_TRANSITION_MS);
+    };
+
+    const doc = document as Document & {
+      startViewTransition?: (update: () => void) => { finished: Promise<void> };
+    };
+
+    if (typeof doc.startViewTransition === "function") {
+      const transition = doc.startViewTransition(commit);
+      transition.finished.finally(clear);
+      return;
+    }
+
+    commit();
+    clear();
   }, []);
 
   const toggleTheme = useCallback(() => {

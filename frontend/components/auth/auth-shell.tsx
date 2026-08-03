@@ -111,7 +111,7 @@ export function AuthShell({
   );
 }
 
-function AuthThemeButton() {
+export function AuthThemeButton() {
   const { theme, toggleTheme } = useTheme();
   const isDark = theme === "dark";
   return (
@@ -119,7 +119,7 @@ function AuthThemeButton() {
       type="button"
       onClick={toggleTheme}
       aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
-      className="absolute right-5 top-5 z-10 flex h-10 w-10 items-center justify-center rounded-2xl border border-line bg-surface/80 text-ink-muted shadow-card backdrop-blur-md transition hover:text-ink"
+      className="absolute right-5 top-5 z-10 flex h-10 w-10 items-center justify-center rounded-2xl border border-line bg-surface/80 text-ink-muted shadow-card backdrop-blur-md transition-[color,background-color,border-color,box-shadow] duration-300 ease-premium hover:text-ink"
     >
       {isDark ? <Sun className="h-4 w-4" strokeWidth={1.75} /> : <Moon className="h-4 w-4" strokeWidth={1.75} />}
     </button>
