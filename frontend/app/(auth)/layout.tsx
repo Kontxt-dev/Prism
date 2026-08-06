@@ -2,13 +2,12 @@
 
 import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   AUTH_AURORA_STOPS,
   AuthBrandPanel,
 } from "@/components/auth/auth-brand-panel";
-import { AuthThemeButton } from "@/components/auth/auth-shell";
 import { cn } from "@/lib/utils";
 
 const Aurora = dynamic(() => import("@/components/ui/aurora"), { ssr: false });
@@ -20,89 +19,154 @@ const panelTransition = {
   ease: panelEase,
 };
 
-const formTransition = {
-  duration: 0.4,
-  ease: panelEase,
-};
+const FORM_REVEAL_DELAY = 0.32;
+const PAD = 12;
+const GAP = 12;
 
-function useIsDesktop() {
+/** Split + brand slide only on large desktops (not iPad Pro ~1024px) */
+const DESKTOP_MQ = "(min-width: 1280px)";
+
+function useDesktopSlide() {
+  const reduceMotion = useReducedMotion();
   const [isDesktop, setIsDesktop] = useState(false);
+  const [transitionsReady, setTransitionsReady] = useState(false);
 
   useEffect(() => {
-    const mq = window.matchMedia("(min-width: 1024px)");
-    const sync = () => setIsDesktop(mq.matches);
-    sync();
-    mq.addEventListener("change", sync);
-    return () => mq.removeEventListener("change", sync);
+    const mq = window.matchMedia(DESKTOP_MQ);
+    setIsDesktop(mq.matches);
+
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    mq.addEventListener("change", onChange);
+
+    const id = window.setTimeout(() => setTransitionsReady(true), 40);
+
+    return () => {
+      mq.removeEventListener("change", onChange);
+      window.clearTimeout(id);
+    };
   }, []);
 
-  return isDesktop;
+  const slide = isDesktop && !reduceMotion;
+  const animatePanel = slide && transitionsReady;
+
+  return { slide, animatePanel, reduceMotion };
+}
+
+function useBrandMetrics(shellRef: React.RefObject<HTMLDivElement | null>) {
+  const [metrics, setMetrics] = useState({ width: 0, travel: 0 });
+
+  useEffect(() => {
+    const el = shellRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const w = el.clientWidth;
+      const brandW = (w - PAD * 2 - GAP) / 2;
+      setMetrics({ width: brandW, travel: brandW + GAP });
+    };
+
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [shellRef]);
+
+  return metrics;
 }
 
 export default function AuthLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const isSignup = pathname?.startsWith("/signup") ?? false;
-  const reduceMotion = useReducedMotion();
-  const isDesktop = useIsDesktop();
-  const slide = isDesktop && !reduceMotion;
+  const { slide, animatePanel, reduceMotion } = useDesktopSlide();
+  const shellRef = useRef<HTMLDivElement>(null);
+  const { width: brandW, travel } = useBrandMetrics(shellRef);
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[#060D17] px-4 py-8 sm:px-6 sm:py-10">
+    <div className="dark relative flex min-h-dvh items-center justify-center overflow-x-hidden overflow-y-auto bg-[#060D17] px-3 py-6 sm:px-6 sm:py-8 xl:px-8 xl:py-10">
       <div className="pointer-events-none absolute inset-0 z-0">
         <Aurora colorStops={AUTH_AURORA_STOPS} blend={0.5} amplitude={1.0} speed={0.5} />
       </div>
 
-      <AuthThemeButton />
-
       {/*
-        Form stays in-flow (grid) so content drives card height like before.
-        Brand is absolutely positioned and slides over the empty column.
+        < xl (phones, tablets, iPad Pro): form-only card — brand hidden.
+        xl+ (≥1280px): split shell with sliding brand card.
       */}
-      <div className="relative z-10 grid w-full max-w-[1040px] overflow-hidden rounded-[28px] border border-line bg-surface shadow-panel lg:grid-cols-2 lg:rounded-[40px] lg:bg-transparent">
-        <motion.section
-          layout={slide}
-          transition={panelTransition}
+      <div
+        ref={shellRef}
+        className={cn(
+          "relative z-10 w-full overflow-hidden rounded-[22px] border border-line bg-surface shadow-panel",
+          "max-w-[420px] sm:max-w-[440px] sm:rounded-[28px] md:max-w-[480px]",
+          "xl:h-[min(680px,calc(100dvh-4rem))] xl:w-[min(1040px,calc(100vw-4rem))] xl:max-w-[1040px] xl:rounded-[40px]",
+        )}
+      >
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-0 hidden rounded-[40px] bg-surface xl:block"
+        />
+
+        <section
           className={cn(
-            "relative z-10 flex flex-col justify-center bg-surface px-7 py-10 sm:px-12 sm:py-14 lg:px-14 xl:px-16",
-            isSignup ? "lg:col-start-1" : "lg:col-start-2",
-            "lg:row-start-1",
+            "relative z-10 flex flex-col justify-center bg-surface",
+            "px-5 py-8 sm:px-8 sm:py-10",
+            "xl:absolute xl:inset-y-0 xl:w-1/2 xl:overflow-y-auto xl:px-14 xl:py-14",
+            isSignup ? "xl:left-0" : "xl:left-1/2",
           )}
         >
           <div className="mx-auto w-full max-w-[380px]">
-            <AnimatePresence mode="wait" initial={false}>
+            <AnimatePresence mode="sync" initial={false}>
               <motion.div
                 key={pathname}
-                initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
+                initial={
+                  reduceMotion
+                    ? { opacity: 0 }
+                    : {
+                        opacity: 0,
+                        filter: "blur(12px)",
+                        x: slide ? (isSignup ? -12 : 12) : 0,
+                        y: slide ? 0 : 8,
+                      }
+                }
+                animate={{
+                  opacity: 1,
+                  filter: "blur(0px)",
+                  x: 0,
+                  y: 0,
+                }}
+                exit={{
+                  opacity: 0,
+                  transition: { duration: 0 },
+                }}
                 transition={{
-                  ...formTransition,
-                  delay: reduceMotion ? 0 : slide ? 0.18 : 0,
+                  duration: slide ? 0.5 : 0.32,
+                  ease: panelEase,
+                  delay: reduceMotion ? 0 : slide ? FORM_REVEAL_DELAY : 0,
                 }}
               >
                 {children}
               </motion.div>
             </AnimatePresence>
           </div>
-        </motion.section>
+        </section>
 
-        {/* Keeps original brand column min-height when form is shorter */}
-        <div
-          aria-hidden
-          className="pointer-events-none invisible hidden min-h-[560px] lg:col-span-2 lg:row-start-1 lg:block"
-        />
-
+        {/* Brand card — desktop only (xl+) */}
         <motion.div
           initial={false}
-          animate={slide ? { left: isSignup ? "50%" : "0%" } : undefined}
-          transition={panelTransition}
-          className={cn(
-            "absolute inset-y-0 z-0 hidden w-1/2 p-3 lg:block",
-            isSignup ? "left-1/2" : "left-0",
-          )}
+          animate={{ x: isSignup ? travel : 0 }}
+          transition={animatePanel ? panelTransition : { duration: 0 }}
+          style={brandW > 0 ? { width: brandW } : { width: "calc(50% - 1.5rem)" }}
+          className="absolute bottom-3 left-3 top-3 z-20 hidden will-change-transform xl:block"
         >
-          <div className="h-full min-h-[536px] overflow-hidden rounded-[24px] shadow-[0_0_0_100vmax_rgb(var(--surface))] lg:rounded-[28px]">
-            <AuthBrandPanel className="rounded-[24px] lg:rounded-[28px]" />
+          <div className="relative h-full overflow-hidden rounded-[24px] bg-[#060D17] xl:rounded-[28px]">
+            <div className="pointer-events-none absolute inset-0">
+              <Aurora
+                colorStops={AUTH_AURORA_STOPS}
+                blend={0.5}
+                amplitude={1.0}
+                speed={0.5}
+              />
+            </div>
+            <div className="absolute inset-0 bg-[#060D17]/25" />
+            <AuthBrandPanel className="relative z-10 h-full min-h-0 rounded-[24px] xl:rounded-[28px]" />
           </div>
         </motion.div>
       </div>

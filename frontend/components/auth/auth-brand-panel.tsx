@@ -9,10 +9,15 @@ type AuthBrandPanelProps = {
   className?: string;
 };
 
-/** Transparent cutout — page aurora shows through; surface frame is drawn by parent shadow */
+/** Desktop brand panel — fills the sliding card (xl+ only) */
 export function AuthBrandPanel({ className }: AuthBrandPanelProps) {
   return (
-    <aside className={cn("relative flex h-full min-h-[536px] w-full flex-col justify-between bg-transparent p-9 xl:p-11", className)}>
+    <aside
+      className={cn(
+        "relative flex h-full w-full flex-col justify-between bg-transparent p-7 sm:p-9 xl:p-11",
+        className,
+      )}
+    >
       <div className="flex items-center gap-3">
         <LogoMark size="sm" />
         <span className="text-[17px] font-semibold tracking-[-0.03em] text-white">
@@ -21,7 +26,7 @@ export function AuthBrandPanel({ className }: AuthBrandPanelProps) {
       </div>
 
       <div className="max-w-[340px] pb-2">
-        <h2 className="font-display text-[2.35rem] font-semibold leading-[1.15] tracking-[-0.03em] text-white xl:text-[2.65rem]">
+        <h2 className="font-display text-[2.1rem] font-semibold leading-[1.15] tracking-[-0.03em] text-white xl:text-[2.65rem]">
           Nothing starts
           <br />
           from zero

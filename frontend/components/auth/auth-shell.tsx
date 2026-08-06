@@ -51,11 +51,11 @@ export function RedirectIfAuthed({
     }
   }, [loading, user, router, to]);
 
+  // Compact loader — never min-h-screen. This sits inside the auth form column.
   if (loading) {
     return (
-      <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-canvas">
-        <div className="pointer-events-none absolute inset-0 bg-auth-glow" />
-        <div className="relative flex items-center gap-3 rounded-2xl border border-line bg-surface/80 px-5 py-3 text-ink-faint shadow-card backdrop-blur-xl">
+      <div className="flex min-h-[240px] w-full items-center justify-center sm:min-h-[320px] xl:min-h-[420px]">
+        <div className="flex items-center gap-3 text-ink-faint">
           <div className="dot-indexing" />
           <span className="text-sm tracking-[-0.01em]">Loading…</span>
         </div>
