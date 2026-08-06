@@ -2,7 +2,7 @@
 
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { ChevronDown, ChevronUp, MessageCircle } from "lucide-react";
+import { ChevronDown, ChevronUp, MessageCircle, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Conversation,
@@ -48,6 +48,64 @@ function getTextFromParts(message: UIMessage): string {
     .filter((p): p is { type: "text"; text: string } => (p as { type: string }).type === "text")
     .map((p) => p.text)
     .join("");
+}
+
+interface SearchToolOutput {
+  query?: string;
+  confidence?: number;
+  result_count?: number;
+  files?: string[];
+}
+
+interface SearchToolPart {
+  type: "dynamic-tool";
+  toolName: string;
+  toolCallId: string;
+  state: "input-streaming" | "input-available" | "output-available" | "output-error";
+  input?: { query?: string };
+  output?: SearchToolOutput;
+  errorText?: string;
+}
+
+function getToolParts(message: UIMessage): SearchToolPart[] {
+  return (message.parts ?? []).filter(
+    (p) =>
+      (p as { type?: string }).type === "dynamic-tool" &&
+      (p as { toolName?: string }).toolName === "search_codebase",
+  ) as unknown as SearchToolPart[];
+}
+
+function ToolCallCard({ part }: { part: SearchToolPart }) {
+  const query = part.input?.query ?? part.output?.query;
+  const running = part.state === "input-streaming" || part.state === "input-available";
+  const failed = part.state === "output-error";
+  const done = part.state === "output-available";
+  const files = part.output?.files ?? [];
+
+  return (
+    <div className="mb-2 w-full rounded-xl border border-line bg-elevated/40 px-3 py-2 text-[11px] text-ink-muted">
+      <div className="flex items-center gap-2">
+        <Search className={`h-3.5 w-3.5 ${running ? "animate-pulse" : ""}`} />
+        <span>
+          {running && `Searching codebase${query ? ` for "${query}"` : "…"}`}
+          {done &&
+            `Searched codebase${query ? ` for "${query}"` : ""} — ${part.output?.result_count ?? 0} result${part.output?.result_count === 1 ? "" : "s"}`}
+          {failed && `Search failed${query ? ` for "${query}"` : ""}`}
+        </span>
+        {done && typeof part.output?.confidence === "number" && (
+          <span className="badge-muted text-[10px]">confidence {part.output.confidence.toFixed(2)}</span>
+        )}
+      </div>
+      {done && files.length > 0 && (
+        <ul className="mt-1 list-disc space-y-0.5 pl-4 text-ink-faint">
+          {files.map((f, i) => (
+            <li key={i}>{f}</li>
+          ))}
+        </ul>
+      )}
+      {failed && part.errorText && <p className="mt-1 text-red-600">{part.errorText}</p>}
+    </div>
+  );
 }
 
 function CitationsPanel({ context }: { context: RetrievedContext }) {
@@ -172,10 +230,14 @@ export function ChatPanel({
           {messages.map((message) => {
             const context = getContextFromParts(message);
             const text = getTextFromParts(message);
+            const toolParts = getToolParts(message);
             const isLast = message.id === messages[messages.length - 1]?.id;
             return (
               <Message key={message.id} from={message.role}>
                 <MessageContent>
+                  {toolParts.map((part) => (
+                    <ToolCallCard key={part.toolCallId} part={part} />
+                  ))}
                   <MessageResponse>{text || (busy && isLast ? "…" : "")}</MessageResponse>
                 </MessageContent>
                 {context && message.role === "assistant" && <CitationsPanel context={context} />}

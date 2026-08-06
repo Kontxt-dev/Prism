@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     # Smaller batches avoid truncation / omitted IDs on Groq json_object mode.
     llm_summary_batch_size: int = 8
 
+    retrieval_llm_api_key: str | None = None
+    retrieval_llm_model: str | None = None
+
     enrich_watchdog_interval_sec: int = 30
     enrich_stale_after_sec: int = 180
     enrich_lock_ttl_sec: int = 300

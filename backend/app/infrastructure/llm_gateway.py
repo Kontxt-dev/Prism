@@ -154,6 +154,17 @@ class LLMGateway:
             return model, api_key
         return self._fallback_config()
 
+    def _retrieval_config(self) -> tuple[str | None, str | None]:
+        model = (settings.retrieval_llm_model or "").strip() or None
+        api_key = (settings.retrieval_llm_api_key or "").strip() or None
+        if model and api_key:
+            return model, api_key
+        if model and not api_key:
+            _, primary_key = self._primary_config()
+            if primary_key:
+                return model, primary_key
+        return self._resolve_model()
+
     async def _call_llm(
         self,
         *,
@@ -335,7 +346,7 @@ class LLMGateway:
         return collected
 
     async def complete(self, prompt: str) -> str | None:
-        model, api_key = self._resolve_model()
+        model, api_key = self._retrieval_config()
         if not model or not api_key:
             return None
 
@@ -383,6 +394,55 @@ class LLMGateway:
                 if delta:
                     yield delta
                     await asyncio.sleep(0)
+
+    async def chat_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]],
+        max_tokens: int = 2048,
+        temperature: float = 0.2,
+    ) -> dict[str, Any] | None:
+        """One non-streaming turn with tool-calling enabled.
+
+        Returns {"content": str | None, "tool_calls": [{"id", "name", "arguments"}]}
+        so the caller can decide whether the model wants to invoke a tool before
+        committing to a (streamed) final answer.
+        """
+        model, api_key = self._resolve_model()
+        if not model or not api_key:
+            return None
+
+        async with self._semaphore:
+            if not await self._acquire():
+                logger.warning("llm.rate_limited", model=model)
+                raise RuntimeError("Rate limited — too many requests to the LLM right now.")
+
+            from litellm import acompletion
+
+            response = await asyncio.wait_for(
+                acompletion(
+                    model=model,
+                    api_key=api_key,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    timeout=settings.llm_timeout_sec,
+                    tools=tools,
+                    tool_choice="auto",
+                ),
+                timeout=settings.llm_timeout_sec,
+            )
+            message = response.choices[0].message
+            calls = [
+                {
+                    "id": tc.id,
+                    "name": tc.function.name,
+                    "arguments": tc.function.arguments,
+                }
+                for tc in (getattr(message, "tool_calls", None) or [])
+            ]
+            return {"content": message.content, "tool_calls": calls}
 
     async def listwise_rerank(
         self,
