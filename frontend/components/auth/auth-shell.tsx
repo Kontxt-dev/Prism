@@ -6,6 +6,7 @@ import { useEffect } from "react";
 import { Moon, Sun } from "lucide-react";
 import { useAuth } from "@/components/providers/auth-provider";
 import { useTheme } from "@/components/providers/theme-provider";
+import BoxLoader from "@/components/ui/box-loader";
 import { LogoMark } from "@/components/ui/logo";
 
 export function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -22,9 +23,8 @@ export function RequireAuth({ children }: { children: React.ReactNode }) {
     return (
       <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-canvas">
         <div className="pointer-events-none absolute inset-0 bg-auth-glow" />
-        <div className="relative flex items-center gap-3 rounded-2xl border border-line bg-surface/80 px-5 py-3 text-ink-faint shadow-card backdrop-blur-xl">
-          <div className="dot-indexing" />
-          <span className="text-sm tracking-[-0.01em]">Loading…</span>
+        <div className="relative">
+          <BoxLoader />
         </div>
       </div>
     );
@@ -55,10 +55,7 @@ export function RedirectIfAuthed({
   if (loading) {
     return (
       <div className="flex min-h-[240px] w-full items-center justify-center sm:min-h-[320px] xl:min-h-[420px]">
-        <div className="flex items-center gap-3 text-ink-faint">
-          <div className="dot-indexing" />
-          <span className="text-sm tracking-[-0.01em]">Loading…</span>
-        </div>
+        <BoxLoader />
       </div>
     );
   }
