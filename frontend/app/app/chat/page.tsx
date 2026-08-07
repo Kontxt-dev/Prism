@@ -121,6 +121,7 @@ export default function ChatPage() {
 
   const handleNewClick = useCallback(() => {
     if (mode === "enhance") {
+      setActiveConversation(null);
       setEnhanceResetKey((k) => k + 1);
       return;
     }
@@ -255,7 +256,7 @@ export default function ChatPage() {
                     <button
                       type="button"
                       onClick={() => void openConversation(c.id)}
-                      className="min-w-0 flex-1 truncate text-[12.5px] text-ink-soft"
+                      className="min-w-0 flex-1 truncate text-left text-[12.5px] text-ink-soft"
                       title={c.title ?? "Untitled"}
                     >
                       {c.title || "Untitled"}
@@ -277,13 +278,18 @@ export default function ChatPage() {
           {/* Chat / enhance surface — takes remaining space */}
           <div className="min-h-0 flex-1">
             {mode === "enhance" ? (
-              <EnhancePanel
-                key={enhanceResetKey}
-                accessToken={accessToken}
-                projectId={projectId}
-                onSendToChat={(prompt) => void startConversationWithDraft(prompt)}
-                onEnhanced={() => void loadConversations()}
-              />
+              activeLoading ? (
+                <LoadingState />
+              ) : (
+                <EnhancePanel
+                  key={activeConversation?.id ?? enhanceResetKey}
+                  accessToken={accessToken}
+                  projectId={projectId}
+                  projectName={activeProjectName}
+                  initialConversation={activeConversation}
+                  onEnhanced={() => void loadConversations()}
+                />
+              )
             ) : activeLoading ? (
               <LoadingState />
             ) : activeConversation ? (
