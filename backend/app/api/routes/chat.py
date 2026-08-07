@@ -1,5 +1,5 @@
 """First-party chat: context-grounded multi-turn conversations + the
-enhance-prompt tool. Streaming follows the AI SDK UI Message Stream protocol
+enhance-prompt canvas. Streaming follows the AI SDK UI Message Stream protocol
 (https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol) so `useChat` can point
 directly at this API with no Node proxy.
 """
@@ -35,9 +35,12 @@ class RenameConversationRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
 
 
-class EnhancePromptRequest(BaseModel):
-    project_id: UUID
+class GenerateCanvasRequest(BaseModel):
     draft_text: str = Field(min_length=1, max_length=8000)
+
+
+class UpdateCanvasRequest(BaseModel):
+    content: str = Field(max_length=40000)
 
 
 def _conversation_payload(conversation: ChatConversation) -> dict[str, Any]:
@@ -46,6 +49,7 @@ def _conversation_payload(conversation: ChatConversation) -> dict[str, Any]:
         "project_id": str(conversation.project_id),
         "mode": conversation.mode,
         "title": conversation.title,
+        "canvas_content": conversation.canvas_content,
         "created_at": conversation.created_at.isoformat() if conversation.created_at else None,
         "updated_at": conversation.updated_at.isoformat() if conversation.updated_at else None,
     }
@@ -142,22 +146,9 @@ async def delete_conversation(
     await chat_service.delete_conversation(current_user.id, conversation_id)
 
 
-@router.post("/conversations/{conversation_id}/messages")
-async def post_message(
-    conversation_id: UUID,
-    request: Request,
-    _rate_limit: None = Depends(enforce_gpt_rate_limit),
-    current_user: User = Depends(get_current_user),
-    chat_service: ChatService = Depends(get_chat_service),
-) -> StreamingResponse:
-    body = await request.json()
-    raw_messages = body.get("messages") or []
-    user_text = _extract_last_user_text(raw_messages)
-    if not user_text:
-        raise ValidationError("No user message text found in request body")
-
+def _ai_sdk_stream(parts: Any) -> StreamingResponse:
     async def event_stream():
-        async for part in chat_service.stream_reply(current_user.id, conversation_id, user_text):
+        async for part in parts:
             yield f"data: {json.dumps(part)}\n\n"
             await asyncio.sleep(0)
         yield "data: [DONE]\n\n"
@@ -175,13 +166,43 @@ async def post_message(
     )
 
 
-@router.post("/enhance")
-async def enhance_prompt(
-    body: EnhancePromptRequest,
+@router.post("/conversations/{conversation_id}/messages")
+async def post_message(
+    conversation_id: UUID,
+    request: Request,
     _rate_limit: None = Depends(enforce_gpt_rate_limit),
     current_user: User = Depends(get_current_user),
     chat_service: ChatService = Depends(get_chat_service),
-) -> dict[str, Any]:
-    return await chat_service.enhance_prompt(
-        current_user.id, project_id=body.project_id, draft_text=body.draft_text
+) -> StreamingResponse:
+    body = await request.json()
+    raw_messages = body.get("messages") or []
+    user_text = _extract_last_user_text(raw_messages)
+    if not user_text:
+        raise ValidationError("No user message text found in request body")
+
+    return _ai_sdk_stream(chat_service.stream_reply(current_user.id, conversation_id, user_text))
+
+
+@router.post("/conversations/{conversation_id}/canvas/generate")
+async def generate_canvas(
+    conversation_id: UUID,
+    body: GenerateCanvasRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    current_user: User = Depends(get_current_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> StreamingResponse:
+    return _ai_sdk_stream(
+        chat_service.generate_canvas(current_user.id, conversation_id, body.draft_text)
     )
+
+
+@router.patch("/conversations/{conversation_id}/canvas")
+async def update_canvas(
+    conversation_id: UUID,
+    body: UpdateCanvasRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> dict[str, Any]:
+    conversation = await chat_service.update_canvas(current_user.id, conversation_id, body.content)
+    return _conversation_payload(conversation)

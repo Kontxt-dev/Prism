@@ -4,6 +4,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -28,13 +29,28 @@ _TOOL_SEARCH_LIMIT = 6
 _TOOL_SYSTEM_PROMPT = (
     "You are Prism, a coding assistant for this project. You have a search_codebase tool "
     "that retrieves grounded evidence (file paths, line ranges, code) from this project's "
-    "index. Call it only when answering requires specific facts about THIS project's code, "
+    "index. Call it ONLY when answering requires specific facts about THIS project's code, "
     "architecture, or conventions that you don't already have from earlier in this "
-    "conversation — not for greetings, general programming knowledge, or small talk. "
-    "You may call it more than once in the same turn if one search surfaces something you "
-    "need to look up further (e.g. a ticket that references a symbol you haven't seen yet) — "
-    "but stop searching once you have enough evidence to answer. "
+    "conversation. Do NOT call it for greetings, general programming knowledge, small talk, "
+    "or requests to reformat/translate/rewrite/shorten text you already have — those need no "
+    "new evidence at all. If you already have enough information, answer directly without "
+    "calling any tool. When you do call search_codebase, stop after it gives you enough to "
+    "answer — do not repeat the same or a near-identical search. "
     "When you use retrieved evidence, cite file paths and line ranges."
+)
+
+_CANVAS_SYSTEM_PROMPT = (
+    "You are Prism's prompt composer. Rewrite the user's draft into a clear, complete, "
+    "evidence-grounded prompt for a coding agent (like Claude Code or Cursor) to execute. "
+    "Use the evidence below to ground specifics — cite file paths and line ranges where "
+    "relevant. Do not invent files, APIs, or behavior not supported by the evidence. If the "
+    "evidence is thin, say so plainly in the prompt rather than guessing. Output ONLY the "
+    "composed prompt — no preamble, no meta-commentary about what you did."
+)
+
+_TITLE_PROMPT = (
+    "Write a short, specific chat title (max 6 words) summarizing this request. "
+    "No quotes, no trailing punctuation, no preamble — output only the title.\n\n{text}"
 )
 
 _SEARCH_TOOL = {
@@ -57,6 +73,77 @@ _SEARCH_TOOL = {
         },
     },
 }
+
+_CANVAS_EDIT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "propose_canvas_edit",
+        "description": (
+            "Propose one or more changes to the canvas document as a single batch. Each "
+            "edit's `find` must be an exact, verbatim substring of the CURRENT canvas "
+            "content, long enough to be unique (include surrounding context if needed) — "
+            "it will be located and replaced with `replace`. Use multiple edits in one call "
+            "to fix several spots at once instead of calling this repeatedly. The user "
+            "reviews and approves the whole batch before anything changes; nothing is "
+            "applied automatically."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "description": "One or more find/replace edits to propose together.",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "find": {
+                                "type": "string",
+                                "description": "Exact, unique substring of the canvas to replace.",
+                            },
+                            "replace": {"type": "string", "description": "Replacement text."},
+                            "reason": {
+                                "type": "string",
+                                "description": "One short phrase explaining this specific change.",
+                            },
+                        },
+                        "required": ["find", "replace"],
+                    },
+                },
+            },
+            "required": ["edits"],
+        },
+    },
+}
+
+
+def _validate_canvas_edits(canvas_content: str, edits: list[dict[str, Any]]) -> str | None:
+    """Returns an error describing the first problem found, or None if every edit's
+    `find` is a unique substring of canvas_content and no two edits overlap."""
+    if not edits:
+        return "edits must contain at least one entry."
+    spans: list[tuple[int, int]] = []
+    for i, edit in enumerate(edits):
+        find = edit.get("find") or ""
+        label = f"edit {i + 1}"
+        if not find:
+            return f"{label}: find must not be empty."
+        count = canvas_content.count(find)
+        if count == 0:
+            return f"{label}: text not found verbatim in the current canvas. Quote it exactly."
+        if count > 1:
+            return f"{label}: text appears more than once — include more surrounding context to make it unique."
+        start = canvas_content.find(find)
+        end = start + len(find)
+        for other_start, other_end in spans:
+            if start < other_end and end > other_start:
+                return f"{label}: overlaps with another edit in this batch — combine them into one edit."
+        spans.append((start, end))
+    return None
+
+
+def _status(state: str) -> dict[str, Any]:
+    return {"type": "data-status", "data": {"state": state}}
 
 
 def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
@@ -135,6 +222,31 @@ class ChatService:
             raise NotFoundError("ChatConversation", str(conversation_id))
         return conversation
 
+    async def _persist_assistant_turn(
+        self, conversation: ChatConversation, text: str, context_data: dict[str, Any]
+    ) -> None:
+        await self._messages.add(
+            ChatMessage(
+                conversation_id=conversation.id,
+                role="assistant",
+                content=text,
+                retrieved_context=context_data or None,
+            )
+        )
+        await self._conversations.touch(conversation)
+
+    async def _generate_title(self, text: str, *, fallback: str) -> str:
+        gateway = get_llm_gateway()
+        if not gateway.is_configured():
+            return fallback
+        try:
+            raw = await gateway.complete(_TITLE_PROMPT.format(text=text[:2000]))
+        except Exception as exc:
+            logger.warning("chat.title_generation_failed", error=str(exc))
+            return fallback
+        title = (raw or "").strip().strip('"').strip("'").strip()
+        return title[:_TITLE_MAX] if title else fallback
+
     async def stream_reply(
         self, user_id: UUID, conversation_id: UUID, user_text: str
     ) -> AsyncIterator[dict[str, Any]]:
@@ -145,7 +257,28 @@ class ChatService:
 
         prior = await self._messages.list_for_conversation(conversation_id)
 
-        litellm_messages: list[dict[str, Any]] = [{"role": "system", "content": _TOOL_SYSTEM_PROMPT}]
+        tools = [_SEARCH_TOOL]
+        system_prompt = _TOOL_SYSTEM_PROMPT
+        if conversation.mode == "enhance" and conversation.canvas_content:
+            tools.append(_CANVAS_EDIT_TOOL)
+            system_prompt = (
+                f"{_TOOL_SYSTEM_PROMPT}\n\nThe user is reviewing this generated prompt (the "
+                f"'canvas'):\n\n{conversation.canvas_content}\n\nTwo kinds of edit requests, "
+                "handled differently:\n"
+                "1. MECHANICAL — translate, shorten, reformat, fix wording, reorder, or any "
+                "change using text you already have. No search needed: call "
+                "propose_canvas_edit directly, quoting the exact text to replace.\n"
+                "2. NEEDS GROUNDING — 'add more context', 'enhance/expand this point', 'why is "
+                "X needed', 'fill in missing details', or anything asking for facts not "
+                "already in the canvas. Call search_codebase FIRST to find the real code/"
+                "usage/callers behind that part, THEN call propose_canvas_edit using what you "
+                "found. Do not invent plausible-sounding detail — an elaboration not grounded "
+                "in retrieved evidence is worse than no elaboration.\n"
+                "If several spots need changing, include all of them as separate entries in "
+                "one propose_canvas_edit call instead of calling it multiple times. The user "
+                "must approve before anything applies."
+            )
+        litellm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for m in prior[-_CHAT_HISTORY_MAX_MESSAGES:]:
             litellm_messages.append({"role": m.role, "content": m.content})
         litellm_messages.append({"role": "user", "content": user_text})
@@ -153,8 +286,13 @@ class ChatService:
         await self._messages.add(
             ChatMessage(conversation_id=conversation_id, role="user", content=user_text)
         )
+        title_task: asyncio.Task[str] | None = None
         if not conversation.title:
-            conversation.title = user_text.strip()[:_TITLE_MAX] or "New chat"
+            title_task = asyncio.create_task(
+                self._generate_title(
+                    user_text, fallback=user_text.strip()[:_TITLE_MAX] or "New chat"
+                )
+            )
 
         message_id = f"msg_{uuid.uuid4().hex}"
         yield {"type": "start", "messageId": message_id}
@@ -176,7 +314,10 @@ class ChatService:
         else:
             try:
                 tool_rounds = 0
-                decision = await gateway.chat_with_tools(litellm_messages, tools=[_SEARCH_TOOL])
+                seen_search_queries: set[str] = set()
+                yield _status("thinking")
+                await asyncio.sleep(0)
+                decision = await gateway.chat_with_tools(litellm_messages, tools=tools)
 
                 while (
                     decision
@@ -186,78 +327,164 @@ class ChatService:
                     tool_rounds += 1
                     call = decision["tool_calls"][0]
                     call_id = call["id"]
+                    call_name = call["name"]
                     try:
                         args = json.loads(call.get("arguments") or "{}")
                     except json.JSONDecodeError:
                         args = {}
-                    search_query = (args.get("query") or "").strip() or user_text
 
                     yield {"type": "start-step"}
                     await asyncio.sleep(0)
                     yield {
                         "type": "tool-input-start",
                         "toolCallId": call_id,
-                        "toolName": "search_codebase",
-                        "dynamic": True,
-                    }
-                    await asyncio.sleep(0)
-                    yield {
-                        "type": "tool-input-available",
-                        "toolCallId": call_id,
-                        "toolName": "search_codebase",
-                        "input": {"query": search_query},
+                        "toolName": call_name,
                         "dynamic": True,
                     }
                     await asyncio.sleep(0)
 
-                    try:
-                        assembled = await self._assembler.assemble(
-                            user_id=user_id,
-                            project_id=project.id,
-                            query=search_query,
-                            db_session=self._db,
-                            limit=_TOOL_SEARCH_LIMIT,
-                            self_correct=False,
-                        )
-                        round_context = assembled.to_retrieved_context()
-                        round_context["project_name"] = project.name
-                        context_block = format_context_block(round_context)
-                        if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
-                            context_block = (
-                                context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
-                                + "\n... (truncated)\n[/Prism context]"
-                            )
-                        tool_result = context_block or "No relevant evidence found in the codebase."
-                        context_data = _merge_retrieved_context(context_data, round_context)
-
-                        symbols = round_context.get("symbols") or []
-                        files = list(
-                            dict.fromkeys(s.get("file_path") for s in symbols if s.get("file_path"))
-                        )[:5]
+                    if call_name == "propose_canvas_edit":
+                        edits_raw = args.get("edits")
+                        edits = edits_raw if isinstance(edits_raw, list) else []
                         yield {
-                            "type": "tool-output-available",
+                            "type": "tool-input-available",
                             "toolCallId": call_id,
-                            "output": {
-                                "query": search_query,
-                                "confidence": round_context.get("confidence"),
-                                "result_count": len(symbols),
-                                "files": files,
-                            },
+                            "toolName": call_name,
+                            "input": {"edits": edits},
                             "dynamic": True,
                         }
                         await asyncio.sleep(0)
-                    except Exception as exc:
-                        logger.warning(
-                            "chat.context_retrieval_failed", error=str(exc), round=tool_rounds
-                        )
-                        tool_result = "Search failed. Answer from general knowledge and say so."
+
+                        error = _validate_canvas_edits(conversation.canvas_content or "", edits)
+                        if error is None:
+                            yield {"type": "finish-step"}
+                            await asyncio.sleep(0)
+                            pending_text = decision.get("content")
+                            if pending_text:
+                                yield _status("streaming")
+                                yield {"type": "start-step"}
+                                yield {"type": "text-start", "id": message_id}
+                                full_text_parts.append(pending_text)
+                                yield {
+                                    "type": "text-delta",
+                                    "id": message_id,
+                                    "delta": pending_text,
+                                }
+                                yield {"type": "text-end", "id": message_id}
+                                yield {"type": "finish-step"}
+                                await asyncio.sleep(0)
+                            assistant_text = "".join(full_text_parts) or (
+                                f"Proposed {len(edits)} edit"
+                                f"{'s' if len(edits) != 1 else ''} to the canvas."
+                            )
+                            persisted_context = dict(context_data)
+                            persisted_context["canvas_edits"] = edits
+                            if title_task is not None:
+                                conversation.title = await title_task
+                            await self._persist_assistant_turn(
+                                conversation, assistant_text, persisted_context
+                            )
+                            if context_data:
+                                yield {"type": "data-context", "data": context_data}
+                            yield {
+                                "type": "message-metadata",
+                                "messageMetadata": {"createdAt": datetime.now(UTC).isoformat()},
+                            }
+                            yield {"type": "finish"}
+                            return
+                        tool_result = error
                         yield {
                             "type": "tool-output-error",
                             "toolCallId": call_id,
-                            "errorText": str(exc) or "Search failed",
+                            "errorText": error,
                             "dynamic": True,
                         }
                         await asyncio.sleep(0)
+                    else:
+                        search_query = (args.get("query") or "").strip() or user_text
+                        yield {
+                            "type": "tool-input-available",
+                            "toolCallId": call_id,
+                            "toolName": "search_codebase",
+                            "input": {"query": search_query},
+                            "dynamic": True,
+                        }
+                        await asyncio.sleep(0)
+
+                        normalized_query = search_query.strip().lower()
+                        if normalized_query in seen_search_queries:
+                            tool_result = (
+                                "You already searched for this. Do not repeat the search — "
+                                "answer with what you have, or if the request is to edit the "
+                                "canvas, use propose_canvas_edit instead."
+                            )
+                            yield {
+                                "type": "tool-output-error",
+                                "toolCallId": call_id,
+                                "errorText": tool_result,
+                                "dynamic": True,
+                            }
+                            await asyncio.sleep(0)
+                        else:
+                            seen_search_queries.add(normalized_query)
+                            yield _status("searching")
+                            await asyncio.sleep(0)
+                            try:
+                                assembled = await self._assembler.assemble(
+                                    user_id=user_id,
+                                    project_id=project.id,
+                                    query=search_query,
+                                    db_session=self._db,
+                                    limit=_TOOL_SEARCH_LIMIT,
+                                    self_correct=False,
+                                )
+                                round_context = assembled.to_retrieved_context()
+                                round_context["project_name"] = project.name
+                                context_block = format_context_block(round_context)
+                                if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
+                                    context_block = (
+                                        context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
+                                        + "\n... (truncated)\n[/Prism context]"
+                                    )
+                                tool_result = (
+                                    context_block or "No relevant evidence found in the codebase."
+                                )
+                                context_data = _merge_retrieved_context(context_data, round_context)
+
+                                symbols = round_context.get("symbols") or []
+                                files = list(
+                                    dict.fromkeys(
+                                        s.get("file_path") for s in symbols if s.get("file_path")
+                                    )
+                                )[:5]
+                                yield {
+                                    "type": "tool-output-available",
+                                    "toolCallId": call_id,
+                                    "output": {
+                                        "query": search_query,
+                                        "confidence": round_context.get("confidence"),
+                                        "result_count": len(symbols),
+                                        "files": files,
+                                    },
+                                    "dynamic": True,
+                                }
+                                await asyncio.sleep(0)
+                            except Exception as exc:
+                                logger.warning(
+                                    "chat.context_retrieval_failed",
+                                    error=str(exc),
+                                    round=tool_rounds,
+                                )
+                                tool_result = (
+                                    "Search failed. Answer from general knowledge and say so."
+                                )
+                                yield {
+                                    "type": "tool-output-error",
+                                    "toolCallId": call_id,
+                                    "errorText": str(exc) or "Search failed",
+                                    "dynamic": True,
+                                }
+                                await asyncio.sleep(0)
 
                     yield {"type": "finish-step"}
                     await asyncio.sleep(0)
@@ -271,7 +498,7 @@ class ChatService:
                                     "id": call_id,
                                     "type": "function",
                                     "function": {
-                                        "name": call["name"],
+                                        "name": call_name,
                                         "arguments": call.get("arguments") or "{}",
                                     },
                                 }
@@ -283,12 +510,16 @@ class ChatService:
                     )
 
                     if tool_rounds < _MAX_TOOL_ROUNDS:
+                        yield _status("thinking")
+                        await asyncio.sleep(0)
                         decision = await gateway.chat_with_tools(
-                            litellm_messages, tools=[_SEARCH_TOOL]
+                            litellm_messages, tools=tools
                         )
                     else:
                         decision = None
 
+                yield _status("streaming")
+                await asyncio.sleep(0)
                 yield {"type": "start-step"}
                 await asyncio.sleep(0)
                 yield {"type": "text-start", "id": message_id}
@@ -309,80 +540,177 @@ class ChatService:
                 await asyncio.sleep(0)
                 yield {"type": "finish-step"}
                 await asyncio.sleep(0)
+            except (asyncio.CancelledError, GeneratorExit):
+                logger.info("chat.stream_cancelled", tool_rounds=tool_rounds)
+                if title_task is not None and title_task.done() and not title_task.cancelled():
+                    conversation.title = title_task.result()
+                if full_text_parts:
+                    partial_text = "".join(full_text_parts)
+                    await self._persist_assistant_turn(conversation, partial_text, context_data)
+                raise
             except Exception as exc:
                 logger.warning("chat.stream_failed", error=str(exc))
+                if title_task is not None:
+                    title_task.cancel()
                 if "rate limit" in str(exc).lower() or "ratelimiterror" in str(exc).lower():
-                    fallback = (
+                    error_text = (
                         "The LLM provider is rate-limiting requests right now. "
                         "Please wait a few seconds and try again."
                     )
                 else:
-                    fallback = "The model failed to respond. Please retry."
-                full_text_parts.append(fallback)
-                yield {"type": "text-start", "id": message_id}
-                yield {"type": "text-delta", "id": message_id, "delta": fallback}
-                yield {"type": "text-end", "id": message_id}
-                yield {"type": "finish-step"}
+                    error_text = "The model failed to respond. Please retry."
+                yield {"type": "error", "errorText": error_text}
                 await asyncio.sleep(0)
+                yield {"type": "finish"}
+                return
+
+        if title_task is not None:
+            conversation.title = await title_task
 
         assistant_text = "".join(full_text_parts) or "(no response)"
+        await self._persist_assistant_turn(conversation, assistant_text, context_data)
+
+        if context_data:
+            yield {"type": "data-context", "data": context_data}
+        yield {
+            "type": "message-metadata",
+            "messageMetadata": {"createdAt": datetime.now(UTC).isoformat()},
+        }
+        yield {"type": "finish"}
+
+    async def generate_canvas(
+        self, user_id: UUID, conversation_id: UUID, draft_text: str
+    ) -> AsyncIterator[dict[str, Any]]:
+        conversation = await self._require_conversation(user_id, conversation_id)
+        if conversation.mode != "enhance":
+            raise ValidationError("Canvas generation is only available for 'enhance' conversations")
+        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
+        if project is None:
+            raise NotFoundError("Project", str(conversation.project_id))
+
+        await self._messages.add(
+            ChatMessage(conversation_id=conversation_id, role="user", content=draft_text)
+        )
+        title_task: asyncio.Task[str] | None = None
+        if not conversation.title:
+            title_task = asyncio.create_task(
+                self._generate_title(
+                    draft_text, fallback=draft_text.strip()[:_TITLE_MAX] or "Enhanced prompt"
+                )
+            )
+
+        message_id = f"msg_{uuid.uuid4().hex}"
+        yield {"type": "start", "messageId": message_id}
+        await asyncio.sleep(0)
+
+        gateway = get_llm_gateway()
+        full_text_parts: list[str] = []
+        context_data: dict[str, Any] = {}
+
+        if not gateway.is_configured():
+            yield {"type": "start-step"}
+            yield {"type": "text-start", "id": message_id}
+            fallback = "No LLM is configured on the server (llm_model / llm_api_key)."
+            full_text_parts.append(fallback)
+            yield {"type": "text-delta", "id": message_id, "delta": fallback}
+            yield {"type": "text-end", "id": message_id}
+            yield {"type": "finish-step"}
+            await asyncio.sleep(0)
+        else:
+            try:
+                yield _status("searching")
+                await asyncio.sleep(0)
+                assembled = await self._assembler.assemble(
+                    user_id=user_id,
+                    project_id=project.id,
+                    query=draft_text,
+                    db_session=self._db,
+                )
+                context_data = assembled.to_retrieved_context()
+                context_data["project_name"] = project.name
+                context_block = format_context_block(context_data)
+                system_prompt = (
+                    f"{_CANVAS_SYSTEM_PROMPT}\n{context_block}"
+                    if context_block
+                    else _CANVAS_SYSTEM_PROMPT
+                )
+                canvas_messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": draft_text},
+                ]
+
+                yield _status("streaming")
+                await asyncio.sleep(0)
+                yield {"type": "start-step"}
+                await asyncio.sleep(0)
+                yield {"type": "text-start", "id": message_id}
+                await asyncio.sleep(0)
+                async for delta in gateway.stream_chat(canvas_messages):
+                    full_text_parts.append(delta)
+                    yield {"type": "text-delta", "id": message_id, "delta": delta}
+                    await asyncio.sleep(0)
+                yield {"type": "text-end", "id": message_id}
+                await asyncio.sleep(0)
+                yield {"type": "finish-step"}
+                await asyncio.sleep(0)
+            except (asyncio.CancelledError, GeneratorExit):
+                logger.info("chat.canvas_generate_cancelled")
+                if title_task is not None and title_task.done() and not title_task.cancelled():
+                    conversation.title = title_task.result()
+                if full_text_parts:
+                    partial_text = "".join(full_text_parts)
+                    await self._conversations.update_canvas_content(conversation, partial_text)
+                    await self._messages.add(
+                        ChatMessage(
+                            conversation_id=conversation_id,
+                            role="assistant",
+                            content=partial_text,
+                            retrieved_context=context_data or None,
+                        )
+                    )
+                raise
+            except Exception as exc:
+                logger.warning("chat.canvas_generate_failed", error=str(exc))
+                if title_task is not None:
+                    title_task.cancel()
+                if "rate limit" in str(exc).lower() or "ratelimiterror" in str(exc).lower():
+                    error_text = (
+                        "The LLM provider is rate-limiting requests right now. "
+                        "Please wait a few seconds and try again."
+                    )
+                else:
+                    error_text = "The model failed to respond. Please retry."
+                yield {"type": "error", "errorText": error_text}
+                await asyncio.sleep(0)
+                yield {"type": "finish"}
+                return
+
+        if title_task is not None:
+            conversation.title = await title_task
+
+        canvas_text = "".join(full_text_parts) or "(no response)"
+        await self._conversations.update_canvas_content(conversation, canvas_text)
         await self._messages.add(
             ChatMessage(
                 conversation_id=conversation_id,
                 role="assistant",
-                content=assistant_text,
+                content=canvas_text,
                 retrieved_context=context_data or None,
             )
         )
-        await self._conversations.touch(conversation)
 
         if context_data:
             yield {"type": "data-context", "data": context_data}
+        yield {
+            "type": "message-metadata",
+            "messageMetadata": {"createdAt": datetime.now(UTC).isoformat()},
+        }
         yield {"type": "finish"}
 
-    async def enhance_prompt(
-        self, user_id: UUID, *, project_id: UUID, draft_text: str
-    ) -> dict[str, Any]:
-        project = await self._projects.get_by_id_for_user(project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(project_id))
-
-        assembled = await self._assembler.assemble(
-            user_id=user_id,
-            project_id=project.id,
-            query=draft_text,
-            db_session=self._db,
-        )
-        context_data = assembled.to_retrieved_context()
-        context_data["project_name"] = project.name
-        context_block = format_context_block(context_data)
-        composed = f"{draft_text}{context_block}" if context_block else draft_text
-
-        conversation = await self._conversations.add(
-            ChatConversation(
-                user_id=user_id,
-                project_id=project_id,
-                mode="enhance",
-                title=draft_text.strip()[:_TITLE_MAX] or "Enhanced prompt",
-            )
-        )
-        await self._messages.add(
-            ChatMessage(conversation_id=conversation.id, role="user", content=draft_text)
-        )
-        await self._messages.add(
-            ChatMessage(
-                conversation_id=conversation.id,
-                role="assistant",
-                content=composed,
-                retrieved_context=context_data,
-            )
-        )
-
-        return {
-            "conversation_id": str(conversation.id),
-            "prompt": composed,
-            "pack": assembled.pack,
-            "confidence": assembled.confidence,
-            "warnings": assembled.warnings,
-            "query_class": assembled.query_class,
-        }
+    async def update_canvas(
+        self, user_id: UUID, conversation_id: UUID, content: str
+    ) -> ChatConversation:
+        conversation = await self._require_conversation(user_id, conversation_id)
+        if conversation.mode != "enhance":
+            raise ValidationError("Only 'enhance' conversations have a canvas")
+        return await self._conversations.update_canvas_content(conversation, content)
