@@ -18,6 +18,7 @@ import {
   Layers,
 } from "lucide-react";
 import { EmptyState, LoadingState } from "@/components/app/app-shell";
+import { NotionContextPanel } from "@/components/app/notion-context-panel";
 import { WorkContextPanel } from "@/components/app/work-context-panel";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
@@ -1187,11 +1188,14 @@ function ProjectsPageInner() {
             )}
 
             {workspaceTab === "context" && accessToken && (
-              <WorkContextPanel
-                accessToken={accessToken}
-                projectId={selected.id}
-                projectName={selected.name}
-              />
+              <>
+                <WorkContextPanel
+                  accessToken={accessToken}
+                  projectId={selected.id}
+                  projectName={selected.name}
+                />
+                <NotionContextPanel accessToken={accessToken} projectId={selected.id} />
+              </>
             )}
 
             {workspaceTab === "insights" && (

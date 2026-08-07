@@ -12,9 +12,11 @@ import {
   createPairingCode,
   disconnectGitHub,
   disconnectJira,
+  disconnectNotion,
   formatApiError,
   getGitHubAuthorizeUrl,
   getJiraAuthorizeUrl,
+  getNotionAuthorizeUrl,
   listAgentDevices,
   listConnectors,
   listExtensionDevices,
@@ -57,6 +59,11 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
     label: "Jira",
     blurb: "Link Jira sites for work-context enrichment.",
     logo: "/connectors/jira.svg",
+  },
+  notion: {
+    label: "Notion",
+    blurb: "Index Notion pages so GPT can answer from your docs, not just code.",
+    logo: "/connectors/notion.svg",
   },
   sentry: {
     label: "Sentry",
@@ -512,6 +519,31 @@ export default function ConnectionsPage() {
     }
   };
 
+  const connectNotion = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      window.location.href = await getNotionAuthorizeUrl(accessToken);
+    } catch (err) {
+      setError(formatApiError(err, "Notion connect failed"));
+      setBusy(false);
+    }
+  };
+
+  const disconnectNotionAccount = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      await disconnectNotion(accessToken);
+      await load();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const activeMeta =
     active === "agent"
       ? tiles.agentTile
@@ -694,6 +726,43 @@ export default function ConnectionsPage() {
                               variant="ghost"
                               size="sm"
                               onClick={() => void disconnectJiraAccount()}
+                              disabled={busy}
+                            >
+                              Disconnect
+                            </Button>
+                          </div>
+                        )}
+                        {!activeConnector.configured && (
+                          <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
+                        )}
+                      </div>
+                    ) : active === "notion" && activeConnector ? (
+                      <div className="space-y-4">
+                        {!activeConnector.connected && activeConnector.configured && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => void connectNotion()}
+                            disabled={busy}
+                          >
+                            Connect Notion
+                          </Button>
+                        )}
+                        {activeConnector.connected && (
+                          <div className="flex flex-wrap gap-2">
+                            {activeConnector.login && (
+                              <span className="badge-muted">{activeConnector.login}</span>
+                            )}
+                            <Link
+                              href="/app/connections/notion"
+                              className="inline-flex h-9 items-center rounded-xl bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                            >
+                              Manage pages
+                            </Link>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => void disconnectNotionAccount()}
                               disabled={busy}
                             >
                               Disconnect

@@ -561,6 +561,19 @@ export interface JiraProject {
   project_type?: string | null;
 }
 
+export interface NotionWorkspace {
+  id?: string | null;
+  name?: string | null;
+  url?: string | null;
+}
+
+export interface NotionPage {
+  id?: string | null;
+  title?: string | null;
+  url?: string | null;
+  last_edited_time?: string | null;
+}
+
 export interface ProjectBinding {
   id: string;
   project_id: string;
@@ -657,6 +670,41 @@ export async function listJiraProjects(
     },
   );
   return parseResponse<JiraProject[]>(res);
+}
+
+export async function getNotionAuthorizeUrl(accessToken: string): Promise<string> {
+  const res = await fetch(apiUrl("/api/v1/connectors/notion/authorize"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  const body = await parseResponse<{ authorize_url: string }>(res);
+  return body.authorize_url;
+}
+
+export async function disconnectNotion(accessToken: string): Promise<void> {
+  const res = await fetch(apiUrl("/api/v1/connectors/notion"), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function listNotionWorkspaces(accessToken: string): Promise<NotionWorkspace[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/notion/workspaces"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<NotionWorkspace[]>(res);
+}
+
+export async function listNotionPages(accessToken: string): Promise<NotionPage[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/notion/pages"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<NotionPage[]>(res);
 }
 
 export async function listProjectBindings(

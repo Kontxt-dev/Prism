@@ -26,6 +26,7 @@ from app.services.gpt_integration_service import GPTIntegrationService
 from app.services.project_service import ProjectService
 from app.services.user_service import UserService
 from app.work.adapters.jira.service import JiraService
+from app.work.adapters.notion.service import NotionService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _device_bearer = HTTPBearer(auto_error=False)
@@ -68,15 +69,23 @@ def get_jira_service(
     return JiraService(oauth_repository)
 
 
+def get_notion_service(
+    oauth_repository: OAuthConnectionRepository = Depends(get_oauth_connection_repository),
+) -> NotionService:
+    return NotionService(oauth_repository)
+
+
 def get_connector_service(
     github_service: GitHubService = Depends(get_github_service),
     jira_service: JiraService = Depends(get_jira_service),
+    notion_service: NotionService = Depends(get_notion_service),
     project_repository: ProjectRepository = Depends(get_project_repository),
     extension_device_repository: ExtensionDeviceRepository = Depends(get_extension_device_repository),
 ) -> ConnectorService:
     return ConnectorService(
         github_service=github_service,
         jira_service=jira_service,
+        notion_service=notion_service,
         project_repository=project_repository,
         extension_device_repository=extension_device_repository,
     )

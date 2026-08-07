@@ -4,6 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
+_CHUNK_TEXT_CHAR_LIMIT = 1200
+# Ticket/document evidence (Jira ticket descriptions, Notion pages injected
+# via ContextAssembler's synthetic "ticket" hit) is prose, not a code
+# snippet — the 1200-char code-evidence cap below was silently cutting real
+# pages off mid-section (e.g. losing a Notion page's "Known gaps" and "Open
+# questions" sections). Only entries tagged kind="ticket" get the larger
+# budget; ordinary code evidence is completely unaffected.
+_TICKET_CHUNK_TEXT_CHAR_LIMIT = 4000
+
 
 def _estimate_tokens(text: str | None) -> int:
     if not text:
@@ -90,6 +99,11 @@ def pack_evidence_context(
     path_counts: dict[str, int] = {}
 
     def _entry_from_hit(hit: dict[str, Any], *, cost: int) -> dict[str, Any]:
+        char_limit = (
+            _TICKET_CHUNK_TEXT_CHAR_LIMIT
+            if hit.get("kind") == "ticket"
+            else _CHUNK_TEXT_CHAR_LIMIT
+        )
         return {
             "symbol_id": hit.get("symbol_id"),
             "qualified_name": hit.get("qualified_name"),
@@ -98,7 +112,7 @@ def pack_evidence_context(
             "end_line": hit.get("chunk_end_line") or hit.get("end_line"),
             "chunk_id": hit.get("chunk_id"),
             "chunk_kind": hit.get("chunk_kind"),
-            "chunk_text": (hit.get("chunk_text") or hit.get("body_snippet") or "")[:1200] or None,
+            "chunk_text": (hit.get("chunk_text") or hit.get("body_snippet") or "")[:char_limit] or None,
             "signature": hit.get("signature"),
             "kind": hit.get("kind"),
             "evidence_id": hit.get("evidence_id"),
