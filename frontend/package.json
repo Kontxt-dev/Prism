@@ -18,6 +18,7 @@
   ],
   "dependencies": {
     "@ai-sdk/react": "^4.0.51",
+    "@floating-ui/react": "^0.27.20",
     "ai": "^7.0.48",
     "clsx": "^2.1.1",
     "framer-motion": "^12.40.0",

@@ -952,6 +952,7 @@ export interface ChatConversation {
   project_id: string;
   mode: ChatMode;
   title: string | null;
+  canvas_content: string | null;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -966,15 +967,6 @@ export interface ChatMessageRecord {
 
 export interface ChatConversationDetail extends ChatConversation {
   messages: ChatMessageRecord[];
-}
-
-export interface EnhancePromptResult {
-  conversation_id: string;
-  prompt: string;
-  pack: Record<string, unknown>;
-  confidence: number;
-  warnings: string[];
-  query_class: string | null;
 }
 
 export function chatApiUrl(path: string): string {
@@ -1044,14 +1036,15 @@ export async function deleteChatConversation(
   }
 }
 
-export async function enhancePrompt(
+export async function updateCanvasContent(
   accessToken: string,
-  body: { project_id: string; draft_text: string },
-): Promise<EnhancePromptResult> {
-  const res = await fetch(chatApiUrl("/enhance"), {
-    method: "POST",
+  conversationId: string,
+  content: string,
+): Promise<ChatConversation> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}/canvas`), {
+    method: "PATCH",
     headers: authHeaders(accessToken),
-    body: JSON.stringify(body),
+    body: JSON.stringify({ content }),
   });
-  return parseResponse<EnhancePromptResult>(res);
+  return parseResponse<ChatConversation>(res);
 }
