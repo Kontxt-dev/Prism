@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import ForeignKey, String, text
+from sqlalchemy import ForeignKey, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -29,3 +29,4 @@ class ChatConversation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         String(16), nullable=False, server_default=text("'chat'"), index=True
     )
     title: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    canvas_content: Mapped[str | None] = mapped_column(Text, nullable=True)

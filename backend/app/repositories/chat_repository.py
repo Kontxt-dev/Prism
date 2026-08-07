@@ -44,6 +44,16 @@ class ChatConversationRepository(UserScopedRepository[ChatConversation]):
         conversation.updated_at = datetime.now(UTC)
         await self._session.flush()
 
+    async def update_canvas_content(
+        self, conversation: ChatConversation, content: str
+    ) -> ChatConversation:
+        from datetime import UTC, datetime
+
+        conversation.canvas_content = content
+        conversation.updated_at = datetime.now(UTC)
+        await self._session.flush()
+        return conversation
+
 
 class ChatMessageRepository:
     def __init__(self, session: AsyncSession) -> None:
