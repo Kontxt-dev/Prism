@@ -17,6 +17,22 @@ from app.work.work_intelligence_repository import WorkIntelligenceRepository
 
 _ISSUE_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b", re.IGNORECASE)
 _IN_PROGRESS_STATUSES = {"in progress", "doing", "active", "open", "in review"}
+_FTS_STOPWORDS = {
+    "what", "does", "did", "do", "the", "say", "says", "said", "this", "that",
+    "these", "those", "and", "for", "with", "about", "how", "why", "where",
+    "when", "who", "which", "you", "your", "our", "are", "was", "were",
+    "have", "has", "had", "can", "could", "would", "should", "will", "please",
+    "tell", "explain", "describe", "show", "give", "not", "any", "all",
+    # Meta-words describing *where* content lives, not *what* it's about.
+    # They're needed by _looks_like_work_query() to detect a work-related
+    # question at all, but once past that gate they actively hurt content
+    # search — e.g. a short/near-empty page literally titled "New doc" can
+    # outscore genuinely relevant, content-rich pages purely because "doc"
+    # is a rare-enough term that a tiny document's higher term-density wins
+    # under length-normalized relevance scoring.
+    "notion", "doc", "docs", "document", "documents", "wiki", "confluence",
+    "page", "pages", "runbook",
+}
 
 
 class AnchorResolver:
@@ -103,7 +119,14 @@ class AnchorResolver:
 
         ranked_ids = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:15]
         entities = await self._entities.get_by_ids([UUID(eid) for eid, _ in ranked_ids])
-        entity_map = {str(e.id): e for e in entities if e.entity_type == "work_item"}
+        # "document" entities (Notion pages, Confluence pages) are searched by
+        # the same FTS/vector scoring above as tickets — without also
+        # accepting them here, a document could score highest and still never
+        # be selected, silently falling back to the best-matching ticket
+        # instead no matter how well the document actually matches.
+        entity_map = {
+            str(e.id): e for e in entities if e.entity_type in {"work_item", "document"}
+        }
 
         best_entity: WorkEntity | None = None
         best_score = -1.0
@@ -147,6 +170,9 @@ class AnchorResolver:
         items = await self._entities.list_for_project(
             project_id, entity_type="work_item", limit=100
         )
+        items += await self._entities.list_for_project(
+            project_id, entity_type="document", limit=100
+        )
         for item in items:
             key = (item.metadata_json or {}).get("issue_key", "")
             if key and key.lower() in lower:
@@ -169,7 +195,13 @@ class AnchorResolver:
 
     def _to_fts_query(self, message: str) -> str:
         tokens = re.findall(r"[A-Za-z0-9_]+", message)
-        tokens = [t for t in tokens if len(t) > 2][:12]
+        # Stopwords pass the length>2 filter (e.g. "what", "does", "the",
+        # "say") and were swamping the OR query — a message like "what does
+        # X notion doc say" matched almost any entity containing "what" or
+        # "does", drowning out entities that actually match the distinctive
+        # terms ("Alloist", "Architecture", "notion"). Filtering them out
+        # keeps the query anchored on words that actually discriminate.
+        tokens = [t for t in tokens if len(t) > 2 and t.lower() not in _FTS_STOPWORDS][:12]
         if not tokens:
             return ""
         return " OR ".join(tokens)

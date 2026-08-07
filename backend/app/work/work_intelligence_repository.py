@@ -122,12 +122,19 @@ class WorkIntelligenceRepository:
     ) -> list[dict[str, Any]]:
         if not query.strip():
             return []
+        # ORDER BY rank is required — without it, SQLite FTS5 returns MATCH
+        # results in an unspecified (effectively insertion/rowid) order, so a
+        # bare "LIMIT ?" truncates arbitrarily rather than keeping the most
+        # relevant rows. This silently dropped genuinely relevant entities
+        # from the result set whenever more than `limit` rows matched at
+        # all, regardless of how well they actually matched.
         rows = self._store.fetchall(
             """
             SELECT DISTINCT f.entity_id, f.entity_external_id, f.title, f.body, f.derived_text
             FROM work_entities_fts f
             INNER JOIN work_chunks c ON c.entity_id = f.entity_id AND c.project_id = ?
             WHERE work_entities_fts MATCH ?
+            ORDER BY rank
             LIMIT ?
             """,
             (project_id, query, limit),

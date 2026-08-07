@@ -120,6 +120,9 @@ class Settings(BaseSettings):
     )
     jira_webhook_secret: str | None = None
 
+    notion_client_id: str | None = None
+    notion_client_secret: str | None = None
+
     agent_version: str = "1.0.0"
     agent_releases_path: str = "/data/agent-releases"
 
