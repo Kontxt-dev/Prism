@@ -1081,7 +1081,7 @@ class IngestService:
             summary_hashes = {}
             for sym in batch:
                 summary_hashes[sym["symbol_id"]] = sha256_text(
-                    f"summary-v2|{settings.llm_model}|"
+                    f"summary-v2|{settings.openrouter_model}|"
                     f"{sym['qualified_name']}|{sym.get('signature') or ''}"
                 )
 
@@ -1700,7 +1700,7 @@ class QueryService:
 
         fused = cross_encode_rerank(fused, query=query, limit=max(select_limit * 8, 80))
 
-        # Optional Groq listwise rerank on a bounded shortlist.
+        # Optional OpenRouter listwise rerank on a bounded shortlist.
         if settings.retrieval_listwise_enabled:
             try:
                 gateway = get_llm_gateway()

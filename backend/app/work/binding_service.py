@@ -13,6 +13,7 @@ from app.db.models.project_binding import ProjectBinding
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.work_repository import ProjectBindingRepository, SyncJobRepository
 from app.work.adapters.jira.service import JiraService
+from app.work.adapters.notion.service import NotionService
 from app.work.sync_orchestrator import SyncOrchestrator
 
 WORK_SYNC_QUEUE = "work:sync:queue"
@@ -27,11 +28,13 @@ class BindingService:
         project_repo: ProjectRepository,
         jira_service: JiraService,
         sync_jobs: SyncJobRepository,
+        notion_service: NotionService | None = None,
     ) -> None:
         self._session = session
         self._bindings = binding_repo
         self._projects = project_repo
         self._jira = jira_service
+        self._notion = notion_service
         self._sync_jobs = sync_jobs
 
     async def create_binding(
@@ -100,6 +103,8 @@ class BindingService:
         try:
             if binding.provider == WorkProvider.JIRA.value:
                 await self._sync_jira_binding(binding, cold=cold)
+            elif binding.provider == WorkProvider.NOTION.value:
+                await self._sync_notion_binding(binding, cold=cold)
             else:
                 raise ValidationError(f"Unsupported provider: {binding.provider}")
 
@@ -141,6 +146,23 @@ class BindingService:
             binding.sync_cursor = new_cursor
 
         await self._run_github_feedback(binding)
+
+    async def _sync_notion_binding(self, binding: ProjectBinding, *, cold: bool) -> None:
+        if self._notion is None:
+            raise ValidationError("Notion sync requested but NotionService is not configured")
+
+        entities, new_cursor = await self._notion.fetch_changes(
+            binding.user_id,
+            workspace_id=binding.external_workspace_id,
+            cursor=None if cold else binding.sync_cursor,
+            cold=cold,
+        )
+        orchestrator = SyncOrchestrator(self._session)
+        await orchestrator.persist_normalized_entities(
+            binding, entities, reconcile_tombstones=cold
+        )
+        if new_cursor:
+            binding.sync_cursor = new_cursor
 
     async def _run_github_feedback(self, binding: ProjectBinding) -> None:
         try:

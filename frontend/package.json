@@ -17,6 +17,9 @@
     "safari >= 16.4"
   ],
   "dependencies": {
+    "@ai-sdk/react": "^4.0.51",
+    "@floating-ui/react": "^0.27.20",
+    "ai": "^7.0.48",
     "clsx": "^2.1.1",
     "framer-motion": "^12.40.0",
     "geist": "^1.7.2",
@@ -24,7 +27,9 @@
     "next": "^14.2.0",
     "react": "^18.3.0",
     "react-dom": "^18.3.0",
-    "tailwind-merge": "^3.6.0"
+    "streamdown": "^2.5.0",
+    "tailwind-merge": "^3.6.0",
+    "use-stick-to-bottom": "^1.1.6"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

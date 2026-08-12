@@ -277,21 +277,26 @@ class JiraService:
             jql += f' AND updated >= "{self._format_jql_cursor(cursor)}"'
         jql += " ORDER BY updated ASC"
 
-        start_at = 0
+        next_page_token: str | None = None
         all_entities: list[Any] = []
         latest_cursor = cursor
 
         async with httpx.AsyncClient(timeout=60) as client:
             while True:
-                api_url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/search"
+                # /rest/api/3/search was removed by Atlassian (410 Gone) — the
+                # replacement /search/jql endpoint uses token-based pagination
+                # (nextPageToken/isLast), not startAt/total.
+                api_url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/search/jql"
+                payload: dict[str, Any] = {
+                    "jql": jql,
+                    "maxResults": max_results,
+                    "fields": _ISSUE_FIELDS,
+                }
+                if next_page_token:
+                    payload["nextPageToken"] = next_page_token
                 resp = await client.post(
                     api_url,
-                    json={
-                        "jql": jql,
-                        "startAt": start_at,
-                        "maxResults": max_results,
-                        "fields": _ISSUE_FIELDS,
-                    },
+                    json=payload,
                     headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
                 )
                 if resp.status_code >= 300:
@@ -319,9 +324,9 @@ class JiraService:
                     if updated:
                         latest_cursor = updated
 
-                if len(issues) < max_results:
+                next_page_token = data.get("nextPageToken")
+                if data.get("isLast", not next_page_token) or not next_page_token:
                     break
-                start_at += max_results
 
         return all_entities, latest_cursor
 
@@ -453,9 +458,23 @@ class JiraService:
         return all_comments
 
     def _format_jql_cursor(self, cursor: str) -> str:
-        """Normalize Jira updated timestamp for JQL comparisons."""
-        normalized = cursor.replace("+0000", "+00:00").replace("Z", "+00:00")
-        return normalized
+        """Convert a stored ISO8601 "updated" timestamp into the date/time
+        literal format Jira's JQL parser actually accepts: "yyyy-MM-dd HH:mm".
+        A full ISO8601 string (with seconds/milliseconds/offset, e.g.
+        "2026-07-29T20:57:01.059+1000") is NOT a JQL date Jira recognizes —
+        it's accepted syntactically (200 OK) but silently matches zero
+        issues, which made incremental sync a permanent no-op instead of
+        erroring loudly. A 1-minute buffer is subtracted so an issue updated
+        exactly at the cursor boundary is never missed due to the loss of
+        sub-minute precision.
+        """
+        normalized = cursor.replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return cursor
+        parsed -= timedelta(minutes=1)
+        return parsed.strftime("%Y-%m-%d %H:%M")
 
     @property
     def normalizer(self) -> JiraNormalizer:

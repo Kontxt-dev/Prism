@@ -24,6 +24,23 @@ class JiraProjectItem(BaseModel):
     project_type: str | None = None
 
 
+class NotionAuthorizeResponse(BaseModel):
+    authorize_url: str
+
+
+class NotionWorkspaceItem(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    url: str | None = None
+
+
+class NotionPageItem(BaseModel):
+    id: str | None = None
+    title: str | None = None
+    url: str | None = None
+    last_edited_time: str | None = None
+
+
 class CreateProjectBindingRequest(BaseModel):
     provider: str = Field(default="jira", max_length=32)
     external_workspace_id: str = Field(..., min_length=1, max_length=128)
@@ -55,6 +72,13 @@ class WorkEntitySummary(BaseModel):
     status: str | None = None
     entity_type: str
     external_url: str | None = None
+
+
+class WorkItemListResponse(BaseModel):
+    items: list[WorkEntitySummary]
+    total: int
+    limit: int
+    offset: int
 
 
 class ContextSnapshotResponse(BaseModel):
