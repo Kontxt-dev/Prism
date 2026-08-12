@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { EmptyState, LoadingState } from "@/components/app/app-shell";
 import { NotionContextPanel } from "@/components/app/notion-context-panel";
+import { SlackContextPanel } from "@/components/app/slack-context-panel";
 import { WorkContextPanel } from "@/components/app/work-context-panel";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
@@ -1195,6 +1196,7 @@ function ProjectsPageInner() {
                   projectName={selected.name}
                 />
                 <NotionContextPanel accessToken={accessToken} projectId={selected.id} />
+                <SlackContextPanel accessToken={accessToken} projectId={selected.id} />
               </>
             )}
 

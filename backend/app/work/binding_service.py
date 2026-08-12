@@ -14,6 +14,7 @@ from app.repositories.project_repository import ProjectRepository
 from app.repositories.work_repository import ProjectBindingRepository, SyncJobRepository
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.slack.service import SlackService
 from app.work.sync_orchestrator import SyncOrchestrator
 
 WORK_SYNC_QUEUE = "work:sync:queue"
@@ -29,12 +30,14 @@ class BindingService:
         jira_service: JiraService,
         sync_jobs: SyncJobRepository,
         notion_service: NotionService | None = None,
+        slack_service: SlackService | None = None,
     ) -> None:
         self._session = session
         self._bindings = binding_repo
         self._projects = project_repo
         self._jira = jira_service
         self._notion = notion_service
+        self._slack = slack_service
         self._sync_jobs = sync_jobs
 
     async def create_binding(
@@ -105,6 +108,8 @@ class BindingService:
                 await self._sync_jira_binding(binding, cold=cold)
             elif binding.provider == WorkProvider.NOTION.value:
                 await self._sync_notion_binding(binding, cold=cold)
+            elif binding.provider == WorkProvider.SLACK.value:
+                await self._sync_slack_binding(binding, cold=cold)
             else:
                 raise ValidationError(f"Unsupported provider: {binding.provider}")
 
@@ -154,6 +159,24 @@ class BindingService:
         entities, new_cursor = await self._notion.fetch_changes(
             binding.user_id,
             workspace_id=binding.external_workspace_id,
+            cursor=None if cold else binding.sync_cursor,
+            cold=cold,
+        )
+        orchestrator = SyncOrchestrator(self._session)
+        await orchestrator.persist_normalized_entities(
+            binding, entities, reconcile_tombstones=cold
+        )
+        if new_cursor:
+            binding.sync_cursor = new_cursor
+
+    async def _sync_slack_binding(self, binding: ProjectBinding, *, cold: bool) -> None:
+        if self._slack is None:
+            raise ValidationError("Slack sync requested but SlackService is not configured")
+
+        entities, new_cursor = await self._slack.fetch_changes(
+            binding.user_id,
+            workspace_id=binding.external_workspace_id,
+            channel_id=binding.external_resource_id,
             cursor=None if cold else binding.sync_cursor,
             cold=cold,
         )

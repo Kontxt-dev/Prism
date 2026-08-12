@@ -123,6 +123,10 @@ class Settings(BaseSettings):
     notion_client_id: str | None = None
     notion_client_secret: str | None = None
 
+    slack_client_id: str | None = None
+    slack_client_secret: str | None = None
+    slack_oauth_scopes: str = "channels:history channels:read groups:history groups:read users:read"
+
     agent_version: str = "1.0.0"
     agent_releases_path: str = "/data/agent-releases"
 

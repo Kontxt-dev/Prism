@@ -925,6 +925,9 @@ def _looks_like_work_query(query: str) -> bool:
         "runbook",
         "design doc",
         "doc page",
+        "slack",
+        "slack channel",
+        "slack thread",
     )
     return any(n in q for n in needles)
 
@@ -964,6 +967,8 @@ def _ticket_hit(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
     source_label = "jira-ticket"
     if work_key.startswith("notion:"):
         source_label = "notion-page"
+    elif work_key.startswith("slack:"):
+        source_label = "slack-thread"
     return {
         "hit_id": f"ticket:{work_key or title}",
         "symbol_id": None,

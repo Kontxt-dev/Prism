@@ -149,3 +149,4 @@ class WorkProvider(StrEnum):
     JIRA = "jira"
     LINEAR = "linear"
     NOTION = "notion"
+    SLACK = "slack"

@@ -11,6 +11,7 @@ from app.api.intelligence_dependencies import (
     get_jira_service,
     get_notion_service,
     get_project_service,
+    get_slack_service,
 )
 from app.config import settings
 from app.core.paths import normalize_agent_host_path
@@ -29,6 +30,9 @@ from app.schemas.work import (
     NotionAuthorizeResponse,
     NotionPageItem,
     NotionWorkspaceItem,
+    SlackAuthorizeResponse,
+    SlackChannelItem,
+    SlackWorkspaceItem,
 )
 from app.schemas.intelligence import ProjectResponse
 from app.services.agent_device_service import AgentDeviceService
@@ -38,6 +42,7 @@ from app.services.project_service import ProjectService
 from app.tasks.github_tasks import schedule_github_index
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.slack.service import SlackService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/connectors", tags=["connectors"])
@@ -249,3 +254,54 @@ async def notion_list_pages(
 ) -> list[NotionPageItem]:
     pages = await notion_service.list_pages(current_user.id)
     return [NotionPageItem(**page) for page in pages]
+
+
+@router.get("/slack/authorize", response_model=SlackAuthorizeResponse)
+async def slack_authorize(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    slack_service: SlackService = Depends(get_slack_service),
+) -> SlackAuthorizeResponse:
+    url = await slack_service.create_authorize_url(current_user.id)
+    return SlackAuthorizeResponse(authorize_url=url)
+
+
+@router.get("/slack/callback")
+async def slack_callback(
+    code: str,
+    state: str,
+    slack_service: SlackService = Depends(get_slack_service),
+    _db: AsyncSession = Depends(get_db),
+) -> RedirectResponse:
+    user_id = await slack_service.consume_oauth_state(state)
+    await slack_service.exchange_code(user_id=user_id, code=code, state=state)
+    return RedirectResponse(url=f"{settings.frontend_url}/app/connections/slack?connected=1")
+
+
+@router.delete("/slack", status_code=status.HTTP_204_NO_CONTENT)
+async def slack_disconnect(
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    slack_service: SlackService = Depends(get_slack_service),
+) -> None:
+    await slack_service.disconnect(current_user.id)
+
+
+@router.get("/slack/workspaces", response_model=list[SlackWorkspaceItem])
+async def slack_list_workspaces(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    slack_service: SlackService = Depends(get_slack_service),
+) -> list[SlackWorkspaceItem]:
+    workspaces = await slack_service.list_workspaces(current_user.id)
+    return [SlackWorkspaceItem(**ws) for ws in workspaces]
+
+
+@router.get("/slack/channels", response_model=list[SlackChannelItem])
+async def slack_list_channels(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    slack_service: SlackService = Depends(get_slack_service),
+) -> list[SlackChannelItem]:
+    channels = await slack_service.list_channels(current_user.id)
+    return [SlackChannelItem(**ch) for ch in channels]

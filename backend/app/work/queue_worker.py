@@ -12,6 +12,7 @@ from app.repositories.project_repository import ProjectRepository
 from app.repositories.work_repository import ProjectBindingRepository, SyncJobRepository
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.slack.service import SlackService
 from app.work.binding_service import WORK_SYNC_QUEUE, BindingService
 
 logger = get_logger(__name__)
@@ -41,6 +42,7 @@ async def process_work_sync_queue_once() -> bool:
             project_repo=ProjectRepository(session),
             jira_service=JiraService(OAuthConnectionRepository(session)),
             notion_service=NotionService(OAuthConnectionRepository(session)),
+            slack_service=SlackService(OAuthConnectionRepository(session)),
             sync_jobs=SyncJobRepository(session),
         )
         try:

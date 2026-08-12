@@ -28,6 +28,7 @@ from app.schemas.work import (
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.jira.webhooks import JiraWebhookHandler
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.slack.service import SlackService
 from app.work.binding_service import BindingService
 from app.work.feedback import FeedbackFlywheel
 from app.work.permissions import PermissionFilter
@@ -44,6 +45,7 @@ def _binding_service(session: AsyncSession = Depends(get_db)) -> BindingService:
         project_repo=ProjectRepository(session),
         jira_service=JiraService(OAuthConnectionRepository(session)),
         notion_service=NotionService(OAuthConnectionRepository(session)),
+        slack_service=SlackService(OAuthConnectionRepository(session)),
         sync_jobs=SyncJobRepository(session),
     )
 
