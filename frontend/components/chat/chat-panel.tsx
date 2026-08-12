@@ -431,7 +431,7 @@ export function ChatPanel({
   return (
     <div className="flex h-full flex-col">
       <Conversation>
-        <ConversationContent className="mx-auto w-full max-w-3xl">
+        <ConversationContent className="mx-auto w-full max-w-5xl">
           {messages.length === 0 && (
             <ConversationEmptyState
               icon={<MessageCircle className="h-8 w-8" strokeWidth={1.5} />}
@@ -484,7 +484,7 @@ export function ChatPanel({
       <div className="shrink-0 border-t border-line px-6 py-4">
         <PromptInput
           onSubmit={submit}
-          className="mx-auto max-w-3xl"
+          className="mx-auto max-w-4xl"
         >
           <PromptInputTextarea
             value={input}

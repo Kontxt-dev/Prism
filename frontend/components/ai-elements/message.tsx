@@ -30,7 +30,7 @@ export const MessageContent = ({ children, className, ...props }: MessageContent
     className={cn(
       "flex w-fit min-w-0 max-w-full flex-col gap-2 overflow-hidden text-[13.5px] leading-relaxed tracking-[-0.011em]",
       "group-[.is-user]:ml-auto group-[.is-user]:rounded-2xl group-[.is-user]:bg-brand group-[.is-user]:px-4 group-[.is-user]:py-2.5 group-[.is-user]:text-white group-[.is-user]:shadow-btn",
-      "group-[.is-assistant]:w-full group-[.is-assistant]:rounded-2xl group-[.is-assistant]:border group-[.is-assistant]:border-line group-[.is-assistant]:bg-surface group-[.is-assistant]:px-4 group-[.is-assistant]:py-2.5 group-[.is-assistant]:text-ink group-[.is-assistant]:shadow-card",
+      "group-[.is-assistant]:w-full group-[.is-assistant]:text-ink",
       className,
     )}
     {...props}

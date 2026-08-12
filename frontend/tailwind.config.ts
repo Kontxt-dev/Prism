@@ -40,6 +40,21 @@ const config: Config = {
           100: "#EBEEF4",
           200: "#E2E8F0",
         },
+        // shadcn-style semantic tokens — required for Streamdown's compiled
+        // components (bg-background, text-muted-foreground, border-border,
+        // bg-primary, bg-sidebar, etc.); mapped onto this app's own design vars.
+        background: "rgb(var(--canvas) / <alpha-value>)",
+        foreground: "rgb(var(--ink) / <alpha-value>)",
+        border: "rgb(var(--line) / <alpha-value>)",
+        muted: {
+          DEFAULT: "rgb(var(--elevated) / <alpha-value>)",
+          foreground: "rgb(var(--ink-muted) / <alpha-value>)",
+        },
+        primary: {
+          DEFAULT: "rgb(var(--brand) / <alpha-value>)",
+          foreground: "rgb(var(--primary-foreground) / <alpha-value>)",
+        },
+        sidebar: "rgb(var(--sidebar-bg) / <alpha-value>)",
         kontxt: {
           navy: "#0F3A68",
           blue: "#1B5A96",
