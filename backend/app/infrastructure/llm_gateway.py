@@ -8,12 +8,22 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
+
 from app.config import settings
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
 
 _SUMMARY_MAX_WORDS = 25
+_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+def _openrouter_headers(api_key: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
 
 
 @dataclass
@@ -129,34 +139,22 @@ class LLMGateway:
             return True
 
     def _primary_config(self) -> tuple[str | None, str | None]:
-        model = (settings.llm_model or "").strip() or None
-        api_key = (settings.llm_api_key or "").strip() or None
+        model = (settings.openrouter_model or "").strip() or None
+        api_key = (settings.openrouter_api_key or "").strip() or None
         if model and api_key:
             return model, api_key
-        return None, None
-
-    def _fallback_config(self) -> tuple[str | None, str | None]:
-        # Optional secondary provider; unused when Gemini is not configured.
-        if settings.gemini_api_key:
-            return settings.gemini_model, settings.gemini_api_key
         return None, None
 
     def is_configured(self) -> bool:
         model, api_key = self._primary_config()
-        if model and api_key:
-            return True
-        fallback_model, fallback_key = self._fallback_config()
-        return bool(fallback_model and fallback_key)
+        return bool(model and api_key)
 
     def _resolve_model(self) -> tuple[str | None, str | None]:
-        model, api_key = self._primary_config()
-        if model and api_key:
-            return model, api_key
-        return self._fallback_config()
+        return self._primary_config()
 
     def _retrieval_config(self) -> tuple[str | None, str | None]:
-        model = (settings.retrieval_llm_model or "").strip() or None
-        api_key = (settings.retrieval_llm_api_key or "").strip() or None
+        model = (settings.retrieval_openrouter_model or "").strip() or None
+        api_key = (settings.retrieval_openrouter_api_key or "").strip() or None
         if model and api_key:
             return model, api_key
         if model and not api_key:
@@ -174,30 +172,31 @@ class LLMGateway:
         max_tokens: int = 120,
         response_format: dict[str, Any] | None = None,
     ) -> str | None:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0.1,
+        }
+        if response_format is not None:
+            payload["response_format"] = response_format
+
         try:
-            from litellm import acompletion
-
-            kwargs: dict[str, Any] = {
-                "model": model,
-                "api_key": api_key,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": max_tokens,
-                "temperature": 0.1,
-                "timeout": settings.llm_timeout_sec,
-            }
-            if response_format is not None:
-                kwargs["response_format"] = response_format
-
-            response = await asyncio.wait_for(
-                acompletion(**kwargs),
-                timeout=settings.llm_timeout_sec,
-            )
-            content = response.choices[0].message.content
-            return content.strip() if content else None
+            async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
+                resp = await client.post(
+                    _OPENROUTER_URL, headers=_openrouter_headers(api_key), json=payload
+                )
         except Exception as exc:
             logger.warning("llm.request_failed", model=model, error=str(exc))
+            return None
+
+        if resp.status_code >= 400:
+            error_text = resp.text
+            logger.warning(
+                "llm.request_failed", model=model, status=resp.status_code, error=error_text[:500]
+            )
             # Retry without response_format if the provider rejects it.
-            if response_format is not None and "response_format" in str(exc).lower():
+            if response_format is not None and "response_format" in error_text.lower():
                 return await self._call_llm(
                     model=model,
                     api_key=api_key,
@@ -206,6 +205,10 @@ class LLMGateway:
                     response_format=None,
                 )
             return None
+
+        data = resp.json()
+        content = data["choices"][0]["message"]["content"]
+        return content.strip() if content else None
 
     async def _complete_with_retry(
         self,
@@ -257,7 +260,7 @@ class LLMGateway:
         return _clip_summary(raw) if raw else None
 
     def _batch_max_tokens(self, item_count: int) -> int:
-        # ~80 completion tokens per summary keeps free-tier Groq from truncating.
+        # ~80 completion tokens per summary keeps free-tier models from truncating.
         return min(4096, max(256, 80 * max(1, item_count)))
 
     def _batch_prompt(
@@ -373,27 +376,49 @@ class LLMGateway:
                 logger.warning("llm.rate_limited", model=model)
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
-            from litellm import acompletion
-
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "stream": True,
+            }
             try:
-                response = await acompletion(
-                    model=model,
-                    api_key=api_key,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    timeout=settings.llm_timeout_sec,
-                    stream=True,
-                )
+                async with (
+                    httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client,
+                    client.stream(
+                        "POST",
+                        _OPENROUTER_URL,
+                        headers=_openrouter_headers(api_key),
+                        json=payload,
+                    ) as response,
+                ):
+                    if response.status_code >= 400:
+                        body = await response.aread()
+                        raise RuntimeError(
+                            f"OpenRouter error {response.status_code}: "
+                            f"{body.decode(errors='replace')[:500]}"
+                        )
+                    async for line in response.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[len("data:") :].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = (choices[0].get("delta") or {}).get("content")
+                        if delta:
+                            yield delta
+                            await asyncio.sleep(0)
             except Exception as exc:
                 logger.warning("llm.stream_failed", model=model, error=str(exc))
                 raise
-
-            async for chunk in response:
-                delta = chunk.choices[0].delta.content if chunk.choices else None
-                if delta:
-                    yield delta
-                    await asyncio.sleep(0)
 
     async def chat_with_tools(
         self,
@@ -418,31 +443,31 @@ class LLMGateway:
                 logger.warning("llm.rate_limited", model=model)
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
-            from litellm import acompletion
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "tools": tools,
+                "tool_choice": "auto",
+            }
+            async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
+                resp = await client.post(
+                    _OPENROUTER_URL, headers=_openrouter_headers(api_key), json=payload
+                )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"OpenRouter error {resp.status_code}: {resp.text[:500]}")
 
-            response = await asyncio.wait_for(
-                acompletion(
-                    model=model,
-                    api_key=api_key,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    timeout=settings.llm_timeout_sec,
-                    tools=tools,
-                    tool_choice="auto",
-                ),
-                timeout=settings.llm_timeout_sec,
-            )
-            message = response.choices[0].message
+            message = resp.json()["choices"][0]["message"]
             calls = [
                 {
-                    "id": tc.id,
-                    "name": tc.function.name,
-                    "arguments": tc.function.arguments,
+                    "id": tc["id"],
+                    "name": tc["function"]["name"],
+                    "arguments": tc["function"]["arguments"],
                 }
-                for tc in (getattr(message, "tool_calls", None) or [])
+                for tc in (message.get("tool_calls") or [])
             ]
-            return {"content": message.content, "tool_calls": calls}
+            return {"content": message.get("content"), "tool_calls": calls}
 
     async def listwise_rerank(
         self,

@@ -278,10 +278,10 @@ class ChatService:
                 "one propose_canvas_edit call instead of calling it multiple times. The user "
                 "must approve before anything applies."
             )
-        litellm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        chat_messages_payload: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for m in prior[-_CHAT_HISTORY_MAX_MESSAGES:]:
-            litellm_messages.append({"role": m.role, "content": m.content})
-        litellm_messages.append({"role": "user", "content": user_text})
+            chat_messages_payload.append({"role": m.role, "content": m.content})
+        chat_messages_payload.append({"role": "user", "content": user_text})
 
         await self._messages.add(
             ChatMessage(conversation_id=conversation_id, role="user", content=user_text)
@@ -305,7 +305,7 @@ class ChatService:
         if not gateway.is_configured():
             yield {"type": "start-step"}
             yield {"type": "text-start", "id": message_id}
-            fallback = "No LLM is configured on the server (llm_model / llm_api_key)."
+            fallback = "No LLM is configured on the server (openrouter_model / openrouter_api_key)."
             full_text_parts.append(fallback)
             yield {"type": "text-delta", "id": message_id, "delta": fallback}
             yield {"type": "text-end", "id": message_id}
@@ -317,7 +317,7 @@ class ChatService:
                 seen_search_queries: set[str] = set()
                 yield _status("thinking")
                 await asyncio.sleep(0)
-                decision = await gateway.chat_with_tools(litellm_messages, tools=tools)
+                decision = await gateway.chat_with_tools(chat_messages_payload, tools=tools)
 
                 while (
                     decision
@@ -489,7 +489,7 @@ class ChatService:
                     yield {"type": "finish-step"}
                     await asyncio.sleep(0)
 
-                    litellm_messages.append(
+                    chat_messages_payload.append(
                         {
                             "role": "assistant",
                             "content": decision.get("content"),
@@ -505,7 +505,7 @@ class ChatService:
                             ],
                         }
                     )
-                    litellm_messages.append(
+                    chat_messages_payload.append(
                         {"role": "tool", "tool_call_id": call_id, "content": tool_result}
                     )
 
@@ -513,7 +513,7 @@ class ChatService:
                         yield _status("thinking")
                         await asyncio.sleep(0)
                         decision = await gateway.chat_with_tools(
-                            litellm_messages, tools=tools
+                            chat_messages_payload, tools=tools
                         )
                     else:
                         decision = None
@@ -531,7 +531,7 @@ class ChatService:
                     yield {"type": "text-delta", "id": message_id, "delta": answer}
                     await asyncio.sleep(0)
                 else:
-                    async for delta in gateway.stream_chat(litellm_messages):
+                    async for delta in gateway.stream_chat(chat_messages_payload):
                         full_text_parts.append(delta)
                         yield {"type": "text-delta", "id": message_id, "delta": delta}
                         await asyncio.sleep(0)
@@ -610,7 +610,7 @@ class ChatService:
         if not gateway.is_configured():
             yield {"type": "start-step"}
             yield {"type": "text-start", "id": message_id}
-            fallback = "No LLM is configured on the server (llm_model / llm_api_key)."
+            fallback = "No LLM is configured on the server (openrouter_model / openrouter_api_key)."
             full_text_parts.append(fallback)
             yield {"type": "text-delta", "id": message_id, "delta": fallback}
             yield {"type": "text-end", "id": message_id}
