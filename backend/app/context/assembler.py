@@ -721,6 +721,12 @@ class ContextAssembler:
 
 
 _MAX_CODE_CHARS = 1200
+# Ticket/document evidence is prose, not a code snippet — see the matching
+# note on context_packer.py's _TICKET_CHUNK_TEXT_CHAR_LIMIT. This is the cap
+# that actually matters for what the browser extension displays: it renders
+# from AssembledContext.symbols (built by _compact_symbol below), not from
+# pack.primary_evidence.
+_MAX_TICKET_CODE_CHARS = 4000
 
 
 def is_searchable_or_keep(term: str) -> bool:
@@ -882,7 +888,8 @@ def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
     lines = f"{start_line}-{end_line}" if start_line is not None and end_line is not None else "?"
     code = hit.get("chunk_text") or hit.get("body_snippet")
     if code:
-        code = code[:_MAX_CODE_CHARS]
+        limit = _MAX_TICKET_CODE_CHARS if hit.get("kind") == "ticket" else _MAX_CODE_CHARS
+        code = code[:limit]
     return {
         "qualified_name": qualified_name,
         "file_path": hit.get("file_path") or "unknown",
@@ -906,7 +913,21 @@ def _extract_work_key(query: str) -> str | None:
 
 def _looks_like_work_query(query: str) -> bool:
     q = (query or "").lower()
-    needles = ("jira", "ticket", "issue", "sprint", "epic", "story", "bug ", "incident")
+    needles = (
+        "jira",
+        "ticket",
+        "issue",
+        "sprint",
+        "epic",
+        "story",
+        "bug ",
+        "incident",
+        "notion",
+        "wiki",
+        "runbook",
+        "design doc",
+        "doc page",
+    )
     return any(n in q for n in needles)
 
 
@@ -927,19 +948,30 @@ def _ticket_hit(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
     if not title:
         return None
     work_key = snapshot.get("work_key") or ""
-    body = (work_context.get("body_raw") or "").strip()[:1200]
+    # Matches context_packer.py's _TICKET_CHUNK_TEXT_CHAR_LIMIT — raising one
+    # without the other just moves the truncation point, not the limit.
+    body = (work_context.get("body_raw") or "").strip()[:4000]
     requirements = work_context.get("requirements") or []
     req_text = "\n".join(f"- {r}" for r in requirements[:8])
     description = body
     if req_text:
         description = f"{description}\n\nRequirements:\n{req_text}" if description else f"Requirements:\n{req_text}"
     qualified_name = f"{work_key}: {title}" if work_key else title
+    # work_key falls back to the raw external_id (e.g. "notion:<page_id>")
+    # whenever the source has no short human key like a Jira issue key —
+    # use that prefix to label the source correctly instead of assuming
+    # everything routed through this synthetic-evidence path is a Jira
+    # ticket, which was true when this function was Jira-only but no
+    # longer is now that Notion pages flow through it too.
+    source_label = "jira-ticket"
+    if work_key.startswith("notion:"):
+        source_label = "notion-page"
     return {
         "hit_id": f"ticket:{work_key or title}",
         "symbol_id": None,
         "qualified_name": qualified_name,
         "name": work_key or title,
-        "file_path": "jira-ticket",
+        "file_path": source_label,
         "chunk_text": description or None,
         "body_snippet": description or None,
         "start_line": None,
