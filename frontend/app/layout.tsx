@@ -6,6 +6,7 @@ import { AuthProvider } from "@/components/providers/auth-provider";
 import { ThemeProvider } from "@/components/providers/theme-provider";
 import { siteConfig } from "@/config/site";
 import "./globals.css";
+import "streamdown/styles.css";
 
 const display = Instrument_Sans({
   subsets: ["latin"],

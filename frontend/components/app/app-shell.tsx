@@ -10,6 +10,7 @@ import {
   FolderGit2,
   LayoutDashboard,
   LogOut,
+  MessageCircle,
   MessageSquare,
   Moon,
   Plug,
@@ -24,6 +25,7 @@ import { cn } from "@/lib/utils";
 
 const navItems = [
   { href: "/app", label: "Dashboard", icon: LayoutDashboard, exact: true },
+  { href: "/app/chat", label: "Chat", icon: MessageCircle },
   { href: "/app/projects", label: "Projects", icon: FolderGit2 },
   { href: "/app/connections", label: "Connections", icon: Plug },
   { href: "/app/sessions", label: "Sessions", icon: MessageSquare },
@@ -278,7 +280,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -8 }}
                   transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-                  className="min-h-full"
+                  className="h-full"
                 >
                   {children}
                 </motion.div>

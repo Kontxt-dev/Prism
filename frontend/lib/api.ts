@@ -985,8 +985,114 @@ export async function manualCompleteGptSession(
 ): Promise<{ session_id: string; status: string; completed_at: string | null }> {
   const res = await fetch(apiUrl("/api/v1/gpt/sessions/manual-complete"), {
     method: "POST",
-    headers: { ...authHeaders(accessToken), "Content-Type": "application/json" },
+    headers: authHeaders(accessToken),
     body: JSON.stringify(body),
   });
   return parseResponse(res);
+}
+
+// ---- Chat -----------------------------------------------------------------
+
+export type ChatMode = "chat" | "enhance";
+
+export interface ChatConversation {
+  id: string;
+  project_id: string;
+  mode: ChatMode;
+  title: string | null;
+  canvas_content: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  retrieved_context: Record<string, unknown> | null;
+  created_at: string | null;
+}
+
+export interface ChatConversationDetail extends ChatConversation {
+  messages: ChatMessageRecord[];
+}
+
+export function chatApiUrl(path: string): string {
+  return apiUrl(`/api/v1/chat${path}`);
+}
+
+export async function createChatConversation(
+  accessToken: string,
+  body: { project_id: string; mode: ChatMode },
+): Promise<ChatConversation> {
+  const res = await fetch(chatApiUrl("/conversations"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ChatConversation>(res);
+}
+
+export async function listChatConversations(
+  accessToken: string,
+  filters: { project_id?: string; mode?: ChatMode } = {},
+): Promise<ChatConversation[]> {
+  const params = new URLSearchParams();
+  if (filters.project_id) params.set("project_id", filters.project_id);
+  if (filters.mode) params.set("mode", filters.mode);
+  const res = await fetch(chatApiUrl(`/conversations?${params.toString()}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ChatConversation[]>(res);
+}
+
+export async function getChatConversation(
+  accessToken: string,
+  conversationId: string,
+): Promise<ChatConversationDetail> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ChatConversationDetail>(res);
+}
+
+export async function renameChatConversation(
+  accessToken: string,
+  conversationId: string,
+  title: string,
+): Promise<ChatConversation> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}`), {
+    method: "PATCH",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({ title }),
+  });
+  return parseResponse<ChatConversation>(res);
+}
+
+export async function deleteChatConversation(
+  accessToken: string,
+  conversationId: string,
+): Promise<void> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}`), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function updateCanvasContent(
+  accessToken: string,
+  conversationId: string,
+  content: string,
+): Promise<ChatConversation> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}/canvas`), {
+    method: "PATCH",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({ content }),
+  });
+  return parseResponse<ChatConversation>(res);
 }

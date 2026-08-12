@@ -104,6 +104,7 @@ class ContextAssembler:
         include_memory: bool = True,
         include_work: bool = True,
         db_session: Any | None = None,
+        self_correct: bool = True,
     ) -> AssembledContext:
         started = time.perf_counter()
 
@@ -214,7 +215,7 @@ class ContextAssembler:
             definition_hits=definition_hits,
         )
         answer = await self._judge(
-            query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+            query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
         )
         pack = self._apply_coverage(pack, answer)
         confidence, conf_warnings = score_pack_confidence(
@@ -230,7 +231,7 @@ class ContextAssembler:
 
         max_rounds = (
             settings.retrieval_answerability_max_rounds
-            if settings.retrieval_answerability_enabled
+            if settings.retrieval_answerability_enabled and self_correct
             else 0
         )
         while (
@@ -291,7 +292,7 @@ class ContextAssembler:
                 definition_hits=definition_hits,
             )
             answer = await self._judge(
-                query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+                query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
             )
             pack = self._apply_coverage(pack, answer)
             confidence, conf_warnings = score_pack_confidence(
@@ -350,7 +351,7 @@ class ContextAssembler:
                         definition_hits=definition_hits,
                     )
                     answer = await self._judge(
-                        query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+                        query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
                     )
                     pack = self._apply_coverage(pack, answer)
                     confidence, conf_warnings = score_pack_confidence(
@@ -557,13 +558,14 @@ class ContextAssembler:
         pack: dict[str, Any],
         *,
         obl_plan: Any | None = None,
+        use_llm_judge: bool = True,
     ) -> dict[str, Any]:
         # Obligation grounding is authoritative when a checklist exists.
         if obl_plan is not None and getattr(obl_plan, "obligations", None):
             grounded = ground_obligations(obl_plan, hits, pack=pack)
             # Optionally consult LLM, but never let English prose follow-ups through,
             # and never flip answerable=True when obligations remain uncovered.
-            if settings.retrieval_answerability_enabled:
+            if settings.retrieval_answerability_enabled and use_llm_judge:
                 try:
                     gateway = get_llm_gateway()
                     if gateway is not None and gateway.is_configured():
@@ -630,7 +632,7 @@ class ContextAssembler:
             "reason": heuristic.reason,
             "source": heuristic.source,
         }
-        if not settings.retrieval_answerability_enabled:
+        if not (settings.retrieval_answerability_enabled and use_llm_judge):
             return result
         try:
             gateway = get_llm_gateway()
