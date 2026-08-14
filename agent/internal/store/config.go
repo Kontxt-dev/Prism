@@ -7,11 +7,12 @@ import (
 )
 
 type Config struct {
-	APIURL      string `json:"api_url"`
-	DeviceToken string `json:"device_token"`
-	DeviceID    string `json:"device_id"`
-	ProjectID   string `json:"project_id,omitempty"`
-	RootPath    string `json:"root_path,omitempty"`
+	APIURL      string   `json:"api_url"`
+	DeviceToken string   `json:"device_token"`
+	DeviceID    string   `json:"device_id"`
+	ProjectID   string   `json:"project_id,omitempty"`
+	RootPath    string   `json:"root_path,omitempty"`
+	ManualRepos []string `json:"manual_repos,omitempty"`
 }
 
 func configPath() (string, error) {

@@ -566,6 +566,8 @@ function ProjectsPageInner() {
   const [devices, setDevices] = useState<AgentDeviceDetail[]>([]);
   const [gitHubRepos, setGitHubRepos] = useState<GitHubRepo[]>([]);
   const [gitHubConnected, setGitHubConnected] = useState(false);
+  const [githubLoading, setGithubLoading] = useState(false);
+  const [githubError, setGithubError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -595,9 +597,17 @@ function ProjectsPageInner() {
       setGitHubConnected(ghConnected);
       
       if (ghConnected) {
-        listGitHubRepos(accessToken).then(setGitHubRepos).catch(() => setGitHubRepos([]));
+        setGithubLoading(true);
+        setGithubError(null);
+        listGitHubRepos(accessToken)
+          .then(setGitHubRepos)
+          .catch((err) => {
+            setGitHubRepos([]);
+            setGithubError(formatApiError(err, "Failed to load GitHub repos"));
+          })
+          .finally(() => setGithubLoading(false));
       }
-      
+
       const onlineDevice = deviceData.find((d) => d.is_online);
       if (onlineDevice) {
         setSelectedDeviceId(onlineDevice.id);
@@ -1025,12 +1035,18 @@ function ProjectsPageInner() {
                   )}
                 </div>
 
-                {loading ? (
+                {githubLoading ? (
                   <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {[0, 1, 2].map((i) => (
                       <div key={i} className="skeleton h-24 rounded-xl" />
                     ))}
                   </div>
+                ) : githubError ? (
+                  <EmptyState
+                    icon={GithubIcon}
+                    title="Couldn't load repositories"
+                    description={githubError}
+                  />
                 ) : gitHubRepos.length === 0 ? (
                   <EmptyState
                     icon={GithubIcon}
