@@ -762,24 +762,70 @@ def ground_obligations(
     }
 
 
+_BUILD_VERB_RE = re.compile(
+    r"\b(implement|add|create|build|introduce|set ?up|scaffold|write a new)\b", re.IGNORECASE
+)
+
+
+def looks_like_new_feature(query: str, query_class: str, answer: dict[str, Any]) -> bool:
+    """True when the query reads as "build something new" and nothing was
+    actually verified against real evidence.
+    """
+    if query_class not in {"feature", "general"}:
+        return False
+    if not _BUILD_VERB_RE.search(query or ""):
+        return False
+    source = answer.get("source")
+    if source in {"obligation_grounding", "obligation+llm"}:
+        grounded = answer.get("grounded_obligations") or []
+        uncovered = answer.get("uncovered_obligations") or []
+        total = len(grounded) + len(uncovered)
+        return total > 0 and (len(grounded) == 0 or len(uncovered) / total >= 0.5)
+    if source == "heuristic":
+        return not extract_query_literals(query).pin_terms(limit=1)
+    return False
+
+
+_CODE_EXTENSIONS = (
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".go",
+    ".rs",
+    ".java",
+    ".rb",
+    ".php",
+    ".c",
+    ".cpp",
+    ".h",
+    ".cs",
+    ".kt",
+    ".swift",
+    ".scala",
+)
+
+
 def evidence_blob_has_impl(hits: list[dict[str, Any]], pack: dict[str, Any] | None = None) -> bool:
-    paths: list[str] = []
+    entries: list[tuple[str, str]] = []
     for h in hits[:16]:
-        paths.append((h.get("file_path") or "").lower())
+        entries.append(((h.get("file_path") or "").lower(), (h.get("kind") or "").lower()))
     for zone in ("primary_evidence", "definitions"):
         for item in ((pack or {}).get(zone) or []):
-            paths.append((item.get("file_path") or "").lower())
-    impl_needles = (
-        "/backend/",
-        "/packages/",
-        "/src/",
-        "/lib/",
-        "enforcement",
-        "token_service",
-        "policy_service",
-        "evaluator",
-    )
+            entries.append(((item.get("file_path") or "").lower(), (item.get("kind") or "").lower()))
+    impl_needles = ("/backend/", "/packages/", "/src/", "/lib/")
     doc_needles = ("/docs/", "readme", "testing_guide", "/landing/", "/demo", "/demos/")
-    has_impl = any(any(n in p for n in impl_needles) for p in paths if p)
-    only_docs = paths and all(any(n in p for n in doc_needles) or not p for p in paths)
-    return has_impl and not only_docs
+    has_impl = False
+    saw_non_doc = False
+    for path, kind in entries:
+        if not path:
+            continue
+        if any(n in path for n in doc_needles):
+            continue
+        saw_non_doc = True
+        if any(n in path for n in impl_needles):
+            has_impl = True
+        elif path.endswith(_CODE_EXTENSIONS) or kind in {"function", "method", "class", "constant"}:
+            has_impl = True
+    return has_impl and saw_non_doc
