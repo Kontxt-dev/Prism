@@ -1,0 +1,91 @@
+name: Evaluation Harness
+
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - 'backend/app/context/**'
+      - 'backend/app/work/recall/**'
+      - 'backend/app/work/enricher.py'
+      - 'backend/app/work/linker/**'
+      - 'backend/evaluation_data/**'
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: prism
+          POSTGRES_PASSWORD: prism
+          POSTGRES_DB: prism_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          cd backend
+          pip install -r requirements.txt
+      
+      - name: Run migrations
+        env:
+          DATABASE_URL: postgresql+asyncpg://prism:prism@localhost:5432/prism_test
+        run: |
+          cd backend
+          alembic upgrade head
+      
+      - name: Load test data
+        run: |
+          # Seed test project and work items for evaluation
+          python backend/scripts/seed_eval_data.py
+      
+      - name: Run evaluation harness
+        env:
+          DATABASE_URL: postgresql+asyncpg://prism:prism@localhost:5432/prism_test
+          REDIS_URL: redis://localhost:6379/0
+        run: |
+          cd backend
+          python scripts/run_eval.py \
+            --queries evaluation_data/kontxt_eval_queries.jsonl \
+            --output eval_results.json
+      
+      - name: Compare with baseline
+        run: |
+          python backend/scripts/compare_eval.py \
+            --baseline backend/evaluation_data/baseline_results.json \
+            --current backend/eval_results.json \
+            --fail-on-regression
+      
+      - name: Upload eval results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: backend/eval_results.json
