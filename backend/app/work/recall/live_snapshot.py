@@ -46,7 +46,7 @@ class JiraLiveSnapshotService:
         message: str | None = None,
     ) -> dict[str, Any]:
         viewer_jira_account_id = await self._viewer_jira_account_id(UUID(user_id))
-        entity = await self._anchor.resolve(
+        entity, _ = await self._anchor.resolve(
             project_id,
             work_key=work_key,
             message=message,
