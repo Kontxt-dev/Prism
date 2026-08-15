@@ -64,6 +64,21 @@ class AssembledContext:
     retrieval_trace: dict[str, Any] = field(default_factory=dict)
 
     def to_retrieved_context(self) -> dict[str, Any]:
+        # Compute confidence breakdown
+        confidence_breakdown = {
+            "anchor": 0.0,
+            "code_relevance": self.confidence,
+            "coverage": 1.0 if self.symbols else 0.5,
+        }
+        
+        # Determine retrieval strategy and work source
+        retrieval_strategy = "code_only"
+        work_source = None
+        if self.work_items:
+            retrieval_strategy = "work_anchor_then_code"
+            work_source = "explicit_key" if len(self.work_items) == 1 else "semantic_match"
+            confidence_breakdown["anchor"] = 0.9 if work_source == "explicit_key" else 0.7
+        
         return {
             "symbols": self.symbols,
             "pack": self.pack,
@@ -71,6 +86,10 @@ class AssembledContext:
             "work_items": self.work_items,
             "warnings": self.warnings,
             "confidence": self.confidence,
+            "confidence_breakdown": confidence_breakdown,
+            "work_source": work_source,
+            "anchor_alternatives": [],  # Populated by anchor resolver on ambiguity
+            "retrieval_strategy": retrieval_strategy,
             "query_class": self.query_class,
             "expanded_query": self.expanded_query,
             "soft_retried": self.soft_retried,
