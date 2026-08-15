@@ -28,9 +28,14 @@ from app.schemas.work import (
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.jira.webhooks import JiraWebhookHandler
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.notion.webhooks import NotionWebhookHandler
+from app.work.adapters.notion.normalizer import NotionNormalizer
 from app.work.binding_service import BindingService
 from app.work.feedback import FeedbackFlywheel
 from app.work.permissions import PermissionFilter
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 from app.work.recall.live_snapshot import JiraLiveSnapshotService
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -280,6 +285,60 @@ async def jira_webhook(
         raise ForbiddenError("Invalid Jira webhook signature")
     payload = await request.json()
     await handler.handle_event(payload)
+    await session.commit()
+    return {"status": "accepted"}
+
+
+@webhooks_router.post("/notion", status_code=status.HTTP_202_ACCEPTED)
+async def notion_webhook(
+    request: Request,
+    binding_service: BindingService = Depends(_binding_service),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    """Handle Notion webhook events for real-time page sync."""
+    from app.core.exceptions import ForbiddenError
+    from app.work.sync_orchestrator import SyncOrchestrator
+    
+    raw = await request.body()
+    signature = request.headers.get("Notion-Signature")
+    payload = await request.json()
+    
+    # Get binding for this webhook (Notion sends workspace_id in payload)
+    workspace_id = payload.get("workspace_id")
+    if not workspace_id:
+        raise ForbiddenError("Missing workspace_id in Notion webhook")
+    
+    # Find binding by workspace_id in external_meta_json
+    bindings_repo = ProjectBindingRepository(session)
+    all_bindings = await bindings_repo.list_for_provider("notion")
+    binding = None
+    for b in all_bindings:
+        meta = b.external_meta_json or {}
+        if meta.get("workspace_id") == workspace_id:
+            binding = b
+            break
+    
+    if not binding:
+        logger.warning("notion.webhook.no_binding", workspace_id=workspace_id)
+        raise ForbiddenError(f"No binding found for workspace {workspace_id}")
+    
+    # Verify signature
+    notion_service = NotionService(OAuthConnectionRepository(session))
+    normalizer = NotionNormalizer()
+    orchestrator = SyncOrchestrator(session)
+    
+    handler = NotionWebhookHandler(
+        notion_service=notion_service,
+        normalizer=normalizer,
+        orchestrator=orchestrator,
+    )
+    
+    if not handler.verify_signature(raw, signature):
+        raise ForbiddenError("Invalid Notion webhook signature")
+    
+    # Handle event
+    user_id = str(binding.user_id)  # User who set up the binding
+    await handler.handle_event(payload, binding=binding, user_id=user_id)
     await session.commit()
     return {"status": "accepted"}
 

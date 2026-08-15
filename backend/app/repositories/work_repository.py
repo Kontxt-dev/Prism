@@ -79,6 +79,14 @@ class ProjectBindingRepository(BaseRepository[ProjectBinding]):
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def list_for_provider(self, provider: str) -> list[ProjectBinding]:
+        stmt = select(ProjectBinding).where(
+            ProjectBinding.provider == provider,
+            ProjectBinding.is_active.is_(True),
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
 
 class WorkEntityRepository(BaseRepository[WorkEntity]):
     def __init__(self, session: AsyncSession) -> None:
@@ -115,8 +123,18 @@ class WorkEntityRepository(BaseRepository[WorkEntity]):
         return result.scalar_one_or_none()
 
     async def get_by_key(self, project_id: UUID, work_key: str) -> WorkEntity | None:
+        key = (work_key or "").strip()
+        if not key:
+            return None
+        # Notion keys: "notion:page_id" or raw page UUID
+        if key.lower().startswith("notion:") or (
+            len(key) >= 32 and "-" in key and key.replace("-", "").isalnum()
+        ):
+            external_id = key if key.lower().startswith("notion:") else f"notion:{key}"
+            return await self.get_by_external_id(project_id, "notion", external_id)
+        # Jira issue keys: PROJ-123
         provider = "jira"
-        external_id = f"jira:{work_key}"
+        external_id = f"jira:{key.upper()}"
         return await self.get_by_external_id(project_id, provider, external_id)
 
     async def get_by_ids(self, entity_ids: list[UUID]) -> list[WorkEntity]:
