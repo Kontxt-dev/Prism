@@ -2,7 +2,7 @@
 
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { ChevronDown, ChevronUp, MessageCircle, PenLine, Search } from "lucide-react";
+import { ChevronDown, ChevronUp, Link2, MessageCircle, PenLine, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Conversation,
@@ -12,16 +12,22 @@ import {
 } from "@/components/ai-elements/conversation";
 import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message";
 import { PromptInput, PromptInputSubmit, PromptInputTextarea } from "@/components/ai-elements/prompt-input";
-import { chatApiUrl, getApiBaseUrl, type ChatMessageRecord } from "@/lib/api";
+import { chatApiUrl, getApiBaseUrl, type ChatMessageRecord, type WorkPin } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 interface RetrievedContext {
   symbols?: { qualified_name?: string; file_path?: string; lines?: string; summary?: string }[];
   pack?: { definitions?: { qualified_name?: string; file_path?: string; start_line?: number; end_line?: number }[] };
   confidence?: number;
+  confidence_breakdown?: { anchor?: number; code_relevance?: number; coverage?: number };
+  work_items?: Array<{ key?: string; title?: string; status?: string; url?: string; code_targets?: any[] }>;
+  work_source?: string;
+  anchor_alternatives?: Array<{ work_key: string; title: string; score: number }>;
+  retrieval_strategy?: string;
   query_class?: string | null;
   warnings?: string[];
   answerability?: { answerable?: boolean };
+  contradictions?: string[];
 }
 
 function toUIMessages(records: ChatMessageRecord[]): UIMessage[] {
@@ -288,10 +294,24 @@ function EditProposalCard({
 
 function CitationsPanel({ context }: { context: RetrievedContext }) {
   const [open, setOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<"code" | "work" | "trace">("code");
   const symbols = context.symbols ?? [];
   const definitions = context.pack?.definitions ?? [];
   const warnings = context.warnings ?? [];
-  if (!symbols.length && !definitions.length && !warnings.length) return null;
+  const workItems = context.work_items ?? [];
+  const confidence = context.confidence ?? 0;
+  const breakdown = context.confidence_breakdown;
+
+  if (!symbols.length && !definitions.length && !warnings.length && !workItems.length) return null;
+
+  const confidenceBadge =
+    confidence >= 0.8
+      ? { label: "high", className: "bg-green-500/10 text-green-700 border-green-200" }
+      : confidence >= 0.5
+        ? { label: "medium", className: "bg-yellow-500/10 text-yellow-700 border-yellow-200" }
+        : { label: "low — verify", className: "bg-red-500/10 text-red-700 border-red-200" };
+
+  const sourceCount = symbols.length + workItems.length;
 
   return (
     <div className="mt-2 w-full rounded-xl border border-line bg-elevated/40">
@@ -301,9 +321,11 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
         className="flex w-full items-center justify-between gap-2 px-3 py-2 text-[11px] font-medium text-ink-muted"
       >
         <span className="flex items-center gap-2">
-          Evidence · {symbols.length} symbol{symbols.length === 1 ? "" : "s"}
-          {typeof context.confidence === "number" && (
-            <span className="badge-muted text-[10px]">confidence {context.confidence.toFixed(2)}</span>
+          Evidence · {sourceCount} source{sourceCount === 1 ? "" : "s"}
+          {typeof confidence === "number" && (
+            <span className={cn("rounded-md border px-1.5 py-0.5 text-[10px]", confidenceBadge.className)}>
+              {confidenceBadge.label}
+            </span>
           )}
           {context.answerability?.answerable === false && (
             <span className="badge-muted text-[10px]">insufficient</span>
@@ -312,26 +334,139 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
         {open ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
       </button>
       {open && (
-        <div className="divide-y divide-line border-t border-line px-3 py-1">
-          {symbols.slice(0, 8).map((s, i) => (
-            <div key={i} className="py-1.5 text-[11px] text-ink-soft">
-              <p className="font-medium text-ink">{s.qualified_name || s.file_path}</p>
-              <p className="text-ink-muted">
-                {s.file_path}
-                {s.lines ? `:${s.lines}` : ""}
-              </p>
-              {s.summary && <p className="mt-0.5 text-ink-faint">{s.summary}</p>}
-            </div>
-          ))}
-          {warnings.length > 0 && (
-            <ul className="list-disc space-y-1 pl-4 text-[11px] text-amber-700">
-              {warnings.slice(0, 4).map((w, i) => (
-                <li key={i}>{w}</li>
-              ))}
-            </ul>
-          )}
+        <div className="border-t border-line">
+          <div className="flex gap-2 border-b border-line px-3 pt-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab("code")}
+              className={cn(
+                "px-2 py-1 text-[10.5px] font-medium",
+                activeTab === "code" ? "border-b-2 border-brand text-brand" : "text-ink-muted",
+              )}
+            >
+              Code ({symbols.length})
+            </button>
+            {workItems.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("work")}
+                className={cn(
+                  "px-2 py-1 text-[10.5px] font-medium",
+                  activeTab === "work" ? "border-b-2 border-brand text-brand" : "text-ink-muted",
+                )}
+              >
+                Work ({workItems.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActiveTab("trace")}
+              className={cn(
+                "px-2 py-1 text-[10.5px] font-medium",
+                activeTab === "trace" ? "border-b-2 border-brand text-brand" : "text-ink-muted",
+              )}
+            >
+              Trace
+            </button>
+          </div>
+
+          <div className="px-3 py-2">
+            {activeTab === "code" && (
+              <div className="divide-y divide-line">
+                {symbols.slice(0, 8).map((s, i) => (
+                  <div key={i} className="py-1.5 text-[11px] text-ink-soft">
+                    <p className="font-medium text-ink">{s.qualified_name || s.file_path}</p>
+                    <p className="text-ink-muted">
+                      {s.file_path}
+                      {s.lines ? `:${s.lines}` : ""}
+                    </p>
+                    {s.summary && <p className="mt-0.5 text-ink-faint">{s.summary}</p>}
+                  </div>
+                ))}
+                {definitions.slice(0, 3).map((d, i) => (
+                  <div key={`d-${i}`} className="py-1.5 text-[11px] text-ink-muted">
+                    {d.file_path}
+                    {d.start_line ? `:${d.start_line}` : ""}
+                    {d.qualified_name ? ` — ${d.qualified_name}` : ""}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {activeTab === "work" && (
+              <div className="space-y-2 text-[11px]">
+                {workItems.map((item, i) => (
+                  <div key={i} className="rounded border border-line p-2">
+                    <p className="font-medium text-ink">
+                      {item.key || "Work"}: {item.title}
+                    </p>
+                    {item.status && <p className="text-ink-muted">Status: {item.status}</p>}
+                    {item.url && (
+                      <a
+                        href={item.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-brand hover:underline"
+                      >
+                        View →
+                      </a>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {activeTab === "trace" && (
+              <div className="space-y-1 font-mono text-[10.5px] text-ink-muted">
+                <div>Strategy: {context.retrieval_strategy || "code_only"}</div>
+                {breakdown && (
+                  <>
+                    <div>Anchor: {(breakdown.anchor ?? 0).toFixed(2)}</div>
+                    <div>Code: {(breakdown.code_relevance ?? 0).toFixed(2)}</div>
+                    <div>Coverage: {(breakdown.coverage ?? 0).toFixed(2)}</div>
+                  </>
+                )}
+                {context.work_source && <div>Work source: {context.work_source}</div>}
+              </div>
+            )}
+
+            {warnings.length > 0 && (
+              <ul className="mt-2 list-disc space-y-1 pl-4 text-[11px] text-amber-700">
+                {warnings.slice(0, 4).map((w, i) => (
+                  <li key={i}>{w}</li>
+                ))}
+              </ul>
+            )}
+          </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function PinsBar({ pins, onRemovePin }: { pins: WorkPin[]; onRemovePin?: (pin: WorkPin) => void }) {
+  if (pins.length === 0) return null;
+
+  return (
+    <div className="flex flex-wrap gap-2 border-b border-line px-6 py-3">
+      {pins.map((pin) => (
+        <div
+          key={pin.value}
+          className="inline-flex items-center gap-1.5 rounded-full bg-elevated px-3 py-1 text-[11px] font-medium text-ink"
+        >
+          <Link2 className="h-3 w-3 text-ink-muted" />
+          <span>{pin.display}</span>
+          {onRemovePin && (
+            <button
+              type="button"
+              onClick={() => onRemovePin(pin)}
+              className="ml-0.5 text-ink-muted hover:text-ink"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      ))}
     </div>
   );
 }
@@ -340,6 +475,7 @@ export function ChatPanel({
   conversationId,
   accessToken,
   initialMessages,
+  pinnedWorkKeys,
   initialDraft,
   onDraftConsumed,
   onFirstMessage,
@@ -353,6 +489,7 @@ export function ChatPanel({
   conversationId: string;
   accessToken: string;
   initialMessages: ChatMessageRecord[];
+  pinnedWorkKeys?: { pins: WorkPin[] } | null;
   initialDraft?: string | null;
   onDraftConsumed?: () => void;
   onFirstMessage?: () => void;
@@ -428,9 +565,12 @@ export function ChatPanel({
     if (isFirst) onFirstMessage?.();
   };
 
+  const pins = pinnedWorkKeys?.pins ?? [];
+
   return (
     <div className="flex h-full flex-col">
       <Conversation>
+        <PinsBar pins={pins} />
         <ConversationContent className="mx-auto w-full max-w-5xl">
           {messages.length === 0 && (
             <ConversationEmptyState

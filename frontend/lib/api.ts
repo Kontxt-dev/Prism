@@ -995,12 +995,19 @@ export async function manualCompleteGptSession(
 
 export type ChatMode = "chat" | "enhance";
 
+export interface WorkPin {
+  type: "jira_key" | "notion_url" | "notion_id";
+  value: string;
+  display: string;
+}
+
 export interface ChatConversation {
   id: string;
   project_id: string;
   mode: ChatMode;
   title: string | null;
   canvas_content: string | null;
+  pinned_work_keys: { pins: WorkPin[] } | null;
   created_at: string | null;
   updated_at: string | null;
 }

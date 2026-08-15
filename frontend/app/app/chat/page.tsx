@@ -298,6 +298,7 @@ export default function ChatPage() {
                 conversationId={activeConversation.id}
                 accessToken={accessToken}
                 initialMessages={activeConversation.messages}
+                pinnedWorkKeys={activeConversation.pinned_work_keys}
                 initialDraft={pendingDraft}
                 onDraftConsumed={() => setPendingDraft(null)}
                 onFirstMessage={() => void loadConversations()}
