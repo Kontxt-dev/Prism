@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
-from app.context.assembler import _fact_is_usable, _split_zones
+from app.context.assembler import ContextAssembler, _fact_is_usable, _split_zones
 from app.context.confidence import score_pack_confidence
 from app.context.obligations import (
+    evidence_blob_has_impl,
     ground_obligations,
     is_searchable_term,
+    looks_like_new_feature,
     plan_obligations_heuristic,
     sanitize_search_terms,
 )
-from app.intelligence.iterative_retrieval import build_expansion_queries, merge_iterative_hits
+from app.intelligence.iterative_retrieval import (
+    build_expansion_queries,
+    merge_iterative_hits,
+)
 from app.intelligence.query_literals import extract_query_literals
 
 
@@ -356,6 +361,135 @@ def test_fact_hygiene_rejects_essay_dumps():
         "revoke_token sets TokenStatus.revoked then calls sign_revocation.",
         file_path="backend/token_service.py",
     )
+
+
+def test_looks_like_new_feature_true_when_nothing_grounds():
+    answer = {
+        "source": "obligation_grounding",
+        "grounded_obligations": [],
+        "uncovered_obligations": [{"id": "primary"}],
+    }
+    assert looks_like_new_feature(
+        "implement a webhook retry queue for outbound events", "feature", answer
+    )
+
+
+def test_looks_like_new_feature_false_for_bugfix_verbs():
+    answer = {
+        "source": "obligation_grounding",
+        "grounded_obligations": [],
+        "uncovered_obligations": [{"id": "primary"}],
+    }
+    assert not looks_like_new_feature(
+        "why does the export endpoint 500 on large payloads", "feature", answer
+    )
+
+
+def test_looks_like_new_feature_false_when_mostly_grounded():
+    answer = {
+        "source": "obligation_grounding",
+        "grounded_obligations": [{"id": "a"}, {"id": "b"}, {"id": "c"}],
+        "uncovered_obligations": [{"id": "d"}],
+    }
+    assert not looks_like_new_feature(
+        "add retry handling to the existing revoke flow", "feature", answer
+    )
+
+
+def test_looks_like_new_feature_true_for_heuristic_source_with_no_pins():
+    answer = {
+        "source": "heuristic",
+        "grounded_obligations": [],
+        "uncovered_obligations": [],
+    }
+    assert looks_like_new_feature("implement dark mode toggle", "feature", answer)
+
+
+def test_looks_like_new_feature_false_for_heuristic_source_with_a_pin():
+    answer = {
+        "source": "heuristic",
+        "grounded_obligations": [],
+        "uncovered_obligations": [],
+    }
+    assert not looks_like_new_feature(
+        "implement retry logic around send_email", "feature", answer
+    )
+
+
+def test_evidence_blob_has_impl_generalizes_beyond_prism_conventions():
+    qbot_hits = [
+        {
+            "file_path": "server/app/routes/questions.py",
+            "kind": "function",
+            "chunk_text": "def get_user_id_from_token(): ...",
+        },
+        {"file_path": "server/app/hashing/jwt.py", "kind": "constant"},
+    ]
+    assert evidence_blob_has_impl(qbot_hits)
+
+    doc_only_hits = [
+        {"file_path": "docs/README.md", "kind": "doc"},
+        {"file_path": "docs/testing_guide.md", "kind": "doc"},
+    ]
+    assert not evidence_blob_has_impl(doc_only_hits)
+
+
+def test_scaffold_docs_search_drops_non_doc_matches():
+    assert not ContextAssembler._looks_like_doc("client/src/components/ui/dropdown-menu.jsx")
+    assert ContextAssembler._looks_like_doc("docs/README.md")
+    assert ContextAssembler._looks_like_doc("CLAUDE.md")
+    assert ContextAssembler._looks_like_doc("CONTRIBUTING.md")
+
+
+def test_scaffold_shared_search_only_labels_real_utilities():
+    assert ContextAssembler._looks_like_shared("client/src/lib/utils.js")
+    assert ContextAssembler._looks_like_shared("client/src/hooks/use-toast.js")
+    assert ContextAssembler._looks_like_shared("server/app/schemas/types.py")
+    assert not ContextAssembler._looks_like_shared("client/src/components/ui/textarea.jsx")
+    assert not ContextAssembler._looks_like_shared("client/src/components/ui/sheet.jsx")
+
+
+def test_confidence_scaffold_mode_skips_obligation_hard_cap():
+    hits = [
+        {
+            "file_path": "backend/app/api/routes/webhooks.py",
+            "qualified_name": "register_webhook",
+            "score": 0.4,
+            "match_channels": ["dense", "graph"],
+            "chunk_text": "def register_webhook(url): ...",
+            "kind": "function",
+        },
+        {
+            "file_path": "CLAUDE.md",
+            "qualified_name": None,
+            "score": 0.2,
+            "match_channels": ["scaffold_docs"],
+            "chunk_text": "## Conventions\nRoutes live in app/api/routes.",
+            "kind": "doc",
+        },
+    ]
+    pack = {"primary_evidence": hits, "definitions": []}
+    answer = {
+        "source": "obligation_grounding",
+        "answerable": False,
+        "uncovered_obligations": [{"id": "primary", "description": "new feature"}],
+        "grounded_obligations": [],
+        "hop_total": 1,
+        "hop_grounded": 0,
+    }
+    conf_grounded, _ = score_pack_confidence(
+        hits, pack=pack, query="implement webhook retries", answerability=answer
+    )
+    conf_scaffold, warnings = score_pack_confidence(
+        hits,
+        pack=pack,
+        query="implement webhook retries",
+        answerability=answer,
+        scaffold_mode=True,
+    )
+    assert conf_grounded <= 0.42
+    assert conf_scaffold > conf_grounded
+    assert not any("uncovered obligation" in w.lower() for w in warnings)
 
 
 def test_expansion_queries_are_sanitized():
