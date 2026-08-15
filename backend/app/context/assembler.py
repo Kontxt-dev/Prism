@@ -14,6 +14,7 @@ from app.context.concept_expand import expand_query_concepts, expansion_terms
 from app.context.confidence import is_low_confidence, score_pack_confidence
 from app.context.obligations import (
     ground_obligations,
+    looks_like_new_feature,
     plan_obligations_heuristic,
     sanitize_search_terms,
 )
@@ -43,6 +44,15 @@ _FAIL_LOUD_INSTRUCTIONS = (
     "in the Prism evidence below. Prefer saying 'unknown from index' over guessing."
 )
 
+_SCAFFOLD_INSTRUCTIONS = (
+    "No existing implementation of this was found — you are building something new. "
+    "Use the evidence below (analogous existing features, architecture entry points, "
+    "shared utilities/types, and project conventions) as the pattern to follow. Reuse "
+    "existing utilities/types and match the codebase's conventions rather than inventing "
+    "new patterns. Cite the analogous files you're basing the design on. Do not claim "
+    "this feature already exists."
+)
+
 _MAX_MEMORIES = 5
 _MAX_WORK_ITEMS = 4
 
@@ -62,6 +72,7 @@ class AssembledContext:
     soft_retried: bool = False
     answerability: dict[str, Any] | None = None
     retrieval_trace: dict[str, Any] = field(default_factory=dict)
+    mode: str = "grounded"
 
     def to_retrieved_context(self) -> dict[str, Any]:
         return {
@@ -77,6 +88,7 @@ class AssembledContext:
             "instructions": self.instructions,
             "answerability": self.answerability,
             "retrieval_trace": self.retrieval_trace,
+            "mode": self.mode,
         }
 
 
@@ -218,11 +230,26 @@ class ContextAssembler:
             query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
         )
         pack = self._apply_coverage(pack, answer)
+
+        scaffold_mode = looks_like_new_feature(query, query_class, answer)
+        if scaffold_mode:
+            primary_hits, definition_hits, pack = await self._gather_scaffold_evidence(
+                project_id,
+                query,
+                search_query,
+                primary_hits,
+                definition_hits,
+                plan=plan,
+                limit=limit,
+                reserve=reserve,
+            )
+
         confidence, conf_warnings = score_pack_confidence(
             primary_hits,
             pack=pack,
             query=query,
             answerability=answer,
+            scaffold_mode=scaffold_mode,
         )
         soft_retried = False
         rounds_used = 0
@@ -230,9 +257,13 @@ class ContextAssembler:
         deadline = started + (llm_budget_ms / 1000.0)
 
         max_rounds = (
-            settings.retrieval_answerability_max_rounds
-            if settings.retrieval_answerability_enabled and self_correct
-            else 0
+            0
+            if scaffold_mode
+            else (
+                settings.retrieval_answerability_max_rounds
+                if settings.retrieval_answerability_enabled and self_correct
+                else 0
+            )
         )
         while (
             rounds_used < max_rounds
@@ -321,6 +352,7 @@ class ContextAssembler:
         # Legacy soft retry when answerability disabled / still low confidence.
         if (
             not settings.retrieval_answerability_enabled
+            and not scaffold_mode
             and is_low_confidence(confidence)
             and not soft_retried
         ):
@@ -389,7 +421,12 @@ class ContextAssembler:
         warnings = list(pack.get("warnings") or []) + conf_warnings
         if soft_retried:
             warnings.append("Iteratively expanded retrieval based on answerability/coverage")
-        if obl_plan.obligations and answer.get("uncovered_obligations"):
+        if scaffold_mode:
+            warnings.append(
+                "No existing implementation found — evidence below is analogous/scaffolding "
+                "context to build from, not a direct match."
+            )
+        elif obl_plan.obligations and answer.get("uncovered_obligations"):
             warnings.append(
                 "Uncovered obligations: "
                 + ", ".join(
@@ -404,10 +441,13 @@ class ContextAssembler:
             pack = dict(pack)
             pack["work_items"] = work_items[:_MAX_WORK_ITEMS]
 
-        instructions = _DEFAULT_INSTRUCTIONS
-        if is_low_confidence(confidence) or not answer.get("answerable", True):
-            missing = ", ".join((answer.get("missing_entities") or [])[:6]) or "key entities"
-            instructions = f"{_FAIL_LOUD_INSTRUCTIONS} Uncovered: {missing}."
+        if scaffold_mode:
+            instructions = _SCAFFOLD_INSTRUCTIONS
+        else:
+            instructions = _DEFAULT_INSTRUCTIONS
+            if is_low_confidence(confidence) or not answer.get("answerable", True):
+                missing = ", ".join((answer.get("missing_entities") or [])[:6]) or "key entities"
+                instructions = f"{_FAIL_LOUD_INSTRUCTIONS} Uncovered: {missing}."
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         trace["timings_ms"]["assemble"] = elapsed_ms
@@ -489,6 +529,7 @@ class ContextAssembler:
             soft_retried=soft_retried,
             answerability=answer,
             retrieval_trace=trace,
+            mode="scaffold" if scaffold_mode else "grounded",
         )
 
     async def _recall_memories(
@@ -550,6 +591,113 @@ class ContextAssembler:
             if len(merged) >= _MAX_MEMORIES:
                 break
         return merged
+
+    @staticmethod
+    def _looks_like_doc(file_path: str) -> bool:
+        p = (file_path or "").lower()
+        return p.endswith((".md", ".mdx", ".rst", ".txt")) or any(
+            h in p for h in ("/docs/", "readme", "claude.md", "contributing", "changelog")
+        )
+
+    @staticmethod
+    def _looks_like_shared(file_path: str) -> bool:
+        p = (file_path or "").lower()
+        return any(
+            h in p
+            for h in (
+                "/shared/",
+                "/common/",
+                "/utils/",
+                "/util/",
+                "/lib/",
+                "/types/",
+                "/schemas/",
+                "/schema/",
+                "/hooks/",
+                "/base/",
+                "helper",
+            )
+        )
+
+    async def _gather_scaffold_evidence(
+        self,
+        project_id: UUID,
+        query: str,
+        search_query: str,
+        primary_hits: list[dict[str, Any]],
+        definition_hits: list[dict[str, Any]],
+        *,
+        plan: Any,
+        limit: int,
+        reserve: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        """Supplement retrieval for "build something new" queries with
+        project conventions/docs and shared utilities/types.
+        """
+        extra_hits: list[dict[str, Any]] = []
+        try:
+            docs_hits = await self._query.search(
+                project_id,
+                f"CLAUDE.md README docs conventions {search_query}",
+                limit=6,
+                mode="lexical",
+            )
+            for hit in docs_hits:
+                if not self._looks_like_doc(hit.get("file_path") or ""):
+                    continue
+                hit = dict(hit)
+                channels = set(hit.get("match_channels") or [])
+                channels.add("scaffold_docs")
+                hit["match_channels"] = sorted(channels)
+                extra_hits.append(hit)
+        except Exception as exc:
+            logger.warning("assembler.scaffold_docs_failed", error=str(exc))
+
+        try:
+            shared_hits = await self._query.search(
+                project_id,
+                f"{search_query} types schema base shared common utils",
+                limit=8,
+                mode="hybrid",
+            )
+            for hit in shared_hits:
+                hit = dict(hit)
+                channels = set(hit.get("match_channels") or [])
+                if self._looks_like_shared(hit.get("file_path") or ""):
+                    channels.add("scaffold_shared")
+                hit["match_channels"] = sorted(channels)
+                extra_hits.append(hit)
+        except Exception as exc:
+            logger.warning("assembler.scaffold_shared_failed", error=str(exc))
+
+        if not extra_hits:
+            return primary_hits, definition_hits, self._query.pack_context(
+                project_id,
+                query,
+                primary_hits,
+                token_budget=plan.pack_token_budget,
+                definition_hits=definition_hits,
+            )
+
+        merged = merge_iterative_hits(
+            primary_hits + definition_hits,
+            extra_hits,
+            limit=max(limit * 3, 36),
+            secondary_boost=0.9,
+        )
+        new_primary, new_definitions = _split_zones(
+            merged,
+            limit=max(limit, 12),
+            reserve_obligation=reserve,
+        )
+        pack = self._query.pack_context(
+            project_id,
+            query,
+            new_primary,
+            token_budget=plan.pack_token_budget,
+            definition_hits=new_definitions,
+        )
+        return new_primary, new_definitions, pack
 
     async def _judge(
         self,
