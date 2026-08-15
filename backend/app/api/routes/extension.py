@@ -2,7 +2,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
 
-from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, enforce_gpt_rate_limit, get_current_user
+from app.api.dependencies import (
+    enforce_auth_read_rate_limit,
+    enforce_auth_write_rate_limit,
+    enforce_gpt_rate_limit,
+    get_current_user,
+)
 from app.api.intelligence_dependencies import (
     get_current_extension_device,
     get_extension_device_service,
@@ -126,6 +131,7 @@ async def get_extension_context(
         retrieval_trace=result.get("retrieval_trace"),
         instructions=result.get("instructions")
         or ExtensionContextResponse.model_fields["instructions"].default,
+        mode=result.get("mode") or "grounded",
     )
 
 
