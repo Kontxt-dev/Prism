@@ -26,6 +26,7 @@ def format_context_block(data: dict[str, Any]) -> str:
     instructions = data.get("instructions") or _DEFAULT_INSTRUCTIONS
     confidence = data.get("confidence")
     answerability = data.get("answerability") or {}
+    scaffold_mode = data.get("mode") == "scaffold"
 
     conf = f"confidence={confidence:.2f}" if isinstance(confidence, (int, float)) else None
     header_bits = [
@@ -34,19 +35,36 @@ def format_context_block(data: dict[str, Any]) -> str:
             data.get("project_name"),
             f"class={data['query_class']}" if data.get("query_class") else None,
             conf,
-            "insufficient" if answerability.get("answerable") is False else None,
+            "mode=scaffold" if scaffold_mode else (
+                "insufficient" if answerability.get("answerable") is False else None
+            ),
         ]
         if b
     ]
 
-    evidence = []
-    for s in symbols[:10]:
+    def _render_symbol(s: dict[str, Any]) -> str:
         header = (
             f"- {s.get('qualified_name')} ({s.get('file_path')}:{s.get('lines')})"
             + (f" — {s['summary']}" if s.get("summary") else "")
         )
         code = s.get("code")
-        evidence.append(f"{header}\n```\n{code}\n```" if code else header)
+        return f"{header}\n```\n{code}\n```" if code else header
+
+    docs_symbols = []
+    shared_symbols = []
+    analogous_symbols = []
+    if scaffold_mode:
+        for s in symbols:
+            channels = s.get("match_channels") or []
+            if "scaffold_docs" in channels:
+                docs_symbols.append(s)
+            elif "scaffold_shared" in channels:
+                shared_symbols.append(s)
+            else:
+                analogous_symbols.append(s)
+        evidence = [_render_symbol(s) for s in analogous_symbols[:10]]
+    else:
+        evidence = [_render_symbol(s) for s in symbols[:10]]
 
     definitions = []
     for d in definitions_raw[:8]:
@@ -93,17 +111,34 @@ def format_context_block(data: dict[str, Any]) -> str:
     fact_lines = [m for m in memory_lines if "FACT:" in m]
     prior_lines = [m for m in memory_lines if "FACT:" not in m]
 
+    evidence_label = "ANALOGOUS EXISTING FEATURES" if scaffold_mode else "PRIMARY EVIDENCE"
     sections = [
         f"RULES: {instructions}",
-        f"PRIMARY EVIDENCE:\n" + "\n\n".join(evidence) if evidence else None,
+        f"{evidence_label}:\n" + "\n\n".join(evidence) if evidence else None,
         f"DEFINITIONS (followed):\n" + "\n\n".join(definitions) if definitions else None,
-        f"UNCOVERED ENTITIES:\n" + "\n".join(uncovered) if uncovered else None,
-        f"UNCOVERED OBLIGATIONS:\n" + "\n".join(uncovered_obl) if uncovered_obl else None,
-        f"VERIFIED FACTS (Prism memory):\n" + "\n".join(fact_lines) if fact_lines else None,
-        f"RELATED PRIOR QUERIES (not authoritative):\n" + "\n".join(prior_lines) if prior_lines else None,
-        f"RELATED WORK:\n" + "\n".join(work_lines) if work_lines else None,
-        f"WARNINGS:\n" + "\n".join(warnings) if warnings else None,
     ]
+    if scaffold_mode:
+        sections.append(
+            "SHARED UTILITIES & TYPES:\n" + "\n\n".join(_render_symbol(s) for s in shared_symbols[:8])
+            if shared_symbols
+            else None
+        )
+        sections.append(
+            "PROJECT CONVENTIONS / DOCS:\n" + "\n\n".join(_render_symbol(s) for s in docs_symbols[:6])
+            if docs_symbols
+            else None
+        )
+    else:
+        sections.append(f"UNCOVERED ENTITIES:\n" + "\n".join(uncovered) if uncovered else None)
+        sections.append(f"UNCOVERED OBLIGATIONS:\n" + "\n".join(uncovered_obl) if uncovered_obl else None)
+    sections.extend(
+        [
+            f"VERIFIED FACTS (Prism memory):\n" + "\n".join(fact_lines) if fact_lines else None,
+            f"RELATED PRIOR QUERIES (not authoritative):\n" + "\n".join(prior_lines) if prior_lines else None,
+            f"RELATED WORK:\n" + "\n".join(work_lines) if work_lines else None,
+            f"WARNINGS:\n" + "\n".join(warnings) if warnings else None,
+        ]
+    )
     sections = [s for s in sections if s]
 
     return (
