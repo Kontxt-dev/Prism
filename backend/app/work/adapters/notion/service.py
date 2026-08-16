@@ -194,6 +194,50 @@ class NotionService:
             for row in data.get("results") or []
         ]
 
+    async def search_databases(
+        self, user_id: UUID, *, start_cursor: str | None = None, page_size: int = _PAGE_SIZE
+    ) -> dict[str, Any]:
+        token = await self._ensure_token(user_id)
+        body: dict[str, Any] = {
+            "filter": {"value": "database", "property": "object"},
+            "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+            "page_size": page_size,
+        }
+        if start_cursor:
+            body["start_cursor"] = start_cursor
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                f"{NOTION_API_BASE}/search", json=body, headers=_auth_headers(token)
+            )
+            if resp.status_code >= 300:
+                raise ValidationError(f"Notion database search failed: {resp.text[:200]}")
+            return resp.json()
+
+    async def list_databases(self, user_id: UUID) -> list[dict[str, Any]]:
+        """List databases the integration can see (for work-item board selection)."""
+        out: list[dict[str, Any]] = []
+        start_cursor: str | None = None
+        for _ in range(5):
+            data = await self.search_databases(user_id, start_cursor=start_cursor)
+            for row in data.get("results") or []:
+                title_parts = row.get("title") or []
+                title = "".join(
+                    str(span.get("plain_text") or "") for span in title_parts if isinstance(span, dict)
+                )
+                if not title:
+                    title = _page_title(row) or "Untitled database"
+                out.append(
+                    {
+                        "id": row.get("id"),
+                        "title": title,
+                        "url": row.get("url"),
+                    }
+                )
+            if not data.get("has_more") or not data.get("next_cursor"):
+                break
+            start_cursor = data["next_cursor"]
+        return out
+
     async def _fetch_block_children(
         self, token: str, block_id: str, *, depth: int
     ) -> list[dict[str, Any]]:
@@ -250,6 +294,7 @@ class NotionService:
         workspace_id: str,
         cursor: str | None,
         cold: bool = False,
+        work_database_ids: list[str] | None = None,
     ) -> tuple[list[NormalizedWorkEntity], str | None]:
         """Incremental sync via client-side timestamp comparison rather than
         a server-side date filter string — Notion's search API only supports
@@ -267,6 +312,7 @@ class NotionService:
             except ValueError:
                 cursor_dt = None
 
+        work_dbs = {str(x) for x in (work_database_ids or []) if x}
         entities: list[NormalizedWorkEntity] = []
         latest_seen: str | None = cursor
         start_cursor: str | None = None
@@ -291,9 +337,29 @@ class NotionService:
                         break
 
                 page_id = row.get("id") or ""
+                parent = row.get("parent") or {}
+                parent_db = parent.get("database_id")
+                # If work databases are configured, skip pages outside them.
+                if work_dbs and parent_db and parent_db not in work_dbs:
+                    continue
+                as_work_item = bool(parent_db and parent_db in work_dbs) if work_dbs else False
+                # When no DBs configured, still auto-detect database parents as work items
+                # if they look like tracked boards (have Status property).
+                if not work_dbs and parent_db:
+                    props = row.get("properties") or {}
+                    as_work_item = any(
+                        str(k).lower() in {"status", "state", "assignee", "owner"}
+                        for k in props.keys()
+                    )
+
                 blocks = await self.fetch_page_content(user_id, page_id)
                 entities.append(
-                    self._normalizer.normalize_page(row, blocks=blocks, workspace_id=workspace_id)
+                    self._normalizer.normalize_page(
+                        row,
+                        blocks=blocks,
+                        workspace_id=workspace_id,
+                        as_work_item=as_work_item,
+                    )
                 )
 
             if stop or not data.get("has_more") or not data.get("next_cursor"):
