@@ -57,7 +57,7 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
   },
   jira: {
     label: "Jira",
-    blurb: "Link Jira sites for work-context enrichment.",
+    blurb: "Connect Atlassian, then link a board on Projects and Sync so chat can cite tickets.",
     logo: "/connectors/jira.svg",
   },
   notion: {
@@ -715,21 +715,34 @@ export default function ConnectionsPage() {
                           </Button>
                         )}
                         {activeConnector.connected && (
-                          <div className="flex flex-wrap gap-2">
-                            <Link
-                              href="/app/connections/jira"
-                              className="inline-flex h-9 items-center rounded-xl bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
-                            >
-                              Manage sites
-                            </Link>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => void disconnectJiraAccount()}
-                              disabled={busy}
-                            >
-                              Disconnect
-                            </Button>
+                          <div className="space-y-3">
+                            <p className="text-[13px] leading-relaxed text-ink-soft">
+                              Account connected. Next: open a project, use{" "}
+                              <span className="font-medium text-ink">Jira board</span> to link a
+                              board, then press <span className="font-medium text-ink">Sync</span>.
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              <Link
+                                href="/app/projects"
+                                className="inline-flex h-9 items-center rounded-xl bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                              >
+                                Link board on Projects
+                              </Link>
+                              <Link
+                                href="/app/connections/jira"
+                                className="inline-flex h-9 items-center rounded-xl border border-line bg-surface px-4 text-[13px] font-medium text-ink shadow-card"
+                              >
+                                Manage sites
+                              </Link>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => void disconnectJiraAccount()}
+                                disabled={busy}
+                              >
+                                Disconnect
+                              </Button>
+                            </div>
                           </div>
                         )}
                         {!activeConnector.configured && (

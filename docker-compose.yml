@@ -51,8 +51,12 @@ services:
       - -rpc
       - -index
       - /data/index
-    profiles:
-      - zoekt
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/6070' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
 
   zoekt-indexer:
     image: ghcr.io/sourcegraph/zoekt:latest
@@ -65,8 +69,9 @@ services:
       - sh
       - -c
       - sed 's/\r$//' /scripts/zoekt-indexer.sh > /tmp/zoekt-indexer.sh && exec sh /tmp/zoekt-indexer.sh
-    profiles:
-      - zoekt
+    depends_on:
+      zoekt-webserver:
+        condition: service_started
 
   backend:
     build:
@@ -103,6 +108,8 @@ services:
       redis:
         condition: service_healthy
       qdrant:
+        condition: service_started
+      zoekt-webserver:
         condition: service_started
     command: ./entrypoint.sh
 

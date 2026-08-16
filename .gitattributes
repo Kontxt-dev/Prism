@@ -1,3 +1,8 @@
 # Shell scripts must use LF line endings for Linux containers
 *.sh text eol=lf
 backend/entrypoint.sh text eol=lf
+
+# `go mod tidy` always writes LF; force it so it doesn't produce phantom
+# whitespace-only diffs on Windows checkouts.
+agent/go.mod text eol=lf
+agent/go.sum text eol=lf

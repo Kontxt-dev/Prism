@@ -187,6 +187,7 @@ def feature_rerank(
     *,
     query: str,
     classification: QueryClassification,
+    corpus_idf: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Feature reranker with IDF, definition-vs-usage, and literal co-occurrence."""
     tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_.:/-]+", query) if len(t) > 1]
@@ -196,7 +197,7 @@ def feature_rerank(
     literals = extract_query_literals(query)
     pin_terms = [t.lower() for t in literals.pin_terms()]
     n_docs = max(1, len(rows))
-    df = _corpus_df(rows, tokens)
+    df = _corpus_df(rows, tokens) if not corpus_idf else {}
 
     reranked: list[dict[str, Any]] = []
     for row in rows:
@@ -211,11 +212,14 @@ def feature_rerank(
         file_class = (row.get("file_class") or row.get("domain") or "").lower()
         blob = " ".join([qname, name, path, summary, signature, body])
 
-        # IDF-weighted token overlap
+        # IDF-weighted token overlap (prefer corpus IDF when available)
         overlap = 0.0
         weight_sum = 0.0
         for tok in token_set:
-            idf = math.log(1.0 + n_docs / (1.0 + df.get(tok, 0)))
+            if corpus_idf and tok in corpus_idf:
+                idf = float(corpus_idf[tok])
+            else:
+                idf = math.log(1.0 + n_docs / (1.0 + df.get(tok, 0)))
             weight_sum += idf
             if tok in qname or tok in name or tok in path:
                 overlap += idf
@@ -307,6 +311,21 @@ def feature_rerank(
                     doc_penalty = max(doc_penalty, 0.85)
                 if "/demos/" in path or "/demo/" in path:
                     doc_penalty = max(doc_penalty, 0.65)
+                    # Implementation questions about webhooks/endpoints should almost
+                    # never surface demo/policy playgrounds as primary evidence.
+                    if any(
+                        needle in ql
+                        for needle in (
+                            "webhook",
+                            "endpoint",
+                            "api route",
+                            "handler",
+                            "implement",
+                        )
+                    ):
+                        doc_penalty = max(doc_penalty, 0.9)
+                if "stripe_block_demo" in path or "stripe_demo" in path:
+                    doc_penalty = max(doc_penalty, 0.85)
                 # Extra penalty when the hit is markdown/docs without an impl kind.
                 if path.endswith(".md") or "/docs/" in path:
                     doc_penalty = max(doc_penalty, 0.7)

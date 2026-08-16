@@ -60,3 +60,8 @@ releases/agent/*.exe
 releases/agent/*.app
 agent/build/
 agent/prism-agent*.exe
+
+# Wails regenerates these JS/TS bindings on every `wails build`/`wails dev`.
+# They're unused (the real UI is agent/desktop/frontend/dist, which reads
+# window.go directly) — tracking them just churns the diff on every build.
+agent/frontend/wailsjs/

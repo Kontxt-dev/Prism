@@ -43,6 +43,17 @@
       <button id="disconnect-btn" class="btn btn-ghost">Disconnect</button>
     </section>
 
+    <section id="manual-repos-section" class="card hidden">
+      <h2>Repositories to index</h2>
+      <p class="hint">
+        Prism auto-scans common project folders. If yours isn't showing up in the web app,
+        add it here — it'll appear in Prism → Projects → Local agent within 15 seconds.
+      </p>
+      <button id="browse-repo-btn" class="btn btn-secondary">Browse for folder…</button>
+      <p id="manual-repo-hint" class="hint save-hint"></p>
+      <ul id="manual-repo-list" class="repo-list"></ul>
+    </section>
+
     <p id="error" class="error hidden"></p>
     <p class="footer">v<span id="agent-version">1.0.0</span></p>
   </div>

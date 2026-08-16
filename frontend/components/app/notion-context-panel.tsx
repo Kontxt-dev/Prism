@@ -6,9 +6,11 @@ import { Button } from "@/components/ui/button";
 import {
   createProjectBinding,
   formatApiError,
+  listNotionDatabases,
   listNotionWorkspaces,
   listProjectBindings,
   triggerBindingSync,
+  type NotionDatabase,
   type NotionWorkspace,
   type ProjectBinding,
 } from "@/lib/api";
@@ -22,6 +24,8 @@ export function NotionContextPanel({
   projectId: string;
 }) {
   const [workspace, setWorkspace] = useState<NotionWorkspace | null>(null);
+  const [databases, setDatabases] = useState<NotionDatabase[]>([]);
+  const [selectedDbIds, setSelectedDbIds] = useState<string[]>([]);
   const [binding, setBinding] = useState<ProjectBinding | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -31,12 +35,21 @@ export function NotionContextPanel({
     setLoading(true);
     setError(null);
     try {
-      const [workspaces, bindings] = await Promise.all([
+      const [workspaces, bindings, dbs] = await Promise.all([
         listNotionWorkspaces(accessToken).catch(() => []),
         listProjectBindings(accessToken, projectId),
+        listNotionDatabases(accessToken).catch(() => []),
       ]);
       setWorkspace(workspaces[0] ?? null);
-      setBinding(bindings.find((b) => b.provider === "notion") ?? null);
+      const notionBinding = bindings.find((b) => b.provider === "notion") ?? null;
+      setBinding(notionBinding);
+      setDatabases(dbs);
+      const meta = (notionBinding?.external_meta_json || {}) as {
+        notion_work_databases?: string[];
+      };
+      if (meta.notion_work_databases?.length) {
+        setSelectedDbIds(meta.notion_work_databases);
+      }
     } catch (err) {
       setError(formatApiError(err, "Failed to load Notion status"));
     } finally {
@@ -48,6 +61,12 @@ export function NotionContextPanel({
     void load();
   }, [load]);
 
+  const toggleDb = (id: string) => {
+    setSelectedDbIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
   const link = async () => {
     if (!workspace?.id) return;
     setBusy(true);
@@ -58,6 +77,10 @@ export function NotionContextPanel({
         external_workspace_id: workspace.id,
         external_resource_id: workspace.id,
         site_name: workspace.name ?? undefined,
+        notion_work_databases: selectedDbIds,
+        external_meta: {
+          notion_work_databases: selectedDbIds,
+        },
       });
       await load();
     } catch (err) {
@@ -103,7 +126,9 @@ export function NotionContextPanel({
       <div className="mb-4 flex items-center justify-between">
         <div>
           <h2 className="font-display text-lg font-semibold text-ink">Notion</h2>
-          <p className="text-[12px] text-ink-muted">{workspace.name} — indexed pages surface in GPT context</p>
+          <p className="text-[12px] text-ink-muted">
+            {workspace.name} — select work databases to treat as tickets
+          </p>
         </div>
         <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
           <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
@@ -118,10 +143,33 @@ export function NotionContextPanel({
 
       <div className="card-elevated space-y-4 p-6">
         {!binding ? (
-          <Button variant="primary" size="sm" onClick={() => void link()} disabled={busy}>
-            <Link2 className="h-3.5 w-3.5" />
-            Link {workspace.name}
-          </Button>
+          <>
+            {databases.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-[12px] font-medium text-ink-muted">
+                  Work databases (optional — pages in these DBs sync as work items)
+                </p>
+                <ul className="max-h-40 space-y-1 overflow-auto">
+                  {databases.map((db) => (
+                    <li key={db.id}>
+                      <label className="flex cursor-pointer items-center gap-2 text-[13px] text-ink-soft">
+                        <input
+                          type="checkbox"
+                          checked={selectedDbIds.includes(db.id)}
+                          onChange={() => toggleDb(db.id)}
+                        />
+                        <span>{db.title || db.id}</span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <Button variant="primary" size="sm" onClick={() => void link()} disabled={busy}>
+              <Link2 className="h-3.5 w-3.5" />
+              Link {workspace.name}
+            </Button>
+          </>
         ) : (
           <>
             <p className="text-sm text-ink">
@@ -130,6 +178,11 @@ export function NotionContextPanel({
                 ? ` · synced ${new Date(binding.last_synced_at).toLocaleString()}`
                 : ""}
             </p>
+            {selectedDbIds.length > 0 && (
+              <p className="text-[12px] text-ink-muted">
+                Work databases: {selectedDbIds.length} selected
+              </p>
+            )}
             {binding.last_error && (
               <p className="text-[12px] text-red-700">{binding.last_error}</p>
             )}
