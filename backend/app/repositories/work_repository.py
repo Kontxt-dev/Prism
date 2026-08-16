@@ -200,6 +200,13 @@ class WorkEntityRepository(BaseRepository[WorkEntity]):
         existing.permission_snapshot_json = entity.permission_snapshot_json
         existing.content_hash = entity.content_hash
         existing.source_updated_at = entity.source_updated_at
+        # resolution_summary may be absent before migration; never fail upsert.
+        try:
+            summary = getattr(entity, "resolution_summary", None)
+            if summary:
+                existing.resolution_summary = summary
+        except Exception:
+            pass
         existing.tombstoned_at = None
         await self._session.flush()
         return existing, changed

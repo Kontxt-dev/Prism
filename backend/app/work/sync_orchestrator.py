@@ -72,9 +72,9 @@ class SyncOrchestrator:
         changed_count = 0
         seen_external_ids: set[str] = set()
 
-        # Pass 1: persist comments, documents, and other non-work-items
+        # Pass 1: persist comments, documents, and other non-work/epic items
         for item in items:
-            if item.entity_type == "work_item":
+            if item.entity_type in {"work_item", "epic"}:
                 continue
             seen_external_ids.add(item.external_id)
             saved, changed, was_new = await self._upsert_raw(binding, item, comments=None)
@@ -85,9 +85,9 @@ class SyncOrchestrator:
                 if item.entity_type in {"comment", "document"}:
                     await self._index_entity(binding, saved)
 
-        # Pass 2: work items with comment-aware enrichment
+        # Pass 2: work items + epics with comment-aware enrichment
         for item in items:
-            if item.entity_type != "work_item":
+            if item.entity_type not in {"work_item", "epic"}:
                 continue
             seen_external_ids.add(item.external_id)
             issue_key = (item.metadata_json or {}).get("issue_key") or ""
@@ -199,13 +199,37 @@ class SyncOrchestrator:
             source_updated_at=item.source_updated_at,
         )
 
-        if item.entity_type == "work_item":
+        if item.entity_type in {"work_item", "epic"}:
             entity.body_derived_json = await self._enricher.enrich(
                 title=item.title,
                 body_raw=item.body_raw,
                 metadata_json=item.metadata_json,
                 comments=comments or [],
             )
+            # Populate durable resolution summary when status looks resolved.
+            status_l = (item.status or "").lower()
+            if status_l in {
+                "done",
+                "resolved",
+                "closed",
+                "complete",
+                "completed",
+                "canceled",
+                "cancelled",
+            }:
+                derived = entity.body_derived_json or {}
+                decisions = derived.get("decisions") or []
+                summary = decisions[0] if decisions else f"Resolved ({item.status})"
+                summary_text = str(summary)[:500]
+                # Always keep a copy in metadata so older DBs without the column
+                # still retain the signal after migration.
+                meta = dict(entity.metadata_json or {})
+                meta["resolution_summary"] = summary_text
+                entity.metadata_json = meta
+                try:
+                    entity.resolution_summary = summary_text
+                except Exception:
+                    pass
 
         existing = await self._entities.get_by_external_id(
             binding.project_id, item.provider, item.external_id
@@ -385,12 +409,63 @@ class SyncOrchestrator:
                 ),
             ]
         )
-        chunks = self._work_index.chunk_and_store(
-            project_id=pid,
-            entity_id=eid,
-            entity_external_id=entity.external_id,
-            text=full_text,
-        )
+        # Include structured metadata in embedding text for better work→code recall.
+        meta = entity.metadata_json or {}
+        meta_bits: list[str] = []
+        if meta.get("priority"):
+            meta_bits.append(f"Priority: {meta['priority']}")
+        if meta.get("assignee"):
+            meta_bits.append(f"Assigned to {meta['assignee']}")
+        if meta.get("labels"):
+            labels = meta.get("labels") or []
+            if isinstance(labels, list):
+                meta_bits.append(f"Labels: {', '.join(str(x) for x in labels)}")
+        if meta.get("components"):
+            comps = meta.get("components") or []
+            if isinstance(comps, list):
+                names = [
+                    c.get("name") if isinstance(c, dict) else str(c) for c in comps
+                ]
+                meta_bits.append(f"Components: {', '.join(str(n) for n in names if n)}")
+        if meta_bits:
+            full_text = full_text + "\n" + "\n".join(meta_bits)
+
+        # Notion section-aware chunking when blocks_json is present.
+        section_texts: list[str] = []
+        if entity.provider == "notion" and isinstance(meta.get("blocks_json"), list):
+            try:
+                from app.work.notion_chunker import chunk_by_sections
+
+                for section in chunk_by_sections(meta["blocks_json"]):
+                    title = section.get("section_title") or ""
+                    text = section.get("text") or ""
+                    if text:
+                        section_texts.append(f"{title}\n{text}".strip())
+            except Exception:
+                section_texts = []
+
+        if section_texts:
+            # Store each section as its own chunk via repeated chunk_and_store calls
+            # by concatenating with separators for the primary FTS body, then
+            # indexing section texts individually.
+            chunks = []
+            for idx, section_text in enumerate(section_texts):
+                part = self._work_index.chunk_and_store(
+                    project_id=pid,
+                    entity_id=eid,
+                    entity_external_id=entity.external_id,
+                    text=section_text,
+                )
+                for c in part:
+                    c["chunk_index"] = idx
+                chunks.extend(part)
+        else:
+            chunks = self._work_index.chunk_and_store(
+                project_id=pid,
+                entity_id=eid,
+                entity_external_id=entity.external_id,
+                text=full_text,
+            )
 
         vector_store = get_vector_store()
         if vector_store is not None and chunks:
