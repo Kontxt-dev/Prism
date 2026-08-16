@@ -301,13 +301,25 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
   const workItems = context.work_items ?? [];
   const confidence = context.confidence ?? 0;
   const breakdown = context.confidence_breakdown;
+  const answerable = context.answerability?.answerable !== false;
+  const warningHeavy = warnings.some((w) =>
+    /incomplete|no retrieval|insufficient|do not invent|skewed toward|little or no source/i.test(w),
+  );
+  const codeEmpty = symbols.length === 0 && definitions.length === 0;
+  const workOnly = codeEmpty && workItems.length > 0;
 
   if (!symbols.length && !definitions.length && !warnings.length && !workItems.length) return null;
 
+  // Cap display confidence when evidence is thin or contradicted by warnings.
+  let displayConfidence = confidence;
+  if (!answerable || warningHeavy) displayConfidence = Math.min(displayConfidence, 0.45);
+  if (workOnly) displayConfidence = Math.min(displayConfidence, 0.55);
+  if (codeEmpty && !workItems.length) displayConfidence = Math.min(displayConfidence, 0.4);
+
   const confidenceBadge =
-    confidence >= 0.8
+    displayConfidence >= 0.8
       ? { label: "high", className: "bg-green-500/10 text-green-700 border-green-200" }
-      : confidence >= 0.5
+      : displayConfidence >= 0.5
         ? { label: "medium", className: "bg-yellow-500/10 text-yellow-700 border-yellow-200" }
         : { label: "low — verify", className: "bg-red-500/10 text-red-700 border-red-200" };
 

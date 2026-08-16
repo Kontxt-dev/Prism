@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from app.core.logging import get_logger
 from app.db.models.chat_conversation import ChatConversation
 from app.db.models.chat_message import ChatMessage
 from app.infrastructure.llm_gateway import get_llm_gateway
+from app.intelligence.query_parser import parse_query_constraints
 from app.repositories.chat_repository import ChatConversationRepository, ChatMessageRepository
 from app.repositories.project_repository import ProjectRepository
 from app.services.work_formatter import format_work_snapshot, format_work_search_results
@@ -27,6 +29,20 @@ _CHAT_CONTEXT_BLOCK_MAX_CHARS = 3000
 _CHAT_HISTORY_MAX_MESSAGES = 6
 _MAX_TOOL_ROUNDS = 3
 _TOOL_SEARCH_LIMIT = 6
+
+_FORCE_ANSWER_PROMPT = (
+    "Answer the user's latest question now using the tool results above. "
+    "Rules: (1) Do not call tools. (2) Never output tool_call / function XML or JSON. "
+    "(3) Cite only files present in the tool evidence. "
+    "(4) If code evidence is missing, weak, or only demos, say that clearly — "
+    "do not invent implementations or file associations. "
+    "(5) Respect any user exclusions (e.g. do not use demos)."
+)
+
+_EMPTY_ANSWER_FALLBACK = (
+    "I searched this project but could not produce a reliable answer from the evidence. "
+    "Try a more specific question (exact file, symbol, or ticket key like KAN-115)."
+)
 
 _TOOL_SYSTEM_PROMPT = (
     "You are Prism, a coding assistant for this project. You have access to several tools:\n\n"
@@ -45,17 +61,178 @@ _TOOL_SYSTEM_PROMPT = (
     "- User wants full context on a ticket → call inspect_context\n\n"
     "Do NOT call tools for greetings, general programming knowledge, small talk, or reformatting "
     "text you already have. If you have enough information, answer directly. When you use retrieved "
-    "evidence, cite file paths and line ranges."
+    "evidence, cite file paths and line ranges.\n\n"
+    "CRITICAL:\n"
+    "- Use the API tool-calling interface only — NEVER paste <tool_call>, <function=...>, or "
+    "raw function-call XML/JSON in your message text.\n"
+    "- When search_codebase runs, include the user's exclusions/preferences in the query string "
+    "(e.g. 'Do not use demos. Prefer api routes').\n"
+    "- Do not claim code is 'associated' with a ticket unless the tool evidence lists those files "
+    "with non-trivial confidence. If Code evidence is empty, say links are unknown.\n"
+    "- Prefer real API/service routes over demos, landing pages, and policy templates for "
+    "implementation questions (webhooks, endpoints, handlers)."
 )
 
 _CANVAS_SYSTEM_PROMPT = (
     "You are Prism's prompt composer. Rewrite the user's draft into a clear, complete, "
-    "evidence-grounded prompt for a coding agent (like Claude Code or Cursor) to execute. "
-    "Use the evidence below to ground specifics — cite file paths and line ranges where "
-    "relevant. Do not invent files, APIs, or behavior not supported by the evidence. If the "
-    "evidence is thin, say so plainly in the prompt rather than guessing. Output ONLY the "
-    "composed prompt — no preamble, no meta-commentary about what you did."
+    "evidence-grounded prompt for a coding agent (like Claude Code or Cursor) to execute.\n\n"
+    "OUTPUT CONTRACT (strict):\n"
+    "1. Output ONLY the final composed prompt — no preamble, no meta-commentary, no tool dumps.\n"
+    "2. NEVER paste raw tool call JSON, function arguments, XML tool tags, or search result blobs.\n"
+    "3. Cite files as `path:start-end` when evidence supports them; do not invent paths.\n"
+    "4. Prefer concrete, actionable steps the agent can execute.\n"
+    "5. If evidence is thin, say so plainly inside the prompt rather than guessing.\n"
+    "6. Respect user exclusions (e.g. 'do not use X') — omit excluded demos/paths.\n"
 )
+
+
+def _strip_tool_markup(text: str) -> str:
+    """Remove tool-call / function-call dumps from model text."""
+    cleaned = text or ""
+    cleaned = re.sub(
+        r"```(?:json|tool|xml)?\s*[\s\S]*?(?:tool_call|tool_calls|function_call)[\s\S]*?```",
+        "",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"<tool_call\b[^>]*>[\s\S]*?</tool_call>", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"<tool_call\b[^>]*>[\s\S]*?(?=(?:<tool_call\b|$))", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"<function(?:_call)?\b[^>]*>[\s\S]*?</function(?:_call)?>", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"<function=[^>\n]+>[\s\S]*?(?=(?:<function=|<tool_call\b|$))", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"<parameter=[^>\n]+>[^\n]*", "", cleaned, flags=re.I)
+    cleaned = re.sub(
+        r"(?m)^\s*\{[^{}]*\"(?:name|arguments|tool_calls)\"[^{}]*\}\s*$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _sanitize_assistant_output(text: str) -> str:
+    """Sanitize chat/enhance text; never leave tool XML or empty stubs."""
+    cleaned = _strip_tool_markup(text or "")
+    if not cleaned or cleaned.strip().lower() in {"(no response)", "no response"}:
+        return ""
+    if _looks_like_tool_dump(cleaned):
+        return ""
+    return cleaned
+
+
+def _sanitize_canvas_output(text: str) -> str:
+    """Strip accidental tool-call dumps from enhance output."""
+    cleaned = _sanitize_assistant_output(text)
+    return cleaned or (text or "").strip()
+
+
+def _looks_like_tool_dump(text: str) -> bool:
+    lower = (text or "").lower()
+    if "<tool_call" in lower or "<function=" in lower or "<function>" in lower:
+        return True
+    if "tool_calls" in lower and "{" in lower and "arguments" in lower:
+        return True
+    return False
+
+
+def _parse_text_tool_calls(content: str | None) -> list[dict[str, Any]]:
+    """Parse Hermes/Qwen-style text tool calls into structured tool_calls."""
+    text = content or ""
+    if not text or ("<tool_call" not in text.lower() and "<function=" not in text.lower()):
+        return []
+
+    calls: list[dict[str, Any]] = []
+
+    # Block form: <tool_call> ... <function=name> <parameter=k> v ...
+    for block in re.finditer(r"<tool_call\b[^>]*>([\s\S]*?)(?:</tool_call>|$)", text, flags=re.I):
+        body = block.group(1)
+        name_match = re.search(r"<function=([A-Za-z0-9_]+)>", body, flags=re.I)
+        if not name_match:
+            name_match = re.search(r"<function>\s*([A-Za-z0-9_]+)", body, flags=re.I)
+        if not name_match:
+            continue
+        name = name_match.group(1).strip()
+        args: dict[str, Any] = {}
+        for pm in re.finditer(
+            r"<parameter=([A-Za-z0-9_]+)>\s*([^\n<]*)",
+            body,
+            flags=re.I,
+        ):
+            key = pm.group(1).strip()
+            val = pm.group(2).strip()
+            if key == "limit":
+                try:
+                    args[key] = int(val)
+                except ValueError:
+                    args[key] = val
+            else:
+                args[key] = val
+        calls.append(
+            {
+                "id": f"text-tool-{uuid.uuid4().hex[:12]}",
+                "name": name,
+                "arguments": json.dumps(args),
+            }
+        )
+
+    # Bare <function=name> without wrapping tool_call
+    if not calls:
+        for fm in re.finditer(r"<function=([A-Za-z0-9_]+)>([\s\S]*?)(?=<function=|$)", text, flags=re.I):
+            name = fm.group(1).strip()
+            body = fm.group(2)
+            args: dict[str, Any] = {}
+            for pm in re.finditer(r"<parameter=([A-Za-z0-9_]+)>\s*([^\n<]*)", body, flags=re.I):
+                args[pm.group(1).strip()] = pm.group(2).strip()
+            if name:
+                calls.append(
+                    {
+                        "id": f"text-tool-{uuid.uuid4().hex[:12]}",
+                        "name": name,
+                        "arguments": json.dumps(args),
+                    }
+                )
+
+    return calls
+
+
+def _coerce_tool_decision(decision: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Promote text tool dumps into structured tool_calls; strip markup from content."""
+    if not decision:
+        return decision
+    content = decision.get("content")
+    content_str = content if isinstance(content, str) else ""
+    calls = list(decision.get("tool_calls") or [])
+    parsed = _parse_text_tool_calls(content_str)
+    if parsed and not calls:
+        calls = parsed
+        content_str = _strip_tool_markup(content_str)
+    elif content_str and _looks_like_tool_dump(content_str):
+        content_str = _strip_tool_markup(content_str)
+    return {
+        **decision,
+        "tool_calls": calls,
+        "content": content_str or None,
+    }
+
+
+def _merge_user_constraints_into_query(user_text: str, search_query: str) -> str:
+    """Ensure search_codebase queries carry the user's exclusions/preferences."""
+    base = (search_query or "").strip() or (user_text or "").strip()
+    constraints = parse_query_constraints(user_text or "")
+    lower = base.lower()
+    extras: list[str] = []
+    for term in constraints.exclusions:
+        if term.lower() not in lower:
+            extras.append(f"Do not use {term}")
+    for term in constraints.preferences:
+        if term.lower() not in lower:
+            extras.append(f"Prefer {term}")
+    # Prefer-real-API phrasing often fails the single-token preference regex.
+    if re.search(r"\bprefer\s+real\s+api\b", user_text or "", re.I) and "api" not in lower:
+        extras.append("Prefer api routes")
+    if not extras:
+        return base
+    return f"{base}. " + ". ".join(extras)
+
 
 _TITLE_PROMPT = (
     "Write a short, specific chat title (max 6 words) summarizing this request. "
@@ -422,7 +599,9 @@ class ChatService:
                 seen_search_queries: set[str] = set()
                 yield _status("thinking")
                 await asyncio.sleep(0)
-                decision = await gateway.chat_with_tools(chat_messages_payload, tools=tools)
+                decision = _coerce_tool_decision(
+                    await gateway.chat_with_tools(chat_messages_payload, tools=tools)
+                )
 
                 while (
                     decision
@@ -745,6 +924,7 @@ class ChatService:
                                 await asyncio.sleep(0)
                     elif call_name == "search_codebase":
                         search_query = (args.get("query") or "").strip() or user_text
+                        search_query = _merge_user_constraints_into_query(user_text, search_query)
                         yield {
                             "type": "tool-input-available",
                             "toolCallId": call_id,
@@ -828,6 +1008,18 @@ class ChatService:
                                     "dynamic": True,
                                 }
                                 await asyncio.sleep(0)
+                    else:
+                        tool_result = (
+                            f"Unknown tool '{call_name}'. Answer with what you already have; "
+                            "do not emit tool_call XML."
+                        )
+                        yield {
+                            "type": "tool-output-error",
+                            "toolCallId": call_id,
+                            "errorText": tool_result,
+                            "dynamic": True,
+                        }
+                        await asyncio.sleep(0)
 
                     yield {"type": "finish-step"}
                     await asyncio.sleep(0)
@@ -855,8 +1047,10 @@ class ChatService:
                     if tool_rounds < _MAX_TOOL_ROUNDS:
                         yield _status("thinking")
                         await asyncio.sleep(0)
-                        decision = await gateway.chat_with_tools(
-                            chat_messages_payload, tools=tools
+                        decision = _coerce_tool_decision(
+                            await gateway.chat_with_tools(
+                                chat_messages_payload, tools=tools
+                            )
                         )
                     else:
                         decision = None
@@ -868,16 +1062,33 @@ class ChatService:
                 yield {"type": "text-start", "id": message_id}
                 await asyncio.sleep(0)
 
+                # Drop leftover structured/text tool intents — we must answer now.
+                if decision and (decision.get("tool_calls") or []):
+                    decision = {
+                        **decision,
+                        "tool_calls": [],
+                        "content": _strip_tool_markup(decision.get("content") or "") or None,
+                    }
+
+                answer = ""
                 if decision and not (decision.get("tool_calls") or []):
-                    answer = decision.get("content") or "(no response)"
-                    full_text_parts.append(answer)
-                    yield {"type": "text-delta", "id": message_id, "delta": answer}
-                    await asyncio.sleep(0)
-                else:
+                    answer = _sanitize_assistant_output(decision.get("content") or "")
+
+                if not answer:
+                    chat_messages_payload.append(
+                        {"role": "user", "content": _FORCE_ANSWER_PROMPT}
+                    )
+                    streamed: list[str] = []
                     async for delta in gateway.stream_chat(chat_messages_payload):
-                        full_text_parts.append(delta)
-                        yield {"type": "text-delta", "id": message_id, "delta": delta}
-                        await asyncio.sleep(0)
+                        streamed.append(delta)
+                    answer = _sanitize_assistant_output("".join(streamed))
+
+                if not answer:
+                    answer = _EMPTY_ANSWER_FALLBACK
+
+                full_text_parts.append(answer)
+                yield {"type": "text-delta", "id": message_id, "delta": answer}
+                await asyncio.sleep(0)
 
                 yield {"type": "text-end", "id": message_id}
                 await asyncio.sleep(0)
@@ -910,7 +1121,9 @@ class ChatService:
         if title_task is not None:
             conversation.title = await title_task
 
-        assistant_text = "".join(full_text_parts) or "(no response)"
+        assistant_text = (
+            _sanitize_assistant_output("".join(full_text_parts)) or _EMPTY_ANSWER_FALLBACK
+        )
         await self._persist_assistant_turn(conversation, assistant_text, context_data)
 
         if context_data:
@@ -1031,7 +1244,7 @@ class ChatService:
         if title_task is not None:
             conversation.title = await title_task
 
-        canvas_text = "".join(full_text_parts) or "(no response)"
+        canvas_text = _sanitize_canvas_output("".join(full_text_parts) or "(no response)")
         await self._conversations.update_canvas_content(conversation, canvas_text)
         await self._messages.add(
             ChatMessage(

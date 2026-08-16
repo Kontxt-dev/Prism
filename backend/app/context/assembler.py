@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -78,14 +79,31 @@ class AssembledContext:
             retrieval_strategy = "work_anchor_then_code"
             work_source = "explicit_key" if len(self.work_items) == 1 else "semantic_match"
             confidence_breakdown["anchor"] = 0.9 if work_source == "explicit_key" else 0.7
+
+        confidence = float(self.confidence or 0.0)
+        warnings = list(self.warnings or [])
+        answerability = self.answerability or {}
+        if answerability.get("answerable") is False:
+            confidence = min(confidence, 0.45)
+        if not self.symbols and self.work_items:
+            confidence = min(confidence, 0.55)
+            if "No high-confidence code links for this work item" not in warnings:
+                warnings.append(
+                    "No high-confidence code links for this work item; do not invent file associations"
+                )
+        if any(
+            re.search(r"incomplete|no retrieval|do not invent|little or no source", w, re.I)
+            for w in warnings
+        ):
+            confidence = min(confidence, 0.45)
         
         return {
             "symbols": self.symbols,
             "pack": self.pack,
             "memories": self.memories,
             "work_items": self.work_items,
-            "warnings": self.warnings,
-            "confidence": self.confidence,
+            "warnings": warnings,
+            "confidence": confidence,
             "confidence_breakdown": confidence_breakdown,
             "work_source": work_source,
             "anchor_alternatives": [],  # Populated by anchor resolver on ambiguity
