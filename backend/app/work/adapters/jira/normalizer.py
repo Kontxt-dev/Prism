@@ -156,6 +156,14 @@ def _parse_jira_datetime(value: str | None) -> datetime | None:
 
 
 def _adf_to_text(node: Any) -> str:
+    try:
+        from app.work.adapters.jira.adf_rich import adf_to_markdown
+
+        rich = adf_to_markdown(node)
+        if rich and rich.strip():
+            return rich.strip()
+    except Exception:
+        pass
     if node is None:
         return ""
     if isinstance(node, str):
