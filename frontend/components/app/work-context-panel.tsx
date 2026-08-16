@@ -265,7 +265,7 @@ export function WorkContextPanel({
     <section className="mt-10">
       <div className="mb-4 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-2xl border border-brand/20 bg-brand/5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-[10px] border border-brand/20 bg-brand/5">
             <Ticket className="h-4 w-4 text-brand" />
           </div>
           <div>
@@ -281,12 +281,12 @@ export function WorkContextPanel({
       </div>
 
       {error && (
-        <div className="mb-4 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
+        <div className="mb-4 rounded-[10px] border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
           {error}
         </div>
       )}
       {syncNote && !error && (
-        <div className="mb-4 rounded-2xl border border-brand/20 bg-brand/5 px-4 py-3 text-sm text-ink-soft">
+        <div className="mb-4 rounded-[10px] border border-brand/20 bg-brand/5 px-4 py-3 text-sm text-ink-soft">
           {syncNote}
         </div>
       )}
@@ -402,7 +402,7 @@ export function WorkContextPanel({
 
       {/* Link flow — only when no board or adding another */}
       {sites.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-line-strong bg-surface/60 px-5 py-8 text-center">
+        <div className="rounded-[10px] border border-dashed border-line-strong bg-surface/60 px-5 py-8 text-center">
           <p className="font-display text-[15px] font-semibold text-ink">Connect Jira first</p>
           <p className="mx-auto mt-2 max-w-md text-[13px] text-ink-muted">
             Authorize your Atlassian account in Connections, then come back here to pick which
@@ -569,7 +569,7 @@ export function WorkContextPanel({
           </div>
 
           {snapshot && (
-            <div className="space-y-4 rounded-2xl border border-line bg-elevated/40 p-4 text-sm">
+            <div className="space-y-4 rounded-[10px] border border-line bg-elevated/40 p-4 text-sm">
               <div className="flex flex-wrap items-center gap-2">
                 <StatusPill tone={snapshot.context_incomplete ? "warn" : "ok"}>
                   {snapshot.context_incomplete ? "Partial context" : "Context looks complete"}

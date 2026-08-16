@@ -48,11 +48,17 @@ export default function EvaluationPage() {
 
   return (
     <div className="mx-auto max-w-6xl p-6">
-      <div className="mb-6">
-        <h1 className="text-2xl font-bold text-ink">Evaluation Dashboard</h1>
-        <p className="text-ink-muted">
-          Track retrieval quality metrics over time
-        </p>
+      <div className="relative mb-8 overflow-hidden rounded-[12px] border border-line bg-surface p-6 shadow-card">
+        <div className="pointer-events-none absolute inset-0 bg-canvas-glow opacity-50" />
+        <div className="relative">
+          <p className="eyebrow">Ops</p>
+          <h1 className="mt-2 font-display text-display-sm font-semibold tracking-[-0.03em] text-ink">
+            Evaluation Dashboard
+          </h1>
+          <p className="mt-2 text-[14px] text-ink-muted">
+            Track retrieval quality metrics over time
+          </p>
+        </div>
       </div>
 
       {error && (
