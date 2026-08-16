@@ -11,7 +11,13 @@ from uuid import UUID, uuid4
 from app.intelligence.chunks import build_chunks_for_symbols
 from app.intelligence.eval.dataset import EvalCase, EvalSuite, load_eval_suite
 from app.intelligence.query_classify import classify_query
-from app.intelligence.recall_metrics import mean_reciprocal_rank, precision_at_k, recall_at_k
+from app.intelligence.recall_metrics import (
+    exclusion_respect_rate,
+    mean_reciprocal_rank,
+    ndcg_at_k,
+    precision_at_k,
+    recall_at_k,
+)
 from app.intelligence.repository import IntelligenceRepository
 from app.intelligence.services import QueryService, ScanService
 from app.intelligence.store import IntelligenceStore
@@ -29,6 +35,9 @@ class CaseResult:
     symbol_recall: float
     symbol_mrr: float
     file_recall: float
+    file_precision: float = 0.0
+    file_ndcg: float = 0.0
+    exclusion_respect: float = 1.0
     retrieved_symbols: list[str] = field(default_factory=list)
     retrieved_paths: list[str] = field(default_factory=list)
 
@@ -38,13 +47,16 @@ class EvalReport:
     suite_name: str
     suite_version: str
     mode: str
-    disabled_channels: list[str] = field(default_factory=list)
     case_count: int
     avg_symbol_precision: float
     avg_symbol_recall: float
     avg_symbol_mrr: float
     avg_file_recall: float
     class_accuracy: float
+    disabled_channels: list[str] = field(default_factory=list)
+    avg_file_precision: float = 0.0
+    avg_file_ndcg: float = 0.0
+    avg_exclusion_respect: float = 1.0
     by_class: dict[str, dict[str, float]] = field(default_factory=dict)
     cases: list[CaseResult] = field(default_factory=list)
 
@@ -59,6 +71,9 @@ class EvalReport:
             "avg_symbol_recall": self.avg_symbol_recall,
             "avg_symbol_mrr": self.avg_symbol_mrr,
             "avg_file_recall": self.avg_file_recall,
+            "avg_file_precision": self.avg_file_precision,
+            "avg_file_ndcg": self.avg_file_ndcg,
+            "avg_exclusion_respect": self.avg_exclusion_respect,
             "class_accuracy": self.class_accuracy,
             "by_class": self.by_class,
             "cases": [asdict(c) for c in self.cases],
@@ -150,6 +165,14 @@ class EvalRunner:
         file_recall = (
             recall_at_k(paths, list(case.expected_paths), case.k) if case.expected_paths else 1.0
         )
+        file_precision = (
+            precision_at_k(paths, list(case.expected_paths), case.k) if case.expected_paths else 1.0
+        )
+        file_ndcg = (
+            ndcg_at_k(paths, list(case.expected_paths), case.k) if case.expected_paths else 1.0
+        )
+        excluded = list((case.meta or {}).get("excluded_terms") or [])
+        excl_rate = exclusion_respect_rate(paths, excluded, k=case.k)
 
         return CaseResult(
             case_id=case.id,
@@ -162,6 +185,9 @@ class EvalRunner:
             symbol_recall=symbol_recall,
             symbol_mrr=symbol_mrr,
             file_recall=file_recall,
+            file_precision=file_precision,
+            file_ndcg=file_ndcg,
+            exclusion_respect=excl_rate,
             retrieved_symbols=symbols,
             retrieved_paths=paths,
         )
@@ -232,6 +258,9 @@ def _aggregate(
         avg_symbol_recall=avg("symbol_recall"),
         avg_symbol_mrr=avg("symbol_mrr"),
         avg_file_recall=avg("file_recall"),
+        avg_file_precision=avg("file_precision"),
+        avg_file_ndcg=avg("file_ndcg"),
+        avg_exclusion_respect=avg("exclusion_respect"),
         class_accuracy=sum(1.0 for r in results if r.class_match) / len(results),
         by_class=by_class,
         cases=results,

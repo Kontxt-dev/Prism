@@ -1,91 +1,27 @@
-name: Evaluation Harness
+name: Eval Gate
 
 on:
   pull_request:
-    branches: [main, develop]
-    paths:
-      - 'backend/app/context/**'
-      - 'backend/app/work/recall/**'
-      - 'backend/app/work/enricher.py'
-      - 'backend/app/work/linker/**'
-      - 'backend/evaluation_data/**'
+  push:
+    branches: [main, master]
 
 jobs:
-  eval:
+  retrieval-eval:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_USER: prism
-          POSTGRES_PASSWORD: prism
-          POSTGRES_DB: prism_test
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
-      
-      redis:
-        image: redis:7-alpine
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 6379:6379
-    
+    defaults:
+      run:
+        working-directory: backend
     steps:
       - uses: actions/checkout@v4
-      
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-          cache: 'pip'
-      
-      - name: Install dependencies
+          python-version: "3.12"
+      - name: Install backend deps
         run: |
-          cd backend
-          pip install -r requirements.txt
-      
-      - name: Run migrations
-        env:
-          DATABASE_URL: postgresql+asyncpg://prism:prism@localhost:5432/prism_test
-        run: |
-          cd backend
-          alembic upgrade head
-      
-      - name: Load test data
-        run: |
-          # Seed test project and work items for evaluation
-          python backend/scripts/seed_eval_data.py
-      
-      - name: Run evaluation harness
-        env:
-          DATABASE_URL: postgresql+asyncpg://prism:prism@localhost:5432/prism_test
-          REDIS_URL: redis://localhost:6379/0
-        run: |
-          cd backend
-          python scripts/run_eval.py \
-            --queries evaluation_data/kontxt_eval_queries.jsonl \
-            --output eval_results.json
-      
-      - name: Compare with baseline
-        run: |
-          python backend/scripts/compare_eval.py \
-            --baseline backend/evaluation_data/baseline_results.json \
-            --current backend/eval_results.json \
-            --fail-on-regression
-      
-      - name: Upload eval results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: eval-results
-          path: backend/eval_results.json
+          python -m pip install -U pip
+          pip install -e ".[dev]" || pip install -r requirements.txt
+          pip install pytest pytest-asyncio tree-sitter tree-sitter-python tree-sitter-javascript tree-sitter-typescript tree-sitter-go
+      - name: Constraint unit tests
+        run: python -m pytest tests/test_query_constraints.py -q --noconftest
+      - name: Offline eval gate (block >3% regression)
+        run: python scripts/eval_gate.py --threshold 0.03
