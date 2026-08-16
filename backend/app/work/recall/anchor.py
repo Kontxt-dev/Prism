@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, AnchorAmbiguousError
 from app.db.models.work_entity import WorkEntity
 from app.intelligence.dependencies import get_intelligence_store
 from app.intelligence.embedder import embed_texts_async
@@ -47,23 +47,61 @@ class AnchorResolver:
         work_key: str | None = None,
         message: str | None = None,
         viewer_jira_account_id: str | None = None,
-    ) -> WorkEntity:
+        confidence_threshold: float = 0.0,
+    ) -> tuple[WorkEntity, float]:
+        """Resolve a work entity from key or message.
+        
+        Returns:
+            Tuple of (entity, confidence_score)
+            
+        Raises:
+            AnchorAmbiguousError: If confidence below threshold and multiple candidates
+            NotFoundError: If no work item found
+        """
         if work_key:
-            entity = await self._entities.get_by_key(project_id, work_key.upper())
+            # Don't uppercase Notion IDs — only normalize Jira keys.
+            lookup_key = work_key
+            if not work_key.lower().startswith("notion:") and re.match(
+                r"^[A-Za-z][A-Za-z0-9]+-\d+$", work_key
+            ):
+                lookup_key = work_key.upper()
+            entity = await self._entities.get_by_key(project_id, lookup_key)
             if entity is None:
                 raise NotFoundError("WorkItem", work_key)
-            return entity
+            return entity, 1.0  # Explicit key = perfect confidence
 
         if message and message.strip():
-            resolved = await self._resolve_from_message(
+            resolved, score, candidates = await self._resolve_from_message(
                 project_id,
                 message.strip(),
                 viewer_jira_account_id=viewer_jira_account_id,
+                return_candidates=True,
             )
             if resolved is not None:
-                return resolved
+                # Check confidence threshold
+                if score < confidence_threshold:
+                    # Format candidates for error message
+                    def _key(ent: WorkEntity) -> str:
+                        return (ent.metadata_json or {}).get("issue_key") or ent.external_id
 
-        return await self._fallback_recent_in_progress(project_id)
+                    candidate_list = [
+                        {
+                            "work_key": _key(c),
+                            "title": c.title,
+                            "score": s,
+                        }
+                        for c, s in candidates[:3]
+                    ]
+                    raise AnchorAmbiguousError(
+                        f"Multiple matches found (best confidence: {score:.2f}). "
+                        f"Please specify which one: {', '.join(c['work_key'] for c in candidate_list)}",
+                        candidates=candidate_list,
+                    )
+                return resolved, score
+
+        # Fallback
+        entity = await self._fallback_recent_in_progress(project_id)
+        return entity, 0.3  # Low confidence for fallback
 
     async def _resolve_from_message(
         self,
@@ -71,10 +109,13 @@ class AnchorResolver:
         message: str,
         *,
         viewer_jira_account_id: str | None,
-    ) -> WorkEntity | None:
+        return_candidates: bool = False,
+    ) -> WorkEntity | None | tuple[WorkEntity | None, float, list[tuple[WorkEntity, float]]]:
         for key in JiraNormalizer.extract_issue_keys(message):
             entity = await self._entities.get_by_key(project_id, key.upper())
             if entity is not None:
+                if return_candidates:
+                    return entity, 1.0, [(entity, 1.0)]
                 return entity
 
         pid = str(project_id)
@@ -115,7 +156,12 @@ class AnchorResolver:
                         )
 
         if not scores:
-            return await self._substring_fallback(project_id, message)
+            fallback = await self._substring_fallback(project_id, message)
+            if return_candidates:
+                if fallback is None:
+                    return None, 0.0, []
+                return fallback, 0.4, [(fallback, 0.4)]
+            return fallback
 
         ranked_ids = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:15]
         entities = await self._entities.get_by_ids([UUID(eid) for eid, _ in ranked_ids])
@@ -131,6 +177,7 @@ class AnchorResolver:
         best_entity: WorkEntity | None = None
         best_score = -1.0
         now = datetime.now(UTC)
+        all_scored: list[tuple[WorkEntity, float]] = []
 
         for eid, base_score in ranked_ids:
             entity = entity_map.get(eid)
@@ -159,10 +206,15 @@ class AnchorResolver:
             if title and (title in msg_lower or msg_lower in title):
                 score += 0.2
 
+            all_scored.append((entity, score))
             if score > best_score:
                 best_score = score
                 best_entity = entity
 
+        if return_candidates:
+            # Sort by score descending
+            all_scored.sort(key=lambda x: x[1], reverse=True)
+            return best_entity, best_score, all_scored
         return best_entity
 
     async def _substring_fallback(self, project_id: UUID, message: str) -> WorkEntity | None:

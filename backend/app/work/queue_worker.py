@@ -41,6 +41,9 @@ async def process_work_sync_queue_once() -> bool:
             project_repo=ProjectRepository(session),
             jira_service=JiraService(OAuthConnectionRepository(session)),
             notion_service=NotionService(OAuthConnectionRepository(session)),
+            linear_service=__import__(
+                "app.work.adapters.linear.service", fromlist=["LinearService"]
+            ).LinearService(OAuthConnectionRepository(session)),
             sync_jobs=SyncJobRepository(session),
         )
         try:

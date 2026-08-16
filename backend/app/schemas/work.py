@@ -47,6 +47,16 @@ class CreateProjectBindingRequest(BaseModel):
     external_resource_id: str = Field(..., min_length=1, max_length=128)
     site_url: str | None = Field(default=None, max_length=512)
     site_name: str | None = Field(default=None, max_length=255)
+    # Optional provider-specific metadata (e.g. Notion work database IDs).
+    external_meta: dict[str, Any] | None = None
+    notion_work_databases: list[str] | None = None
+
+
+class NotionDatabaseItem(BaseModel):
+    id: str
+    title: str | None = None
+    url: str | None = None
+
 
 
 class ProjectBindingResponse(BaseModel):

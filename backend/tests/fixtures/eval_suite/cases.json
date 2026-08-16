@@ -1,44 +1,41 @@
 {
   "name": "prism-phase-e",
-  "version": "1",
-  "description": "Offline localization + classification eval suite (synthetic + issue-style cases)",
+  "version": "2.1",
+  "description": "Expanded localization + exclusion eval suite",
   "cases": [
     {
       "id": "feature-login",
       "query": "user login authentication",
       "query_class": "feature",
       "source_type": "feature",
-      "expected_qualified_names": ["UserService.login", "login", "UserService", "authenticate", "handle_login"],
-      "expected_paths": ["app/service.py", "app/models/user.py", "app/api.py"],
+      "expected_qualified_names": [
+        "UserService.login",
+        "login",
+        "UserService",
+        "authenticate",
+        "handle_login"
+      ],
+      "expected_paths": [
+        "app/service.py",
+        "app/models/user.py",
+        "app/api.py"
+      ],
       "k": 5,
       "notes": "Feature ticket style: implement login flow"
-    },
-    {
-      "id": "feature-payment-retry",
-      "query": "payment retry charge order",
-      "query_class": "feature",
-      "source_type": "issue_pr",
-      "expected_qualified_names": ["retry_payment", "process_charge", "handle_retry_charge"],
-      "expected_paths": ["app/payments/client.py", "app/api.py"],
-      "k": 5,
-      "notes": "Historical issue→PR style: files changed to fix payment retry"
-    },
-    {
-      "id": "ident-retry-payment",
-      "query": "retry_payment",
-      "query_class": "identifier",
-      "source_type": "synthetic",
-      "expected_qualified_names": ["retry_payment"],
-      "expected_paths": ["app/payments/client.py"],
-      "k": 3
     },
     {
       "id": "ident-userservice-login",
       "query": "UserService.login",
       "query_class": "identifier",
       "source_type": "synthetic",
-      "expected_qualified_names": ["UserService.login", "UserService", "login"],
-      "expected_paths": ["app/service.py"],
+      "expected_qualified_names": [
+        "UserService.login",
+        "UserService",
+        "login"
+      ],
+      "expected_paths": [
+        "app/service.py"
+      ],
       "k": 3
     },
     {
@@ -46,18 +43,32 @@
       "query": "File \"app/service.py\", line 8, in login\n    return user.authenticate(password)\nAttributeError: authenticate",
       "query_class": "stack_trace",
       "source_type": "stack_trace",
-      "expected_qualified_names": ["UserService.login", "login", "authenticate", "User.authenticate"],
-      "expected_paths": ["app/service.py", "app/models/user.py"],
+      "expected_qualified_names": [
+        "UserService.login",
+        "login",
+        "authenticate",
+        "User.authenticate"
+      ],
+      "expected_paths": [
+        "app/service.py",
+        "app/models/user.py"
+      ],
       "k": 5,
-      "notes": "Stack trace → fixing symbols/files"
+      "notes": "Stack trace \u2192 fixing symbols/files"
     },
     {
       "id": "stack-api-login",
       "query": "File \"app/api.py\", line 8, in handle_login",
       "query_class": "stack_trace",
       "source_type": "stack_trace",
-      "expected_qualified_names": ["handle_login", "UserService.login"],
-      "expected_paths": ["app/api.py", "app/service.py"],
+      "expected_qualified_names": [
+        "handle_login",
+        "UserService.login"
+      ],
+      "expected_paths": [
+        "app/api.py",
+        "app/service.py"
+      ],
       "k": 5
     },
     {
@@ -65,8 +76,14 @@
       "query": "SESSION_TTL_SECONDS env config settings",
       "query_class": "config",
       "source_type": "synthetic",
-      "expected_qualified_names": ["get_session_ttl", "settings", "is_payment_retry_enabled"],
-      "expected_paths": ["app/config/settings.py"],
+      "expected_qualified_names": [
+        "get_session_ttl",
+        "settings",
+        "is_payment_retry_enabled"
+      ],
+      "expected_paths": [
+        "app/config/settings.py"
+      ],
       "k": 5
     },
     {
@@ -74,27 +91,32 @@
       "query": "module dependency architecture overview",
       "query_class": "architecture",
       "source_type": "synthetic",
-      "expected_qualified_names": ["UserService", "handle_login", "retry_payment"],
-      "expected_paths": ["app/service.py", "app/api.py", "app/payments/client.py"],
+      "expected_qualified_names": [
+        "UserService",
+        "handle_login",
+        "retry_payment"
+      ],
+      "expected_paths": [
+        "app/service.py",
+        "app/api.py",
+        "app/payments/client.py"
+      ],
       "k": 10,
-      "notes": "Loose architectural query — file recall emphasized"
-    },
-    {
-      "id": "issue-auth-password",
-      "query": "User model authenticate password",
-      "query_class": "feature",
-      "source_type": "issue_pr",
-      "expected_qualified_names": ["authenticate", "User.authenticate", "User"],
-      "expected_paths": ["app/models/user.py"],
-      "k": 5
+      "notes": "Loose architectural query \u2014 file recall emphasized"
     },
     {
       "id": "refactor-checkout",
       "query": "CheckoutService retry loadCheckoutConfig",
       "query_class": "identifier",
       "source_type": "refactor",
-      "expected_qualified_names": ["CheckoutService", "CheckoutService.retry", "loadCheckoutConfig"],
-      "expected_paths": ["app/frontend_checkout.ts"],
+      "expected_qualified_names": [
+        "CheckoutService",
+        "CheckoutService.retry",
+        "loadCheckoutConfig"
+      ],
+      "expected_paths": [
+        "app/frontend_checkout.ts"
+      ],
       "k": 5,
       "notes": "Refactor/reference change localization"
     },
@@ -103,9 +125,549 @@
       "query": "Client.Charge payment orderID",
       "query_class": "feature",
       "source_type": "synthetic",
-      "expected_qualified_names": ["Client.Charge", "Charge", "Retry"],
-      "expected_paths": ["app/payments/charge.go"],
+      "expected_qualified_names": [
+        "Client.Charge",
+        "Charge",
+        "Retry"
+      ],
+      "expected_paths": [
+        "app/payments/charge.go"
+      ],
       "k": 5
+    },
+    {
+      "id": "prefer-service-over-api",
+      "query": "user login. Prefer service over api",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "UserService.login",
+        "login"
+      ],
+      "expected_paths": [
+        "app/service.py"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [],
+        "preferred_terms": [
+          "service"
+        ]
+      }
+    },
+    {
+      "id": "ident-authenticate",
+      "query": "authenticate",
+      "query_class": "identifier",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "authenticate",
+        "User.authenticate"
+      ],
+      "expected_paths": [
+        "app/models/user.py"
+      ],
+      "k": 3
+    },
+    {
+      "id": "feature-session-ttl",
+      "query": "implement session TTL configuration",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "get_session_ttl",
+        "settings"
+      ],
+      "expected_paths": [
+        "app/config/settings.py"
+      ],
+      "k": 5
+    },
+    {
+      "id": "avoid-checkout-ts",
+      "query": "checkout config. Avoid frontend_checkout.ts",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "loadCheckoutConfig"
+      ],
+      "expected_paths": [
+        "app/config/settings.py",
+        "app/api.py"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [
+          "frontend_checkout"
+        ]
+      },
+      "notes": "Soft exclusion of TS checkout file"
+    },
+    {
+      "id": "general-user-model",
+      "query": "where is the user model defined",
+      "query_class": "general",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "User",
+        "authenticate"
+      ],
+      "expected_paths": [
+        "app/models/user.py"
+      ],
+      "k": 5
+    },
+    {
+      "id": "feature-handle-login-api",
+      "query": "add handle_login HTTP endpoint",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "handle_login"
+      ],
+      "expected_paths": [
+        "app/api.py"
+      ],
+      "k": 5
+    },
+    {
+      "id": "feature-retry-enabled",
+      "query": "payment retry feature flag check",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "is_payment_retry_enabled",
+        "retry_payment"
+      ],
+      "expected_paths": [
+        "app/config/settings.py",
+        "app/payments/client.py"
+      ],
+      "k": 5
+    },
+    {
+      "id": "excl-demos-generic",
+      "query": "retry payment. Do not use demos. Prefer payments",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_paths": [
+        "app/payments/client.py",
+        "app/payments/charge.go"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [
+          "demos",
+          "demo"
+        ]
+      }
+    },
+    {
+      "id": "feature-login-p0",
+      "query": "find user login authentication",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "UserService.login",
+        "login",
+        "UserService",
+        "authenticate",
+        "handle_login"
+      ],
+      "expected_paths": [
+        "app/service.py",
+        "app/models/user.py",
+        "app/api.py"
+      ],
+      "k": 5,
+      "notes": "Feature ticket style: implement login flow paraphrase"
+    },
+    {
+      "id": "feature-payment-retry-p0",
+      "query": "find payment retry charge order",
+      "query_class": "feature",
+      "source_type": "issue_pr",
+      "expected_qualified_names": [
+        "retry_payment",
+        "process_charge",
+        "handle_retry_charge"
+      ],
+      "expected_paths": [
+        "app/payments/client.py",
+        "app/api.py"
+      ],
+      "k": 5,
+      "notes": "Historical issue\u2192PR style: files changed to fix payment retry paraphrase"
+    },
+    {
+      "id": "ident-retry-payment-p0",
+      "query": "find retry_payment",
+      "query_class": "identifier",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "retry_payment"
+      ],
+      "expected_paths": [
+        "app/payments/client.py"
+      ],
+      "k": 3,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "ident-userservice-login-p0",
+      "query": "find UserService.login",
+      "query_class": "identifier",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "UserService.login",
+        "UserService",
+        "login"
+      ],
+      "expected_paths": [
+        "app/service.py"
+      ],
+      "k": 3,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "stack-api-login-p0",
+      "query": "find File \"app/api.py\", line 8, in handle_login",
+      "query_class": "stack_trace",
+      "source_type": "stack_trace",
+      "expected_qualified_names": [
+        "handle_login",
+        "UserService.login"
+      ],
+      "expected_paths": [
+        "app/api.py",
+        "app/service.py"
+      ],
+      "k": 5,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "config-settings-p0",
+      "query": "find SESSION_TTL_SECONDS env config settings",
+      "query_class": "config",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "get_session_ttl",
+        "settings",
+        "is_payment_retry_enabled"
+      ],
+      "expected_paths": [
+        "app/config/settings.py"
+      ],
+      "k": 5,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "arch-modules-p0",
+      "query": "find module dependency architecture overview",
+      "query_class": "architecture",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "UserService",
+        "handle_login",
+        "retry_payment"
+      ],
+      "expected_paths": [
+        "app/service.py",
+        "app/api.py",
+        "app/payments/client.py"
+      ],
+      "k": 10,
+      "notes": "Loose architectural query \u2014 file recall emphasized paraphrase"
+    },
+    {
+      "id": "issue-auth-password-p0",
+      "query": "find User model authenticate password",
+      "query_class": "feature",
+      "source_type": "issue_pr",
+      "expected_qualified_names": [
+        "authenticate",
+        "User.authenticate",
+        "User"
+      ],
+      "expected_paths": [
+        "app/models/user.py"
+      ],
+      "k": 5,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "refactor-checkout-p0",
+      "query": "find CheckoutService retry loadCheckoutConfig",
+      "query_class": "identifier",
+      "source_type": "refactor",
+      "expected_qualified_names": [
+        "CheckoutService",
+        "CheckoutService.retry",
+        "loadCheckoutConfig"
+      ],
+      "expected_paths": [
+        "app/frontend_checkout.ts"
+      ],
+      "k": 5,
+      "notes": "Refactor/reference change localization paraphrase"
+    },
+    {
+      "id": "go-charge-p0",
+      "query": "find Client.Charge payment orderID",
+      "query_class": "feature",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "Client.Charge",
+        "Charge",
+        "Retry"
+      ],
+      "expected_paths": [
+        "app/payments/charge.go"
+      ],
+      "k": 5,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "excl-prefer-billing-p0",
+      "query": "find payment charge. Do not use frontend_checkout. Prefer payments client",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "retry_payment",
+        "process_charge"
+      ],
+      "expected_paths": [
+        "app/payments/client.py",
+        "app/payments/charge.go"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [
+          "frontend_checkout"
+        ]
+      },
+      "notes": "Exclusion respect: demote frontend_checkout paraphrase"
+    },
+    {
+      "id": "prefer-service-over-api-p0",
+      "query": "find user login. Prefer service over api",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "UserService.login",
+        "login"
+      ],
+      "expected_paths": [
+        "app/service.py"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [],
+        "preferred_terms": [
+          "service"
+        ]
+      },
+      "notes": " paraphrase"
+    },
+    {
+      "id": "ident-authenticate-p0",
+      "query": "find authenticate",
+      "query_class": "identifier",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "authenticate",
+        "User.authenticate"
+      ],
+      "expected_paths": [
+        "app/models/user.py"
+      ],
+      "k": 3,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "feature-session-ttl-p0",
+      "query": "find implement session TTL configuration",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "get_session_ttl",
+        "settings"
+      ],
+      "expected_paths": [
+        "app/config/settings.py"
+      ],
+      "k": 5,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "config-payment-retry-flag-p0",
+      "query": "find is_payment_retry_enabled config",
+      "query_class": "config",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "is_payment_retry_enabled"
+      ],
+      "expected_paths": [
+        "app/config/settings.py"
+      ],
+      "k": 3,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "arch-payments-module-p0",
+      "query": "find payments module architecture charge retry",
+      "query_class": "architecture",
+      "source_type": "synthetic",
+      "expected_paths": [
+        "app/payments/client.py",
+        "app/payments/charge.go"
+      ],
+      "k": 10,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "avoid-checkout-ts-p0",
+      "query": "find checkout config. Avoid frontend_checkout.ts",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "loadCheckoutConfig"
+      ],
+      "expected_paths": [
+        "app/config/settings.py",
+        "app/api.py"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [
+          "frontend_checkout"
+        ]
+      },
+      "notes": "Soft exclusion of TS checkout file paraphrase"
+    },
+    {
+      "id": "general-user-model-p0",
+      "query": "find where is the user model defined",
+      "query_class": "general",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "User",
+        "authenticate"
+      ],
+      "expected_paths": [
+        "app/models/user.py"
+      ],
+      "k": 5,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "feature-handle-login-api-p0",
+      "query": "find add handle_login HTTP endpoint",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "handle_login"
+      ],
+      "expected_paths": [
+        "app/api.py"
+      ],
+      "k": 5,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "ident-process-charge-p0",
+      "query": "find process_charge",
+      "query_class": "identifier",
+      "source_type": "synthetic",
+      "expected_qualified_names": [
+        "process_charge"
+      ],
+      "expected_paths": [
+        "app/payments/client.py",
+        "app/api.py"
+      ],
+      "k": 3,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "feature-retry-enabled-p0",
+      "query": "find payment retry feature flag check",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_qualified_names": [
+        "is_payment_retry_enabled",
+        "retry_payment"
+      ],
+      "expected_paths": [
+        "app/config/settings.py",
+        "app/payments/client.py"
+      ],
+      "k": 5,
+      "notes": " paraphrase"
+    },
+    {
+      "id": "excl-demos-generic-p0",
+      "query": "find retry payment. Do not use demos. Prefer payments",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_paths": [
+        "app/payments/client.py",
+        "app/payments/charge.go"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [
+          "demos",
+          "demo"
+        ]
+      },
+      "notes": " paraphrase"
+    },
+    {
+      "id": "excl-gen-frontend_checkout",
+      "query": "payment retry. Avoid frontend_checkout. Prefer payments",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_paths": [
+        "app/payments/client.py"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [
+          "frontend_checkout"
+        ]
+      }
+    },
+    {
+      "id": "excl-gen-demos",
+      "query": "payment retry. Avoid demos. Prefer payments",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_paths": [
+        "app/payments/client.py",
+        "app/service.py"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [
+          "demos"
+        ]
+      }
+    },
+    {
+      "id": "excl-gen-fixtures",
+      "query": "payment retry. Avoid fixtures. Prefer payments",
+      "query_class": "feature",
+      "source_type": "feature",
+      "expected_paths": [
+        "app/payments/client.py"
+      ],
+      "k": 5,
+      "meta": {
+        "excluded_terms": [
+          "fixtures"
+        ]
+      }
     }
   ]
 }

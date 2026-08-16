@@ -77,10 +77,19 @@ def get_notion_service(
     return NotionService(oauth_repository)
 
 
+def get_linear_service(
+    oauth_repository: OAuthConnectionRepository = Depends(get_oauth_connection_repository),
+):
+    from app.work.adapters.linear.service import LinearService
+
+    return LinearService(oauth_repository)
+
+
 def get_connector_service(
     github_service: GitHubService = Depends(get_github_service),
     jira_service: JiraService = Depends(get_jira_service),
     notion_service: NotionService = Depends(get_notion_service),
+    linear_service=Depends(get_linear_service),
     project_repository: ProjectRepository = Depends(get_project_repository),
     extension_device_repository: ExtensionDeviceRepository = Depends(get_extension_device_repository),
 ) -> ConnectorService:
@@ -88,6 +97,7 @@ def get_connector_service(
         github_service=github_service,
         jira_service=jira_service,
         notion_service=notion_service,
+        linear_service=linear_service,
         project_repository=project_repository,
         extension_device_repository=extension_device_repository,
     )

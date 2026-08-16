@@ -1,6 +1,7 @@
 import uuid
+from typing import Any
 
-from sqlalchemy import ForeignKey, String, Text, text
+from sqlalchemy import ForeignKey, String, Text, JSON, text
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -30,3 +31,4 @@ class ChatConversation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     title: Mapped[str | None] = mapped_column(String(200), nullable=True)
     canvas_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pinned_work_keys: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

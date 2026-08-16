@@ -9,6 +9,7 @@ from app.api.intelligence_dependencies import (
     get_connector_service,
     get_github_service,
     get_jira_service,
+    get_linear_service,
     get_notion_service,
     get_project_service,
 )
@@ -27,6 +28,7 @@ from app.schemas.work import (
     JiraProjectItem,
     JiraSiteItem,
     NotionAuthorizeResponse,
+    NotionDatabaseItem,
     NotionPageItem,
     NotionWorkspaceItem,
 )
@@ -249,3 +251,52 @@ async def notion_list_pages(
 ) -> list[NotionPageItem]:
     pages = await notion_service.list_pages(current_user.id)
     return [NotionPageItem(**page) for page in pages]
+
+
+@router.get("/notion/databases", response_model=list[NotionDatabaseItem])
+async def notion_list_databases(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    notion_service: NotionService = Depends(get_notion_service),
+) -> list[NotionDatabaseItem]:
+    databases = await notion_service.list_databases(current_user.id)
+    return [NotionDatabaseItem(**row) for row in databases]
+
+
+@router.get("/linear/authorize")
+async def linear_authorize(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    linear_service=Depends(get_linear_service),
+) -> dict:
+    url = await linear_service.create_authorize_url(current_user.id)
+    return {"authorize_url": url}
+
+
+@router.get("/linear/callback")
+async def linear_callback(
+    code: str,
+    state: str,
+    linear_service=Depends(get_linear_service),
+) -> RedirectResponse:
+    user_id = await linear_service.consume_oauth_state(state)
+    await linear_service.exchange_code(user_id=user_id, code=code, state=state)
+    return RedirectResponse(url=f"{settings.frontend_url}/app/connections?linear=connected")
+
+
+@router.delete("/linear", status_code=status.HTTP_204_NO_CONTENT)
+async def linear_disconnect(
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    linear_service=Depends(get_linear_service),
+) -> None:
+    await linear_service.disconnect(current_user.id)
+
+
+@router.get("/linear/teams")
+async def linear_list_teams(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    linear_service=Depends(get_linear_service),
+) -> list[dict]:
+    return await linear_service.list_teams(current_user.id)
