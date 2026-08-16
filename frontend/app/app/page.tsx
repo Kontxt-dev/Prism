@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
   ArrowRight,
@@ -151,7 +150,7 @@ export default function DashboardPage() {
       {
         id: "agent",
         title: "Pair your coding agent",
-        blurb: "So Prism can index local folders and stay in sync while you work.",
+        blurb: "So Kontxt can index local folders and stay in sync while you work.",
         done: devices.length > 0,
         href: "/app/connections",
         cta: devices.length ? "Manage agent" : "Pair agent",
@@ -215,55 +214,34 @@ export default function DashboardPage() {
 
   return (
     <Container className="py-8 sm:py-10">
-      {/* Hero — one composition */}
-      <section className="relative mb-8 overflow-hidden rounded-[28px] border border-line bg-surface shadow-card">
-        <div
-          className="pointer-events-none absolute inset-0 opacity-90"
-          style={{ background: "var(--bg-glow)" }}
-        />
-        <div className="relative px-6 py-8 sm:px-10 sm:py-10">
-          <p className="text-[12px] font-medium uppercase tracking-[0.14em] text-ink-muted">
-            Prism
-          </p>
-          <h1 className="mt-3 max-w-2xl font-display text-[clamp(2rem,4vw,2.75rem)] font-semibold leading-[1.05] tracking-[-0.045em] text-ink">
-            {firstName ? (
-              <>
-                {firstName}, your workspace{" "}
-                <span className="text-gradient">at a glance</span>
-              </>
-            ) : (
-              <>
-                Your workspace <span className="text-gradient">at a glance</span>
-              </>
-            )}
+      <section className="hero-atmosphere reveal-once mb-8 overflow-hidden rounded-xl border border-line bg-surface shadow-card light-edge">
+        <div className="px-6 py-8 sm:px-10 sm:py-9">
+          <h1 className="max-w-2xl text-[clamp(1.75rem,3.5vw,2.35rem)] font-semibold leading-[1.08] tracking-[-0.035em] text-ink">
+            {firstName ? `${firstName}, your workspace` : "Your workspace"}
           </h1>
-          <p className="mt-3 max-w-xl text-[15px] leading-relaxed text-ink-muted">
-            See what&apos;s connected, whether code and Jira are ready for chat, and fix anything
-            that needs attention — without hunting through menus.
+          <p className="mt-2.5 max-w-xl text-[14px] leading-relaxed text-ink-muted">
+            See what&apos;s connected, whether code and Jira are ready for chat, and fix anything that
+            needs attention.
           </p>
-          <div className="mt-6 flex flex-wrap gap-2">
+          <div className="mt-6 flex flex-wrap items-center gap-2">
             <Link
               href="/app/chat"
-              className="inline-flex items-center gap-2 rounded-xl bg-brand px-4 py-2.5 text-[13px] font-medium text-white shadow-btn transition hover:bg-brand-hover"
+              className="ix-press inline-flex h-10 items-center gap-2 rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn transition duration-150 ease-premium hover:bg-brand-hover focus-visible:shadow-focus"
             >
               <MessageCircle className="h-4 w-4" />
               Open chat
             </Link>
             <Link
               href="/app/projects"
-              className="inline-flex items-center gap-2 rounded-xl border border-line bg-surface px-4 py-2.5 text-[13px] font-medium text-ink shadow-card transition hover:bg-elevated"
+              className="ix-press inline-flex h-10 items-center gap-2 rounded-lg border border-line bg-elevated px-4 text-[13px] font-medium text-ink shadow-card transition duration-150 hover:bg-surface-card"
             >
               <FolderGit2 className="h-4 w-4 text-brand" />
               Projects
             </Link>
-            <button
-              type="button"
-              onClick={() => void load()}
-              className="inline-flex items-center gap-2 rounded-xl border border-line bg-surface px-4 py-2.5 text-[13px] font-medium text-ink-muted transition hover:bg-elevated hover:text-ink"
-            >
+            <Button type="button" variant="ghost" size="md" onClick={() => void load()}>
               <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
               Refresh
-            </button>
+            </Button>
           </div>
         </div>
       </section>
@@ -285,13 +263,13 @@ export default function DashboardPage() {
       <section className="mb-6">
         <div className="mb-3 flex items-end justify-between gap-3">
           <div>
-            <h2 className="font-display text-[18px] font-semibold tracking-[-0.03em] text-ink">
+            <h2 className="text-[17px] font-semibold tracking-[-0.03em] text-ink">
               Getting started
             </h2>
             <p className="mt-1 text-[13px] text-ink-muted">
               {setupDone
                 ? "Core setup looks good. Jira is optional but unlocks ticket-aware answers."
-                : "Finish these in order — Prism works best when code is indexed first."}
+                : "Finish these in order — Kontxt works best when code is indexed first."}
             </p>
           </div>
         </div>
@@ -302,8 +280,10 @@ export default function DashboardPage() {
               <li
                 key={step.id}
                 className={cn(
-                  "flex flex-wrap items-center gap-4 rounded-2xl border px-4 py-3.5 transition",
-                  active ? "border-brand/30 bg-brand/[0.04] shadow-card" : "border-line bg-surface",
+                  "ix-row flex flex-wrap items-center gap-4 rounded-lg border px-4 py-3.5 shadow-card",
+                  active
+                    ? "border-brand/25 bg-brand/[0.05]"
+                    : "border-line bg-surface",
                 )}
               >
                 <StepDot done={step.done} active={active} />
@@ -317,10 +297,10 @@ export default function DashboardPage() {
                 <Link
                   href={step.href}
                   className={cn(
-                    "inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-[12px] font-medium transition",
+                    "inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[12px] font-medium transition",
                     step.done
                       ? "text-ink-muted hover:bg-elevated hover:text-ink"
-                      : "bg-brand text-white shadow-btn hover:bg-brand-hover",
+                      : "bg-brand text-white hover:bg-brand-mid",
                   )}
                 >
                   {step.done ? "Review" : step.cta}
@@ -333,27 +313,26 @@ export default function DashboardPage() {
       </section>
 
       <div className="grid gap-4 lg:grid-cols-12">
-        {/* Agent */}
-        <section
+        <div
           className={cn(
-            "rounded-2xl border p-5 shadow-card lg:col-span-4",
-            agentOnline
-              ? "border-emerald-500/25 bg-emerald-500/[0.05]"
-              : "border-line bg-surface",
+            "metric-card lg:col-span-4",
+            agentOnline && "border-emerald-500/25 bg-emerald-500/[0.04]",
           )}
         >
           <div className="flex items-start gap-3">
             <div
               className={cn(
-                "flex h-11 w-11 items-center justify-center rounded-2xl",
-                agentOnline ? "bg-grad-mint text-emerald-800 dark:text-emerald-200" : "bg-elevated text-ink-muted",
+                "flex h-10 w-10 items-center justify-center rounded-lg",
+                agentOnline
+                  ? "status-live bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  : "bg-elevated text-ink-muted",
               )}
             >
               {agentOnline ? <Wifi className="h-5 w-5" /> : <WifiOff className="h-5 w-5" />}
             </div>
             <div>
               <p className="text-[12px] font-medium text-ink-muted">Desktop agent</p>
-              <p className="mt-1 font-display text-[18px] font-semibold text-ink">
+              <p className="mt-1 text-[17px] font-semibold tracking-[-0.03em] text-ink">
                 {loading ? "Checking…" : agentOnline ? "Online" : devices.length ? "Offline" : "Not paired"}
               </p>
               <p className="mt-1 text-[12px] leading-relaxed text-ink-soft">
@@ -363,17 +342,16 @@ export default function DashboardPage() {
               </p>
             </div>
           </div>
-        </section>
+        </div>
 
-        {/* Code index */}
-        <section className="rounded-2xl border border-line bg-surface p-5 shadow-card lg:col-span-4">
+        <div className="metric-card lg:col-span-4">
           <div className="flex items-start gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-grad-sky text-brand">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/10 text-brand">
               <FolderGit2 className="h-5 w-5" />
             </div>
             <div className="min-w-0 flex-1">
               <p className="text-[12px] font-medium text-ink-muted">Code index</p>
-              <p className="mt-1 font-display text-[18px] font-semibold text-ink">
+              <p className="mt-1 text-[17px] font-semibold tracking-[-0.03em] text-ink">
                 {loading
                   ? "…"
                   : codeReady
@@ -397,17 +375,16 @@ export default function DashboardPage() {
               </Link>
             </div>
           </div>
-        </section>
+        </div>
 
-        {/* Jira health */}
-        <section className="rounded-2xl border border-line bg-surface p-5 shadow-card lg:col-span-4">
+        <div className="metric-card lg:col-span-4">
           <div className="flex items-start gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-brand/15 bg-brand/5 text-brand">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-brand/15 bg-brand/5 text-brand">
               <Ticket className="h-5 w-5" />
             </div>
             <div className="min-w-0 flex-1">
               <p className="text-[12px] font-medium text-ink-muted">Jira context</p>
-              <p className="mt-1 font-display text-[18px] font-semibold text-ink">
+              <p className="mt-1 text-[17px] font-semibold tracking-[-0.03em] text-ink">
                 {!jira?.connected
                   ? "Not connected"
                   : !jiraBinding
@@ -428,7 +405,7 @@ export default function DashboardPage() {
                     : jiraFailed
                       ? jiraBinding.last_error?.slice(0, 90) || "Last sync failed — try again."
                       : jiraSyncing
-                        ? "Prism is pulling tickets. This updates automatically."
+                        ? "Kontxt is pulling tickets. This updates automatically."
                         : jiraTickets > 0
                           ? `${jiraBinding.external_resource_id} is ready for chat.`
                           : "Press Sync on the project page to ingest tickets."}
@@ -437,7 +414,7 @@ export default function DashboardPage() {
                 {!jira?.connected ? (
                   <Link
                     href="/app/connections/jira"
-                    className="inline-flex items-center gap-1 rounded-lg bg-brand px-3 py-1.5 text-[12px] font-medium text-white"
+                    className="inline-flex items-center gap-1 rounded-lg bg-brand px-3 py-1.5 text-[12px] font-medium text-white shadow-btn"
                   >
                     Connect Jira
                   </Link>
@@ -476,18 +453,15 @@ export default function DashboardPage() {
               </div>
             </div>
           </div>
-        </section>
+        </div>
 
-        {/* System health — ops embedded */}
         <section
           id="system-health"
-          className="scroll-mt-24 rounded-2xl border border-line bg-surface p-6 shadow-card lg:col-span-7"
+          className="card-elevated scroll-mt-24 p-6 lg:col-span-7"
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2 className="font-display text-[18px] font-semibold tracking-[-0.03em] text-ink">
-                System health
-              </h2>
+              <h2 className="text-[17px] font-semibold tracking-[-0.03em] text-ink">System health</h2>
               <p className="mt-1 text-[13px] text-ink-muted">
                 Plain-English status for sync, indexing, and failed jobs
               </p>
@@ -512,53 +486,46 @@ export default function DashboardPage() {
           </div>
 
           <div className="mt-5 grid gap-3 sm:grid-cols-3">
-            <div className="rounded-xl border border-line bg-elevated/40 px-4 py-3">
+            <div className="rounded-lg border border-line bg-elevated/40 px-4 py-3">
               <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-ink-faint">
                 Work boards linked
               </p>
-              <p className="mt-2 font-display text-[24px] font-semibold tabular-nums text-ink">
+              <p className="mt-2 text-[22px] font-semibold tabular-nums text-ink">
                 {ops?.active_bindings ?? bindings.length}
               </p>
             </div>
-            <div className="rounded-xl border border-line bg-elevated/40 px-4 py-3">
+            <div className="rounded-lg border border-line bg-elevated/40 px-4 py-3">
               <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-ink-faint">
                 Tickets stored
               </p>
-              <p className="mt-2 font-display text-[24px] font-semibold tabular-nums text-ink">
+              <p className="mt-2 text-[22px] font-semibold tabular-nums text-ink">
                 {(ops?.work_entities ?? jiraTickets).toLocaleString()}
               </p>
             </div>
-            <div className="rounded-xl border border-line bg-elevated/40 px-4 py-3">
+            <div className="rounded-lg border border-line bg-elevated/40 px-4 py-3">
               <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-ink-faint">
                 Failed sync jobs
               </p>
-              <p className="mt-2 font-display text-[24px] font-semibold tabular-nums text-ink">
+              <p className="mt-2 text-[22px] font-semibold tabular-nums text-ink">
                 {(ops?.failed_sync_jobs ?? 0) + (ops?.dlq_depth ?? 0)}
               </p>
             </div>
           </div>
 
-          <AnimatePresence mode="wait">
-            {ops && (ops.failed_sync_jobs > 0 || ops.dlq_depth > 0) ? (
-              <motion.div
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-4 py-3"
-              >
-                <p className="text-[13px] text-ink-soft">
-                  Some background syncs failed. Retrying usually clears temporary API errors.
-                </p>
-                <Button size="sm" variant="primary" disabled={busy} onClick={() => void retryFailedJobs()}>
-                  Retry failed jobs
-                </Button>
-              </motion.div>
-            ) : (
-              <p className="mt-4 text-[13px] text-ink-muted">
-                No stuck jobs. When something fails, you&apos;ll see a retry button here.
+          {ops && (ops.failed_sync_jobs > 0 || ops.dlq_depth > 0) ? (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-4 py-3">
+              <p className="text-[13px] text-ink-soft">
+                Some background syncs failed. Retrying usually clears temporary API errors.
               </p>
-            )}
-          </AnimatePresence>
+              <Button size="sm" variant="primary" disabled={busy} onClick={() => void retryFailedJobs()}>
+                Retry failed jobs
+              </Button>
+            </div>
+          ) : (
+            <p className="mt-4 text-[13px] text-ink-muted">
+              No stuck jobs. When something fails, you&apos;ll see a retry button here.
+            </p>
+          )}
 
           {ops?.indexing && ops.indexing.length > 0 && (
             <div className="mt-5">
@@ -567,7 +534,7 @@ export default function DashboardPage() {
                 {ops.indexing.slice(0, 5).map((row) => (
                   <li
                     key={row.project_id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-line px-3 py-2 text-[13px]"
+                    className="flex items-center justify-between gap-3 rounded-lg border border-line px-3 py-2 text-[13px]"
                   >
                     <span className="truncate font-medium text-ink">{row.name}</span>
                     <span className="shrink-0 text-[11px] text-ink-faint">
@@ -580,27 +547,24 @@ export default function DashboardPage() {
           )}
         </section>
 
-        {/* Recent projects */}
-        <section className="rounded-2xl border border-line bg-surface p-6 shadow-card lg:col-span-5">
+        <section className="card-elevated p-6 lg:col-span-5">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div>
-              <h2 className="font-display text-[18px] font-semibold tracking-[-0.03em] text-ink">
-                Projects
-              </h2>
+              <h2 className="text-[17px] font-semibold tracking-[-0.03em] text-ink">Projects</h2>
               <p className="mt-1 text-[13px] text-ink-muted">Jump back into indexed repos</p>
             </div>
-            <Link href="/app/projects" className="text-[12px] font-medium text-brand">
+            <Link href="/app/projects" className="text-[12px] font-medium text-brand hover:text-brand-mid">
               View all
             </Link>
           </div>
           {loading ? (
             <div className="space-y-2">
               {[0, 1, 2].map((i) => (
-                <div key={i} className="skeleton h-14 rounded-xl" />
+                <div key={i} className="skeleton h-14 rounded-lg" />
               ))}
             </div>
           ) : projects.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-line px-4 py-8 text-center">
+            <div className="rounded-lg border border-dashed border-line px-4 py-8 text-center">
               <Plug className="mx-auto h-5 w-5 text-brand" />
               <p className="mt-3 text-[13px] font-medium text-ink">No projects yet</p>
               <Link
@@ -616,7 +580,7 @@ export default function DashboardPage() {
                 <li key={project.id}>
                   <Link
                     href="/app/projects"
-                    className="flex items-center justify-between gap-3 rounded-xl border border-line px-3 py-3 transition hover:bg-elevated"
+                    className="flex items-center justify-between gap-3 rounded-lg border border-line px-3 py-3 transition-colors hover:border-brand/25 hover:bg-elevated"
                   >
                     <div className="min-w-0">
                       <p className="truncate text-[13px] font-medium text-ink">{project.name}</p>
