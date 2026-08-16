@@ -1,7 +1,7 @@
 import { cn } from "@/lib/utils";
 import { forwardRef, type ButtonHTMLAttributes } from "react";
 
-type Variant = "default" | "primary" | "cyan" | "danger" | "ghost" | "subtle";
+type Variant = "default" | "primary" | "white" | "cyan" | "danger" | "ghost" | "subtle";
 type Size = "sm" | "md" | "lg";
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -11,8 +11,11 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variantClasses: Record<Variant, string> = {
   default:
-    "border border-line bg-surface text-ink-soft shadow-card hover:bg-elevated hover:text-ink",
-  primary: "bg-brand text-white shadow-btn hover:bg-brand-hover",
+    "border border-line bg-elevated text-ink-soft shadow-card hover:bg-surface-card hover:text-ink",
+  primary:
+    "bg-brand text-white shadow-btn hover:bg-brand-hover",
+  white:
+    "bg-grad-white text-black shadow-btn-white hover:brightness-[0.97]",
   cyan: "bg-brand text-white shadow-btn hover:bg-brand-hover",
   danger:
     "border border-red-500/25 bg-red-500/10 text-red-700 hover:bg-red-500/15 dark:text-red-300",
@@ -21,9 +24,9 @@ const variantClasses: Record<Variant, string> = {
 };
 
 const sizeClasses: Record<Size, string> = {
-  sm: "h-8 px-3 text-[12px] gap-1.5 rounded-lg tracking-[-0.01em]",
-  md: "h-10 px-4 text-[13px] gap-2 rounded-xl tracking-[-0.01em]",
-  lg: "h-11 px-5 text-[14px] gap-2 rounded-xl tracking-[-0.011em]",
+  sm: "h-8 px-3 text-[12px] gap-1.5 rounded-lg tracking-[0.01em]",
+  md: "h-10 px-4 text-[13px] gap-2 rounded-lg tracking-[0.01em]",
+  lg: "h-11 px-5 text-[14px] gap-2 rounded-lg tracking-[0.01em]",
 };
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
