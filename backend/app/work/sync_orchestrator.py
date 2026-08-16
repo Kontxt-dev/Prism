@@ -92,7 +92,7 @@ class SyncOrchestrator:
             if changed:
                 changed_count += 1
                 await self._record_timeline(saved, binding, item, was_new=was_new)
-                if item.entity_type in {"comment", "document"}:
+                if item.entity_type in {"comment", "document", "log"}:
                     await self._index_entity(binding, saved)
             processed += 1
             if on_progress:

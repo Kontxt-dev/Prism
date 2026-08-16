@@ -37,3 +37,36 @@ class GitHubConnectRequest(BaseModel):
 class LinkAgentRequest(BaseModel):
     device_id: UUID
     host_root_path: str = Field(..., min_length=1, max_length=4096)
+
+
+class ElasticsearchConnectRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=512)
+    api_key: str = Field(default="", max_length=4096)
+    verify_tls: bool = True
+
+
+class ElasticsearchTestRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=512)
+    api_key: str = Field(default="", max_length=4096)
+    verify_tls: bool = True
+
+
+class ElasticsearchTestResponse(BaseModel):
+    ok: bool = True
+    cluster_name: str | None = None
+    version: str | None = None
+
+
+class ElasticsearchIndexItem(BaseModel):
+    name: str
+    docs: int = 0
+    store_size: str | None = None
+    health: str | None = None
+    timestamp_field: str | None = None
+
+
+class ElasticsearchConnectResponse(BaseModel):
+    provider: str = "elasticsearch"
+    connected: bool = True
+    login: str | None = None
+    cluster_identity: str | None = None

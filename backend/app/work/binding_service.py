@@ -14,6 +14,7 @@ from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.db.models.project_binding import ProjectBinding
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.work_repository import ProjectBindingRepository, SyncJobRepository
+from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.linear.service import LinearService
 from app.work.adapters.notion.service import NotionService
@@ -33,6 +34,7 @@ class BindingService:
         sync_jobs: SyncJobRepository,
         notion_service: NotionService | None = None,
         linear_service: LinearService | None = None,
+        elasticsearch_service: ElasticsearchService | None = None,
     ) -> None:
         self._session = session
         self._bindings = binding_repo
@@ -40,6 +42,7 @@ class BindingService:
         self._jira = jira_service
         self._notion = notion_service
         self._linear = linear_service
+        self._elasticsearch = elasticsearch_service
         self._sync_jobs = sync_jobs
 
     async def create_binding(
@@ -122,6 +125,8 @@ class BindingService:
                 await self._sync_notion_binding(binding, cold=cold)
             elif binding.provider == WorkProvider.LINEAR.value:
                 await self._sync_linear_binding(binding, cold=cold)
+            elif binding.provider == WorkProvider.ELASTICSEARCH.value:
+                await self._sync_elasticsearch_binding(binding, cold=cold)
             else:
                 raise ValidationError(f"Unsupported provider: {binding.provider}")
 
@@ -236,6 +241,44 @@ class BindingService:
         if new_cursor:
             binding.sync_cursor = new_cursor
         await self._run_github_feedback(binding)
+
+    async def _sync_elasticsearch_binding(self, binding: ProjectBinding, *, cold: bool) -> None:
+        """Refresh error-signature digests (not raw log lines)."""
+        if self._elasticsearch is None:
+            from app.repositories.oauth_connection_repository import OAuthConnectionRepository
+
+            self._elasticsearch = ElasticsearchService(OAuthConnectionRepository(self._session))
+
+        meta = dict(binding.external_meta_json or {})
+        field_map = dict(meta.get("field_map") or {})
+        if meta.get("min_level"):
+            field_map["min_level"] = meta["min_level"]
+        kibana_url = meta.get("kibana_url") or meta.get("site_url")
+
+        hits = await self._elasticsearch.fetch_error_sample(
+            binding.user_id,
+            index_pattern=binding.external_resource_id,
+            field_map=field_map,
+            size=40,
+        )
+        from app.work.adapters.elasticsearch.signatures import digests_from_raw_hits
+
+        digests = digests_from_raw_hits(
+            hits,
+            field_map=field_map,
+            index_pattern=binding.external_resource_id,
+            kibana_url=kibana_url,
+            cap=50,
+        )
+        orchestrator = SyncOrchestrator(self._session)
+        await orchestrator.persist_normalized_entities(
+            binding, digests, reconcile_tombstones=True
+        )
+        binding.sync_cursor = datetime.now(UTC).isoformat()
+        binding.sync_status = SyncStatus.READY.value
+        binding.last_synced_at = datetime.now(UTC)
+        binding.last_error = None
+        await self._session.flush()
 
     async def _run_github_feedback(self, binding: ProjectBinding) -> None:
         try:

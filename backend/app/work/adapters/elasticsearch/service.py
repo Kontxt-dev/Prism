@@ -1,0 +1,422 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse, urlunparse
+from uuid import UUID
+
+import httpx
+
+from app.core.exceptions import ValidationError
+from app.core.logging import get_logger
+from app.core.token_crypto import decrypt_secret, encrypt_secret
+from app.db.models.oauth_connection import OAuthConnection
+from app.repositories.oauth_connection_repository import OAuthConnectionRepository
+from app.work.adapters.elasticsearch.normalizer import DEFAULT_FIELD_MAP
+
+logger = get_logger(__name__)
+
+PROVIDER = "elasticsearch"
+_SEARCH_TIMEOUT_SEC = 5.0
+_ADMIN_TIMEOUT_SEC = 10.0
+_MAX_SEARCH_SIZE = 40
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _running_in_docker() -> bool:
+    if os.environ.get("PRISM_IN_DOCKER", "").lower() in {"1", "true", "yes"}:
+        return True
+    return Path("/.dockerenv").exists()
+
+
+def _http_error_message(action: str, resp: httpx.Response) -> str:
+    status = resp.status_code
+    body = (resp.text or "").strip().replace("\n", " ")[:180]
+    if status in {401, 403}:
+        hint = (
+            " Check the API key, or for local ES use basic auth as "
+            "'basic:username:password' (e.g. basic:elastic:changeme)."
+        )
+        return f"Elasticsearch {action} rejected credentials (HTTP {status}).{hint}"
+    if status >= 500:
+        return f"Elasticsearch {action} failed (HTTP {status}). The cluster may be unhealthy."
+    detail = f" Response: {body}" if body else ""
+    return f"Elasticsearch {action} failed (HTTP {status}).{detail}"
+
+
+def _connect_error_message(url: str, exc: Exception) -> str:
+    host = urlparse(url).hostname or ""
+    base = f"Failed to reach Elasticsearch at {url}: {exc}"
+    if host in _LOCAL_HOSTS and _running_in_docker():
+        return (
+            f"{base}. Prism API runs in Docker — 'localhost' is the container, not your machine. "
+            "Use http://host.docker.internal:9200 (or your host LAN IP)."
+        )
+    if host in _LOCAL_HOSTS:
+        return (
+            f"{base}. Confirm Elasticsearch is running and listening on that port "
+            f"(try: curl {url}/)."
+        )
+    return (
+        f"{base}. If Prism runs in Docker and ES is on the host, use "
+        "http://host.docker.internal:9200 instead of localhost."
+    )
+
+
+class ElasticsearchService:
+    provider = PROVIDER
+
+    def __init__(self, oauth_repo: OAuthConnectionRepository) -> None:
+        self._oauth = oauth_repo
+
+    def is_configured(self) -> bool:
+        # API-key connect; no server-side OAuth app required.
+        return True
+
+    async def get_connection(self, user_id: UUID) -> OAuthConnection | None:
+        return await self._oauth.get_by_provider(user_id, PROVIDER)
+
+    async def disconnect(self, user_id: UUID) -> None:
+        await self._oauth.deactivate(user_id, PROVIDER)
+
+    def rewrite_url_for_runtime(self, url: str) -> str:
+        """Map localhost → host.docker.internal when the API runs in Docker."""
+        raw = self.validate_url(url)
+        if not _running_in_docker():
+            return raw
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        if host not in _LOCAL_HOSTS:
+            return raw
+        # Preserve port; drop userinfo (credentials belong in the API key field).
+        port = parsed.port
+        netloc = f"host.docker.internal:{port}" if port else "host.docker.internal"
+        rewritten = urlunparse(parsed._replace(netloc=netloc))
+        logger.info(
+            "elasticsearch.url_rewritten_for_docker",
+            from_url=raw,
+            to_url=rewritten,
+        )
+        return rewritten
+
+    def validate_url(self, url: str) -> str:
+        raw = (url or "").strip().rstrip("/")
+        parsed = urlparse(raw)
+        if parsed.scheme not in {"http", "https"}:
+            raise ValidationError("Elasticsearch URL must use http or https")
+        if not parsed.netloc:
+            raise ValidationError("Elasticsearch URL is missing a host")
+        return raw
+
+    def cluster_identity(self, url: str) -> str:
+        parsed = urlparse(self.validate_url(url))
+        return parsed.netloc[:128]
+
+    def _encode_credentials(self, *, url: str, api_key: str, verify_tls: bool) -> str:
+        payload = {"url": url, "api_key": api_key, "verify_tls": bool(verify_tls)}
+        return encrypt_secret(json.dumps(payload))
+
+    def _decode_credentials(self, conn: OAuthConnection) -> dict[str, Any]:
+        raw = decrypt_secret(conn.access_token_enc)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValidationError("Stored Elasticsearch credentials are invalid") from exc
+        if not isinstance(data, dict) or not data.get("url"):
+            raise ValidationError("Stored Elasticsearch credentials are incomplete")
+        # api_key may be empty for open local clusters.
+        data.setdefault("api_key", "")
+        return data
+
+    def _auth_headers(self, api_key: str, *, mode: str | None = None) -> dict[str, str]:
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        key = self._normalize_api_key_input(api_key)
+        if not key or key.lower() in {"none", "n/a", "-"}:
+            return headers
+        lower = key.lower()
+        if lower.startswith("apikey "):
+            token = key.split(" ", 1)[1].strip()
+            headers["Authorization"] = f"ApiKey {token}"
+            return headers
+        if lower.startswith("basic "):
+            headers["Authorization"] = f"Basic {key.split(' ', 1)[1].strip()}"
+            return headers
+        # basic:user:password for local Elasticsearch security
+        if lower.startswith("basic:"):
+            user_pass = key.split(":", 1)[1]
+            encoded = base64.b64encode(user_pass.encode("utf-8")).decode("ascii")
+            headers["Authorization"] = f"Basic {encoded}"
+            return headers
+
+        use_basic = mode == "basic" or self._looks_like_basic_user_pass(key)
+        if use_basic:
+            encoded = base64.b64encode(key.encode("utf-8")).decode("ascii")
+            headers["Authorization"] = f"Basic {encoded}"
+            return headers
+        headers["Authorization"] = f"ApiKey {key}"
+        return headers
+
+    @staticmethod
+    def _normalize_api_key_input(api_key: str) -> str:
+        """Accept raw keys or values pasted from curl Authorization headers."""
+        key = (api_key or "").strip().strip('"').strip("'")
+        lower = key.lower()
+        if lower.startswith("authorization:"):
+            key = key.split(":", 1)[1].strip()
+            lower = key.lower()
+        # Collapse accidental "ApiKey ApiKey <token>"
+        if lower.startswith("apikey "):
+            rest = key.split(" ", 1)[1].strip()
+            if rest.lower().startswith("apikey "):
+                rest = rest.split(" ", 1)[1].strip()
+            return f"ApiKey {rest}"
+        return key
+
+    @staticmethod
+    def _looks_like_basic_user_pass(key: str) -> bool:
+        """Treat elastic:password (and similar) as HTTP Basic, not ApiKey."""
+        if ":" not in key or key.count(" ") > 0:
+            return False
+        user, _, password = key.partition(":")
+        if not user or not password:
+            return False
+        # Encoded Elastic API keys are long base64; never treat those as user:pass
+        # even if a ':' appears (rare) — prefer length/alphabet checks.
+        if len(user) > 40 or len(key) > 80:
+            return False
+        if re.fullmatch(r"[A-Za-z0-9+/=_-]+", key) and key.endswith("="):
+            return False
+        known = {
+            "elastic",
+            "admin",
+            "kibana",
+            "kibana_system",
+            "logstash_system",
+            "beats_system",
+            "apm_system",
+            "remote_monitoring_user",
+            "user",
+        }
+        if user.lower() in known:
+            return True
+        # Short alphabetic usernames are almost never Elastic API key ids.
+        return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,31}", user)) and len(password) <= 256
+
+    async def ping(
+        self,
+        *,
+        url: str,
+        api_key: str,
+        verify_tls: bool = True,
+    ) -> dict[str, Any]:
+        base = self.rewrite_url_for_runtime(url)
+        key = (api_key or "").strip()
+        try:
+            async with httpx.AsyncClient(timeout=_ADMIN_TIMEOUT_SEC, verify=verify_tls) as client:
+                resp = await client.get(f"{base}/", headers=self._auth_headers(key))
+                # If ApiKey was wrong but credential looks like user:pass, retry Basic.
+                if (
+                    resp.status_code in {401, 403}
+                    and key
+                    and ":" in key
+                    and not key.lower().startswith(("basic:", "basic ", "apikey "))
+                    and not self._looks_like_basic_user_pass(key)
+                ):
+                    retry = await client.get(
+                        f"{base}/", headers=self._auth_headers(key, mode="basic")
+                    )
+                    if retry.status_code < 300:
+                        resp = retry
+                if resp.status_code >= 300:
+                    logger.warning(
+                        "elasticsearch.ping_failed",
+                        status=resp.status_code,
+                        url=base,
+                    )
+                    raise ValidationError(_http_error_message("ping", resp))
+                data = resp.json() if resp.content else {}
+                return {
+                    "cluster_name": data.get("cluster_name") or self.cluster_identity(base),
+                    "version": (data.get("version") or {}).get("number"),
+                    "tagline": data.get("tagline"),
+                    "url": base,
+                }
+        except ValidationError:
+            raise
+        except httpx.HTTPError as exc:
+            logger.warning("elasticsearch.ping_network_error", error=str(exc), url=base)
+            raise ValidationError(_connect_error_message(base, exc)) from exc
+
+    async def connect(
+        self,
+        *,
+        user_id: UUID,
+        url: str,
+        api_key: str,
+        verify_tls: bool = True,
+    ) -> OAuthConnection:
+        # Empty key allowed for open clusters; non-empty recommended for secured ES.
+        key = (api_key or "").strip()
+        base = self.rewrite_url_for_runtime(url)
+        info = await self.ping(url=base, api_key=key, verify_tls=verify_tls)
+        # Persist the runtime-reachable URL (possibly rewritten).
+        store_url = str(info.get("url") or base)
+        connection = OAuthConnection(
+            user_id=user_id,
+            provider=PROVIDER,
+            access_token_enc=self._encode_credentials(
+                url=store_url, api_key=key, verify_tls=verify_tls
+            ),
+            refresh_token_enc=None,
+            scopes=None,
+            external_login=str(info.get("cluster_name") or self.cluster_identity(store_url))[:255],
+            external_user_id=None,
+            provider_account_id=self.cluster_identity(store_url),
+        )
+        saved = await self._oauth.upsert_connection(connection)
+        logger.info(
+            "elasticsearch.connected",
+            user_id=str(user_id),
+            cluster=saved.external_login,
+            url=store_url,
+        )
+        return saved
+
+    async def list_indices(self, user_id: UUID) -> list[dict[str, Any]]:
+        creds = await self._require_creds(user_id)
+        base = self.rewrite_url_for_runtime(str(creds["url"]))
+        try:
+            async with httpx.AsyncClient(
+                timeout=_ADMIN_TIMEOUT_SEC, verify=bool(creds.get("verify_tls", True))
+            ) as client:
+                resp = await client.get(
+                    f"{base}/_cat/indices",
+                    params={"format": "json", "h": "index,docs.count,store.size,health"},
+                    headers=self._auth_headers(str(creds.get("api_key") or "")),
+                )
+                if resp.status_code >= 300:
+                    logger.warning("elasticsearch.indices_failed", status=resp.status_code)
+                    raise ValidationError(_http_error_message("list indices", resp))
+                rows = resp.json()
+        except ValidationError:
+            raise
+        except httpx.HTTPError as exc:
+            logger.warning("elasticsearch.indices_network_error", error=str(exc))
+            raise ValidationError(_connect_error_message(base, exc)) from exc
+        if not isinstance(rows, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("index") or "")
+            if not name or name.startswith("."):
+                continue
+            docs_raw = row.get("docs.count") or row.get("docs.count") or "0"
+            try:
+                docs = int(str(docs_raw).replace(",", "") or "0")
+            except ValueError:
+                docs = 0
+            out.append(
+                {
+                    "name": name,
+                    "docs": docs,
+                    "store_size": row.get("store.size"),
+                    "health": row.get("health"),
+                    "timestamp_field": DEFAULT_FIELD_MAP["timestamp_field"],
+                }
+            )
+        out.sort(key=lambda r: r["name"])
+        return out
+
+    async def search(
+        self,
+        user_id: UUID,
+        *,
+        index_pattern: str,
+        query_dsl: dict[str, Any],
+        size: int = _MAX_SEARCH_SIZE,
+    ) -> list[dict[str, Any]]:
+        creds = await self._require_creds(user_id)
+        pattern = (index_pattern or "").strip()
+        if not pattern:
+            raise ValidationError("Index pattern is required")
+        capped = max(1, min(int(size), _MAX_SEARCH_SIZE))
+        body = dict(query_dsl)
+        body["size"] = capped
+        base = self.rewrite_url_for_runtime(str(creds["url"]))
+        try:
+            async with httpx.AsyncClient(
+                timeout=_SEARCH_TIMEOUT_SEC, verify=bool(creds.get("verify_tls", True))
+            ) as client:
+                resp = await client.post(
+                    f"{base}/{pattern}/_search",
+                    headers=self._auth_headers(str(creds.get("api_key") or "")),
+                    json=body,
+                )
+                if resp.status_code >= 300:
+                    logger.warning(
+                        "elasticsearch.search_failed",
+                        status=resp.status_code,
+                        index=pattern,
+                    )
+                    raise ValidationError(_http_error_message("search", resp))
+                data = resp.json()
+        except ValidationError:
+            raise
+        except httpx.HTTPError as exc:
+            logger.warning("elasticsearch.search_network_error", error=str(exc))
+            raise ValidationError(_connect_error_message(base, exc)) from exc
+        hits = ((data.get("hits") or {}).get("hits")) or []
+        return [h for h in hits if isinstance(h, dict)]
+
+    async def fetch_error_sample(
+        self,
+        user_id: UUID,
+        *,
+        index_pattern: str,
+        field_map: dict[str, Any] | None = None,
+        size: int = _MAX_SEARCH_SIZE,
+    ) -> list[dict[str, Any]]:
+        fmap = {**DEFAULT_FIELD_MAP, **(field_map or {})}
+        ts_field = fmap.get("timestamp_field") or "@timestamp"
+        level_field = fmap.get("level_field") or "log.level"
+        message_field = fmap.get("message_field") or "message"
+        stack_field = fmap.get("stack_field") or "error.stack_trace"
+        service_field = fmap.get("service_field") or "service.name"
+        exception_field = fmap.get("exception_field") or "error.type"
+        dsl = {
+            "sort": [{ts_field: "desc"}, {"_id": "asc"}],
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"range": {ts_field: {"gte": "now-24h", "lte": "now"}}},
+                    ],
+                    "should": [
+                        {"terms": {level_field: ["error", "fatal", "critical", "ERROR", "FATAL"]}},
+                        {"match": {message_field: "exception OR error OR panic OR traceback"}},
+                    ],
+                    "minimum_should_match": 1,
+                }
+            },
+            "_source": [
+                ts_field,
+                message_field,
+                level_field,
+                service_field,
+                stack_field,
+                exception_field,
+                "trace.id",
+            ],
+        }
+        return await self.search(user_id, index_pattern=index_pattern, query_dsl=dsl, size=size)
+
+    async def _require_creds(self, user_id: UUID) -> dict[str, Any]:
+        conn = await self.get_connection(user_id)
+        if conn is None or not conn.is_active:
+            raise ValidationError("Elasticsearch is not connected")
+        return self._decode_credentials(conn)

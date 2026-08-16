@@ -882,6 +882,65 @@ export async function listNotionDatabases(accessToken: string): Promise<NotionDa
   return parseResponse<NotionDatabase[]>(res);
 }
 
+export interface ElasticsearchIndex {
+  name: string;
+  docs: number;
+  store_size?: string | null;
+  health?: string | null;
+  timestamp_field?: string | null;
+}
+
+export interface ElasticsearchConnectResult {
+  provider: string;
+  connected: boolean;
+  login?: string | null;
+  cluster_identity?: string | null;
+}
+
+export async function testElasticsearch(
+  accessToken: string,
+  payload: { url: string; api_key: string; verify_tls?: boolean },
+): Promise<{ ok: boolean; cluster_name?: string | null; version?: string | null }> {
+  const res = await fetch(apiUrl("/api/v1/connectors/elasticsearch/test"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse(res);
+}
+
+export async function connectElasticsearch(
+  accessToken: string,
+  payload: { url: string; api_key: string; verify_tls?: boolean },
+): Promise<ElasticsearchConnectResult> {
+  const res = await fetch(apiUrl("/api/v1/connectors/elasticsearch"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<ElasticsearchConnectResult>(res);
+}
+
+export async function disconnectElasticsearch(accessToken: string): Promise<void> {
+  const res = await fetch(apiUrl("/api/v1/connectors/elasticsearch"), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function listElasticsearchIndices(
+  accessToken: string,
+): Promise<ElasticsearchIndex[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/elasticsearch/indices"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ElasticsearchIndex[]>(res);
+}
+
 export async function listProjectBindings(
   accessToken: string,
   projectId: string,
@@ -904,6 +963,9 @@ export async function createProjectBinding(
     site_name?: string;
     external_meta?: Record<string, unknown>;
     notion_work_databases?: string[];
+    field_map?: Record<string, string>;
+    kibana_url?: string;
+    min_level?: string;
   },
 ): Promise<ProjectBinding> {
   const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/bindings`), {

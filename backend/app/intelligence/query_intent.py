@@ -1,0 +1,502 @@
+"""Structured query intent: classify-with-clarification for Prism retrieval."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Literal
+
+from app.config import settings
+from app.intelligence.query_classify import QueryClass, classify_query
+
+
+class IntentGoal(StrEnum):
+    DEBUG = "debug"
+    LOCATE = "locate"
+    IMPLEMENT = "implement"
+    EXPLAIN = "explain"
+    COMPARE = "compare"
+    CONFIG = "config"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class QueryIntent:
+    goal: IntentGoal
+    needs_code: bool
+    needs_logs: bool
+    needs_tickets: bool
+    entities: tuple[str, ...]
+    time_hint: str | None
+    confidence: float
+    ambiguity: str | None
+    clarifying_question: str | None
+    action: Literal["proceed", "clarify"]
+    source: Literal["heuristic", "llm", "hybrid"]
+    query_class: QueryClass
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "goal": self.goal.value,
+            "needs_code": self.needs_code,
+            "needs_logs": self.needs_logs,
+            "needs_tickets": self.needs_tickets,
+            "entities": list(self.entities),
+            "time_hint": self.time_hint,
+            "confidence": self.confidence,
+            "ambiguity": self.ambiguity,
+            "clarifying_question": self.clarifying_question,
+            "action": self.action,
+            "source": self.source,
+            "query_class": self.query_class.value,
+        }
+
+
+_DEBUG_CUES = {
+    "why",
+    "fail",
+    "fails",
+    "failed",
+    "failing",
+    "failure",
+    "error",
+    "errors",
+    "exception",
+    "crash",
+    "timeout",
+    "broken",
+    "bug",
+    "issue",
+    "traceback",
+    "stacktrace",
+    "panic",
+}
+_FAILURE_PHRASES = (
+    r"\bcan'?t\b",
+    r"\bcannot\b",
+    r"\bunable\b",
+    r"\bnot able\b",
+    r"\bdoesn'?t work\b",
+    r"\bdon'?t work\b",
+    r"\bnot working\b",
+    r"\bwont work\b",
+    r"\bwon'?t work\b",
+)
+_EXPLAIN_CUES = {"how", "explain", "works", "work", "flow", "overview", "understand"}
+_IMPLEMENT_CUES = {"implement", "add", "build", "create", "support", "change", "fix"}
+_LOCATE_CUES = {"where", "find", "locate", "which"}
+_COMPARE_CUES = {"compare", "difference", "vs", "versus", "between"}
+_CONFIG_CUES = {"config", "configuration", "env", "setting", "settings", "docker", "compose"}
+_LOG_TERMS = {"log", "logs", "elasticsearch", "kibana", "trace", "tracing"}
+_TICKET_TERMS = {"jira", "ticket", "issue", "notion", "sprint", "epic", "story"}
+_TIME_HINTS = (
+    (re.compile(r"\b(last\s+hour|past\s+hour|1h)\b", re.I), "now-1h"),
+    (re.compile(r"\byesterday\b", re.I), "now-1d/d"),
+    (re.compile(r"\b(?:last|past)\s+(\d+)\s+hours?\b", re.I), None),  # special
+    (re.compile(r"\b(?:last|past)\s+(\d+)\s+days?\b", re.I), None),
+)
+
+
+def _words(query: str) -> set[str]:
+    return set(re.findall(r"[a-z_0-9]+", (query or "").lower()))
+
+
+def _has_failure_phrase(query: str) -> bool:
+    q = (query or "").lower()
+    return any(re.search(p, q) for p in _FAILURE_PHRASES)
+
+
+def _time_hint(query: str) -> str | None:
+    q = query or ""
+    if re.search(r"\b(last\s+hour|past\s+hour|1h)\b", q, re.I):
+        return "now-1h"
+    m = re.search(r"\b(?:last|past)\s+(\d+)\s+hours?\b", q, re.I)
+    if m:
+        return f"now-{min(int(m.group(1)), 168)}h"
+    if re.search(r"\byesterday\b", q, re.I):
+        return "now-1d/d"
+    m = re.search(r"\b(?:last|past)\s+(\d+)\s+days?\b", q, re.I)
+    if m:
+        return f"now-{min(int(m.group(1)), 30)}d"
+    return None
+
+
+def _topic_snippet(query: str, *, limit: int = 48) -> str:
+    cleaned = re.sub(r"\s+", " ", (query or "").strip())
+    if len(cleaned) <= limit:
+        return cleaned or "this"
+    return cleaned[: limit - 1].rstrip() + "…"
+
+
+def _goal_ambiguity_question(topic: str) -> str:
+    return (
+        f"Are you debugging a runtime failure around “{_topic_snippet(topic)}” "
+        f"(I can pull logs if connected), or do you want an explanation of how it is "
+        f"implemented in code?"
+    )
+
+
+def plan_intent_heuristic(
+    query: str,
+    *,
+    has_es_binding: bool = False,
+    has_ticket_binding: bool = False,
+    clarify_on_goal_ambiguity: bool | None = None,
+) -> QueryIntent:
+    """Deterministic intent plan (no LLM)."""
+    clarify_flag = (
+        settings.intent_clarify_on_goal_ambiguity
+        if clarify_on_goal_ambiguity is None
+        else clarify_on_goal_ambiguity
+    )
+    classification = classify_query(query)
+    qc = classification.query_class
+    entities = tuple(classification.identifiers[:8])
+    words = _words(query)
+    lowered = (query or "").lower()
+    failure_phrase = _has_failure_phrase(query)
+    has_debug = bool(words & _DEBUG_CUES) or failure_phrase
+    has_explain = bool(words & _EXPLAIN_CUES)
+    has_implement = bool(words & _IMPLEMENT_CUES)
+    has_locate = bool(words & _LOCATE_CUES)
+    has_compare = bool(words & _COMPARE_CUES)
+    has_config = bool(words & _CONFIG_CUES) or qc == QueryClass.CONFIG
+    wants_logs_explicit = bool(words & _LOG_TERMS)
+    wants_tickets = bool(words & _TICKET_TERMS) or has_ticket_binding and bool(
+        re.search(r"\b[A-Z][A-Z0-9]+-\d+\b", query or "")
+    )
+    time_hint = _time_hint(query)
+
+    # High-precision detectors
+    if qc == QueryClass.STACK_TRACE:
+        return QueryIntent(
+            goal=IntentGoal.DEBUG,
+            needs_code=True,
+            needs_logs=has_es_binding or wants_logs_explicit,
+            needs_tickets=bool(wants_tickets and has_ticket_binding),
+            entities=entities,
+            time_hint=time_hint,
+            confidence=0.95,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc,
+        )
+
+    if qc == QueryClass.EVENT_TEMPORAL or (wants_logs_explicit and has_debug):
+        return QueryIntent(
+            goal=IntentGoal.DEBUG,
+            needs_code=True,
+            needs_logs=True if has_es_binding or wants_logs_explicit else False,
+            needs_tickets=bool(wants_tickets and has_ticket_binding),
+            entities=entities,
+            time_hint=time_hint,
+            confidence=0.92,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc if qc == QueryClass.EVENT_TEMPORAL else QueryClass.FEATURE,
+        )
+
+    if qc == QueryClass.IDENTIFIER and len(re.findall(r"\S+", query or "")) <= 4:
+        return QueryIntent(
+            goal=IntentGoal.LOCATE,
+            needs_code=True,
+            needs_logs=False,
+            needs_tickets=False,
+            entities=entities,
+            time_hint=None,
+            confidence=0.9,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc,
+        )
+
+    # Clear debug (why + failure / not able) — fan-out logs when ES bound; no CQ
+    if has_debug and (failure_phrase or "why" in words or "what" in words and "happen" in lowered):
+        return QueryIntent(
+            goal=IntentGoal.DEBUG,
+            needs_code=True,
+            needs_logs=bool(has_es_binding),
+            needs_tickets=bool(wants_tickets and has_ticket_binding),
+            entities=entities,
+            time_hint=time_hint,
+            confidence=0.88,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc,
+        )
+
+    if has_compare:
+        return QueryIntent(
+            goal=IntentGoal.COMPARE,
+            needs_code=True,
+            needs_logs=False,
+            needs_tickets=False,
+            entities=entities,
+            time_hint=None,
+            confidence=0.8,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc,
+        )
+
+    if has_config and not has_debug:
+        return QueryIntent(
+            goal=IntentGoal.CONFIG,
+            needs_code=True,
+            needs_logs=False,
+            needs_tickets=False,
+            entities=entities,
+            time_hint=None,
+            confidence=0.8,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc if qc == QueryClass.CONFIG else QueryClass.CONFIG,
+        )
+
+    if has_implement and not has_debug:
+        return QueryIntent(
+            goal=IntentGoal.IMPLEMENT,
+            needs_code=True,
+            needs_logs=False,
+            needs_tickets=bool(wants_tickets and has_ticket_binding),
+            entities=entities,
+            time_hint=None,
+            confidence=0.82,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc,
+        )
+
+    if has_locate and not has_debug and not has_explain:
+        return QueryIntent(
+            goal=IntentGoal.LOCATE,
+            needs_code=True,
+            needs_logs=False,
+            needs_tickets=False,
+            entities=entities,
+            time_hint=None,
+            confidence=0.8,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc,
+        )
+
+    # Goal ambiguity: vague "about X" / topic-only with both explain-ish and no clear debug
+    vague_about = bool(
+        re.search(r"\b(tell me about|what about|regarding|info on|information on)\b", lowered)
+    )
+    topic_only = (
+        not has_debug
+        and not has_implement
+        and not has_locate
+        and not has_compare
+        and (vague_about or (has_explain and "how" not in words))
+    )
+    dual_goal = (
+        clarify_flag
+        and not has_debug
+        and has_explain
+        and has_implement
+    )
+    if clarify_flag and (topic_only or dual_goal):
+        ambiguity = "goal_explain_vs_implement" if dual_goal else "goal_underspecified"
+        return QueryIntent(
+            goal=IntentGoal.UNKNOWN,
+            needs_code=True,
+            needs_logs=False,
+            needs_tickets=False,
+            entities=entities,
+            time_hint=None,
+            confidence=0.45,
+            ambiguity=ambiguity,
+            clarifying_question=_goal_ambiguity_question(query),
+            action="clarify",
+            source="heuristic",
+            query_class=qc,
+        )
+
+    if has_explain:
+        return QueryIntent(
+            goal=IntentGoal.EXPLAIN,
+            needs_code=True,
+            needs_logs=False,
+            needs_tickets=False,
+            entities=entities,
+            time_hint=None,
+            confidence=0.75,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc,
+        )
+
+    # Feature/general fallback — low confidence may trigger LLM
+    conf = float(classification.confidence or 0.5)
+    if conf < 0.55:
+        return QueryIntent(
+            goal=IntentGoal.UNKNOWN,
+            needs_code=True,
+            needs_logs=False,
+            needs_tickets=False,
+            entities=entities,
+            time_hint=time_hint,
+            confidence=conf,
+            ambiguity="low_confidence",
+            clarifying_question=_goal_ambiguity_question(query) if clarify_flag else None,
+            action="clarify" if clarify_flag and conf < 0.4 else "proceed",
+            source="heuristic",
+            query_class=qc,
+        )
+
+    return QueryIntent(
+        goal=IntentGoal.EXPLAIN if qc == QueryClass.FEATURE else IntentGoal.UNKNOWN,
+        needs_code=True,
+        needs_logs=False,
+        needs_tickets=bool(wants_tickets and has_ticket_binding),
+        entities=entities,
+        time_hint=time_hint,
+        confidence=max(conf, 0.6),
+        ambiguity=None,
+        clarifying_question=None,
+        action="proceed",
+        source="heuristic",
+        query_class=qc,
+    )
+
+
+def _intent_from_llm_payload(
+    data: dict[str, Any],
+    *,
+    fallback: QueryIntent,
+    has_es_binding: bool,
+    has_ticket_binding: bool,
+) -> QueryIntent:
+    goal_raw = str(data.get("goal") or fallback.goal.value).lower()
+    try:
+        goal = IntentGoal(goal_raw)
+    except ValueError:
+        goal = fallback.goal
+
+    action_raw = str(data.get("action") or "proceed").lower()
+    action: Literal["proceed", "clarify"] = (
+        "clarify" if action_raw == "clarify" else "proceed"
+    )
+    needs_logs = bool(data.get("needs_logs", fallback.needs_logs))
+    if needs_logs and not has_es_binding and not bool(data.get("force_logs")):
+        # Still allow needs_logs True so planner can try; binding absence is handled by resolver
+        pass
+    needs_tickets = bool(data.get("needs_tickets", fallback.needs_tickets)) and (
+        has_ticket_binding or bool(data.get("needs_tickets"))
+    )
+    cq = data.get("clarifying_question")
+    if action == "clarify" and not cq:
+        cq = _goal_ambiguity_question(" ".join(fallback.entities) or "this")
+    if action == "proceed":
+        cq = None
+    conf = float(data.get("confidence") or fallback.confidence)
+    entities = tuple(data.get("entities") or list(fallback.entities))[:8]
+    return QueryIntent(
+        goal=goal,
+        needs_code=bool(data.get("needs_code", True)),
+        needs_logs=needs_logs,
+        needs_tickets=needs_tickets,
+        entities=entities if isinstance(entities, tuple) else tuple(str(e) for e in entities),
+        time_hint=data.get("time_hint") or fallback.time_hint,
+        confidence=conf,
+        ambiguity=data.get("ambiguity") if action == "clarify" else None,
+        clarifying_question=str(cq) if cq else None,
+        action=action,
+        source="hybrid" if fallback.source == "heuristic" else "llm",
+        query_class=fallback.query_class,
+    )
+
+
+async def plan_intent(
+    query: str,
+    *,
+    has_es_binding: bool = False,
+    has_ticket_binding: bool = False,
+    use_llm: bool | None = None,
+) -> QueryIntent:
+    """Plan intent with heuristics; optionally fill via cheap LLM when unsure."""
+    if not getattr(settings, "intent_clarification_enabled", True):
+        classification = classify_query(query)
+        return QueryIntent(
+            goal=IntentGoal.UNKNOWN,
+            needs_code=True,
+            needs_logs=classification.query_class
+            in {QueryClass.EVENT_TEMPORAL, QueryClass.STACK_TRACE},
+            needs_tickets=False,
+            entities=tuple(classification.identifiers[:8]),
+            time_hint=_time_hint(query),
+            confidence=classification.confidence,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=classification.query_class,
+        )
+
+    heuristic = plan_intent_heuristic(
+        query,
+        has_es_binding=has_es_binding,
+        has_ticket_binding=has_ticket_binding,
+    )
+    threshold = float(getattr(settings, "intent_llm_confidence_threshold", 0.65) or 0.65)
+    llm_enabled = (
+        settings.intent_llm_enabled if use_llm is None else use_llm
+    )
+    needs_llm = llm_enabled and (
+        heuristic.confidence < threshold
+        or heuristic.ambiguity == "low_confidence"
+        or heuristic.goal == IntentGoal.UNKNOWN
+        and heuristic.action == "proceed"
+        and heuristic.confidence < 0.7
+    )
+    # Clear heuristic decisions (debug proceed, locate, etc.) skip LLM
+    if heuristic.action == "proceed" and heuristic.goal != IntentGoal.UNKNOWN and heuristic.confidence >= threshold:
+        needs_llm = False
+    if heuristic.action == "clarify" and heuristic.confidence >= 0.4 and heuristic.clarifying_question:
+        # Goal ambiguity already decided — optional LLM polish skipped for latency
+        needs_llm = heuristic.confidence < 0.4
+
+    if not needs_llm:
+        return heuristic
+
+    try:
+        from app.infrastructure.llm_gateway import get_llm_gateway
+
+        gateway = get_llm_gateway()
+        payload = await gateway.classify_intent_json(
+            query,
+            has_es_binding=has_es_binding,
+            has_ticket_binding=has_ticket_binding,
+        )
+        if not payload:
+            return heuristic
+        return _intent_from_llm_payload(
+            payload,
+            fallback=heuristic,
+            has_es_binding=has_es_binding,
+            has_ticket_binding=has_ticket_binding,
+        )
+    except Exception:
+        return heuristic

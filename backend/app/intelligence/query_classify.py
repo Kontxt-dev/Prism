@@ -14,6 +14,7 @@ class QueryClass(StrEnum):
     ARCHITECTURE = "architecture"
     CONFIG = "config"
     GENERAL = "general"
+    EVENT_TEMPORAL = "event_temporal"
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,51 @@ _CONFIG_TERMS = {
     "flag",
     "options",
 }
+_TEMPORAL_EVENT_TERMS = {
+    "log",
+    "logs",
+    "elasticsearch",
+    "kibana",
+    "error",
+    "errors",
+    "exception",
+    "crash",
+    "timeout",
+    "incident",
+    "spike",
+    "failing",
+    "failed",
+    "failure",
+    "panic",
+    "traceback",
+    "stacktrace",
+    "5xx",
+    "yesterday",
+    "today",
+    "recently",
+    "hour",
+    "hours",
+    "day",
+    "days",
+}
+_EVENT_CUE_TERMS = {
+    "why",
+    "what",
+    "when",
+    "spike",
+    "failing",
+    "failed",
+    "crash",
+    "timeout",
+    "yesterday",
+    "last",
+    "recent",
+    "logs",
+    "log",
+    "elasticsearch",
+    "kibana",
+    "incident",
+}
 
 
 def _extract_paths(query: str) -> list[str]:
@@ -115,13 +161,22 @@ def classify_query(query: str) -> QueryClassification:
     paths = _extract_paths(q)
     identifiers = _extract_identifiers(q)
     lowered = q.lower()
-    words = set(re.findall(r"[a-z_]+", lowered))
+    words = set(re.findall(r"[a-z_0-9]+", lowered))
 
     if _STACK_RE.search(q) or (paths and re.search(r":\d+", q)):
         return QueryClassification(
             query_class=QueryClass.STACK_TRACE,
             confidence=0.95,
             weights=_weights_for(QueryClass.STACK_TRACE),
+            identifiers=tuple(identifiers),
+            paths=tuple(paths),
+        )
+
+    if words & _TEMPORAL_EVENT_TERMS and words & _EVENT_CUE_TERMS:
+        return QueryClassification(
+            query_class=QueryClass.EVENT_TEMPORAL,
+            confidence=0.9,
+            weights=_weights_for(QueryClass.EVENT_TEMPORAL),
             identifiers=tuple(identifiers),
             paths=tuple(paths),
         )
@@ -198,6 +253,16 @@ def classify_query(query: str) -> QueryClassification:
 
 def _weights_for(query_class: QueryClass) -> dict[str, float]:
     table = {
+        QueryClass.EVENT_TEMPORAL: {
+            "exact": 1.5,
+            "exact_code": 1.0,
+            "path": 1.2,
+            "sparse": 1.5,
+            "lexical": 1.2,
+            "dense": 1.2,
+            "graph": 1.8,
+            "map": 0.5,
+        },
         QueryClass.STACK_TRACE: {
             "exact": 1.6,
             "exact_code": 1.2,

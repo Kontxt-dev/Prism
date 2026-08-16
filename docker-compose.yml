@@ -104,6 +104,10 @@ services:
       AGENT_RELEASES_PATH: /data/agent-releases
       AGENT_VERSION: "1.0.0"
       RUN_ENRICHMENT_WORKER: "false"
+      PRISM_IN_DOCKER: "true"
+    extra_hosts:
+      # So localhost ES on the host is reachable as host.docker.internal (Linux + Desktop)
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./backend/app:/app/app
       - ./backend/alembic:/app/alembic

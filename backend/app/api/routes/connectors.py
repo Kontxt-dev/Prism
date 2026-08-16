@@ -13,6 +13,7 @@ from app.api.dependencies import (
 from app.api.intelligence_dependencies import (
     get_agent_device_service,
     get_connector_service,
+    get_elasticsearch_service,
     get_github_service,
     get_jira_service,
     get_linear_service,
@@ -24,6 +25,11 @@ from app.core.paths import normalize_agent_host_path
 from app.db.models.user import User
 from app.schemas.connectors import (
     ConnectorStatus,
+    ElasticsearchConnectRequest,
+    ElasticsearchConnectResponse,
+    ElasticsearchIndexItem,
+    ElasticsearchTestRequest,
+    ElasticsearchTestResponse,
     GitHubAuthorizeResponse,
     GitHubConnectRequest,
     GitHubRepoItem,
@@ -44,6 +50,7 @@ from app.services.connector_service import ConnectorService
 from app.services.github_service import GitHubService
 from app.services.project_service import ProjectService
 from app.tasks.github_tasks import schedule_github_index
+from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.notion.service import NotionService
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -322,3 +329,70 @@ async def linear_list_teams(
     linear_service=Depends(get_linear_service),
 ) -> list[dict]:
     return await linear_service.list_teams(current_user.id)
+
+
+@router.post("/elasticsearch/test", response_model=ElasticsearchTestResponse)
+async def elasticsearch_test(
+    body: ElasticsearchTestRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    elasticsearch_service: ElasticsearchService = Depends(get_elasticsearch_service),
+) -> ElasticsearchTestResponse:
+    _ = current_user
+    info = await elasticsearch_service.ping(
+        url=body.url, api_key=body.api_key, verify_tls=body.verify_tls
+    )
+    return ElasticsearchTestResponse(
+        ok=True,
+        cluster_name=info.get("cluster_name"),
+        version=info.get("version"),
+    )
+
+
+@router.post(
+    "/elasticsearch",
+    response_model=ElasticsearchConnectResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def elasticsearch_connect(
+    body: ElasticsearchConnectRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    elasticsearch_service: ElasticsearchService = Depends(get_elasticsearch_service),
+    session: AsyncSession = Depends(get_db),
+) -> ElasticsearchConnectResponse:
+    conn = await elasticsearch_service.connect(
+        user_id=current_user.id,
+        url=body.url,
+        api_key=body.api_key,
+        verify_tls=body.verify_tls,
+    )
+    await session.commit()
+    return ElasticsearchConnectResponse(
+        connected=True,
+        login=conn.external_login,
+        cluster_identity=conn.provider_account_id,
+    )
+
+
+@router.get("/elasticsearch/indices", response_model=list[ElasticsearchIndexItem])
+async def elasticsearch_list_indices(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    elasticsearch_service: ElasticsearchService = Depends(get_elasticsearch_service),
+) -> list[ElasticsearchIndexItem]:
+    rows = await elasticsearch_service.list_indices(current_user.id)
+    return [ElasticsearchIndexItem(**row) for row in rows]
+
+
+@router.delete("/elasticsearch", status_code=status.HTTP_204_NO_CONTENT)
+async def elasticsearch_disconnect(
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    elasticsearch_service: ElasticsearchService = Depends(get_elasticsearch_service),
+) -> None:
+    await elasticsearch_service.disconnect(current_user.id)

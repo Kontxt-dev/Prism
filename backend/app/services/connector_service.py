@@ -9,6 +9,7 @@ from app.db.models.project import Project
 from app.repositories.extension_device_repository import ExtensionDeviceRepository
 from app.repositories.project_repository import ProjectRepository
 from app.services.github_service import GitHubService
+from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.linear.service import LinearService
 from app.work.adapters.notion.service import NotionService
@@ -26,11 +27,13 @@ class ConnectorService:
         jira_service: JiraService | None = None,
         notion_service: NotionService | None = None,
         linear_service: LinearService | None = None,
+        elasticsearch_service: ElasticsearchService | None = None,
     ) -> None:
         self._github = github_service
         self._jira = jira_service
         self._notion = notion_service
         self._linear = linear_service
+        self._elasticsearch = elasticsearch_service
         self._projects = project_repository
         self._extension_devices = extension_device_repository
 
@@ -93,6 +96,18 @@ class ConnectorService:
             "scopes": conn.scopes if conn else None,
         }
 
+    async def elasticsearch_status(self, user_id: UUID) -> dict:
+        if self._elasticsearch is None:
+            return {"provider": "elasticsearch", "configured": False, "connected": False}
+        conn = await self._elasticsearch.get_connection(user_id)
+        return {
+            "provider": "elasticsearch",
+            "configured": self._elasticsearch.is_configured(),
+            "connected": conn is not None,
+            "login": conn.external_login if conn else None,
+            "scopes": None,
+        }
+
     async def linear_status(self, user_id: UUID) -> dict:
         if self._linear is None:
             return {"provider": "linear", "configured": False, "connected": False}
@@ -112,6 +127,7 @@ class ConnectorService:
         claude_code = await self.claude_code_status(user_id)
         jira = await self.jira_status(user_id)
         notion = await self.notion_status(user_id)
+        elasticsearch = await self.elasticsearch_status(user_id)
         linear = await self.linear_status(user_id)
         return [
             github,
@@ -120,6 +136,7 @@ class ConnectorService:
             claude_code,
             jira,
             notion,
+            elasticsearch,
             linear,
             {"provider": "sentry", "configured": False, "connected": False},
             {"provider": "cursor", "configured": False, "connected": False},

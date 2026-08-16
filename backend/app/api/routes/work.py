@@ -27,12 +27,14 @@ from app.schemas.work import (
     WorkEntitySummary,
     WorkItemListResponse,
 )
+from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.jira.webhooks import JiraWebhookHandler
 from app.work.adapters.notion.service import NotionService
 from app.work.adapters.notion.webhooks import NotionWebhookHandler
 from app.work.adapters.notion.normalizer import NotionNormalizer
 from app.work.binding_service import BindingService
+from app.work.adapters.elasticsearch.normalizer import DEFAULT_FIELD_MAP
 from app.work.feedback import FeedbackFlywheel
 from app.work.permissions import PermissionFilter
 from app.core.logging import get_logger
@@ -55,6 +57,7 @@ def _binding_service(session: AsyncSession = Depends(get_db)) -> BindingService:
         jira_service=JiraService(oauth),
         notion_service=NotionService(oauth),
         linear_service=LinearService(oauth),
+        elasticsearch_service=ElasticsearchService(oauth),
         sync_jobs=SyncJobRepository(session),
     )
 
@@ -73,22 +76,31 @@ async def create_project_binding(
     binding_service: BindingService = Depends(_binding_service),
     session: AsyncSession = Depends(get_db),
 ) -> ProjectBindingResponse:
+    external_meta: dict = {
+        "site_url": body.site_url,
+        "site_name": body.site_name,
+        **(body.external_meta or {}),
+    }
+    if body.notion_work_databases:
+        external_meta["notion_work_databases"] = body.notion_work_databases
+    if body.provider == "elasticsearch":
+        field_map = {**DEFAULT_FIELD_MAP, **(body.field_map or {})}
+        if body.min_level:
+            field_map["min_level"] = body.min_level
+        external_meta.update(
+            {
+                "field_map": field_map,
+                "kibana_url": body.kibana_url or body.site_url,
+                "min_level": body.min_level or field_map.get("min_level") or "error",
+            }
+        )
     binding = await binding_service.create_binding(
         user_id=current_user.id,
         project_id=project_id,
         provider=body.provider,
         external_workspace_id=body.external_workspace_id,
         external_resource_id=body.external_resource_id,
-        external_meta={
-            "site_url": body.site_url,
-            "site_name": body.site_name,
-            **(body.external_meta or {}),
-            **(
-                {"notion_work_databases": body.notion_work_databases}
-                if body.notion_work_databases
-                else {}
-            ),
-        },
+        external_meta=external_meta,
     )
     await binding_service.enqueue_sync(binding.id, cold=True)
     await session.commit()

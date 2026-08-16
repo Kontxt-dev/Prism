@@ -10,6 +10,7 @@ from app.infrastructure.redis_client import get_redis
 from app.repositories.oauth_connection_repository import OAuthConnectionRepository
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.work_repository import ProjectBindingRepository, SyncJobRepository
+from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.notion.service import NotionService
 from app.work.binding_service import WORK_SYNC_QUEUE, BindingService
@@ -44,6 +45,7 @@ async def process_work_sync_queue_once() -> bool:
             linear_service=__import__(
                 "app.work.adapters.linear.service", fromlist=["LinearService"]
             ).LinearService(OAuthConnectionRepository(session)),
+            elasticsearch_service=ElasticsearchService(OAuthConnectionRepository(session)),
             sync_jobs=SyncJobRepository(session),
         )
         try:

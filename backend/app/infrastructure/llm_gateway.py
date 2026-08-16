@@ -1414,6 +1414,63 @@ class LLMGateway:
             "reason": str(data.get("reason") or "")[:300],
         }
 
+    async def classify_intent_json(
+        self,
+        query: str,
+        *,
+        has_es_binding: bool = False,
+        has_ticket_binding: bool = False,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Cheap structured intent for classify-with-clarification."""
+        if not self.is_configured():
+            return None
+        prompt = (
+            "Classify the developer query for a code assistant. Return ONLY JSON:\n"
+            "{\n"
+            '  "goal": "debug|locate|implement|explain|compare|config|unknown",\n'
+            '  "needs_code": true,\n'
+            '  "needs_logs": false,\n'
+            '  "needs_tickets": false,\n'
+            '  "entities": ["..."],\n'
+            '  "time_hint": null,\n'
+            '  "confidence": 0.0,\n'
+            '  "action": "proceed|clarify",\n'
+            '  "ambiguity": null,\n'
+            '  "clarifying_question": null\n'
+            "}\n"
+            "Rules: action=clarify ONLY when the user's goal is ambiguous "
+            "(e.g. explain vs implement). If the goal is clearly debug/failure, "
+            "action=proceed and set needs_logs=true when Elasticsearch may help. "
+            "Do not ask code-vs-logs questions when goal is already debug.\n"
+            f"has_es_binding={has_es_binding} has_ticket_binding={has_ticket_binding}\n"
+            f"Query: {query}"
+        )
+        model, api_key = self._retrieval_config()
+        if not model or not api_key:
+            return None
+        try:
+            raw = await asyncio.wait_for(
+                self._complete_with_retry(
+                    model=model,
+                    api_key=api_key,
+                    prompt=prompt,
+                    max_tokens=220,
+                    response_format={"type": "json_object"},
+                ),
+                timeout=timeout_sec or min(8.0, float(settings.llm_timeout_sec)),
+            )
+        except Exception as exc:
+            logger.warning("llm.intent_classify_failed", error=str(exc))
+            return None
+        if not raw:
+            return None
+        try:
+            data = json.loads(_strip_json_fence(raw))
+        except json.JSONDecodeError:
+            return None
+        return data if isinstance(data, dict) else None
+
 
 def _evidence_has_impl_def(evidence: list[dict[str, Any]]) -> bool:
     for h in evidence[:12]:

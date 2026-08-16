@@ -9,6 +9,7 @@ import { Container } from "@/components/ui/container";
 import { useAuth } from "@/components/providers/auth-provider";
 import {
   createPairingCode,
+  disconnectElasticsearch,
   disconnectGitHub,
   disconnectJira,
   disconnectLinear,
@@ -70,6 +71,11 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
     label: "Notion",
     blurb: "Index Notion pages so GPT can answer from your docs, not just code.",
     logo: "/connectors/notion.svg",
+  },
+  elasticsearch: {
+    label: "Elasticsearch",
+    blurb: "Query application logs for incident context; digests cache when the cluster is down.",
+    logo: "/connectors/elasticsearch.svg",
   },
   linear: {
     label: "Linear",
@@ -597,6 +603,19 @@ export default function ConnectionsPage() {
     }
   };
 
+  const disconnectElasticsearchAccount = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      await disconnectElasticsearch(accessToken);
+      await load();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const activeMeta =
     active === "agent"
       ? tiles.agentTile
@@ -884,6 +903,52 @@ export default function ConnectionsPage() {
                       )}
                       {!activeConnector.configured && (
                         <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
+                      )}
+                        </>
+                      )}
+                    </div>
+                  ) : active === "elasticsearch" && activeConnector ? (
+                    <div className="space-y-4">
+                      {activeConnector.connected && !isAdmin ? (
+                        <p className="rounded-lg border border-line bg-elevated px-4 py-3 text-[13px] text-ink-soft">
+                          Connected by your team admin · Ready to use
+                        </p>
+                      ) : (
+                        <>
+                      {!activeConnector.connected && (
+                        <div className="space-y-3">
+                          <p className="text-[13px] text-ink-muted">
+                            Connect with your cluster URL and API key. Bind an index pattern from the
+                            manage page so Prism can query logs for incidents.
+                          </p>
+                          <Link
+                            href="/app/connections/elasticsearch"
+                            className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                          >
+                            Connect Elasticsearch
+                          </Link>
+                        </div>
+                      )}
+                      {activeConnector.connected && (
+                        <div className="flex flex-wrap gap-2">
+                          {activeConnector.login && (
+                            <span className="badge-muted">{activeConnector.login}</span>
+                          )}
+                          <Link
+                            href="/app/connections/elasticsearch"
+                            className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                          >
+                            Manage indices
+                          </Link>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => void disconnectElasticsearchAccount()}
+                            disabled={busy}
+                          >
+                            Disconnect
+                          </Button>
+                        </div>
                       )}
                         </>
                       )}

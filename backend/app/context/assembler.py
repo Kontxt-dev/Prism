@@ -103,6 +103,8 @@ class AssembledContext:
     import_follow_paths: list[str] = field(default_factory=list)
     hop_pending: list[str] = field(default_factory=list)
     composition_open_question: str | None = None
+    intent_action: str | None = None
+    clarifying_question: str | None = None
 
     def to_retrieved_context(self) -> dict[str, Any]:
         # Compute confidence breakdown
@@ -141,7 +143,7 @@ class AssembledContext:
         ):
             confidence = min(confidence, 0.45)
         
-        return {
+        out = {
             "symbols": self.symbols,
             "pack": self.pack,
             "memories": self.memories,
@@ -167,6 +169,11 @@ class AssembledContext:
             "hop_pending": self.hop_pending,
             "composition_open_question": self.composition_open_question,
         }
+        if self.intent_action:
+            out["intent_action"] = self.intent_action
+        if self.clarifying_question:
+            out["clarifying_question"] = self.clarifying_question
+        return out
 
 
 class ContextAssembler:
@@ -307,7 +314,74 @@ class ContextAssembler:
             except Exception as exc:
                 logger.warning("assembler.work_resolve_failed", error=str(exc))
 
-        plan = plan_retrieval(query)
+        has_es_binding = False
+        has_ticket_binding = False
+        if db_session is not None and include_work:
+            try:
+                from app.core.enums import WorkProvider
+                from app.repositories.work_repository import ProjectBindingRepository
+
+                bindings = await ProjectBindingRepository(db_session).get_for_project(project_id)
+                for binding in bindings:
+                    if not getattr(binding, "is_active", True):
+                        continue
+                    provider = getattr(binding, "provider", "") or ""
+                    if provider == WorkProvider.ELASTICSEARCH.value:
+                        has_es_binding = True
+                    elif provider in {
+                        WorkProvider.JIRA.value,
+                        WorkProvider.NOTION.value,
+                        WorkProvider.LINEAR.value,
+                    }:
+                        has_ticket_binding = True
+            except Exception as exc:
+                logger.warning("assembler.binding_probe_failed", error=str(exc))
+
+        from app.intelligence.query_intent import plan_intent
+
+        intent = await plan_intent(
+            query,
+            has_es_binding=has_es_binding,
+            has_ticket_binding=has_ticket_binding,
+        )
+
+        if (
+            settings.intent_clarification_enabled
+            and intent.action == "clarify"
+            and intent.clarifying_question
+        ):
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            trace = {
+                "version": 2,
+                "query": query,
+                "query_class": intent.query_class.value,
+                "intent": intent.to_dict(),
+                "intent_action": "clarify",
+                "clarifying_question": intent.clarifying_question,
+                "run_event_resolver": False,
+                "timings_ms": {"total": elapsed_ms},
+            }
+            return AssembledContext(
+                query=query,
+                query_class=intent.query_class.value,
+                symbols=[],
+                pack={"symbols": [], "token_estimate": 0, "files": []},
+                warnings=["Intent clarification required before retrieval"],
+                confidence=0.0,
+                instructions=(
+                    "Ask the user the clarifying question below. Do not invent code evidence."
+                ),
+                answerability={
+                    "answerable": False,
+                    "reason": "intent_clarify",
+                    "uncovered_obligations": ["primary"],
+                },
+                retrieval_trace=trace,
+                intent_action="clarify",
+                clarifying_question=intent.clarifying_question,
+            )
+
+        plan = plan_retrieval(query, intent=intent)
         query_class = plan.classification.query_class.value
         concept_expanded = expand_query_concepts(query)
         search_query = query
@@ -326,6 +400,9 @@ class ContextAssembler:
                 concept_expanded if concept_expanded != (query or "").strip() else None
             ),
             "query_class": query_class,
+            "run_event_resolver": plan.run_event_resolver,
+            "intent": intent.to_dict(),
+            "intent_action": intent.action,
             "obligations": [
                 {
                     "id": o.id,
@@ -351,6 +428,8 @@ class ContextAssembler:
             "definitions": [],
             "timings_ms": {},
         }
+
+        event_warnings: list[str] = []
 
         reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
         obligation_hits: list[dict[str, Any]] = []
@@ -525,6 +604,87 @@ class ContextAssembler:
             # obligation looking for the ticket key itself (e.g. "KAN-120")
             # can only ever be grounded here, never by code search results.
             raw_hits = [ticket_hit] + raw_hits
+
+        if (
+            plan.run_event_resolver
+            and include_work
+            and db_session is not None
+        ):
+            try:
+                from app.work.recall.event_resolver import EventResolver
+
+                resolved = await EventResolver(db_session).resolve(
+                    project_id, user_id=user_id, query=query
+                )
+                # Backward compat: accept legacy list return during rollout.
+                if isinstance(resolved, list):
+                    resolved = {
+                        "hits": resolved,
+                        "status": "ok" if resolved else "empty_search",
+                        "hit_count": len(resolved),
+                        "index_pattern": None,
+                        "time_gte": None,
+                        "query_terms": None,
+                        "error": None,
+                    }
+                log_hits = list(resolved.get("hits") or [])
+                status = str(resolved.get("status") or "empty_search")
+                hit_count = int(resolved.get("hit_count") or len(log_hits))
+                er_trace = {
+                    "status": status,
+                    "hit_count": hit_count,
+                    "index_pattern": resolved.get("index_pattern"),
+                    "time_gte": resolved.get("time_gte"),
+                    "query_terms": resolved.get("query_terms"),
+                    "error": resolved.get("error"),
+                }
+                trace["event_resolver"] = er_trace
+                if log_hits:
+                    raw_hits = log_hits + raw_hits
+                    trace["event_resolver_hits"] = hit_count
+                    if status == "stale_cache" or any(h.get("stale_cache") for h in log_hits):
+                        trace["event_resolver_source"] = "stale_cache"
+                    else:
+                        trace["event_resolver_source"] = "live"
+                else:
+                    trace["event_resolver_hits"] = 0
+                    reason = status
+                    index_hint = resolved.get("index_pattern") or "fastapi-todo-logs"
+                    if status == "no_binding":
+                        msg = (
+                            "Elasticsearch logs requested but unavailable (no_binding). "
+                            "Connect Elasticsearch and bind an index "
+                            f"(e.g. {index_hint}) to this project."
+                        )
+                    elif status == "live_failed":
+                        err = resolved.get("error") or "unknown error"
+                        msg = (
+                            f"Elasticsearch logs requested but unavailable (live_failed: {err}). "
+                            "Check cluster URL/API key and Docker host networking."
+                        )
+                    elif status == "empty_search":
+                        msg = (
+                            "Elasticsearch logs requested but unavailable (empty_search). "
+                            f"Index={index_hint}, window={resolved.get('time_gte')}, "
+                            f"terms={resolved.get('query_terms')}. "
+                            "Widen the time range or verify documents exist in the bound index."
+                        )
+                    else:
+                        msg = (
+                            f"Elasticsearch logs requested but unavailable ({reason}). "
+                            "Bind an index or check connectivity."
+                        )
+                    event_warnings.append(msg)
+            except Exception as exc:
+                logger.warning("assembler.event_resolver_failed", error=str(exc))
+                trace["event_resolver"] = {
+                    "status": "live_failed",
+                    "hit_count": 0,
+                    "error": str(exc),
+                }
+                event_warnings.append(
+                    f"Elasticsearch logs requested but unavailable (live_failed: {exc})."
+                )
 
         if about_project_setup or prefer_scaffold:
             try:
@@ -906,7 +1066,7 @@ class ContextAssembler:
             except Exception as exc:
                 logger.warning("assembler.work_failed", error=str(exc))
 
-        warnings = list(pack.get("warnings") or []) + conf_warnings
+        warnings = list(pack.get("warnings") or []) + conf_warnings + event_warnings
         if soft_retried:
             warnings.append("Iteratively expanded retrieval based on answerability/coverage")
         if scaffold_mode:
@@ -1045,6 +1205,8 @@ class ContextAssembler:
             import_follow_paths=import_follow_paths,
             hop_pending=hop_pending,
             composition_open_question=composition_open_question,
+            intent_action=intent.action,
+            clarifying_question=None,
         )
 
     async def _recall_memories(
@@ -2255,7 +2417,12 @@ def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
 def _extract_work_key(query: str) -> str | None:
     import re
 
-    match = re.search(r"\b([A-Z][A-Z0-9]+-\d+)\b", query or "")
+    # Jira keys, Elasticsearch signature/doc keys, or trace ids.
+    match = re.search(
+        r"\b(es:(?:sig:)?[A-Za-z0-9_.:-]+|trace:[A-Za-z0-9_-]+|[A-Z][A-Z0-9]+-\d+)\b",
+        query or "",
+        re.IGNORECASE,
+    )
     return match.group(1) if match else None
 
 
@@ -2275,6 +2442,15 @@ def _looks_like_work_query(query: str) -> bool:
         "runbook",
         "design doc",
         "doc page",
+        "log",
+        "logs",
+        "elasticsearch",
+        "kibana",
+        "exception",
+        "crash",
+        "timeout",
+        "traceback",
+        "stacktrace",
     )
     return any(n in q for n in needles)
 
@@ -2314,6 +2490,8 @@ def _ticket_hit(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
     source_label = "jira-ticket"
     if work_key.startswith("notion:"):
         source_label = "notion-page"
+    elif work_key.startswith("es:"):
+        source_label = "elasticsearch-log"
     return {
         "hit_id": f"ticket:{work_key or title}",
         "symbol_id": None,

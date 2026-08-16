@@ -73,6 +73,7 @@ class WorkEntityType(StrEnum):
     CONSTRAINT = "constraint"
     MILESTONE = "milestone"
     PERSON = "person"
+    LOG = "log"
 
 
 class WorkRelationType(StrEnum):
@@ -149,3 +150,4 @@ class WorkProvider(StrEnum):
     JIRA = "jira"
     LINEAR = "linear"
     NOTION = "notion"
+    ELASTICSEARCH = "elasticsearch"
