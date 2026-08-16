@@ -6,6 +6,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Respons
 
 from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
 from app.api.intelligence_dependencies import get_project_repository
+from app.config import settings
 from app.db.models.user import User
 from app.repositories.oauth_connection_repository import OAuthConnectionRepository
 from app.repositories.project_repository import ProjectRepository
@@ -43,12 +44,16 @@ router = APIRouter(prefix="/projects", tags=["work-context"])
 
 
 def _binding_service(session: AsyncSession = Depends(get_db)) -> BindingService:
+    from app.work.adapters.linear.service import LinearService
+
+    oauth = OAuthConnectionRepository(session)
     return BindingService(
         session,
         binding_repo=ProjectBindingRepository(session),
         project_repo=ProjectRepository(session),
-        jira_service=JiraService(OAuthConnectionRepository(session)),
-        notion_service=NotionService(OAuthConnectionRepository(session)),
+        jira_service=JiraService(oauth),
+        notion_service=NotionService(oauth),
+        linear_service=LinearService(oauth),
         sync_jobs=SyncJobRepository(session),
     )
 
@@ -76,6 +81,12 @@ async def create_project_binding(
         external_meta={
             "site_url": body.site_url,
             "site_name": body.site_name,
+            **(body.external_meta or {}),
+            **(
+                {"notion_work_databases": body.notion_work_databases}
+                if body.notion_work_databases
+                else {}
+            ),
         },
     )
     await binding_service.enqueue_sync(binding.id, cold=True)
@@ -361,5 +372,26 @@ async def github_webhook(
     payload = json.loads(raw.decode("utf-8") or "{}")
     event = request.headers.get("X-GitHub-Event")
     result = await handler.handle_event(event, payload)
+    await session.commit()
+    return result
+
+
+@webhooks_router.post("/linear", status_code=status.HTTP_202_ACCEPTED)
+async def linear_webhook(
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict:
+    from app.core.exceptions import ForbiddenError
+    from app.work.adapters.linear.webhooks import LinearWebhookHandler
+
+    raw = await request.body()
+    signature = request.headers.get("Linear-Signature")
+    handler = LinearWebhookHandler(session)
+    if settings.linear_webhook_secret and not handler.verify_signature(raw, signature):
+        raise ForbiddenError("Invalid Linear webhook signature")
+    import json
+
+    payload = json.loads(raw.decode("utf-8") or "{}")
+    result = await handler.handle(payload)
     await session.commit()
     return result
