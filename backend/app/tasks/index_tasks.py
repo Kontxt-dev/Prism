@@ -78,6 +78,13 @@ async def run_initial_scan(
             if ingest.last_retired_symbol_ids:
                 await ingest._delete_vectors(ingest.last_retired_symbol_ids)
 
+            try:
+                from app.intelligence.idf_stats import refresh_project_idf
+
+                refresh_project_idf(intel_repo, str(project_id))
+            except Exception as exc:
+                logger.warning("index.idf_refresh_failed", project_id=str(project_id), error=str(exc))
+
             project = await projects.get_by_id(project_id)
             if project is None:
                 return "failed"

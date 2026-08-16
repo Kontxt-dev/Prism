@@ -75,6 +75,15 @@ class Settings(BaseSettings):
     retrieval_obligation_reserve_slots: int = 6
     retrieval_doc_demotion: float = 0.55
 
+    # Neural / listwise reranking (optional; off by default for free local path)
+    neural_reranker_enabled: bool = False
+    neural_reranker_model: str = "jinaai/jina-reranker-v2-base-multilingual"
+    listwise_neural_enabled: bool = False
+    listwise_neural_model: str = "jinaai/jina-reranker-v3"
+    listwise_ambiguity_threshold: float = 0.1
+    corpus_idf_enabled: bool = True
+    dependency_aware_enabled: bool = True
+
     openrouter_api_key: str | None = None
     openrouter_model: str = "meta-llama/llama-3.3-70b-instruct"
     llm_max_rpm: int = 60
@@ -119,6 +128,11 @@ class Settings(BaseSettings):
     notion_client_id: str | None = None
     notion_client_secret: str | None = None
     notion_webhook_secret: str | None = None
+
+    linear_client_id: str | None = None
+    linear_client_secret: str | None = None
+    linear_oauth_scopes: str = "read"
+    linear_webhook_secret: str | None = None
 
     agent_version: str = "1.0.0"
     agent_releases_path: str = "/data/agent-releases"

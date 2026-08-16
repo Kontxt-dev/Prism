@@ -262,4 +262,13 @@ CREATE TABLE IF NOT EXISTS precise_occurrences (
 CREATE INDEX IF NOT EXISTS idx_precise_occ_project ON precise_occurrences(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_precise_occ_path ON precise_occurrences(project_id, file_path);
 CREATE INDEX IF NOT EXISTS idx_precise_occ_symbol ON precise_occurrences(project_id, scip_symbol);
+
+CREATE TABLE IF NOT EXISTS project_idf (
+    project_id TEXT NOT NULL,
+    term TEXT NOT NULL,
+    idf REAL NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (project_id, term)
+);
+CREATE INDEX IF NOT EXISTS idx_project_idf_project ON project_idf(project_id);
 """
