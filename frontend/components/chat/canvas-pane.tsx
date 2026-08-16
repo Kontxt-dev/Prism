@@ -212,7 +212,7 @@ export const CanvasPane = forwardRef<
   }));
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col rounded-2xl border border-line bg-surface shadow-card">
+    <div className="relative flex h-full min-h-0 flex-col rounded-[12px] border border-line bg-surface shadow-card">
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-2">
         <div className="flex items-center gap-0.5">
           {mode === "streaming" ? (

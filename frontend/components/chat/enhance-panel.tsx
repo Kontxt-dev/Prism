@@ -1,10 +1,10 @@
 "use client";
 
-import { ChevronDown, ChevronUp, MessageSquareText, Sparkles } from "lucide-react";
+import { ChevronDown, ChevronUp, MessageSquareText } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PromptInput, PromptInputSubmit, PromptInputTextarea } from "@/components/ai-elements/prompt-input";
 import { ChatPanel } from "@/components/chat/chat-panel";
 import { CanvasPane, type CanvasPaneHandle } from "@/components/chat/canvas-pane";
+import { NewChatComposer } from "@/components/chat/new-chat-composer";
 import {
   chatApiUrl,
   createChatConversation,
@@ -37,7 +37,6 @@ export function EnhancePanel({
   );
   const [canvasText, setCanvasText] = useState(initialConversation?.canvas_content ?? "");
   const [phase, setPhase] = useState<Phase>(initialConversation?.canvas_content ? "ready" : "idle");
-  const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [quoted, setQuoted] = useState<string | null>(null);
   const [statusState, setStatusState] = useState<string | null>(null);
@@ -129,30 +128,6 @@ export function EnhancePanel({
     [accessToken, projectId, conversationId, onEnhanced],
   );
 
-  const submitDraft = () => {
-    const text = draft.trim();
-    if (!text) return;
-    setDraft("");
-    void generate(text);
-  };
-
-  const examplePrompts = [
-    "Add a new API endpoint for…",
-    "Fix a bug where…",
-    "Refactor this to…",
-    "Write tests for…",
-  ];
-
-  const fillExample = (text: string) => {
-    setDraft(text);
-    requestAnimationFrame(() => {
-      const el = draftInputRef.current;
-      if (!el) return;
-      el.focus();
-      el.setSelectionRange(el.value.length, el.value.length);
-    });
-  };
-
   const handleSaveCanvas = useCallback(
     (content: string) => {
       setCanvasText(content);
@@ -164,83 +139,46 @@ export function EnhancePanel({
 
   if (phase === "idle") {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-7 px-6">
-        <div className="flex flex-col items-center gap-3 text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-brand/10">
-            <Sparkles className="h-6 w-6 text-brand" strokeWidth={1.75} />
-          </div>
-          <div className="space-y-1">
-            <p className="font-display text-[20px] font-semibold text-ink">
-              {projectName ? `Enhance a prompt for ${projectName}` : "Enhance a prompt"}
-            </p>
-            <p className="max-w-sm text-[13px] text-ink-muted">
-              Describe what you want — Prism composes a clear, evidence-grounded prompt you can
-              hand to any coding agent, and you can keep refining it here.
-            </p>
-          </div>
-        </div>
-        {error && (
-          <div className="max-w-md rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
-            {error}
-          </div>
-        )}
-        <div className="w-full max-w-2xl space-y-3">
-          <PromptInput onSubmit={submitDraft}>
-            <PromptInputTextarea
-              ref={draftInputRef}
-              autoFocus
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              placeholder="Describe what you want to build or fix…"
-              className="min-h-[56px]"
-            />
-            <PromptInputSubmit disabled={!draft.trim()} />
-          </PromptInput>
-          <div className="flex flex-wrap items-center justify-center gap-1.5">
-            {examplePrompts.map((example) => (
-              <button
-                key={example}
-                type="button"
-                onClick={() => fillExample(example)}
-                className="rounded-full border border-line px-2.5 py-1 text-[11px] text-ink-muted transition hover:border-brand/40 hover:text-ink"
-              >
-                {example}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
+      <NewChatComposer
+        variant="enhance"
+        projectName={projectName}
+        error={error}
+        textareaRef={draftInputRef}
+        onStart={(text) => void generate(text)}
+      />
     );
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface">
       {error && (
-        <div className="mx-5 mt-3 shrink-0 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
+        <div className="mx-4 mt-3 shrink-0 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
           {error}
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1">
-        <div className="min-h-0 flex-[65] p-4">
-          <CanvasPane
-            ref={canvasRef}
-            content={canvasText}
-            mode={phase === "generating" ? "streaming" : "editable"}
-            onSave={phase === "ready" ? handleSaveCanvas : undefined}
-            onQuote={setQuoted}
-            autoApply={autoApply}
-            onToggleAutoApply={toggleAutoApply}
-            statusState={statusState}
-          />
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="min-h-0 min-w-0 flex-[65] p-4">
+          <div className="h-full overflow-hidden rounded-xl border border-line bg-elevated/30 shadow-card">
+            <CanvasPane
+              ref={canvasRef}
+              content={canvasText}
+              mode={phase === "generating" ? "streaming" : "editable"}
+              onSave={phase === "ready" ? handleSaveCanvas : undefined}
+              onQuote={setQuoted}
+              autoApply={autoApply}
+              onToggleAutoApply={toggleAutoApply}
+              statusState={statusState}
+            />
+          </div>
         </div>
-        <div className="flex min-h-0 max-w-md flex-[35] flex-col border-l border-line">
+        <div className="flex min-h-0 max-w-md flex-[35] flex-col overflow-hidden border-l border-line bg-surface">
           {originalRequest && (
             <div className="shrink-0 border-b border-line">
               <button
                 type="button"
                 onClick={() => setShowOriginalRequest((v) => !v)}
-                className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[11px] font-medium text-ink-muted transition hover:text-ink"
+                className="flex w-full items-center gap-1.5 px-3 py-2.5 text-left text-[11px] font-medium text-ink-muted transition hover:text-ink"
               >
                 <MessageSquareText className="h-3.5 w-3.5 shrink-0" />
                 <span className="flex-1">Original request</span>
@@ -251,7 +189,7 @@ export function EnhancePanel({
                 )}
               </button>
               {showOriginalRequest && (
-                <p className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words border-t border-line px-3 py-2 text-[12px] text-ink-soft">
+                <p className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words border-t border-line px-3 py-2.5 text-[12px] leading-relaxed text-ink-soft">
                   {originalRequest}
                 </p>
               )}
