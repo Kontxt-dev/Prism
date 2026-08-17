@@ -580,7 +580,7 @@ export function ChatPanel({
   const pins = pinnedWorkKeys?.pins ?? [];
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <Conversation>
         <PinsBar pins={pins} />
         <ConversationContent className="mx-auto w-full max-w-5xl">
@@ -633,16 +633,13 @@ export function ChatPanel({
         <ConversationScrollButton />
       </Conversation>
 
-      <div className="shrink-0 border-t border-line px-6 py-4">
-        <PromptInput
-          onSubmit={submit}
-          className="mx-auto max-w-4xl"
-        >
+      <div className="shrink-0 border-t border-line bg-surface/60 px-5 py-4">
+        <PromptInput onSubmit={submit} className="composer-shell mx-auto max-w-4xl gap-2 p-2">
           <PromptInputTextarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Message this project…"
-            className="min-h-[52px]"
+            className="min-h-[52px] border-0 bg-transparent shadow-none focus:shadow-none"
             disabled={busy}
           />
           <PromptInputSubmit status={status} disabled={busy || !input.trim()} />

@@ -118,7 +118,7 @@ export default function JiraConnectionsPage() {
           <li
             key={step.n}
             className={cn(
-              "rounded-2xl border px-4 py-3",
+              "rounded-[10px] border px-4 py-3",
               step.done ? "border-emerald-500/25 bg-emerald-500/[0.05]" : "border-line bg-surface",
             )}
           >
@@ -138,7 +138,7 @@ export default function JiraConnectionsPage() {
       </ol>
 
       {(justConnected || connected) && (
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-brand/20 bg-brand/5 px-4 py-4">
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-brand/20 bg-brand/5 px-4 py-4">
           <div className="flex items-start gap-3">
             <Ticket className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
             <div>
@@ -162,7 +162,7 @@ export default function JiraConnectionsPage() {
       )}
 
       {error && (
-        <div className="mb-6 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
+        <div className="mb-6 rounded-[10px] border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
           {error}
         </div>
       )}
@@ -180,7 +180,7 @@ export default function JiraConnectionsPage() {
       </div>
 
       <div className="grid gap-6 lg:grid-cols-2">
-        <section className="rounded-2xl border border-line bg-surface shadow-card">
+        <section className="rounded-[10px] border border-line bg-surface shadow-card">
           <div className="border-b border-line px-5 py-4">
             <h2 className="text-sm font-medium text-ink">Atlassian sites</h2>
             <p className="mt-1 text-xs text-ink-muted">Sites available after you connect Jira</p>
@@ -217,7 +217,7 @@ export default function JiraConnectionsPage() {
           </ul>
         </section>
 
-        <section className="rounded-2xl border border-line bg-surface shadow-card">
+        <section className="rounded-[10px] border border-line bg-surface shadow-card">
           <div className="border-b border-line px-5 py-4">
             <h2 className="text-sm font-medium text-ink">Boards in this site</h2>
             <p className="mt-1 text-xs text-ink-muted">

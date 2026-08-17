@@ -46,7 +46,7 @@ function SessionCard({
     <button
       type="button"
       onClick={onOpen}
-      className="card-elevated w-full space-y-3 rounded-2xl p-5 text-left transition hover:border-line-strong"
+      className="card-elevated w-full space-y-3 rounded-[10px] p-5 text-left light-edge transition hover:border-brand/25 hover:shadow-card-hover"
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-2">
@@ -119,8 +119,8 @@ function SessionDetailPanel({
   const answerable = detail?.retrieved_context?.answerability?.answerable;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/30 p-4 backdrop-blur-[1px]">
-      <div className="flex h-full w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-xl">
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/40 p-4">
+      <div className="flex h-full w-full max-w-xl flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-card">
         <div className="flex items-center justify-between border-b border-line px-5 py-4">
           <div>
             <p className="text-sm font-medium text-ink">Session detail</p>
@@ -426,7 +426,7 @@ export default function SessionsPage() {
       {loading ? (
         <div className="mt-6 space-y-4">
           {[0, 1, 2].map((i) => (
-            <div key={i} className="skeleton h-40 rounded-2xl" />
+            <div key={i} className="skeleton h-40 rounded-[10px]" />
           ))}
         </div>
       ) : sessions.length === 0 ? (
