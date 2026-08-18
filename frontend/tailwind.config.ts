@@ -77,7 +77,12 @@ const config: Config = {
       },
       fontFamily: {
         sans: ["var(--font-geist-sans)", "Inter", "system-ui", "sans-serif"],
-        display: ["var(--font-geist-sans)", "Inter", "system-ui", "sans-serif"],
+        display: [
+          "var(--font-display, var(--font-geist-sans))",
+          "Inter",
+          "system-ui",
+          "sans-serif",
+        ],
         mono: ["var(--font-geist-mono)", "JetBrains Mono", "ui-monospace", "monospace"],
       },
       fontSize: {
@@ -88,6 +93,7 @@ const config: Config = {
         "display-sm": ["1.5rem", { lineHeight: "1.25", letterSpacing: "-0.02em", fontWeight: "500" }],
       },
       borderRadius: {
+        xl: "14px",
         "2lg": "0.625rem",
         "2.5xl": "1rem",
         "3xl": "1.25rem",

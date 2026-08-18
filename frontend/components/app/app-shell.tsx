@@ -18,6 +18,7 @@ import {
   IconSignOut,
   IconSun,
 } from "@/components/app/sidebar-icons";
+import BoxLoader from "@/components/ui/box-loader";
 import { LogoMark } from "@/components/ui/logo";
 import { siteConfig } from "@/config/site";
 import { cn } from "@/lib/utils";
@@ -410,11 +411,8 @@ export function PageHeader({
 
 export function LoadingState() {
   return (
-    <div className="flex min-h-[40vh] items-center justify-center">
-      <div className="flex items-center gap-3 rounded-lg border border-line bg-surface px-4 py-2.5 text-ink-faint">
-        <div className="dot-indexing" />
-        <span className="text-sm">Loading…</span>
-      </div>
+    <div className="flex min-h-[50vh] items-center justify-center">
+      <BoxLoader />
     </div>
   );
 }
