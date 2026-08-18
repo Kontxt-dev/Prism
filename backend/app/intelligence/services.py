@@ -1598,7 +1598,7 @@ class QueryService:
         semantic_rows: list[dict[str, Any]] = []
         if plan.run_dense and vector_store is not None:
             try:
-                vectors = await embed_texts_async([query])
+                vectors = await embed_texts_async([query], purpose="query")
             except EmbeddingUnavailable as exc:
                 logger.warning("index.search.embedding_unavailable", error=str(exc))
                 vectors = []
