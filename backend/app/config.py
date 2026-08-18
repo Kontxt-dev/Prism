@@ -112,6 +112,10 @@ class Settings(BaseSettings):
     embed_model: str = "jinaai/jina-embeddings-v2-base-code"
     chat_memory_embed_model: str = "BAAI/bge-small-en-v1.5"
 
+    voyage_api_key: str | None = None
+    voyage_embed_output_dimension: int = 1024
+    voyage_retry_max: int = 3
+
     github_client_id: str | None = None
     github_client_secret: str | None = None
     github_oauth_scopes: str = "repo read:user"

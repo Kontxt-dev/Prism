@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Protocol
+from typing import Literal, Protocol
+
+import httpx
 
 from app.config import settings
 from app.core.logging import get_logger
@@ -12,6 +15,7 @@ logger = get_logger(__name__)
 
 DEFAULT_EMBED_MODEL = "jinaai/jina-embeddings-v2-base-code"
 LEGACY_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+VOYAGE_EMBED_URL = "https://api.voyageai.com/v1/embeddings"
 
 MODEL_DIMENSIONS: dict[str, int] = {
     LEGACY_EMBED_MODEL: 384,
@@ -19,6 +23,7 @@ MODEL_DIMENSIONS: dict[str, int] = {
     DEFAULT_EMBED_MODEL: 768,
     "BAAI/bge-small-en-v1.5": 384,
     "BAAI/bge-base-en-v1.5": 768,
+    "voyage-code-4": 1024,
 }
 
 BODY_SNIPPET_MAX_LEN = 500
@@ -55,6 +60,68 @@ class FastEmbedder:
         return [vector.tolist() for vector in vectors]
 
 
+class VoyageEmbedder:
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        api_key: str,
+        output_dimension: int,
+        input_type: Literal["document", "query"],
+    ) -> None:
+        self._model_name = model_name
+        self._api_key = api_key
+        self._output_dimension = output_dimension
+        self._input_type = input_type
+
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        last_error: Exception | None = None
+        for attempt in range(settings.voyage_retry_max):
+            try:
+                resp = httpx.post(
+                    VOYAGE_EMBED_URL,
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "input": texts,
+                        "model": self._model_name,
+                        "input_type": self._input_type,
+                        "output_dimension": self._output_dimension,
+                    },
+                    timeout=60,
+                )
+            except httpx.HTTPError as exc:
+                last_error = exc
+            else:
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return [item["embedding"] for item in data["data"]]
+                last_error = RuntimeError(
+                    f"Voyage embeddings request failed: {resp.status_code} {resp.text[:500]}"
+                )
+                if resp.status_code not in (429, 500, 502, 503, 504):
+                    break
+                retry_after = resp.headers.get("Retry-After")
+                if retry_after is not None:
+                    try:
+                        delay = float(retry_after)
+                    except ValueError:
+                        delay = 1.5 * (attempt + 1)
+                else:
+                    delay = 1.5 * (attempt + 1)
+                if attempt + 1 < settings.voyage_retry_max:
+                    time.sleep(delay)
+                continue
+            if attempt + 1 < settings.voyage_retry_max:
+                time.sleep(1.5 * (attempt + 1))
+        logger.error("voyage_embedder.failed", model=self._model_name, error=str(last_error))
+        raise EmbeddingUnavailable(f"Voyage embedding request failed: {last_error}")
+
+
 class NullEmbedder:
     def __init__(self, dimension: int) -> None:
         self._dimension = dimension
@@ -74,13 +141,23 @@ class EmbedderState:
     dimension: int
 
 
-@lru_cache(maxsize=1)
-def get_embedder_state() -> EmbedderState:
+@lru_cache(maxsize=2)
+def get_embedder_state(purpose: Literal["document", "query"] = "document") -> EmbedderState:
     model_name = get_embed_model()
     dimension = get_embed_dimension(model_name)
     try:
-        embedder = FastEmbedder(model_name)
-        logger.info("embedder.initialized", model=model_name, dimension=dimension)
+        if model_name.startswith("voyage-"):
+            if not settings.voyage_api_key:
+                raise EmbeddingUnavailable("VOYAGE_API_KEY is not configured")
+            embedder: EmbedderProtocol = VoyageEmbedder(
+                model_name,
+                api_key=settings.voyage_api_key,
+                output_dimension=settings.voyage_embed_output_dimension,
+                input_type=purpose,
+            )
+        else:
+            embedder = FastEmbedder(model_name)
+        logger.info("embedder.initialized", model=model_name, dimension=dimension, purpose=purpose)
         return EmbedderState(embedder=embedder, model_name=model_name, dimension=dimension)
     except Exception as exc:
         logger.error("embedder.unavailable", model=model_name, error=str(exc))
@@ -99,11 +176,12 @@ async def embed_texts_async(
     texts: list[str],
     *,
     batch_size: int | None = None,
+    purpose: Literal["document", "query"] = "document",
 ) -> list[list[float]]:
     """Embed texts in small micro-batches to bound peak memory."""
     if not texts:
         return []
-    embedder = get_embedder_state().embedder
+    embedder = get_embedder_state(purpose).embedder
     size = max(1, batch_size or settings.enrich_embed_micro_batch)
     if len(texts) <= size:
         return await asyncio.to_thread(embedder.embed_texts, texts)
