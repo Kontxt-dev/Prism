@@ -20,10 +20,18 @@ import { useAuth } from "@/components/providers/auth-provider";
 import { useTheme } from "@/components/providers/theme-provider";
 import BoxLoader from "@/components/ui/box-loader";
 import { LogoMark } from "@/components/ui/logo";
-import { PageHero } from "@/components/platform/page-hero";
 import { siteConfig } from "@/config/site";
 import { cn } from "@/lib/utils";
-import { pageVariants, spring } from "@/lib/motion";
+
+const ease = [0.16, 1, 0.3, 1] as const;
+
+const navSpring = { type: "spring" as const, stiffness: 420, damping: 32, mass: 0.7 };
+
+const pageVariants = {
+  initial: { opacity: 0, y: 8 },
+  animate: { opacity: 1, y: 0, transition: { duration: 0.32, ease } },
+  exit: { opacity: 0, y: -6, transition: { duration: 0.18, ease } },
+};
 
 const navItems = [
   { href: "/app", label: "Dashboard", icon: LayoutDashboard, exact: true },
@@ -111,7 +119,7 @@ function NavLink({
         <motion.span
           layoutId="nav-active-pill"
           className="nav-pill absolute inset-0 -z-0"
-          transition={spring.nav}
+          transition={navSpring}
         />
       )}
 
@@ -141,7 +149,7 @@ function NavLink({
         <motion.span
           layoutId="nav-active-dot"
           className="relative z-[1] ml-auto h-1.5 w-1.5 rounded-full bg-brand"
-          transition={spring.nav}
+          transition={navSpring}
         />
       )}
     </Link>
@@ -298,13 +306,25 @@ export function PageHeader({
   action?: React.ReactNode;
 }) {
   return (
-    <PageHero
-      eyebrow={eyebrow}
-      title={title}
-      description={description}
-      action={action}
-      className="mb-6"
-    />
+    <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div>
+        {eyebrow && <p className="eyebrow">{eyebrow}</p>}
+        <h1
+          className={cn(
+            "font-display text-display-lg text-ink",
+            eyebrow && "mt-2",
+          )}
+        >
+          {title}
+        </h1>
+        {description && (
+          <p className="mt-2 max-w-2xl text-[14.5px] leading-relaxed tracking-[-0.011em] text-ink-muted">
+            {description}
+          </p>
+        )}
+      </div>
+      {action ? <div className="shrink-0">{action}</div> : null}
+    </div>
   );
 }
 
