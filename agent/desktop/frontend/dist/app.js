@@ -24,9 +24,45 @@ function showSaved(msg) {
 function setConnectedUI(connected) {
   $("pair-section").classList.toggle("hidden", connected);
   $("connected-section").classList.toggle("hidden", !connected);
+  $("manual-repos-section").classList.toggle("hidden", !connected);
   const pill = $("status-pill");
   pill.textContent = connected ? "Online" : "Offline";
   pill.className = "pill " + (connected ? "pill-online" : "pill-offline");
+}
+
+function repoItemHTML(repo) {
+  const branch = repo.branch ? ` · ${repo.branch}` : "";
+  return `
+    <span class="repo-item-info">
+      <span class="name">${escapeHTML(repo.name)}${escapeHTML(branch)}</span>
+      <span class="path">${escapeHTML(repo.path)}</span>
+    </span>
+    <button type="button" class="icon-btn" data-remove-repo="${escapeHTML(repo.path)}" title="Remove">✕</button>
+  `;
+}
+
+function escapeHTML(str) {
+  return String(str ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[c]);
+}
+
+async function refreshManualRepos() {
+  const api = app();
+  if (!api?.ListManualRepos) return;
+  try {
+    const repos = await api.ListManualRepos();
+    const list = $("manual-repo-list");
+    list.innerHTML = "";
+    for (const repo of repos ?? []) {
+      const li = document.createElement("li");
+      li.className = "repo-item";
+      li.innerHTML = repoItemHTML(repo);
+      list.appendChild(li);
+    }
+  } catch (err) {
+    showError(String(err));
+  }
 }
 
 async function refresh() {
@@ -86,6 +122,7 @@ async function init() {
       $("agent-version").textContent = await api.GetVersion();
     }
     await refresh();
+    await refreshManualRepos();
     setInterval(refresh, 5000);
   } catch (err) {
     showError(String(err));
@@ -135,6 +172,40 @@ $("open-web").addEventListener("click", async () => {
   if (!api?.OpenDashboard) return;
   try {
     await api.OpenDashboard();
+  } catch (err) {
+    showError(String(err));
+  }
+});
+
+$("browse-repo-btn").addEventListener("click", async () => {
+  showError("");
+  const api = app();
+  if (!api?.BrowseForRepoFolder) return;
+  const btn = $("browse-repo-btn");
+  btn.disabled = true;
+  try {
+    const path = await api.BrowseForRepoFolder();
+    if (!path) return; // user cancelled
+    await api.AddManualRepo(path);
+    await refreshManualRepos();
+    $("manual-repo-hint").textContent = "Added — will appear in Prism shortly";
+    setTimeout(() => { $("manual-repo-hint").textContent = ""; }, 3000);
+  } catch (err) {
+    showError(String(err));
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("manual-repo-list").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-remove-repo]");
+  if (!btn) return;
+  const api = app();
+  if (!api?.RemoveManualRepo) return;
+  showError("");
+  try {
+    await api.RemoveManualRepo(btn.dataset.removeRepo);
+    await refreshManualRepos();
   } catch (err) {
     showError(String(err));
   }

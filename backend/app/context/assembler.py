@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -64,13 +65,49 @@ class AssembledContext:
     retrieval_trace: dict[str, Any] = field(default_factory=dict)
 
     def to_retrieved_context(self) -> dict[str, Any]:
+        # Compute confidence breakdown
+        confidence_breakdown = {
+            "anchor": 0.0,
+            "code_relevance": self.confidence,
+            "coverage": 1.0 if self.symbols else 0.5,
+        }
+        
+        # Determine retrieval strategy and work source
+        retrieval_strategy = "code_only"
+        work_source = None
+        if self.work_items:
+            retrieval_strategy = "work_anchor_then_code"
+            work_source = "explicit_key" if len(self.work_items) == 1 else "semantic_match"
+            confidence_breakdown["anchor"] = 0.9 if work_source == "explicit_key" else 0.7
+
+        confidence = float(self.confidence or 0.0)
+        warnings = list(self.warnings or [])
+        answerability = self.answerability or {}
+        if answerability.get("answerable") is False:
+            confidence = min(confidence, 0.45)
+        if not self.symbols and self.work_items:
+            confidence = min(confidence, 0.55)
+            if "No high-confidence code links for this work item" not in warnings:
+                warnings.append(
+                    "No high-confidence code links for this work item; do not invent file associations"
+                )
+        if any(
+            re.search(r"incomplete|no retrieval|do not invent|little or no source", w, re.I)
+            for w in warnings
+        ):
+            confidence = min(confidence, 0.45)
+        
         return {
             "symbols": self.symbols,
             "pack": self.pack,
             "memories": self.memories,
             "work_items": self.work_items,
-            "warnings": self.warnings,
-            "confidence": self.confidence,
+            "warnings": warnings,
+            "confidence": confidence,
+            "confidence_breakdown": confidence_breakdown,
+            "work_source": work_source,
+            "anchor_alternatives": [],  # Populated by anchor resolver on ambiguity
+            "retrieval_strategy": retrieval_strategy,
             "query_class": self.query_class,
             "expanded_query": self.expanded_query,
             "soft_retried": self.soft_retried,
@@ -104,12 +141,39 @@ class ContextAssembler:
         include_memory: bool = True,
         include_work: bool = True,
         db_session: Any | None = None,
+        self_correct: bool = True,
     ) -> AssembledContext:
         started = time.perf_counter()
+
+        # If the query references a work item (ticket key, or looks like a
+        # work-related question), resolve it *before* building the search
+        # query so retrieval searches on the ticket's real title/description
+        # instead of only the raw chat text (e.g. "KAN-115 implement it" was
+        # otherwise searched literally, missing the ticket's actual content).
+        resolved_work_snapshot: dict[str, Any] | None = None
+        should_resolve_work = (
+            include_work and self._work_recall_factory is not None and db_session is not None
+        )
+        work_key_in_query = _extract_work_key(query) if should_resolve_work else None
+        if should_resolve_work and (work_key_in_query or _looks_like_work_query(query)):
+            try:
+                recall = self._work_recall_factory(db_session)
+                resolved_work_snapshot = await recall.build_snapshot(
+                    project_id,
+                    user_id=str(user_id),
+                    work_key=work_key_in_query,
+                    message=query if not work_key_in_query else None,
+                )
+            except Exception as exc:
+                logger.warning("assembler.work_resolve_failed", error=str(exc))
+
         plan = plan_retrieval(query)
         query_class = plan.classification.query_class.value
         expanded = expand_query_concepts(query)
         search_query = expanded if expanded != query.strip() else query
+        ticket_context_text = _ticket_context_text(resolved_work_snapshot)
+        if ticket_context_text:
+            search_query = f"{search_query} {ticket_context_text}".strip()
         obl_plan = plan_obligations_heuristic(query)
         trace: dict[str, Any] = {
             "version": 2,
@@ -134,6 +198,13 @@ class ContextAssembler:
         raw_hits = await self._query.search(
             project_id, search_query, limit=max(limit, 12), mode="hybrid"
         )
+        ticket_hit = _ticket_hit(resolved_work_snapshot)
+        if ticket_hit:
+            # Inject as a real hit (not just into the final symbols list) so
+            # it participates in packing/judging/obligation-grounding — an
+            # obligation looking for the ticket key itself (e.g. "KAN-120")
+            # can only ever be grounded here, never by code search results.
+            raw_hits = [ticket_hit] + raw_hits
 
         reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
 
@@ -181,7 +252,7 @@ class ContextAssembler:
             definition_hits=definition_hits,
         )
         answer = await self._judge(
-            query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+            query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
         )
         pack = self._apply_coverage(pack, answer)
         confidence, conf_warnings = score_pack_confidence(
@@ -197,7 +268,7 @@ class ContextAssembler:
 
         max_rounds = (
             settings.retrieval_answerability_max_rounds
-            if settings.retrieval_answerability_enabled
+            if settings.retrieval_answerability_enabled and self_correct
             else 0
         )
         while (
@@ -258,7 +329,7 @@ class ContextAssembler:
                 definition_hits=definition_hits,
             )
             answer = await self._judge(
-                query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+                query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
             )
             pack = self._apply_coverage(pack, answer)
             confidence, conf_warnings = score_pack_confidence(
@@ -317,7 +388,7 @@ class ContextAssembler:
                         definition_hits=definition_hits,
                     )
                     answer = await self._judge(
-                        query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+                        query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
                     )
                     pack = self._apply_coverage(pack, answer)
                     confidence, conf_warnings = score_pack_confidence(
@@ -343,7 +414,11 @@ class ContextAssembler:
         if include_work and self._work_recall_factory is not None and db_session is not None:
             try:
                 work_items = await self._fetch_work(
-                    db_session, project_id=project_id, user_id=user_id, query=query
+                    db_session,
+                    project_id=project_id,
+                    user_id=user_id,
+                    query=query,
+                    snapshot=resolved_work_snapshot,
                 )
             except Exception as exc:
                 logger.warning("assembler.work_failed", error=str(exc))
@@ -520,13 +595,14 @@ class ContextAssembler:
         pack: dict[str, Any],
         *,
         obl_plan: Any | None = None,
+        use_llm_judge: bool = True,
     ) -> dict[str, Any]:
         # Obligation grounding is authoritative when a checklist exists.
         if obl_plan is not None and getattr(obl_plan, "obligations", None):
             grounded = ground_obligations(obl_plan, hits, pack=pack)
             # Optionally consult LLM, but never let English prose follow-ups through,
             # and never flip answerable=True when obligations remain uncovered.
-            if settings.retrieval_answerability_enabled:
+            if settings.retrieval_answerability_enabled and use_llm_judge:
                 try:
                     gateway = get_llm_gateway()
                     if gateway is not None and gateway.is_configured():
@@ -593,7 +669,7 @@ class ContextAssembler:
             "reason": heuristic.reason,
             "source": heuristic.source,
         }
-        if not settings.retrieval_answerability_enabled:
+        if not (settings.retrieval_answerability_enabled and use_llm_judge):
             return result
         try:
             gateway = get_llm_gateway()
@@ -644,27 +720,29 @@ class ContextAssembler:
         project_id: UUID,
         user_id: UUID,
         query: str,
+        snapshot: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        recall = self._work_recall_factory(db_session)
-        work_key = _extract_work_key(query)
-        if not work_key and not _looks_like_work_query(query):
-            return []
-        snapshot = await recall.build_snapshot(
-            project_id,
-            user_id=str(user_id),
-            work_key=work_key,
-            message=query if not work_key else None,
-        )
+        if snapshot is None:
+            recall = self._work_recall_factory(db_session)
+            work_key = _extract_work_key(query)
+            if not work_key and not _looks_like_work_query(query):
+                return []
+            snapshot = await recall.build_snapshot(
+                project_id,
+                user_id=str(user_id),
+                work_key=work_key,
+                message=query if not work_key else None,
+            )
         items: list[dict[str, Any]] = []
-        entity = snapshot.get("entity") or snapshot.get("anchor") or {}
-        if entity:
+        work_context = snapshot.get("work_context") or {}
+        if work_context.get("title"):
             items.append(
                 {
                     "kind": "work_entity",
-                    "key": entity.get("key") or entity.get("external_id"),
-                    "title": entity.get("title") or entity.get("summary"),
-                    "status": entity.get("status"),
-                    "url": entity.get("url"),
+                    "key": snapshot.get("work_key"),
+                    "title": work_context.get("title"),
+                    "status": work_context.get("status"),
+                    "url": work_context.get("external_url"),
                 }
             )
         for target in (snapshot.get("ranked_targets") or snapshot.get("code_targets") or [])[:3]:
@@ -680,6 +758,12 @@ class ContextAssembler:
 
 
 _MAX_CODE_CHARS = 1200
+# Ticket/document evidence is prose, not a code snippet — see the matching
+# note on context_packer.py's _TICKET_CHUNK_TEXT_CHAR_LIMIT. This is the cap
+# that actually matters for what the browser extension displays: it renders
+# from AssembledContext.symbols (built by _compact_symbol below), not from
+# pack.primary_evidence.
+_MAX_TICKET_CODE_CHARS = 4000
 
 
 def is_searchable_or_keep(term: str) -> bool:
@@ -841,7 +925,8 @@ def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
     lines = f"{start_line}-{end_line}" if start_line is not None and end_line is not None else "?"
     code = hit.get("chunk_text") or hit.get("body_snippet")
     if code:
-        code = code[:_MAX_CODE_CHARS]
+        limit = _MAX_TICKET_CODE_CHARS if hit.get("kind") == "ticket" else _MAX_CODE_CHARS
+        code = code[:limit]
     return {
         "qualified_name": qualified_name,
         "file_path": hit.get("file_path") or "unknown",
@@ -865,5 +950,89 @@ def _extract_work_key(query: str) -> str | None:
 
 def _looks_like_work_query(query: str) -> bool:
     q = (query or "").lower()
-    needles = ("jira", "ticket", "issue", "sprint", "epic", "story", "bug ", "incident")
+    needles = (
+        "jira",
+        "ticket",
+        "issue",
+        "sprint",
+        "epic",
+        "story",
+        "bug ",
+        "incident",
+        "notion",
+        "wiki",
+        "runbook",
+        "design doc",
+        "doc page",
+    )
     return any(n in q for n in needles)
+
+
+_TICKET_CONTEXT_BODY_CHARS = 600
+
+
+def _ticket_hit(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Synthetic search "hit" carrying the resolved ticket's title/description,
+    shaped like a real QueryService.search() result so it flows through the
+    same packing/judging/obligation-grounding path as any other evidence —
+    not just appended to the final symbols list for display. Without this, an
+    obligation looking for the ticket key itself (e.g. "KAN-120") could never
+    be grounded, since no code search result would ever contain it."""
+    if not snapshot:
+        return None
+    work_context = snapshot.get("work_context") or {}
+    title = work_context.get("title")
+    if not title:
+        return None
+    work_key = snapshot.get("work_key") or ""
+    # Matches context_packer.py's _TICKET_CHUNK_TEXT_CHAR_LIMIT — raising one
+    # without the other just moves the truncation point, not the limit.
+    body = (work_context.get("body_raw") or "").strip()[:4000]
+    requirements = work_context.get("requirements") or []
+    req_text = "\n".join(f"- {r}" for r in requirements[:8])
+    description = body
+    if req_text:
+        description = f"{description}\n\nRequirements:\n{req_text}" if description else f"Requirements:\n{req_text}"
+    qualified_name = f"{work_key}: {title}" if work_key else title
+    # work_key falls back to the raw external_id (e.g. "notion:<page_id>")
+    # whenever the source has no short human key like a Jira issue key —
+    # use that prefix to label the source correctly instead of assuming
+    # everything routed through this synthetic-evidence path is a Jira
+    # ticket, which was true when this function was Jira-only but no
+    # longer is now that Notion pages flow through it too.
+    source_label = "jira-ticket"
+    if work_key.startswith("notion:"):
+        source_label = "notion-page"
+    return {
+        "hit_id": f"ticket:{work_key or title}",
+        "symbol_id": None,
+        "qualified_name": qualified_name,
+        "name": work_key or title,
+        "file_path": source_label,
+        "chunk_text": description or None,
+        "body_snippet": description or None,
+        "start_line": None,
+        "end_line": None,
+        "signature": None,
+        "summary": None,
+        "score": 1.0,
+        "match_channels": ["work_ticket"],
+        "channel_scores": None,
+        "kind": "ticket",
+    }
+
+
+def _ticket_context_text(snapshot: dict[str, Any] | None) -> str:
+    """Extract the ticket's real title/requirements/description from a resolved
+    work snapshot, so the primary retrieval search can run on that instead of
+    only the raw chat text (which may be as thin as "KAN-115 implement it")."""
+    if not snapshot:
+        return ""
+    work_context = snapshot.get("work_context") or {}
+    requirements = work_context.get("requirements") or []
+    parts = [
+        work_context.get("title") or "",
+        " ".join(str(r) for r in requirements[:5]),
+        (work_context.get("body_raw") or "")[:_TICKET_CONTEXT_BODY_CHARS],
+    ]
+    return " ".join(p for p in parts if p).strip()

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/prism-app/prism-agent/internal/agent"
+	"github.com/prism-app/prism-agent/internal/repos"
 	"github.com/prism-app/prism-agent/internal/store"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -84,9 +85,42 @@ func (a *App) OpenDashboard() error {
 }
 
 func (a *App) DiscoverRepos() []map[string]string {
-	repos := a.rt.DiscoverRepos()
-	out := make([]map[string]string, 0, len(repos))
-	for _, repo := range repos {
+	return repoListToMaps(a.rt.DiscoverRepos())
+}
+
+// BrowseForRepoFolder opens a native OS folder picker so the user can select
+// any repo to index, not just ones under the auto-discovery scan roots.
+// Returns "" (no error) if the user cancels.
+func (a *App) BrowseForRepoFolder() (string, error) {
+	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "Select a repository to index",
+	})
+}
+
+// AddManualRepo registers a user-picked folder so it's reported to Prism in
+// the next heartbeat, alongside auto-discovered repos.
+func (a *App) AddManualRepo(path string) (map[string]string, error) {
+	repo, err := a.rt.AddManualRepo(path)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{
+		"path": repo.Path, "name": repo.Name,
+		"remote_url": repo.RemoteURL, "branch": repo.Branch,
+	}, nil
+}
+
+func (a *App) RemoveManualRepo(path string) error {
+	return a.rt.RemoveManualRepo(path)
+}
+
+func (a *App) ListManualRepos() []map[string]string {
+	return repoListToMaps(a.rt.ListManualRepos())
+}
+
+func repoListToMaps(list []repos.Repo) []map[string]string {
+	out := make([]map[string]string, 0, len(list))
+	for _, repo := range list {
 		out = append(out, map[string]string{
 			"path": repo.Path, "name": repo.Name,
 			"remote_url": repo.RemoteURL, "branch": repo.Branch,

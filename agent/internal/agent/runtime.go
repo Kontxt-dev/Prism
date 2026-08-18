@@ -187,7 +187,86 @@ func (r *Runtime) Disconnect() error {
 }
 
 func (r *Runtime) DiscoverRepos() []repos.Repo {
-	return repos.DiscoverFresh()
+	return mergeManualRepos(repos.DiscoverFresh(), r.manualRepoPaths())
+}
+
+func (r *Runtime) manualRepoPaths() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]string(nil), r.cfg.ManualRepos...)
+}
+
+// AddManualRepo registers a user-picked folder (outside the auto-discovery
+// scan roots) so it's reported in the next heartbeat's repo list, same as
+// any auto-discovered repo.
+func (r *Runtime) AddManualRepo(path string) (repos.Repo, error) {
+	repo, err := repos.Describe(path)
+	if err != nil {
+		return repos.Repo{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, existing := range r.cfg.ManualRepos {
+		if existing == repo.Path {
+			return repo, nil
+		}
+	}
+	r.cfg.ManualRepos = append(r.cfg.ManualRepos, repo.Path)
+	_ = store.SaveConfig(r.cfg)
+	return repo, nil
+}
+
+// RemoveManualRepo drops a previously-added manual repo. It only stops the
+// agent from reporting it; any project already created from it on the
+// backend is unaffected.
+func (r *Runtime) RemoveManualRepo(path string) error {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.cfg.ManualRepos[:0]
+	for _, existing := range r.cfg.ManualRepos {
+		if existing != clean {
+			out = append(out, existing)
+		}
+	}
+	r.cfg.ManualRepos = out
+	return store.SaveConfig(r.cfg)
+}
+
+// ListManualRepos re-describes each saved manual path (picking up branch/
+// remote changes) and silently drops paths that no longer exist.
+func (r *Runtime) ListManualRepos() []repos.Repo {
+	paths := r.manualRepoPaths()
+	out := make([]repos.Repo, 0, len(paths))
+	for _, p := range paths {
+		if repo, err := repos.Describe(p); err == nil {
+			out = append(out, repo)
+		}
+	}
+	return out
+}
+
+func mergeManualRepos(discovered []repos.Repo, manualPaths []string) []repos.Repo {
+	if len(manualPaths) == 0 {
+		return discovered
+	}
+	seen := make(map[string]struct{}, len(discovered))
+	for _, r := range discovered {
+		seen[r.Path] = struct{}{}
+	}
+	out := discovered
+	for _, p := range manualPaths {
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		repo, err := repos.Describe(p)
+		if err != nil {
+			continue
+		}
+		seen[repo.Path] = struct{}{}
+		out = append(out, repo)
+	}
+	return out
 }
 
 func (r *Runtime) StartDaemon() {
@@ -242,7 +321,7 @@ func (r *Runtime) heartbeatOnce() {
 	r.mu.RUnlock()
 
 	info := sysinfo.Collect(api.Version)
-	discovered := repos.Discover()
+	discovered := mergeManualRepos(repos.Discover(), r.manualRepoPaths())
 	repoPayload := make([]map[string]any, 0, len(discovered))
 	for _, repo := range discovered {
 		repoPayload = append(repoPayload, map[string]any{

@@ -644,6 +644,12 @@ async def _finalize_enrichment(
         project.index_error = None
         project.semantic_lag = 0
         await session.commit()
+    try:
+        from app.intelligence.idf_stats import refresh_project_idf
+
+        refresh_project_idf(get_intelligence_repository(), str(project_id))
+    except Exception as exc:
+        logger.warning("index.enrich.idf_refresh_failed", project_id=str(project_id), error=str(exc))
     logger.info("index.enrich.done", project_id=str(project_id))
     return True
 

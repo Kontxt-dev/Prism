@@ -1,22 +1,24 @@
 from __future__ import annotations
 
-import json
-import re
-from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logging import get_logger
 from app.intelligence.dependencies import get_intelligence_repository
 from app.repositories.oauth_connection_repository import OAuthConnectionRepository
 from app.work.feedback import FeedbackFlywheel
+from app.work.historical_matcher import HistoricalMatcher
+from app.work.linker.reranker import IssueLocalizationReranker
 from app.work.linker_calibration import LinkerCalibrationService
 from app.work.permissions import PermissionFilter
 from app.work.recall.anchor import AnchorResolver
 from app.work.recall.expander import ContextExpander
 from app.work.recall.ranker import ContextRanker
 from app.work.thin_ticket import ThinTicketReconstructor
+
+logger = get_logger(__name__)
 
 
 class WorkRecallService:
@@ -30,6 +32,8 @@ class WorkRecallService:
         self._flywheel = FeedbackFlywheel(session)
         self._calibration = LinkerCalibrationService(session)
         self._oauth = OAuthConnectionRepository(session)
+        self._historical = HistoricalMatcher(session)
+        self._reranker = IssueLocalizationReranker(use_llm=False)
 
     async def build_snapshot(
         self,
@@ -38,9 +42,10 @@ class WorkRecallService:
         user_id: str,
         work_key: str | None = None,
         message: str | None = None,
+        live: bool = False,
     ) -> dict[str, Any]:
         viewer_jira_account_id = await self._viewer_jira_account_id(UUID(user_id))
-        entity = await self._anchor.resolve(
+        entity, _confidence = await self._anchor.resolve(
             project_id,
             work_key=work_key,
             message=message,
@@ -49,6 +54,10 @@ class WorkRecallService:
         self._permissions.assert_can_view(
             entity, user_id=viewer_jira_account_id or user_id
         )
+
+        # Live top-up is best-effort; failures keep the cached entity.
+        if live:
+            entity = await self._live_topup(entity, user_id)
 
         work_context = await self._expander.expand_work(entity)
         work_context["comments"] = self._permissions.filter_entities(
@@ -76,6 +85,16 @@ class WorkRecallService:
         merged_targets = (thin_context.get("pattern_matches") or []) + (
             code_context.get("code_targets") or []
         )
+
+        derived = work_context.get("derived") or {}
+        query_text = f"{entity.title or ''} {' '.join((derived.get('requirements') or [])[:3])}"
+        try:
+            merged_targets = await self._reranker.rerank(
+                query_text, merged_targets, limit=30
+            )
+        except Exception as exc:
+            logger.warning("recall.rerank_failed", error=str(exc))
+
         ranked_targets = self._ranker.rank_code_targets(
             merged_targets,
             entity_updated_at=entity.source_updated_at,
@@ -85,10 +104,15 @@ class WorkRecallService:
         )
         ranked_targets = self._dedupe_targets(ranked_targets)
 
-        derived = work_context.get("derived") or {}
         metadata = entity.metadata_json or {}
         contradictions = thin_context.get("contradictions") or []
         pending = await self._flywheel.list_pending_relations(project_id, entity.id)
+
+        similar_resolved: list[dict[str, Any]] = []
+        try:
+            similar_resolved = await self._historical.find_similar_resolved(entity, limit=3)
+        except Exception as exc:
+            logger.warning("recall.historical_failed", error=str(exc))
 
         timeline = work_context.get("timeline") or []
         timeline_payload = [
@@ -100,9 +124,18 @@ class WorkRecallService:
             for ev in timeline
         ]
 
+        work_key_out = metadata.get("issue_key") or entity.external_id
         return {
             "project_id": str(project_id),
-            "work_key": metadata.get("issue_key") or entity.external_id,
+            "work_key": work_key_out,
+            # Flat fields for chat tool formatters
+            "title": entity.title,
+            "status": entity.status,
+            "provider": entity.provider,
+            "url": entity.external_url,
+            "body_raw": entity.body_raw,
+            "requirements": derived.get("requirements") or [],
+            "technical_decisions": derived.get("decisions") or [],
             "work_context": {
                 "title": entity.title,
                 "status": entity.status,
@@ -113,7 +146,9 @@ class WorkRecallService:
                 "constraints": derived.get("constraints") or [],
                 "open_questions": derived.get("open_questions") or [],
                 "intent_type": derived.get("intent_type"),
-                "comments": [c.body_raw for c in work_context.get("comments") or [] if c.body_raw],
+                "comments": [
+                    c.body_raw for c in work_context.get("comments") or [] if c.body_raw
+                ],
                 "epic_titles": [e.title for e in work_context.get("epics") or [] if e.title],
                 "sibling_keys": [
                     (s.metadata_json or {}).get("issue_key")
@@ -133,6 +168,7 @@ class WorkRecallService:
             "related_tests": code_context.get("related_tests") or [],
             "gaps": thin_context.get("gaps") or [],
             "contradictions": contradictions,
+            "similar_resolved": similar_resolved,
             "context_incomplete": thin_context.get("context_incomplete", False)
             or bool(contradictions),
             "overall_confidence": self._ranker.overall_confidence(
@@ -152,6 +188,89 @@ class WorkRecallService:
             ],
             "timeline": timeline_payload,
         }
+
+    async def _live_topup(self, entity: Any, user_id: str) -> Any:
+        """Best-effort refresh of status/title/body from the provider API."""
+        try:
+            if entity.provider == "jira":
+                return await self._live_topup_jira(entity, user_id)
+            if entity.provider == "notion":
+                return await self._live_topup_notion(entity, user_id)
+        except Exception as exc:
+            logger.warning("recall.live_topup_failed", error=str(exc), provider=entity.provider)
+        return entity
+
+    async def _live_topup_jira(self, entity: Any, user_id: str) -> Any:
+        from datetime import UTC, datetime
+
+        from app.repositories.work_repository import ProjectBindingRepository
+        from app.work.adapters.jira.service import JiraService
+
+        metadata = entity.metadata_json or {}
+        issue_key = metadata.get("issue_key")
+        if not issue_key:
+            return entity
+
+        bindings = ProjectBindingRepository(self._session)
+        project_bindings = await bindings.get_for_project(entity.project_id, provider="jira")
+        if not project_bindings:
+            return entity
+        binding = project_bindings[0]
+        meta = binding.external_meta_json or {}
+        cloud_id = meta.get("cloud_id") or binding.external_resource_id
+        site_url = meta.get("site_url") or ""
+        project_key = meta.get("project_key") or issue_key.split("-")[0]
+        if not cloud_id:
+            return entity
+
+        jira = JiraService(self._oauth)
+        bundle = await jira.fetch_issue(
+            UUID(user_id),
+            cloud_id=cloud_id,
+            project_key=project_key,
+            site_url=site_url,
+            issue_key=issue_key,
+            sprint_field_id=meta.get("sprint_field_id"),
+        )
+        if not bundle:
+            return entity
+
+        # First item in the normalized bundle is the work_item itself.
+        fresh = next((item for item in bundle if item.entity_type == "work_item"), None)
+        if fresh is None:
+            return entity
+
+        entity.title = fresh.title or entity.title
+        entity.status = fresh.status or entity.status
+        entity.body_raw = fresh.body_raw or entity.body_raw
+        entity.source_updated_at = fresh.source_updated_at or datetime.now(UTC)
+        return entity
+
+    async def _live_topup_notion(self, entity: Any, user_id: str) -> Any:
+        from datetime import datetime
+
+        from app.work.adapters.notion.service import NotionService
+
+        metadata = entity.metadata_json or {}
+        page_id = metadata.get("page_id")
+        if not page_id and isinstance(entity.external_id, str) and entity.external_id.startswith(
+            "notion:"
+        ):
+            page_id = entity.external_id.removeprefix("notion:")
+        if not page_id:
+            return entity
+
+        notion = NotionService(self._oauth)
+        fresh_page = await notion.fetch_page(UUID(user_id), page_id)
+        if not fresh_page:
+            return entity
+
+        last_edited = fresh_page.get("last_edited_time")
+        if last_edited:
+            entity.source_updated_at = datetime.fromisoformat(
+                str(last_edited).replace("Z", "+00:00")
+            )
+        return entity
 
     async def _viewer_jira_account_id(self, user_id: UUID) -> str | None:
         conn = await self._oauth.get_by_provider(user_id, "jira")

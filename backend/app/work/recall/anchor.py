@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, AnchorAmbiguousError
 from app.db.models.work_entity import WorkEntity
 from app.intelligence.dependencies import get_intelligence_store
 from app.intelligence.embedder import embed_texts_async
@@ -17,6 +17,22 @@ from app.work.work_intelligence_repository import WorkIntelligenceRepository
 
 _ISSUE_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b", re.IGNORECASE)
 _IN_PROGRESS_STATUSES = {"in progress", "doing", "active", "open", "in review"}
+_FTS_STOPWORDS = {
+    "what", "does", "did", "do", "the", "say", "says", "said", "this", "that",
+    "these", "those", "and", "for", "with", "about", "how", "why", "where",
+    "when", "who", "which", "you", "your", "our", "are", "was", "were",
+    "have", "has", "had", "can", "could", "would", "should", "will", "please",
+    "tell", "explain", "describe", "show", "give", "not", "any", "all",
+    # Meta-words describing *where* content lives, not *what* it's about.
+    # They're needed by _looks_like_work_query() to detect a work-related
+    # question at all, but once past that gate they actively hurt content
+    # search — e.g. a short/near-empty page literally titled "New doc" can
+    # outscore genuinely relevant, content-rich pages purely because "doc"
+    # is a rare-enough term that a tiny document's higher term-density wins
+    # under length-normalized relevance scoring.
+    "notion", "doc", "docs", "document", "documents", "wiki", "confluence",
+    "page", "pages", "runbook",
+}
 
 
 class AnchorResolver:
@@ -31,23 +47,61 @@ class AnchorResolver:
         work_key: str | None = None,
         message: str | None = None,
         viewer_jira_account_id: str | None = None,
-    ) -> WorkEntity:
+        confidence_threshold: float = 0.0,
+    ) -> tuple[WorkEntity, float]:
+        """Resolve a work entity from key or message.
+        
+        Returns:
+            Tuple of (entity, confidence_score)
+            
+        Raises:
+            AnchorAmbiguousError: If confidence below threshold and multiple candidates
+            NotFoundError: If no work item found
+        """
         if work_key:
-            entity = await self._entities.get_by_key(project_id, work_key.upper())
+            # Don't uppercase Notion IDs — only normalize Jira keys.
+            lookup_key = work_key
+            if not work_key.lower().startswith("notion:") and re.match(
+                r"^[A-Za-z][A-Za-z0-9]+-\d+$", work_key
+            ):
+                lookup_key = work_key.upper()
+            entity = await self._entities.get_by_key(project_id, lookup_key)
             if entity is None:
                 raise NotFoundError("WorkItem", work_key)
-            return entity
+            return entity, 1.0  # Explicit key = perfect confidence
 
         if message and message.strip():
-            resolved = await self._resolve_from_message(
+            resolved, score, candidates = await self._resolve_from_message(
                 project_id,
                 message.strip(),
                 viewer_jira_account_id=viewer_jira_account_id,
+                return_candidates=True,
             )
             if resolved is not None:
-                return resolved
+                # Check confidence threshold
+                if score < confidence_threshold:
+                    # Format candidates for error message
+                    def _key(ent: WorkEntity) -> str:
+                        return (ent.metadata_json or {}).get("issue_key") or ent.external_id
 
-        return await self._fallback_recent_in_progress(project_id)
+                    candidate_list = [
+                        {
+                            "work_key": _key(c),
+                            "title": c.title,
+                            "score": s,
+                        }
+                        for c, s in candidates[:3]
+                    ]
+                    raise AnchorAmbiguousError(
+                        f"Multiple matches found (best confidence: {score:.2f}). "
+                        f"Please specify which one: {', '.join(c['work_key'] for c in candidate_list)}",
+                        candidates=candidate_list,
+                    )
+                return resolved, score
+
+        # Fallback
+        entity = await self._fallback_recent_in_progress(project_id)
+        return entity, 0.3  # Low confidence for fallback
 
     async def _resolve_from_message(
         self,
@@ -55,10 +109,13 @@ class AnchorResolver:
         message: str,
         *,
         viewer_jira_account_id: str | None,
-    ) -> WorkEntity | None:
+        return_candidates: bool = False,
+    ) -> WorkEntity | None | tuple[WorkEntity | None, float, list[tuple[WorkEntity, float]]]:
         for key in JiraNormalizer.extract_issue_keys(message):
             entity = await self._entities.get_by_key(project_id, key.upper())
             if entity is not None:
+                if return_candidates:
+                    return entity, 1.0, [(entity, 1.0)]
                 return entity
 
         pid = str(project_id)
@@ -99,15 +156,28 @@ class AnchorResolver:
                         )
 
         if not scores:
-            return await self._substring_fallback(project_id, message)
+            fallback = await self._substring_fallback(project_id, message)
+            if return_candidates:
+                if fallback is None:
+                    return None, 0.0, []
+                return fallback, 0.4, [(fallback, 0.4)]
+            return fallback
 
         ranked_ids = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:15]
         entities = await self._entities.get_by_ids([UUID(eid) for eid, _ in ranked_ids])
-        entity_map = {str(e.id): e for e in entities if e.entity_type == "work_item"}
+        # "document" entities (Notion pages, Confluence pages) are searched by
+        # the same FTS/vector scoring above as tickets — without also
+        # accepting them here, a document could score highest and still never
+        # be selected, silently falling back to the best-matching ticket
+        # instead no matter how well the document actually matches.
+        entity_map = {
+            str(e.id): e for e in entities if e.entity_type in {"work_item", "document"}
+        }
 
         best_entity: WorkEntity | None = None
         best_score = -1.0
         now = datetime.now(UTC)
+        all_scored: list[tuple[WorkEntity, float]] = []
 
         for eid, base_score in ranked_ids:
             entity = entity_map.get(eid)
@@ -136,16 +206,24 @@ class AnchorResolver:
             if title and (title in msg_lower or msg_lower in title):
                 score += 0.2
 
+            all_scored.append((entity, score))
             if score > best_score:
                 best_score = score
                 best_entity = entity
 
+        if return_candidates:
+            # Sort by score descending
+            all_scored.sort(key=lambda x: x[1], reverse=True)
+            return best_entity, best_score, all_scored
         return best_entity
 
     async def _substring_fallback(self, project_id: UUID, message: str) -> WorkEntity | None:
         lower = message.lower()
         items = await self._entities.list_for_project(
             project_id, entity_type="work_item", limit=100
+        )
+        items += await self._entities.list_for_project(
+            project_id, entity_type="document", limit=100
         )
         for item in items:
             key = (item.metadata_json or {}).get("issue_key", "")
@@ -169,7 +247,13 @@ class AnchorResolver:
 
     def _to_fts_query(self, message: str) -> str:
         tokens = re.findall(r"[A-Za-z0-9_]+", message)
-        tokens = [t for t in tokens if len(t) > 2][:12]
+        # Stopwords pass the length>2 filter (e.g. "what", "does", "the",
+        # "say") and were swamping the OR query — a message like "what does
+        # X notion doc say" matched almost any entity containing "what" or
+        # "does", drowning out entities that actually match the distinctive
+        # terms ("Alloist", "Architecture", "notion"). Filtering them out
+        # keeps the query anchored on words that actually discriminate.
+        tokens = [t for t in tokens if len(t) > 2 and t.lower() not in _FTS_STOPWORDS][:12]
         if not tokens:
             return ""
         return " OR ".join(tokens)

@@ -48,6 +48,33 @@ _ISSUE_FIELDS = [
 ]
 
 
+async def _jira_request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    max_retries: int = 3,
+) -> httpx.Response:
+    """HTTP helper with 429 Retry-After backoff."""
+    import asyncio
+
+    last: httpx.Response | None = None
+    for attempt in range(max_retries):
+        if method.upper() == "GET":
+            last = await client.get(url, headers=headers, params=params)
+        else:
+            last = await client.post(url, headers=headers, params=params, json=json_body)
+        if last.status_code != 429:
+            return last
+        retry_after = int(last.headers.get("Retry-After", 2 ** attempt))
+        await asyncio.sleep(min(retry_after, 60))
+    assert last is not None
+    return last
+
+
 class JiraService:
     provider = "jira"
 
@@ -277,22 +304,30 @@ class JiraService:
             jql += f' AND updated >= "{self._format_jql_cursor(cursor)}"'
         jql += " ORDER BY updated ASC"
 
-        start_at = 0
+        next_page_token: str | None = None
         all_entities: list[Any] = []
         latest_cursor = cursor
 
         async with httpx.AsyncClient(timeout=60) as client:
             while True:
-                api_url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/search"
-                resp = await client.post(
+                # /rest/api/3/search was removed by Atlassian (410 Gone) — the
+                # replacement /search/jql endpoint uses token-based pagination
+                # (nextPageToken/isLast), not startAt/total.
+                api_url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/search/jql"
+                payload: dict[str, Any] = {
+                    "jql": jql,
+                    "maxResults": max_results,
+                    "fields": list(_ISSUE_FIELDS)
+                    + ([sprint_field_id] if sprint_field_id else []),
+                }
+                if next_page_token:
+                    payload["nextPageToken"] = next_page_token
+                resp = await _jira_request(
+                    client,
+                    "POST",
                     api_url,
-                    json={
-                        "jql": jql,
-                        "startAt": start_at,
-                        "maxResults": max_results,
-                        "fields": _ISSUE_FIELDS,
-                    },
                     headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                    json_body=payload,
                 )
                 if resp.status_code >= 300:
                     raise ValidationError(f"Jira search failed: {resp.text[:200]}")
@@ -319,9 +354,9 @@ class JiraService:
                     if updated:
                         latest_cursor = updated
 
-                if len(issues) < max_results:
+                next_page_token = data.get("nextPageToken")
+                if data.get("isLast", not next_page_token) or not next_page_token:
                     break
-                start_at += max_results
 
         return all_entities, latest_cursor
 
@@ -416,14 +451,28 @@ class JiraService:
         issue_key: str,
     ) -> dict[str, Any]:
         url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/issue/{issue_key}/changelog"
-        resp = await client.get(
-            url,
-            params={"maxResults": 50},
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        )
-        if resp.status_code >= 300:
-            return {}
-        return resp.json()
+        start_at = 0
+        max_results = 100
+        all_values: list[dict[str, Any]] = []
+        while True:
+            resp = await _jira_request(
+                client,
+                "GET",
+                url,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                params={"maxResults": max_results, "startAt": start_at},
+            )
+            if resp.status_code >= 300:
+                break
+            data = resp.json()
+            batch = data.get("values") or []
+            all_values.extend(batch)
+            if len(batch) < max_results:
+                break
+            start_at += max_results
+            if start_at > 1000:
+                break
+        return {"values": all_values}
 
     async def _fetch_all_comments(
         self,
@@ -453,9 +502,23 @@ class JiraService:
         return all_comments
 
     def _format_jql_cursor(self, cursor: str) -> str:
-        """Normalize Jira updated timestamp for JQL comparisons."""
-        normalized = cursor.replace("+0000", "+00:00").replace("Z", "+00:00")
-        return normalized
+        """Convert a stored ISO8601 "updated" timestamp into the date/time
+        literal format Jira's JQL parser actually accepts: "yyyy-MM-dd HH:mm".
+        A full ISO8601 string (with seconds/milliseconds/offset, e.g.
+        "2026-07-29T20:57:01.059+1000") is NOT a JQL date Jira recognizes —
+        it's accepted syntactically (200 OK) but silently matches zero
+        issues, which made incremental sync a permanent no-op instead of
+        erroring loudly. A 1-minute buffer is subtracted so an issue updated
+        exactly at the cursor boundary is never missed due to the loss of
+        sub-minute precision.
+        """
+        normalized = cursor.replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return cursor
+        parsed -= timedelta(minutes=1)
+        return parsed.strftime("%Y-%m-%d %H:%M")
 
     @property
     def normalizer(self) -> JiraNormalizer:

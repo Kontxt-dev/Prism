@@ -9,6 +9,8 @@ from app.api.intelligence_dependencies import (
     get_connector_service,
     get_github_service,
     get_jira_service,
+    get_linear_service,
+    get_notion_service,
     get_project_service,
 )
 from app.config import settings
@@ -21,7 +23,15 @@ from app.schemas.connectors import (
     GitHubRepoItem,
     LinkAgentRequest,
 )
-from app.schemas.work import JiraAuthorizeResponse, JiraProjectItem, JiraSiteItem
+from app.schemas.work import (
+    JiraAuthorizeResponse,
+    JiraProjectItem,
+    JiraSiteItem,
+    NotionAuthorizeResponse,
+    NotionDatabaseItem,
+    NotionPageItem,
+    NotionWorkspaceItem,
+)
 from app.schemas.intelligence import ProjectResponse
 from app.services.agent_device_service import AgentDeviceService
 from app.services.connector_service import ConnectorService
@@ -29,6 +39,7 @@ from app.services.github_service import GitHubService
 from app.services.project_service import ProjectService
 from app.tasks.github_tasks import schedule_github_index
 from app.work.adapters.jira.service import JiraService
+from app.work.adapters.notion.service import NotionService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/connectors", tags=["connectors"])
@@ -189,3 +200,103 @@ async def jira_list_projects(
 ) -> list[JiraProjectItem]:
     projects = await jira_service.list_projects(current_user.id, cloud_id)
     return [JiraProjectItem(**project) for project in projects]
+
+
+@router.get("/notion/authorize", response_model=NotionAuthorizeResponse)
+async def notion_authorize(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    notion_service: NotionService = Depends(get_notion_service),
+) -> NotionAuthorizeResponse:
+    url = await notion_service.create_authorize_url(current_user.id)
+    return NotionAuthorizeResponse(authorize_url=url)
+
+
+@router.get("/notion/callback")
+async def notion_callback(
+    code: str,
+    state: str,
+    notion_service: NotionService = Depends(get_notion_service),
+    _db: AsyncSession = Depends(get_db),
+) -> RedirectResponse:
+    user_id = await notion_service.consume_oauth_state(state)
+    await notion_service.exchange_code(user_id=user_id, code=code, state=state)
+    return RedirectResponse(url=f"{settings.frontend_url}/app/connections/notion?connected=1")
+
+
+@router.delete("/notion", status_code=status.HTTP_204_NO_CONTENT)
+async def notion_disconnect(
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    notion_service: NotionService = Depends(get_notion_service),
+) -> None:
+    await notion_service.disconnect(current_user.id)
+
+
+@router.get("/notion/workspaces", response_model=list[NotionWorkspaceItem])
+async def notion_list_workspaces(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    notion_service: NotionService = Depends(get_notion_service),
+) -> list[NotionWorkspaceItem]:
+    workspaces = await notion_service.list_workspaces(current_user.id)
+    return [NotionWorkspaceItem(**ws) for ws in workspaces]
+
+
+@router.get("/notion/pages", response_model=list[NotionPageItem])
+async def notion_list_pages(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    notion_service: NotionService = Depends(get_notion_service),
+) -> list[NotionPageItem]:
+    pages = await notion_service.list_pages(current_user.id)
+    return [NotionPageItem(**page) for page in pages]
+
+
+@router.get("/notion/databases", response_model=list[NotionDatabaseItem])
+async def notion_list_databases(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    notion_service: NotionService = Depends(get_notion_service),
+) -> list[NotionDatabaseItem]:
+    databases = await notion_service.list_databases(current_user.id)
+    return [NotionDatabaseItem(**row) for row in databases]
+
+
+@router.get("/linear/authorize")
+async def linear_authorize(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    linear_service=Depends(get_linear_service),
+) -> dict:
+    url = await linear_service.create_authorize_url(current_user.id)
+    return {"authorize_url": url}
+
+
+@router.get("/linear/callback")
+async def linear_callback(
+    code: str,
+    state: str,
+    linear_service=Depends(get_linear_service),
+) -> RedirectResponse:
+    user_id = await linear_service.consume_oauth_state(state)
+    await linear_service.exchange_code(user_id=user_id, code=code, state=state)
+    return RedirectResponse(url=f"{settings.frontend_url}/app/connections?linear=connected")
+
+
+@router.delete("/linear", status_code=status.HTTP_204_NO_CONTENT)
+async def linear_disconnect(
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    linear_service=Depends(get_linear_service),
+) -> None:
+    await linear_service.disconnect(current_user.id)
+
+
+@router.get("/linear/teams")
+async def linear_list_teams(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    linear_service=Depends(get_linear_service),
+) -> list[dict]:
+    return await linear_service.list_teams(current_user.id)

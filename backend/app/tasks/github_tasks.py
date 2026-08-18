@@ -240,6 +240,13 @@ async def run_github_index(
         if ingest.last_retired_symbol_ids:
             await ingest._delete_vectors(ingest.last_retired_symbol_ids)
 
+        try:
+            from app.intelligence.idf_stats import refresh_project_idf
+
+            refresh_project_idf(intel_repo, str(project_id))
+        except Exception as exc:
+            logger.warning("github.idf_refresh_failed", project_id=str(project_id), error=str(exc))
+
         async with async_session_factory() as update_session:
             upd = ProjectRepository(update_session)
             row = await upd.get_by_id(project_id)

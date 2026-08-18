@@ -6,6 +6,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Respons
 
 from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
 from app.api.intelligence_dependencies import get_project_repository
+from app.config import settings
 from app.db.models.user import User
 from app.repositories.oauth_connection_repository import OAuthConnectionRepository
 from app.repositories.project_repository import ProjectRepository
@@ -23,24 +24,36 @@ from app.schemas.work import (
     ProjectBindingResponse,
     RejectRelationRequest,
     WorkEntitySummary,
+    WorkItemListResponse,
 )
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.jira.webhooks import JiraWebhookHandler
+from app.work.adapters.notion.service import NotionService
+from app.work.adapters.notion.webhooks import NotionWebhookHandler
+from app.work.adapters.notion.normalizer import NotionNormalizer
 from app.work.binding_service import BindingService
 from app.work.feedback import FeedbackFlywheel
 from app.work.permissions import PermissionFilter
-from app.work.recall.service import WorkRecallService
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
+from app.work.recall.live_snapshot import JiraLiveSnapshotService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/projects", tags=["work-context"])
 
 
 def _binding_service(session: AsyncSession = Depends(get_db)) -> BindingService:
+    from app.work.adapters.linear.service import LinearService
+
+    oauth = OAuthConnectionRepository(session)
     return BindingService(
         session,
         binding_repo=ProjectBindingRepository(session),
         project_repo=ProjectRepository(session),
-        jira_service=JiraService(OAuthConnectionRepository(session)),
+        jira_service=JiraService(oauth),
+        notion_service=NotionService(oauth),
+        linear_service=LinearService(oauth),
         sync_jobs=SyncJobRepository(session),
     )
 
@@ -68,6 +81,12 @@ async def create_project_binding(
         external_meta={
             "site_url": body.site_url,
             "site_name": body.site_name,
+            **(body.external_meta or {}),
+            **(
+                {"notion_work_databases": body.notion_work_databases}
+                if body.notion_work_databases
+                else {}
+            ),
         },
     )
     await binding_service.enqueue_sync(binding.id, cold=True)
@@ -106,33 +125,46 @@ async def trigger_binding_sync(
     return {"job_id": str(job_id), "status": "queued"}
 
 
-@router.get("/{project_id}/work-items", response_model=list[WorkEntitySummary])
+_TICKET_ENTITY_TYPES = ("work_item", "epic")
+
+
+@router.get("/{project_id}/work-items", response_model=WorkItemListResponse)
 async def list_work_items(
     project_id: UUID,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
     current_user: User = Depends(get_current_user),
     project_repo: ProjectRepository = Depends(get_project_repository),
     session: AsyncSession = Depends(get_db),
-) -> list[WorkEntitySummary]:
+) -> WorkItemListResponse:
     project = await project_repo.get_by_id_for_user(project_id, current_user.id)
     if project is None:
         from app.core.exceptions import NotFoundError
 
         raise NotFoundError("Project", str(project_id))
     entities = WorkEntityRepository(session)
-    rows = await entities.list_for_project(project_id, entity_type="work_item", limit=100)
+    rows = await entities.list_for_project(
+        project_id, entity_types=_TICKET_ENTITY_TYPES, limit=limit, offset=offset
+    )
     rows = PermissionFilter().filter_entities(rows, user_id=str(current_user.id))
-    return [
-        WorkEntitySummary(
-            id=row.id,
-            external_id=row.external_id,
-            title=row.title,
-            status=row.status,
-            entity_type=row.entity_type,
-            external_url=row.external_url,
-        )
-        for row in rows
-    ]
+    total = await entities.count_for_project(project_id, entity_types=_TICKET_ENTITY_TYPES)
+    return WorkItemListResponse(
+        items=[
+            WorkEntitySummary(
+                id=row.id,
+                external_id=row.external_id,
+                title=row.title,
+                status=row.status,
+                entity_type=row.entity_type,
+                external_url=row.external_url,
+            )
+            for row in rows
+        ],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/{project_id}/context/snapshot", response_model=ContextSnapshotResponse)
@@ -150,7 +182,7 @@ async def get_context_snapshot(
         from app.core.exceptions import NotFoundError
 
         raise NotFoundError("Project", str(project_id))
-    recall = WorkRecallService(session)
+    recall = JiraLiveSnapshotService(session)
     snapshot = await recall.build_snapshot(
         project_id,
         user_id=str(current_user.id),
@@ -268,6 +300,60 @@ async def jira_webhook(
     return {"status": "accepted"}
 
 
+@webhooks_router.post("/notion", status_code=status.HTTP_202_ACCEPTED)
+async def notion_webhook(
+    request: Request,
+    binding_service: BindingService = Depends(_binding_service),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    """Handle Notion webhook events for real-time page sync."""
+    from app.core.exceptions import ForbiddenError
+    from app.work.sync_orchestrator import SyncOrchestrator
+    
+    raw = await request.body()
+    signature = request.headers.get("Notion-Signature")
+    payload = await request.json()
+    
+    # Get binding for this webhook (Notion sends workspace_id in payload)
+    workspace_id = payload.get("workspace_id")
+    if not workspace_id:
+        raise ForbiddenError("Missing workspace_id in Notion webhook")
+    
+    # Find binding by workspace_id in external_meta_json
+    bindings_repo = ProjectBindingRepository(session)
+    all_bindings = await bindings_repo.list_for_provider("notion")
+    binding = None
+    for b in all_bindings:
+        meta = b.external_meta_json or {}
+        if meta.get("workspace_id") == workspace_id:
+            binding = b
+            break
+    
+    if not binding:
+        logger.warning("notion.webhook.no_binding", workspace_id=workspace_id)
+        raise ForbiddenError(f"No binding found for workspace {workspace_id}")
+    
+    # Verify signature
+    notion_service = NotionService(OAuthConnectionRepository(session))
+    normalizer = NotionNormalizer()
+    orchestrator = SyncOrchestrator(session)
+    
+    handler = NotionWebhookHandler(
+        notion_service=notion_service,
+        normalizer=normalizer,
+        orchestrator=orchestrator,
+    )
+    
+    if not handler.verify_signature(raw, signature):
+        raise ForbiddenError("Invalid Notion webhook signature")
+    
+    # Handle event
+    user_id = str(binding.user_id)  # User who set up the binding
+    await handler.handle_event(payload, binding=binding, user_id=user_id)
+    await session.commit()
+    return {"status": "accepted"}
+
+
 @webhooks_router.post("/github", status_code=status.HTTP_202_ACCEPTED)
 async def github_webhook(
     request: Request,
@@ -286,5 +372,26 @@ async def github_webhook(
     payload = json.loads(raw.decode("utf-8") or "{}")
     event = request.headers.get("X-GitHub-Event")
     result = await handler.handle_event(event, payload)
+    await session.commit()
+    return result
+
+
+@webhooks_router.post("/linear", status_code=status.HTTP_202_ACCEPTED)
+async def linear_webhook(
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+) -> dict:
+    from app.core.exceptions import ForbiddenError
+    from app.work.adapters.linear.webhooks import LinearWebhookHandler
+
+    raw = await request.body()
+    signature = request.headers.get("Linear-Signature")
+    handler = LinearWebhookHandler(session)
+    if settings.linear_webhook_secret and not handler.verify_signature(raw, signature):
+        raise ForbiddenError("Invalid Linear webhook signature")
+    import json
+
+    payload = json.loads(raw.decode("utf-8") or "{}")
+    result = await handler.handle(payload)
     await session.commit()
     return result

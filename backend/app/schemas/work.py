@@ -24,12 +24,39 @@ class JiraProjectItem(BaseModel):
     project_type: str | None = None
 
 
+class NotionAuthorizeResponse(BaseModel):
+    authorize_url: str
+
+
+class NotionWorkspaceItem(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    url: str | None = None
+
+
+class NotionPageItem(BaseModel):
+    id: str | None = None
+    title: str | None = None
+    url: str | None = None
+    last_edited_time: str | None = None
+
+
 class CreateProjectBindingRequest(BaseModel):
     provider: str = Field(default="jira", max_length=32)
     external_workspace_id: str = Field(..., min_length=1, max_length=128)
     external_resource_id: str = Field(..., min_length=1, max_length=128)
     site_url: str | None = Field(default=None, max_length=512)
     site_name: str | None = Field(default=None, max_length=255)
+    # Optional provider-specific metadata (e.g. Notion work database IDs).
+    external_meta: dict[str, Any] | None = None
+    notion_work_databases: list[str] | None = None
+
+
+class NotionDatabaseItem(BaseModel):
+    id: str
+    title: str | None = None
+    url: str | None = None
+
 
 
 class ProjectBindingResponse(BaseModel):
@@ -55,6 +82,13 @@ class WorkEntitySummary(BaseModel):
     status: str | None = None
     entity_type: str
     external_url: str | None = None
+
+
+class WorkItemListResponse(BaseModel):
+    items: list[WorkEntitySummary]
+    total: int
+    limit: int
+    offset: int
 
 
 class ContextSnapshotResponse(BaseModel):

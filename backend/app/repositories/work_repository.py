@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -78,6 +79,14 @@ class ProjectBindingRepository(BaseRepository[ProjectBinding]):
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def list_for_provider(self, provider: str) -> list[ProjectBinding]:
+        stmt = select(ProjectBinding).where(
+            ProjectBinding.provider == provider,
+            ProjectBinding.is_active.is_(True),
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
 
 class WorkEntityRepository(BaseRepository[WorkEntity]):
     def __init__(self, session: AsyncSession) -> None:
@@ -95,9 +104,37 @@ class WorkEntityRepository(BaseRepository[WorkEntity]):
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def get_by_external_id_any_tombstone_state(
+        self, project_id: UUID, provider: str, external_id: str
+    ) -> WorkEntity | None:
+        """Like get_by_external_id but also matches tombstoned rows — used by
+        upsert_entity's existence check. (project_id, provider, external_id)
+        is uniquely constrained at the DB level regardless of tombstone
+        state, so if this lookup excluded tombstoned rows the same way
+        get_by_external_id does, a previously-tombstoned entity being
+        re-synced would look "new", attempt an INSERT, and crash on the
+        unique constraint — which rolls back the entire sync transaction."""
+        stmt = select(WorkEntity).where(
+            WorkEntity.project_id == project_id,
+            WorkEntity.provider == provider,
+            WorkEntity.external_id == external_id,
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
     async def get_by_key(self, project_id: UUID, work_key: str) -> WorkEntity | None:
+        key = (work_key or "").strip()
+        if not key:
+            return None
+        # Notion keys: "notion:page_id" or raw page UUID
+        if key.lower().startswith("notion:") or (
+            len(key) >= 32 and "-" in key and key.replace("-", "").isalnum()
+        ):
+            external_id = key if key.lower().startswith("notion:") else f"notion:{key}"
+            return await self.get_by_external_id(project_id, "notion", external_id)
+        # Jira issue keys: PROJ-123
         provider = "jira"
-        external_id = f"jira:{work_key}"
+        external_id = f"jira:{key.upper()}"
         return await self.get_by_external_id(project_id, provider, external_id)
 
     async def get_by_ids(self, entity_ids: list[UUID]) -> list[WorkEntity]:
@@ -115,6 +152,7 @@ class WorkEntityRepository(BaseRepository[WorkEntity]):
         project_id: UUID,
         *,
         entity_type: str | None = None,
+        entity_types: Sequence[str] | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[WorkEntity]:
@@ -122,22 +160,28 @@ class WorkEntityRepository(BaseRepository[WorkEntity]):
             WorkEntity.project_id == project_id,
             WorkEntity.tombstoned_at.is_(None),
         )
-        if entity_type:
+        if entity_types:
+            stmt = stmt.where(WorkEntity.entity_type.in_(entity_types))
+        elif entity_type:
             stmt = stmt.where(WorkEntity.entity_type == entity_type)
         stmt = stmt.order_by(WorkEntity.source_updated_at.desc().nullslast()).limit(limit).offset(offset)
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
-    async def count_for_project(self, project_id: UUID) -> int:
+    async def count_for_project(
+        self, project_id: UUID, *, entity_types: Sequence[str] | None = None
+    ) -> int:
         stmt = select(func.count()).select_from(WorkEntity).where(
             WorkEntity.project_id == project_id,
             WorkEntity.tombstoned_at.is_(None),
         )
+        if entity_types:
+            stmt = stmt.where(WorkEntity.entity_type.in_(entity_types))
         result = await self._session.execute(stmt)
         return int(result.scalar_one())
 
     async def upsert_entity(self, entity: WorkEntity) -> tuple[WorkEntity, bool]:
-        existing = await self.get_by_external_id(
+        existing = await self.get_by_external_id_any_tombstone_state(
             entity.project_id, entity.provider, entity.external_id
         )
         if existing is None:
@@ -156,6 +200,13 @@ class WorkEntityRepository(BaseRepository[WorkEntity]):
         existing.permission_snapshot_json = entity.permission_snapshot_json
         existing.content_hash = entity.content_hash
         existing.source_updated_at = entity.source_updated_at
+        # resolution_summary may be absent before migration; never fail upsert.
+        try:
+            summary = getattr(entity, "resolution_summary", None)
+            if summary:
+                existing.resolution_summary = summary
+        except Exception:
+            pass
         existing.tombstoned_at = None
         await self._session.flush()
         return existing, changed

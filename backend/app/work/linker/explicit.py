@@ -13,6 +13,9 @@ _BRANCH_KEY_RE = re.compile(r"([A-Z][A-Z0-9]+-\d+)")
 
 
 class ExplicitLinker:
+    def __init__(self, intelligence_repo: Any | None = None) -> None:
+        self._intelligence = intelligence_repo
+
     def extract_file_paths(self, text: str) -> list[str]:
         return list(dict.fromkeys(_FILE_PATH_RE.findall(text or "")))
 
@@ -30,6 +33,7 @@ class ExplicitLinker:
         body: str | None,
         derived: dict[str, Any] | None,
         metadata: dict[str, Any] | None,
+        project_id: str | None = None,
     ) -> list[dict[str, Any]]:
         combined = " ".join(
             [
@@ -44,14 +48,21 @@ class ExplicitLinker:
 
         links: list[dict[str, Any]] = []
         for path in paths:
+            exists = True
+            if self._intelligence is not None and project_id:
+                try:
+                    exists = bool(self._intelligence.path_exists(project_id, path))
+                except Exception:
+                    exists = True
+            confidence = 0.97 if exists else 0.60
             links.append(
                 {
                     "to_target_type": "code_file",
                     "to_target_id": path,
                     "relation_type": "mentions",
-                    "confidence": 0.97,
+                    "confidence": confidence,
                     "source": "explicit",
-                    "evidence": {"matched_path": path},
+                    "evidence": {"matched_path": path, "path_verified": exists},
                 }
             )
 

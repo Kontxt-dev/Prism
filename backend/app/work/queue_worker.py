@@ -11,6 +11,7 @@ from app.repositories.oauth_connection_repository import OAuthConnectionReposito
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.work_repository import ProjectBindingRepository, SyncJobRepository
 from app.work.adapters.jira.service import JiraService
+from app.work.adapters.notion.service import NotionService
 from app.work.binding_service import WORK_SYNC_QUEUE, BindingService
 
 logger = get_logger(__name__)
@@ -39,6 +40,10 @@ async def process_work_sync_queue_once() -> bool:
             binding_repo=ProjectBindingRepository(session),
             project_repo=ProjectRepository(session),
             jira_service=JiraService(OAuthConnectionRepository(session)),
+            notion_service=NotionService(OAuthConnectionRepository(session)),
+            linear_service=__import__(
+                "app.work.adapters.linear.service", fromlist=["LinearService"]
+            ).LinearService(OAuthConnectionRepository(session)),
             sync_jobs=SyncJobRepository(session),
         )
         try:

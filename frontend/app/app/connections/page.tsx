@@ -2,19 +2,19 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import { Check, RefreshCw, Trash2, X } from "lucide-react";
 import { AgentDownload } from "@/components/app/agent-download";
-import { PageHeader } from "@/components/app/app-shell";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import {
   createPairingCode,
   disconnectGitHub,
   disconnectJira,
+  disconnectNotion,
   formatApiError,
   getGitHubAuthorizeUrl,
   getJiraAuthorizeUrl,
+  getNotionAuthorizeUrl,
   listAgentDevices,
   listConnectors,
   listExtensionDevices,
@@ -55,8 +55,13 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
   },
   jira: {
     label: "Jira",
-    blurb: "Link Jira sites for work-context enrichment.",
+    blurb: "Connect Atlassian, then link a board on Projects and Sync so chat can cite tickets.",
     logo: "/connectors/jira.svg",
+  },
+  notion: {
+    label: "Notion",
+    blurb: "Index Notion pages so GPT can answer from your docs, not just code.",
+    logo: "/connectors/notion.svg",
   },
   sentry: {
     label: "Sentry",
@@ -85,8 +90,8 @@ function StatusPill({
   } as const;
   const m = map[state];
   return (
-    <span className={cn(m.cls, "shrink-0")}>
-      {(state === "online" || state === "connected") && <Check className="mr-1 h-2.5 w-2.5" />}
+    <span className={cn(m.cls, "shrink-0 text-[10px]")}>
+      {(state === "online" || state === "connected") && <Check className="mr-0.5 h-2.5 w-2.5" />}
       {m.label}
     </span>
   );
@@ -107,8 +112,9 @@ function LogoMark({
   return (
     <div
       className={cn(
-        "flex shrink-0 items-center justify-center rounded-2xl bg-white shadow-[0_2px_12px_rgb(0_0_0/0.28)] ring-1 ring-black/5",
-        large ? "h-16 w-16" : "h-14 w-14",
+        "flex shrink-0 items-center justify-center rounded-[12px] bg-white ring-1 ring-black/5",
+        "shadow-[0_1px_2px_rgb(0_0_0/0.12),0_8px_20px_rgb(0_0_0/0.18)]",
+        large ? "h-14 w-14" : "h-12 w-12",
         className,
       )}
     >
@@ -116,7 +122,9 @@ function LogoMark({
       <img
         src={src}
         alt={alt}
-        className={cn("object-contain", large ? "h-9 w-9" : "h-8 w-8")}
+        className={cn("object-contain", large ? "h-8 w-8" : "h-7 w-7")}
+        loading="lazy"
+        decoding="async"
       />
     </div>
   );
@@ -141,28 +149,22 @@ function ConnectorTile({
     <button
       type="button"
       onClick={onClick}
-      className={cn(
-        "group relative flex aspect-[1.05] w-full flex-col items-center justify-center gap-3.5 rounded-2xl",
-        "border border-line bg-surface p-4 text-center shadow-card",
-        "transition-all duration-200 ease-premium",
-        "hover:-translate-y-0.5 hover:border-brand/30 hover:shadow-card-hover",
-        "focus-visible:shadow-focus",
-        dimmed && "opacity-35 scale-[0.98]",
-        status === "soon" && "opacity-90",
-      )}
+      data-dimmed={dimmed ? "true" : undefined}
+      data-status={status}
+      className="connector-tile light-edge group"
     >
-      <div className="absolute inset-x-3 top-3 z-[1] flex justify-end">
+      <div className="absolute inset-x-2.5 top-2.5 z-[1] flex justify-end">
         <StatusPill state={status} />
       </div>
       <div className="relative z-[1]">
         <LogoMark src={logo} alt={label} className={logoClass} />
       </div>
-      <p className="relative z-[1] font-display text-[14px] font-semibold tracking-[-0.02em] text-ink">
-        {label}
-      </p>
-      <p className="relative z-[1] text-[11px] text-ink-muted opacity-0 transition group-hover:opacity-100">
-        Click to manage
-      </p>
+      <div className="relative z-[1] space-y-0.5 px-1">
+        <p className="text-[13.5px] font-semibold tracking-[-0.02em] text-ink">{label}</p>
+        <p className="text-[11px] text-ink-faint opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+          Manage
+        </p>
+      </div>
     </button>
   );
 }
@@ -212,20 +214,24 @@ function AgentDetail({
     <div className="space-y-5">
       {error && <p className="text-xs text-red-700">{error}</p>}
 
-      <div className="rounded-2xl border border-line bg-surface/60 p-4">
-        <p className="mb-3 text-[12px] font-medium text-ink-muted">Download</p>
+      <div className="rounded-xl border border-line bg-elevated/50 p-4">
+        <p className="mb-3 text-[11px] font-medium uppercase tracking-[0.06em] text-ink-faint">
+          Download
+        </p>
         <AgentDownload compact />
       </div>
 
-      <div className="rounded-2xl border border-line bg-surface/60 p-4">
-        <p className="mb-3 text-[12px] font-medium text-ink-muted">Pair computer</p>
+      <div className="rounded-xl border border-line bg-elevated/50 p-4">
+        <p className="mb-3 text-[11px] font-medium uppercase tracking-[0.06em] text-ink-faint">
+          Pair computer
+        </p>
         <Button variant="primary" size="sm" onClick={() => void generateCode()} disabled={busy}>
           Generate pairing code
         </Button>
         {pairingCode && (
-          <div className="mt-4 rounded-2xl border border-brand/15 bg-brand-soft/80 p-4 text-center">
+          <div className="mt-4 rounded-xl border border-brand/20 bg-brand-soft/80 p-4 text-center">
             <p className="text-[11px] font-medium text-ink-muted">Enter in Kontxt Agent</p>
-            <p className="mt-2 font-display text-3xl font-bold tracking-[0.22em] text-brand tabular-nums">
+            <p className="mt-2 text-3xl font-bold tracking-[0.22em] text-brand tabular-nums">
               {pairingCode}
             </p>
             {pairingExpires && (
@@ -237,11 +243,13 @@ function AgentDetail({
 
       {devices.length > 0 && (
         <div className="space-y-2">
-          <p className="text-[12px] font-medium text-ink-muted">Paired computers</p>
+          <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-ink-faint">
+            Paired computers
+          </p>
           {devices.map((device) => (
             <div
               key={device.id}
-              className="flex items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-3.5 py-3"
+              className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3.5 py-3 shadow-card"
             >
               <div className="min-w-0">
                 <p className="truncate text-[13px] font-medium text-ink">
@@ -344,8 +352,8 @@ function ExtensionDetail({
       {error && <p className="text-xs text-red-700">{error}</p>}
       {paired ? (
         <>
-          <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/80 px-3 py-2.5">
-            <p className="text-[12px] text-emerald-800">
+          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3 py-2.5">
+            <p className="text-[12px] text-emerald-800 dark:text-emerald-300">
               Paired — {devices[0].name}
               {devices[0].is_online ? " · online" : " · offline"}
             </p>
@@ -357,7 +365,7 @@ function ExtensionDetail({
       ) : code ? (
         <>
           <p className="text-[12px] text-ink-muted">Enter this code in the Kontxt extension:</p>
-          <div className="rounded-2xl border border-line bg-surface px-3 py-3 text-center font-mono text-xl tracking-[0.2em] text-brand shadow-card">
+          <div className="rounded-xl border border-line bg-elevated px-3 py-3 text-center font-mono text-xl tracking-[0.2em] text-brand shadow-card">
             {code}
           </div>
           <p className="text-[11px] text-ink-faint">Expires at {expiresAt}</p>
@@ -421,11 +429,17 @@ export default function ConnectionsPage() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setActive(null);
     };
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener("keydown", onKey);
+    };
   }, [active]);
 
   const onlineCount = devices.filter((d) => d.is_online).length;
+  const connectedServices = connectors.filter((c) => c.connected).length;
 
   const agentStatus = useMemo(() => {
     if (onlineCount > 0) return "online" as const;
@@ -512,6 +526,31 @@ export default function ConnectionsPage() {
     }
   };
 
+  const connectNotion = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      window.location.href = await getNotionAuthorizeUrl(accessToken);
+    } catch (err) {
+      setError(formatApiError(err, "Notion connect failed"));
+      setBusy(false);
+    }
+  };
+
+  const disconnectNotionAccount = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      await disconnectNotion(accessToken);
+      await load();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const activeMeta =
     active === "agent"
       ? tiles.agentTile
@@ -519,43 +558,74 @@ export default function ConnectionsPage() {
 
   return (
     <Container className="relative py-8 sm:py-10">
-      <PageHeader
-        eyebrow="Integrations"
-        title="Connections"
-        description="Pick a connector. Expand it to connect, pair, or disconnect — indexing stays in Projects."
-        action={
-          <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-            Refresh
-          </Button>
-        }
+      <div
+        className="pointer-events-none absolute inset-x-0 top-0 h-56 opacity-80"
+        style={{
+          background:
+            "radial-gradient(ellipse 60% 70% at 20% 0%, rgb(var(--brand) / 0.1), transparent 70%)",
+        }}
       />
 
+      <header className="relative flex flex-wrap items-end justify-between gap-4">
+        <div className="max-w-xl space-y-2">
+          <h1 className="text-[26px] font-semibold tracking-[-0.035em] text-ink sm:text-[28px]">
+            Connections
+          </h1>
+          <p className="text-[14px] leading-relaxed text-ink-muted">
+            Pick a connector. Expand it to connect, pair, or disconnect — indexing stays in
+            Projects.
+          </p>
+        </div>
+        <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
+          <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+          Refresh
+        </Button>
+      </header>
+
       {!loading && (
-        <div className="mt-5 flex flex-wrap gap-2">
-          <span className={cn("badge", onlineCount > 0 ? "badge-emerald" : "badge-amber")}>
-            {onlineCount > 0 ? `${onlineCount} agent online` : devices.length ? "Agent offline" : "No agent"}
+        <div className="relative mt-6 flex flex-wrap gap-2">
+          <span
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium shadow-card",
+              onlineCount > 0
+                ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                : "border-line bg-surface text-ink-muted",
+            )}
+          >
+            {onlineCount > 0 && <span className="dot-online scale-[0.65]" />}
+            {onlineCount > 0
+              ? `${onlineCount} agent online`
+              : devices.length
+                ? "Agent offline"
+                : "No agent"}
           </span>
-          <span className="badge-muted">
-            {connectors.filter((c) => c.connected).length} services connected
+          <span className="inline-flex items-center rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-muted shadow-card">
+            {connectedServices} services connected
           </span>
         </div>
       )}
 
       {error && (
-        <div className="mt-5 rounded-2xl border border-red-200 bg-red-50 px-4 py-3">
-          <p className="text-sm text-red-700">{error}</p>
+        <div className="relative mt-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 dark:border-red-500/30 dark:bg-red-500/10">
+          <p className="text-sm text-red-700 dark:text-red-300">{error}</p>
         </div>
       )}
 
       {loading ? (
-        <div className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+        <div className="relative mt-8 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
           {[0, 1, 2, 3, 4, 5, 6].map((i) => (
-            <div key={i} className="skeleton aspect-[1.05] rounded-3xl" />
+            <div key={i} className="skeleton aspect-[1.05] rounded-xl" />
           ))}
         </div>
       ) : (
         <div className="relative mt-8">
+          <div className="mb-3 flex items-baseline justify-between gap-3">
+            <p className="text-[11px] font-medium uppercase tracking-[0.08em] text-ink-faint">
+              Connectors
+            </p>
+            <p className="text-[12px] text-ink-faint">{1 + tiles.serviceTiles.length} available</p>
+          </div>
+
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
             <ConnectorTile
               logo={tiles.agentTile.logo}
@@ -577,116 +647,122 @@ export default function ConnectionsPage() {
             ))}
           </div>
 
-          <AnimatePresence>
-            {active && activeMeta && (
-              <motion.div
-                className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-8"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
+          {active && activeMeta && (
+            <div className="connector-dialog-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-8">
+              <button
+                type="button"
+                aria-label="Close"
+                className="absolute inset-0 bg-ink/50"
+                onClick={() => setActive(null)}
+              />
+
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="connector-dialog-title"
+                className="connector-dialog-panel relative z-10 flex max-h-[min(86vh,720px)] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-float light-edge"
               >
-                <button
-                  type="button"
-                  aria-label="Close"
-                  className="absolute inset-0 bg-ink/25 backdrop-blur-md"
-                  onClick={() => setActive(null)}
-                />
-
-                <motion.div
-                  role="dialog"
-                  aria-modal="true"
-                  initial={{ opacity: 0, scale: 0.88, y: 16 }}
-                  animate={{ opacity: 1, scale: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.92, y: 8 }}
-                  transition={{ type: "spring", stiffness: 380, damping: 28 }}
-                  className="relative z-10 flex max-h-[min(86vh,720px)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-panel"
-                >
-                  <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4 sm:px-6">
-                    <div className="flex items-center gap-3">
-                      <LogoMark src={activeMeta.logo} alt={activeMeta.label} large />
-                      <div>
-                        <h2 className="font-display text-[18px] font-semibold tracking-[-0.02em] text-ink">
-                          {activeMeta.label}
-                        </h2>
-                        <p className="mt-0.5 max-w-xs text-[12.5px] leading-relaxed text-ink-muted">
-                          {activeMeta.blurb}
-                        </p>
-                      </div>
+                <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4 sm:px-6">
+                  <div className="flex items-center gap-3">
+                    <LogoMark src={activeMeta.logo} alt={activeMeta.label} large />
+                    <div>
+                      <h2
+                        id="connector-dialog-title"
+                        className="text-[17px] font-semibold tracking-[-0.02em] text-ink"
+                      >
+                        {activeMeta.label}
+                      </h2>
+                      <p className="mt-0.5 max-w-xs text-[12.5px] leading-relaxed text-ink-muted">
+                        {activeMeta.blurb}
+                      </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setActive(null)}
-                      className="rounded-xl p-2 text-ink-faint transition hover:bg-surface hover:text-ink"
-                      aria-label="Close panel"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setActive(null)}
+                    className="ix-press rounded-lg p-2 text-ink-faint transition hover:bg-elevated hover:text-ink"
+                    aria-label="Close panel"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
 
-                  <div className="overflow-y-auto px-5 py-5 sm:px-6">
-                    {active === "agent" && accessToken ? (
-                      <AgentDetail
-                        accessToken={accessToken}
-                        devices={devices}
-                        onChanged={load}
-                      />
-                    ) : active === "github" && activeConnector ? (
-                      <div className="space-y-4">
-                        {!activeConnector.configured && (
-                          <p className="text-[13px] text-ink-muted">
-                            Add GitHub OAuth credentials to the backend{" "}
-                            <code className="font-mono">.env</code>.
+                <div className="overflow-y-auto px-5 py-5 sm:px-6">
+                  {active === "agent" && accessToken ? (
+                    <AgentDetail
+                      accessToken={accessToken}
+                      devices={devices}
+                      onChanged={load}
+                    />
+                  ) : active === "github" && activeConnector ? (
+                    <div className="space-y-4">
+                      {!activeConnector.configured && (
+                        <p className="text-[13px] text-ink-muted">
+                          Add GitHub OAuth credentials to the backend{" "}
+                          <code className="font-mono">.env</code>.
+                        </p>
+                      )}
+                      {activeConnector.configured && !activeConnector.connected && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => void connectGitHub()}
+                          disabled={busy}
+                        >
+                          Connect GitHub
+                        </Button>
+                      )}
+                      {activeConnector.connected && (
+                        <div className="flex flex-wrap gap-2">
+                          {activeConnector.login && (
+                            <span className="badge-muted">@{activeConnector.login}</span>
+                          )}
+                          <Link
+                            href="/app/projects?source=github"
+                            className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                          >
+                            Index repos in Projects
+                          </Link>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => void disconnectGh()}
+                            disabled={busy}
+                          >
+                            Disconnect
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  ) : active === "jira" && activeConnector ? (
+                    <div className="space-y-4">
+                      {!activeConnector.connected && activeConnector.configured && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => void connectJira()}
+                          disabled={busy}
+                        >
+                          Connect Jira
+                        </Button>
+                      )}
+                      {activeConnector.connected && (
+                        <div className="space-y-3">
+                          <p className="text-[13px] leading-relaxed text-ink-soft">
+                            Account connected. Next: open a project, use{" "}
+                            <span className="font-medium text-ink">Jira board</span> to link a
+                            board, then press <span className="font-medium text-ink">Sync</span>.
                           </p>
-                        )}
-                        {activeConnector.configured && !activeConnector.connected && (
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            onClick={() => void connectGitHub()}
-                            disabled={busy}
-                          >
-                            Connect GitHub
-                          </Button>
-                        )}
-                        {activeConnector.connected && (
                           <div className="flex flex-wrap gap-2">
-                            {activeConnector.login && (
-                              <span className="badge-muted">@{activeConnector.login}</span>
-                            )}
                             <Link
-                              href="/app/projects?source=github"
-                              className="inline-flex h-9 items-center rounded-xl bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                              href="/app/projects"
+                              className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
                             >
-                              Index repos in Projects
+                              Link board on Projects
                             </Link>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => void disconnectGh()}
-                              disabled={busy}
-                            >
-                              Disconnect
-                            </Button>
-                          </div>
-                        )}
-                      </div>
-                    ) : active === "jira" && activeConnector ? (
-                      <div className="space-y-4">
-                        {!activeConnector.connected && activeConnector.configured && (
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            onClick={() => void connectJira()}
-                            disabled={busy}
-                          >
-                            Connect Jira
-                          </Button>
-                        )}
-                        {activeConnector.connected && (
-                          <div className="flex flex-wrap gap-2">
                             <Link
                               href="/app/connections/jira"
-                              className="inline-flex h-9 items-center rounded-xl bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                              className="inline-flex h-9 items-center rounded-lg border border-line bg-elevated px-4 text-[13px] font-medium text-ink shadow-card"
                             >
                               Manage sites
                             </Link>
@@ -699,27 +775,64 @@ export default function ConnectionsPage() {
                               Disconnect
                             </Button>
                           </div>
-                        )}
-                        {!activeConnector.configured && (
-                          <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
-                        )}
-                      </div>
-                    ) : (active === "chatgpt" || active === "claude") && accessToken ? (
-                      <ExtensionDetail
-                        provider={active}
-                        label={activeMeta.label}
-                        accessToken={accessToken}
-                      />
-                    ) : (
-                      <p className="text-[13px] text-ink-muted">
-                        This connector is coming in a future release.
-                      </p>
-                    )}
-                  </div>
-                </motion.div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+                        </div>
+                      )}
+                      {!activeConnector.configured && (
+                        <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
+                      )}
+                    </div>
+                  ) : active === "notion" && activeConnector ? (
+                    <div className="space-y-4">
+                      {!activeConnector.connected && activeConnector.configured && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => void connectNotion()}
+                          disabled={busy}
+                        >
+                          Connect Notion
+                        </Button>
+                      )}
+                      {activeConnector.connected && (
+                        <div className="flex flex-wrap gap-2">
+                          {activeConnector.login && (
+                            <span className="badge-muted">{activeConnector.login}</span>
+                          )}
+                          <Link
+                            href="/app/connections/notion"
+                            className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                          >
+                            Manage pages
+                          </Link>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => void disconnectNotionAccount()}
+                            disabled={busy}
+                          >
+                            Disconnect
+                          </Button>
+                        </div>
+                      )}
+                      {!activeConnector.configured && (
+                        <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
+                      )}
+                    </div>
+                  ) : (active === "chatgpt" || active === "claude") && accessToken ? (
+                    <ExtensionDetail
+                      provider={active}
+                      label={activeMeta.label}
+                      accessToken={accessToken}
+                    />
+                  ) : (
+                    <p className="text-[13px] text-ink-muted">
+                      This connector is coming in a future release.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </Container>

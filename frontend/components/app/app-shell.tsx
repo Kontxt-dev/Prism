@@ -2,44 +2,40 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import {
-  ChevronLeft,
-  ChevronRight,
-  FolderGit2,
-  LayoutDashboard,
-  LogOut,
-  MessageSquare,
-  Moon,
-  Plug,
-  Settings,
-  Sun,
-} from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/providers/auth-provider";
 import { useTheme } from "@/components/providers/theme-provider";
+import {
+  IconChat,
+  IconConnections,
+  IconDashboard,
+  IconMoon,
+  IconPanelCollapse,
+  IconPanelExpand,
+  IconProjects,
+  IconSessions,
+  IconSettings,
+  IconSignOut,
+  IconSun,
+} from "@/components/app/sidebar-icons";
 import BoxLoader from "@/components/ui/box-loader";
 import { LogoMark } from "@/components/ui/logo";
 import { siteConfig } from "@/config/site";
 import { cn } from "@/lib/utils";
 
-const ease = [0.16, 1, 0.3, 1] as const;
+const SIDEBAR_COLLAPSE_KEY = "kontxt_sidebar_collapsed";
 
-const navSpring = { type: "spring" as const, stiffness: 420, damping: 32, mass: 0.7 };
+const primaryNav = [
+  { href: "/app", label: "Dashboard", icon: IconDashboard, exact: true },
+  { href: "/app/chat", label: "Chat", icon: IconChat },
+  { href: "/app/projects", label: "Projects", icon: IconProjects },
+] as const;
 
-const pageVariants = {
-  initial: { opacity: 0, y: 8 },
-  animate: { opacity: 1, y: 0, transition: { duration: 0.32, ease } },
-  exit: { opacity: 0, y: -6, transition: { duration: 0.18, ease } },
-};
-
-const navItems = [
-  { href: "/app", label: "Dashboard", icon: LayoutDashboard, exact: true },
-  { href: "/app/projects", label: "Projects", icon: FolderGit2 },
-  { href: "/app/connections", label: "Connections", icon: Plug },
-  { href: "/app/sessions", label: "Sessions", icon: MessageSquare },
-  { href: "/app/settings", label: "Settings", icon: Settings },
-];
+const secondaryNav = [
+  { href: "/app/connections", label: "Connections", icon: IconConnections },
+  { href: "/app/sessions", label: "Sessions", icon: IconSessions },
+  { href: "/app/settings", label: "Settings", icon: IconSettings },
+] as const;
 
 function UserAvatar({ name, email }: { name?: string | null; email?: string }) {
   const initials = name
@@ -52,8 +48,9 @@ function UserAvatar({ name, email }: { name?: string | null; email?: string }) {
     : email?.[0]?.toUpperCase() ?? "?";
 
   return (
-    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-elevated text-[11px] font-semibold tracking-wide text-ink ring-2 ring-line">
+    <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand text-[11px] font-semibold text-white shadow-btn ring-2 ring-[rgb(var(--sidebar-bg))]">
       {initials}
+      <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[rgb(var(--sidebar-bg))] bg-emerald-400" />
     </div>
   );
 }
@@ -69,19 +66,32 @@ function ThemeToggle({ collapsed }: { collapsed?: boolean }) {
       title={isDark ? "Switch to light mode" : "Switch to dark mode"}
       aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
       className={cn(
-        "flex items-center gap-3 rounded-md px-3 py-2.5 text-ink-faint transition-all duration-micro ease-premium",
-        "hover:bg-elevated hover:text-ink",
-        collapsed && "justify-center px-2",
+        "ix-press group flex w-full items-center gap-2.5 rounded-[10px] px-2 py-1.5 text-ink-faint transition-colors hover:bg-elevated/80 hover:text-ink",
+        collapsed && "justify-center px-1.5",
       )}
     >
-      {isDark ? (
-        <Sun className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-      ) : (
-        <Moon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+      <span className="nav-item-icon text-ink-muted group-hover:text-ink">
+        {isDark ? <IconSun strokeWidth={1.5} /> : <IconMoon strokeWidth={1.5} />}
+      </span>
+      {!collapsed && (
+        <span className="flex-1 text-left text-[12.5px] font-medium tracking-[-0.01em]">
+          {isDark ? "Light mode" : "Dark mode"}
+        </span>
       )}
       {!collapsed && (
-        <span className="text-[13px] font-medium tracking-[-0.01em]">
-          {isDark ? "Light mode" : "Dark mode"}
+        <span
+          className={cn(
+            "flex h-5 w-9 shrink-0 items-center rounded-full border border-line p-0.5 transition-colors",
+            isDark ? "justify-end bg-brand/25" : "justify-start bg-elevated",
+          )}
+          aria-hidden
+        >
+          <span
+            className={cn(
+              "h-3.5 w-3.5 rounded-full shadow-card transition-colors duration-150",
+              isDark ? "bg-brand" : "bg-ink-muted",
+            )}
+          />
         </span>
       )}
     </button>
@@ -97,7 +107,7 @@ function NavLink({
 }: {
   href: string;
   label: string;
-  icon: React.ElementType;
+  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
   exact?: boolean;
   collapsed: boolean;
 }) {
@@ -109,99 +119,176 @@ function NavLink({
       href={href}
       title={collapsed ? label : undefined}
       className={cn(
-        "group relative flex items-center gap-3 rounded-md px-3 py-2 transition-[color,background-color] duration-micro ease-premium",
-        collapsed && "justify-center px-2",
-        active ? "nav-item-active-bar text-ink" : "text-ink-muted hover:bg-elevated/80 hover:text-ink",
+        "nav-item group",
+        collapsed && "justify-center px-1.5",
+        active && "nav-item-active",
       )}
     >
-      {/* Sliding glass pill — shared layoutId for spring morph */}
-      {active && (
-        <motion.span
-          layoutId="nav-active-pill"
-          className="nav-pill absolute inset-0 -z-0"
-          transition={navSpring}
-        />
-      )}
-
+      {active && !collapsed && <span className="nav-item-rail" aria-hidden />}
       <span
         className={cn(
-          "relative z-[1] flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-all duration-micro",
-          active
-            ? "bg-brand/12 text-brand"
-            : "text-ink-faint group-hover:bg-elevated group-hover:text-ink-muted",
+          "nav-item-icon",
+          !active && "text-ink-faint group-hover:text-ink-muted",
+          active && "text-brand",
         )}
       >
-        <Icon className="h-[17px] w-[17px]" strokeWidth={active ? 2 : 1.75} />
+        <Icon strokeWidth={active ? 1.75 : 1.5} />
       </span>
-
       {!collapsed && (
         <span
           className={cn(
-            "relative z-[1] text-[13px] tracking-[-0.015em] transition-all",
+            "text-[13px] tracking-[-0.015em]",
             active ? "font-semibold text-ink" : "font-medium",
           )}
         >
           {label}
         </span>
       )}
-
-      {active && !collapsed && (
-        <motion.span
-          layoutId="nav-active-dot"
-          className="relative z-[1] ml-auto h-1.5 w-1.5 rounded-full bg-brand"
-          transition={navSpring}
-        />
-      )}
     </Link>
   );
 }
 
-export function AppShell({ children }: { children: React.ReactNode }) {
+function NavGroup({
+  label,
+  items,
+  collapsed,
+}: {
+  label: string;
+  items: readonly {
+    href: string;
+    label: string;
+    icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+    exact?: boolean;
+  }[];
+  collapsed: boolean;
+}) {
+  return (
+    <div className="space-y-0.5">
+      {!collapsed && (
+        <p className="mb-1.5 px-2.5 text-[10px] font-medium uppercase tracking-[0.12em] text-ink-faint">
+          {label}
+        </p>
+      )}
+      {items.map((item) => (
+        <NavLink key={item.href} {...item} collapsed={collapsed} />
+      ))}
+    </div>
+  );
+}
+
+/** Soft enter on section change — no remount (key) so pages stay intact */
+function ShellRouteFrame({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const frameRef = useRef<HTMLDivElement>(null);
+  const skipFirst = useRef(true);
+  // Full-bleed pages need a locked viewport height; others scroll naturally
+  const fillHeight =
+    pathname.startsWith("/app/chat") || pathname.startsWith("/app/sessions");
+
+  useLayoutEffect(() => {
+    if (skipFirst.current) {
+      skipFirst.current = false;
+      return;
+    }
+    const el = frameRef.current;
+    if (!el) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+    el.classList.remove("route-enter");
+    void el.offsetWidth;
+    el.classList.add("route-enter");
+  }, [pathname]);
+
+  return (
+    <div className="relative min-h-0 flex-1 overflow-hidden">
+      <div
+        className={cn(
+          "absolute inset-0 overflow-x-hidden",
+          fillHeight ? "overflow-hidden" : "overflow-y-auto",
+        )}
+      >
+        <div
+          ref={frameRef}
+          className={cn(fillHeight ? "flex h-full min-h-0 flex-col overflow-hidden" : "min-h-full")}
+        >
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function AppShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const { user, logout } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
+
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem(SIDEBAR_COLLAPSE_KEY);
+      if (stored === "1") setCollapsed(true);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const setCollapsedPersist = (next: boolean) => {
+    setCollapsed(next);
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSE_KEY, next ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  };
 
   const handleSignOut = () => {
     void logout().finally(() => router.push("/"));
   };
 
   return (
-    <div className="relative flex h-dvh overflow-hidden bg-canvas">
-      <aside
-        className={cn(
-          "z-20 hidden h-full shrink-0 flex-col border-r border-line bg-surface md:flex",
-          "transition-[width] duration-300 ease-premium",
-          collapsed ? "w-[72px]" : "w-[240px]",
-        )}
-      >
+    <div className="h-dvh overflow-hidden bg-canvas">
+      <div className="flex h-full gap-0 p-0 md:gap-2 md:p-2">
+        <aside
+          className={cn(
+            "shell-sidebar z-20 hidden h-full shrink-0 flex-col overflow-hidden md:flex",
+            "rounded-xl transition-[width] duration-200 ease-out",
+            collapsed ? "w-[72px]" : "w-[240px]",
+          )}
+        >
           <div
             className={cn(
-              "flex h-[64px] shrink-0 items-center px-3.5",
-              collapsed ? "justify-center" : "justify-between",
+              "shell-sidebar-brand flex shrink-0 items-center px-3",
+              collapsed ? "h-[56px] justify-center" : "h-[60px] justify-between gap-2",
             )}
           >
             <Link
               href="/app"
-              className={cn("flex items-center gap-2.5 overflow-hidden", collapsed && "justify-center")}
+              className={cn(
+                "flex min-w-0 items-center gap-2.5 overflow-hidden rounded-lg outline-none focus-visible:shadow-focus",
+                collapsed && "justify-center",
+              )}
               title={siteConfig.name}
             >
-              <LogoMark size="sm" />
+              <LogoMark size="sm" className="shadow-btn" />
               {!collapsed && (
-                <span className="font-display text-[15px] font-semibold tracking-[-0.04em] text-ink">
-                  Kontxt<span className="text-brand">.dev</span>
+                <span className="min-w-0">
+                  <span className="block truncate text-[14px] font-semibold leading-tight tracking-[-0.035em] text-ink">
+                    Kontxt<span className="text-brand">.dev</span>
+                  </span>
+                  <span className="mt-0.5 block truncate text-[10.5px] font-medium tracking-[-0.01em] text-ink-faint">
+                    Nothing starts from zero
+                  </span>
                 </span>
               )}
             </Link>
-
             {!collapsed && (
               <button
                 type="button"
-                onClick={() => setCollapsed(true)}
-                className="rounded-xl p-1.5 text-ink-faint transition hover:bg-elevated hover:text-ink-muted"
+                onClick={() => setCollapsedPersist(true)}
+                className="ix-press rounded-[9px] p-1.5 text-ink-faint transition-colors hover:bg-elevated hover:text-ink"
                 aria-label="Collapse sidebar"
               >
-                <ChevronLeft className="h-4 w-4" />
+                <IconPanelCollapse />
               </button>
             )}
           </div>
@@ -209,87 +296,86 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {collapsed && (
             <button
               type="button"
-              onClick={() => setCollapsed(false)}
-              className="mx-auto mb-2 shrink-0 rounded-xl p-1.5 text-ink-faint transition hover:bg-elevated hover:text-ink-muted"
+              onClick={() => setCollapsedPersist(false)}
+              className="ix-press mx-auto mb-1 rounded-[9px] p-1.5 text-ink-faint transition-colors hover:bg-elevated hover:text-ink"
               aria-label="Expand sidebar"
             >
-              <ChevronRight className="h-4 w-4" />
+              <IconPanelExpand />
             </button>
           )}
 
-          <nav className={cn("flex-1 space-y-1 overflow-y-auto px-2.5 py-1", collapsed && "px-2")}>
-            {navItems.map((item) => (
-              <NavLink key={item.href} {...item} collapsed={collapsed} />
-            ))}
+          <nav
+            className={cn(
+              "flex flex-1 flex-col gap-4 overflow-y-auto px-2.5 py-3",
+              collapsed && "gap-3 px-2",
+            )}
+          >
+            <NavGroup label="Workspace" items={primaryNav} collapsed={collapsed} />
+            {!collapsed && <div className="mx-2 h-px bg-gradient-to-r from-transparent via-line to-transparent" />}
+            {collapsed && <div className="mx-auto h-px w-6 bg-line" />}
+            <NavGroup label="System" items={secondaryNav} collapsed={collapsed} />
           </nav>
 
-          <div className="mt-auto shrink-0 space-y-1 border-t border-line/70 p-2.5">
-            <ThemeToggle collapsed={collapsed} />
+          <div className="mt-auto shrink-0 p-2.5 pt-1">
+            <div className="shell-footer-dock space-y-1 p-1.5">
+              <ThemeToggle collapsed={collapsed} />
 
-            {!collapsed && user && (
-              <div className="mb-1 flex items-center gap-2.5 rounded-lg bg-elevated/50 px-2.5 py-2 ring-1 ring-line">
-                <UserAvatar name={user.full_name} email={user.email} />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-[13px] font-medium tracking-[-0.01em] text-ink">
-                    {user.full_name ?? user.email}
-                  </p>
-                  {user.full_name && (
-                    <p className="truncate text-[11px] text-ink-muted">{user.email}</p>
-                  )}
+              {!collapsed && user && (
+                <div className="shell-user-card">
+                  <UserAvatar name={user.full_name} email={user.email} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[12.5px] font-semibold tracking-[-0.02em] text-ink">
+                      {user.full_name ?? user.email}
+                    </p>
+                    {user.full_name && (
+                      <p className="truncate text-[11px] text-ink-muted">{user.email}</p>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
-
-            {collapsed && user && (
-              <div className="flex justify-center py-1.5">
-                <UserAvatar name={user.full_name} email={user.email} />
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={handleSignOut}
-              title={collapsed ? "Sign out" : undefined}
-              className={cn(
-                "flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-ink-faint",
-                "transition-all duration-micro ease-premium hover:bg-red-500/10 hover:text-red-500",
-                collapsed && "justify-center px-2",
               )}
-            >
-              <LogOut className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-              {!collapsed && (
-                <span className="text-[13px] font-medium tracking-[-0.01em]">Sign out</span>
+
+              {collapsed && user && (
+                <div className="flex justify-center py-1" title={user.full_name ?? user.email}>
+                  <UserAvatar name={user.full_name} email={user.email} />
+                </div>
               )}
-            </button>
+
+              <button
+                type="button"
+                onClick={handleSignOut}
+                title={collapsed ? "Sign out" : undefined}
+                className={cn(
+                  "ix-press flex w-full items-center gap-2.5 rounded-[10px] px-2 py-1.5 text-ink-faint transition-colors hover:bg-red-500/10 hover:text-red-500",
+                  collapsed && "justify-center px-1.5",
+                )}
+              >
+                <span className="nav-item-icon">
+                  <IconSignOut />
+                </span>
+                {!collapsed && (
+                  <span className="text-[12.5px] font-medium tracking-[-0.01em]">Sign out</span>
+                )}
+              </button>
+            </div>
           </div>
         </aside>
 
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col canvas-grid">
-          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-surface/90 px-4 py-3 backdrop-blur-md md:hidden">
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="shell-main flex h-full min-h-0 flex-col overflow-hidden rounded-none md:rounded-xl">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-4 py-3 md:hidden">
               <Link href="/app" className="flex items-center gap-2.5">
                 <LogoMark size="sm" />
-                <span className="font-display text-[14px] font-semibold tracking-[-0.04em] text-ink">
+                <span className="text-[14px] font-semibold tracking-[-0.03em] text-ink">
                   Kontxt<span className="text-brand">.dev</span>
                 </span>
               </Link>
               <ThemeToggle collapsed />
             </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-            <AnimatePresence mode="wait">
-              <motion.div
-                key={pathname}
-                variants={pageVariants}
-                initial="initial"
-                animate="animate"
-                exit="exit"
-                className="min-h-full"
-              >
-                {children}
-              </motion.div>
-            </AnimatePresence>
+            <ShellRouteFrame>{children}</ShellRouteFrame>
           </div>
         </main>
+      </div>
     </div>
   );
 }
@@ -306,24 +392,19 @@ export function PageHeader({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-      <div>
-        {eyebrow && <p className="eyebrow">{eyebrow}</p>}
-        <h1
-          className={cn(
-            "font-display text-display-lg text-ink",
-            eyebrow && "mt-2",
+    <div className="rounded-xl border border-line bg-surface p-6 shadow-card light-edge sm:p-7">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="max-w-2xl">
+          {eyebrow && <p className="eyebrow">{eyebrow}</p>}
+          <h1 className="mt-1.5 text-[22px] font-semibold tracking-[-0.03em] text-ink sm:text-[26px]">
+            {title}
+          </h1>
+          {description && (
+            <p className="mt-2 text-[14px] leading-relaxed text-ink-muted">{description}</p>
           )}
-        >
-          {title}
-        </h1>
-        {description && (
-          <p className="mt-2 max-w-2xl text-[14.5px] leading-relaxed tracking-[-0.011em] text-ink-muted">
-            {description}
-          </p>
-        )}
+        </div>
+        {action && <div className="shrink-0">{action}</div>}
       </div>
-      {action ? <div className="shrink-0">{action}</div> : null}
     </div>
   );
 }
@@ -348,17 +429,17 @@ export function EmptyState({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-line-strong bg-elevated/40 px-6 py-16 text-center">
+    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-line bg-elevated/30 px-6 py-14 text-center shadow-card">
       {Icon && (
-        <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-lg border border-line bg-surface">
-          <Icon className="h-6 w-6 text-ink-faint" strokeWidth={1.75} />
+        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-lg border border-line bg-surface shadow-card">
+          <Icon className="h-5 w-5 text-ink-faint" strokeWidth={1.75} />
         </div>
       )}
-      <p className="font-display text-[15px] font-semibold tracking-[-0.02em] text-ink">{title}</p>
+      <p className="text-[14px] font-semibold tracking-[-0.02em] text-ink">{title}</p>
       {description && (
-        <p className="mt-2 max-w-sm text-[13.5px] leading-relaxed text-ink-muted">{description}</p>
+        <p className="mt-1.5 max-w-sm text-[13px] leading-relaxed text-ink-muted">{description}</p>
       )}
-      {action && <div className="mt-6">{action}</div>}
+      {action && <div className="mt-5">{action}</div>}
     </div>
   );
 }

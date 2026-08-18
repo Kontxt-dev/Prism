@@ -6,8 +6,10 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 
 export type Theme = "light" | "dark";
 
@@ -19,7 +21,6 @@ type ThemeContextValue = {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 const STORAGE_KEY = "kontxt_theme";
-const THEME_TRANSITION_MS = 400;
 
 function applyTheme(theme: Theme) {
   const root = document.documentElement;
@@ -38,49 +39,102 @@ function prefersReducedMotion() {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+type ViewTransition = { finished: Promise<void> };
+
+function clearThemeMeta() {
+  delete document.documentElement.dataset.themeTo;
+}
+
+function runWithThemeTransition(from: Theme, to: Theme, apply: () => void) {
+  if (from === to) return;
+
+  if (prefersReducedMotion()) {
+    apply();
+    return;
+  }
+
+  const root = document.documentElement;
+  root.dataset.themeTo = to;
+
+  const startVT = (
+    document as Document & {
+      startViewTransition?: (cb: () => void) => ViewTransition;
+    }
+  ).startViewTransition;
+
+  if (typeof startVT === "function") {
+    try {
+      const transition = startVT.call(document, () => {
+        flushSync(apply);
+      });
+      void transition.finished.finally(clearThemeMeta);
+      return;
+    } catch {
+      /* fall through to veil */
+    }
+  }
+
+  // Fallback veil: always darken first (never flash white), swap, then lift slowly.
+  document.querySelectorAll(".theme-veil").forEach((n) => n.remove());
+
+  const veil = document.createElement("div");
+  veil.className = "theme-veil";
+  veil.dataset.to = to;
+  veil.setAttribute("aria-hidden", "true");
+  document.body.appendChild(veil);
+
+  const coverMs = to === "light" ? 200 : 140;
+  const revealMs = to === "light" ? 560 : 400;
+
+  requestAnimationFrame(() => {
+    veil.classList.add("is-in");
+    window.setTimeout(() => {
+      apply();
+      requestAnimationFrame(() => {
+        veil.classList.remove("is-in");
+        veil.classList.add("is-out");
+        window.setTimeout(() => {
+          veil.remove();
+          clearThemeMeta();
+        }, revealMs);
+      });
+    }, coverMs);
+  });
+}
+
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<Theme>("light");
+  const themeRef = useRef<Theme>("light");
+  const busyRef = useRef(false);
 
   useEffect(() => {
-    setThemeState(readTheme());
+    const initial = readTheme();
+    themeRef.current = initial;
+    setThemeState(initial);
+    applyTheme(initial);
   }, []);
 
   const setTheme = useCallback((next: Theme) => {
-    const commit = () => {
+    if (busyRef.current) return;
+    const current = themeRef.current;
+    if (current === next) return;
+
+    busyRef.current = true;
+    runWithThemeTransition(current, next, () => {
+      themeRef.current = next;
       setThemeState(next);
       applyTheme(next);
       window.localStorage.setItem(STORAGE_KEY, next);
-    };
+    });
 
-    if (prefersReducedMotion()) {
-      commit();
-      return;
-    }
-
-    const root = document.documentElement;
-    root.classList.add("theme-animating");
-
-    const clear = () => {
-      window.setTimeout(() => root.classList.remove("theme-animating"), THEME_TRANSITION_MS);
-    };
-
-    const doc = document as Document & {
-      startViewTransition?: (update: () => void) => { finished: Promise<void> };
-    };
-
-    if (typeof doc.startViewTransition === "function") {
-      const transition = doc.startViewTransition(commit);
-      transition.finished.finally(clear);
-      return;
-    }
-
-    commit();
-    clear();
+    window.setTimeout(() => {
+      busyRef.current = false;
+    }, 750);
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setTheme(theme === "light" ? "dark" : "light");
-  }, [setTheme, theme]);
+    setTheme(themeRef.current === "light" ? "dark" : "light");
+  }, [setTheme]);
 
   const value = useMemo(
     () => ({ theme, setTheme, toggleTheme }),

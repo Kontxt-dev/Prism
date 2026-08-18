@@ -77,31 +77,29 @@ export function AuthShell({
   footer?: React.ReactNode;
 }) {
   return (
-    <div className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-canvas px-6 py-16">
-      <div className="pointer-events-none absolute inset-0 bg-auth-glow" />
+    <div className="relative flex min-h-screen flex-col items-center justify-center bg-canvas px-6 py-16">
+      <div className="pointer-events-none absolute inset-0 bg-auth-glow opacity-70" />
 
       <AuthThemeButton />
 
       <div className="relative w-full max-w-[420px]">
         <Link href="/" className="mb-10 flex items-center gap-3">
           <LogoMark size="md" />
-          <span className="font-display text-[18px] font-semibold tracking-[-0.03em] text-ink">
+          <span className="text-[18px] font-semibold tracking-[-0.03em] text-ink">
             Kontxt<span className="text-brand">.dev</span>
           </span>
         </Link>
 
-        <div className="rounded-2xl border border-line bg-surface p-8 shadow-panel sm:p-9">
-          <h1 className="font-display text-display-md text-ink">{title}</h1>
-          <p className="mt-2.5 text-[14.5px] leading-relaxed tracking-[-0.011em] text-ink-muted">
-            {subtitle}
-          </p>
+        <div className="rounded-xl border border-line bg-surface p-8 shadow-panel light-edge sm:p-9">
+          <h1 className="text-[22px] font-semibold tracking-[-0.03em] text-ink sm:text-[26px]">
+            {title}
+          </h1>
+          <p className="mt-2.5 text-[14px] leading-relaxed text-ink-muted">{subtitle}</p>
           <div className="mt-8">{children}</div>
         </div>
 
         {footer && (
-          <div className="mt-7 text-center text-[13.5px] tracking-[-0.01em] text-ink-muted">
-            {footer}
-          </div>
+          <div className="mt-7 text-center text-[13px] text-ink-muted">{footer}</div>
         )}
       </div>
     </div>
