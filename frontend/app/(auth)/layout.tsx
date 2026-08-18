@@ -8,6 +8,7 @@ import {
   AUTH_AURORA_STOPS,
   AuthBrandPanel,
 } from "@/components/auth/auth-brand-panel";
+import { AuthThemeButton } from "@/components/auth/auth-shell";
 import { cn } from "@/lib/utils";
 
 const Aurora = dynamic(() => import("@/components/ui/aurora"), { ssr: false });
@@ -82,10 +83,14 @@ export default function AuthLayout({ children }: { children: React.ReactNode }) 
   const { width: brandW, travel } = useBrandMetrics(shellRef);
 
   return (
-    <div className="dark relative flex min-h-dvh items-center justify-center overflow-x-hidden overflow-y-auto bg-[#060D17] px-3 py-6 sm:px-6 sm:py-8 xl:px-8 xl:py-10">
+    <div className="relative flex min-h-dvh items-center justify-center overflow-x-hidden overflow-y-auto bg-[#060D17] px-3 py-6 sm:px-6 sm:py-8 xl:px-8 xl:py-10">
       <div className="pointer-events-none absolute inset-0 z-0">
         <Aurora colorStops={AUTH_AURORA_STOPS} blend={0.5} amplitude={1.0} speed={0.5} />
       </div>
+
+      <AuthThemeButton
+        className="absolute right-4 top-4 z-30 flex h-10 w-10 items-center justify-center rounded-2xl border border-white/15 bg-white/10 text-white/85 shadow-card backdrop-blur-md transition hover:bg-white/15 hover:text-white sm:right-5 sm:top-5"
+      />
 
       {/*
         < xl (phones, tablets, iPad Pro): form-only card — brand hidden.
