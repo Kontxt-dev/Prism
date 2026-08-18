@@ -145,8 +145,8 @@ function SignupForm() {
                   className={cn(
                     "flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold transition-all",
                     done && "bg-emerald-50 text-emerald-600 ring-1 ring-emerald-200",
-                    active && "bg-brand text-white shadow-sm",
-                    !done && !active && "bg-canvas border border-line text-ink-faint",
+                    active && "bg-grad-brand text-white shadow-btn",
+                    !done && !active && "bg-elevated border border-line text-ink-faint",
                   )}
                 >
                   {done ? <Check className="h-2.5 w-2.5" /> : i + 1}

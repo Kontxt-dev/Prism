@@ -105,6 +105,19 @@ def format_context_block(data: dict[str, Any]) -> str:
         else:
             status = f" [{w['status']}]" if w.get("status") else ""
             work_lines.append(f"- {w.get('key') or 'work'}: {w.get('title') or ''}{status}")
+            # Add freshness warning if stale
+            sync_lag = w.get("sync_lag_seconds", 0)
+            if sync_lag > 3600:
+                hours = int(sync_lag / 3600)
+                work_lines.append(f"  ⚠️ Last synced {hours}h ago — may be stale")
+
+    # Add contradictions
+    contradictions = data.get("contradictions", [])
+    contradiction_lines = []
+    if contradictions:
+        contradiction_lines.append("⚠️ CONTRADICTIONS:")
+        for contradiction in contradictions[:3]:
+            contradiction_lines.append(f"- {contradiction}")
 
     warnings = [f"- {w}" for w in (data.get("warnings") or [])[:4]]
 
@@ -136,6 +149,7 @@ def format_context_block(data: dict[str, Any]) -> str:
             f"VERIFIED FACTS (Prism memory):\n" + "\n".join(fact_lines) if fact_lines else None,
             f"RELATED PRIOR QUERIES (not authoritative):\n" + "\n".join(prior_lines) if prior_lines else None,
             f"RELATED WORK:\n" + "\n".join(work_lines) if work_lines else None,
+            "\n".join(contradiction_lines) if contradiction_lines else None,
             f"WARNINGS:\n" + "\n".join(warnings) if warnings else None,
         ]
     )

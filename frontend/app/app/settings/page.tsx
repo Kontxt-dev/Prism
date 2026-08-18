@@ -20,7 +20,7 @@ function InfoRow({
   if (!value) return null;
   return (
     <div className="flex items-start gap-4 border-b border-line py-4 last:border-0">
-      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-line bg-surface">
+      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-elevated">
         <Icon className="h-3.5 w-3.5 text-ink-muted" />
       </div>
       <div>
@@ -57,8 +57,8 @@ export default function SettingsPage() {
       />
 
       <div className="mt-8 grid gap-5 lg:grid-cols-[1fr_1.5fr]">
-        <div className="card-elevated flex flex-col items-center gap-4 p-6 text-center">
-          <div className="flex h-20 w-20 items-center justify-center rounded-full bg-grad-navy text-[22px] font-semibold text-white shadow-btn ring-4 ring-surface">
+        <div className="card-elevated flex flex-col items-center gap-4 p-6 text-center light-edge">
+          <div className="flex h-20 w-20 items-center justify-center rounded-full bg-grad-brand text-[22px] font-semibold text-white shadow-btn ring-4 ring-surface">
             {initials}
           </div>
           {user?.full_name && (
@@ -87,7 +87,7 @@ export default function SettingsPage() {
             className="card-elevated group flex items-center justify-between gap-4 p-5 transition hover:-translate-y-0.5 hover:shadow-card-hover"
           >
             <div className="flex items-center gap-3">
-              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-grad-sky text-brand">
+              <div className="flex h-11 w-11 items-center justify-center rounded-[10px] bg-grad-sky text-brand">
                 <Plug className="h-5 w-5" strokeWidth={1.75} />
               </div>
               <div>

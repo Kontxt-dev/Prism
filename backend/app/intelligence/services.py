@@ -1357,6 +1357,17 @@ class QueryService:
         classification = plan.classification
         from app.config import settings
         from app.intelligence.query_literals import extract_query_literals
+        from app.intelligence.query_parser import apply_constraints, parse_query_constraints
+
+        constraints = parse_query_constraints(query)
+        corpus_idf: dict[str, float] | None = None
+        if settings.corpus_idf_enabled:
+            try:
+                # Never compute IDF on the request path — index workers refresh it.
+                loaded = self._repo.get_project_idf(pid) or {}
+                corpus_idf = loaded or None
+            except Exception:
+                corpus_idf = None
 
         select_limit = max(limit, 1)
         gen_limit = max(settings.retrieval_gen_limit, select_limit * 8, 80)
@@ -1394,7 +1405,7 @@ class QueryService:
                         limit=channel_limit,
                         repo_filter=f"repo:^{pid}$",
                     )
-                if pin_terms:
+                if pin_terms and hasattr(zoekt_client, "search_literals"):
                     literal_matches = await zoekt_client.search_literals(
                         pin_terms,
                         limit=max(pin_slots * 4, 16),
@@ -1493,6 +1504,9 @@ class QueryService:
             )
         preferred_paths = {r["file_path"] for r in path_rows if r.get("file_path")}
         preferred_paths.update(classification.paths)
+        # Preference terms from user query act as soft path hints.
+        for pref in constraints.preferences:
+            preferred_paths.add(pref)
 
         sparse_rows = []
         if "sparse" not in disabled:
@@ -1570,7 +1584,8 @@ class QueryService:
                 limit=gen_limit,
             )
             fused = hierarchical_boost(fused, preferred_paths=preferred_paths)
-            fused = feature_rerank(fused, query=query, classification=classification)
+            fused = feature_rerank(fused, query=query, classification=classification, corpus_idf=corpus_idf)
+            fused = apply_constraints(fused, constraints)
             from app.intelligence.retrieval import preserve_and_merge_pins
 
             fused = preserve_and_merge_pins(
@@ -1633,7 +1648,8 @@ class QueryService:
 
         if mode == "semantic":
             if semantic_rows:
-                fused = feature_rerank(semantic_rows, query=query, classification=classification)
+                fused = feature_rerank(semantic_rows, query=query, classification=classification, corpus_idf=corpus_idf)
+                fused = apply_constraints(fused, constraints)
                 fused = diversify_hits(fused, limit=select_limit, reserved_pins=pin_slots)
                 return [
                     _format_symbol_hit(row, "semantic", classification.query_class.value)
@@ -1652,7 +1668,8 @@ class QueryService:
                 limit=gen_limit,
             )
             fused = hierarchical_boost(fused, preferred_paths=preferred_paths)
-            fused = feature_rerank(fused, query=query, classification=classification)
+            fused = feature_rerank(fused, query=query, classification=classification, corpus_idf=corpus_idf)
+            fused = apply_constraints(fused, constraints)
             from app.intelligence.retrieval import preserve_and_merge_pins
 
             fused = preserve_and_merge_pins(
@@ -1674,6 +1691,22 @@ class QueryService:
             graph_rows = expand_graph_neighbors(seed_for_graph, neighbor_map=neighbor_map)[
                 :graph_limit
             ]
+            if settings.dependency_aware_enabled:
+                try:
+                    from app.intelligence.dependency_aware import retrieve_dependencies
+
+                    seed_ids = [r["symbol_id"] for r in seed_for_graph if r.get("symbol_id")]
+                    dar_rows = retrieve_dependencies(
+                        self._repo, pid, seed_ids, hops=2, limit=graph_limit
+                    )
+                    # Prefer DAR rows; keep graph expansion as supplement.
+                    seen_dar = {r.get("symbol_id") for r in dar_rows}
+                    graph_rows = dar_rows + [
+                        r for r in graph_rows if r.get("symbol_id") not in seen_dar
+                    ]
+                    graph_rows = graph_rows[:graph_limit]
+                except Exception as exc:
+                    logger.warning("search.dar_failed", error=str(exc))
         for row in graph_rows:
             if row.get("file_path") in file_classes:
                 row["file_class"] = file_classes[row["file_path"]]
@@ -1693,15 +1726,28 @@ class QueryService:
             limit=gen_limit,
         )
         fused = hierarchical_boost(fused, preferred_paths=preferred_paths)
-        fused = feature_rerank(fused, query=query, classification=classification)
-        from app.intelligence.cross_encoder_rerank import cross_encode_rerank
+        fused = feature_rerank(fused, query=query, classification=classification, corpus_idf=corpus_idf)
+        fused = apply_constraints(fused, constraints)
         from app.intelligence.definition_follow import follow_definitions
         from app.intelligence.retrieval import preserve_and_merge_pins
 
-        fused = cross_encode_rerank(fused, query=query, limit=max(select_limit * 8, 80))
+        try:
+            from app.intelligence.neural_rerank import neural_rerank
+
+            fused = neural_rerank(fused, query=query, limit=max(select_limit * 8, 80))
+            fused = apply_constraints(fused, constraints)
+        except Exception as exc:
+            logger.warning("search.neural_rerank_failed", error=str(exc))
+
+        try:
+            from app.intelligence.listwise_rerank import maybe_listwise_rerank
+
+            fused = await maybe_listwise_rerank(fused, query=query, select_limit=select_limit)
+        except Exception as exc:
+            logger.warning("search.listwise_neural_failed", error=str(exc))
 
         # Optional OpenRouter listwise rerank on a bounded shortlist.
-        if settings.retrieval_listwise_enabled:
+        if settings.retrieval_listwise_enabled and not settings.listwise_neural_enabled:
             try:
                 gateway = get_llm_gateway()
                 if gateway is not None and getattr(gateway, "is_configured", lambda: False)():
@@ -1762,8 +1808,16 @@ class QueryService:
                 secondary.extend(self._repo.search_fts(pid, expansion, limit=8))
             if secondary:
                 fused = merge_iterative_hits(fused, secondary, limit=select_limit * 2)
-                fused = feature_rerank(fused, query=query, classification=classification)
-                fused = cross_encode_rerank(fused, query=query, limit=max(select_limit * 3, 30))
+                fused = feature_rerank(
+                    fused, query=query, classification=classification, corpus_idf=corpus_idf
+                )
+                try:
+                    from app.intelligence.neural_rerank import neural_rerank as _nr
+
+                    fused = _nr(fused, query=query, limit=max(select_limit * 3, 30))
+                except Exception as exc:
+                    logger.warning("search.iterative_neural_failed", error=str(exc))
+                fused = apply_constraints(fused, constraints)
                 fused = preserve_and_merge_pins(
                     fused, literal_pin_rows, limit=select_limit, pin_slots=pin_slots
                 )

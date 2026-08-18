@@ -1595,6 +1595,64 @@ class IntelligenceRepository:
                 (max(0, settings.summary_cache_max_entries),),
             )
 
+    def get_project_idf(self, project_id: str) -> dict[str, float]:
+        try:
+            rows = self._store.fetchall(
+                "SELECT term, idf FROM project_idf WHERE project_id = ?",
+                (project_id,),
+            )
+        except Exception:
+            # Table may not exist until schema migrate / first store init.
+            return {}
+        return {str(r["term"]): float(r["idf"]) for r in rows}
+
+    def set_project_idf(self, project_id: str, idf: dict[str, float]) -> None:
+        if not idf:
+            return
+        try:
+            with self._store.connection() as conn:
+                # Ensure table exists for older intelligence.db files.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS project_idf (
+                        project_id TEXT NOT NULL,
+                        term TEXT NOT NULL,
+                        idf REAL NOT NULL,
+                        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                        PRIMARY KEY (project_id, term)
+                    )
+                    """
+                )
+                conn.execute("DELETE FROM project_idf WHERE project_id = ?", (project_id,))
+                for term, weight in idf.items():
+                    conn.execute(
+                        """
+                        INSERT INTO project_idf (project_id, term, idf)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(project_id, term) DO UPDATE SET
+                            idf = excluded.idf,
+                            updated_at = datetime('now')
+                        """,
+                        (project_id, term, float(weight)),
+                    )
+        except Exception:
+            return
+
+    def path_exists(self, project_id: str, path: str) -> bool:
+        needle = (path or "").replace("\\", "/").lstrip("./")
+        if not needle:
+            return False
+        row = self._store.fetchone(
+            """
+            SELECT 1 FROM files
+            WHERE project_id = ? AND status = 'active'
+              AND (file_path = ? OR file_path LIKE ?)
+            LIMIT 1
+            """,
+            (project_id, needle, f"%/{needle}"),
+        )
+        return row is not None
+
     def update_symbol_vector_state(
         self, project_id: str, symbol_id_value: str, *, embed_text_hash: str, status: str
     ) -> None:

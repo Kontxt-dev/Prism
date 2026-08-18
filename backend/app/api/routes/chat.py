@@ -50,6 +50,7 @@ def _conversation_payload(conversation: ChatConversation) -> dict[str, Any]:
         "mode": conversation.mode,
         "title": conversation.title,
         "canvas_content": conversation.canvas_content,
+        "pinned_work_keys": conversation.pinned_work_keys,
         "created_at": conversation.created_at.isoformat() if conversation.created_at else None,
         "updated_at": conversation.updated_at.isoformat() if conversation.updated_at else None,
     }

@@ -48,6 +48,33 @@ _ISSUE_FIELDS = [
 ]
 
 
+async def _jira_request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    max_retries: int = 3,
+) -> httpx.Response:
+    """HTTP helper with 429 Retry-After backoff."""
+    import asyncio
+
+    last: httpx.Response | None = None
+    for attempt in range(max_retries):
+        if method.upper() == "GET":
+            last = await client.get(url, headers=headers, params=params)
+        else:
+            last = await client.post(url, headers=headers, params=params, json=json_body)
+        if last.status_code != 429:
+            return last
+        retry_after = int(last.headers.get("Retry-After", 2 ** attempt))
+        await asyncio.sleep(min(retry_after, 60))
+    assert last is not None
+    return last
+
+
 class JiraService:
     provider = "jira"
 
@@ -290,14 +317,17 @@ class JiraService:
                 payload: dict[str, Any] = {
                     "jql": jql,
                     "maxResults": max_results,
-                    "fields": _ISSUE_FIELDS,
+                    "fields": list(_ISSUE_FIELDS)
+                    + ([sprint_field_id] if sprint_field_id else []),
                 }
                 if next_page_token:
                     payload["nextPageToken"] = next_page_token
-                resp = await client.post(
+                resp = await _jira_request(
+                    client,
+                    "POST",
                     api_url,
-                    json=payload,
                     headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                    json_body=payload,
                 )
                 if resp.status_code >= 300:
                     raise ValidationError(f"Jira search failed: {resp.text[:200]}")
@@ -421,14 +451,28 @@ class JiraService:
         issue_key: str,
     ) -> dict[str, Any]:
         url = f"https://api.atlassian.com/ex/jira/{cloud_id}/rest/api/3/issue/{issue_key}/changelog"
-        resp = await client.get(
-            url,
-            params={"maxResults": 50},
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        )
-        if resp.status_code >= 300:
-            return {}
-        return resp.json()
+        start_at = 0
+        max_results = 100
+        all_values: list[dict[str, Any]] = []
+        while True:
+            resp = await _jira_request(
+                client,
+                "GET",
+                url,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                params={"maxResults": max_results, "startAt": start_at},
+            )
+            if resp.status_code >= 300:
+                break
+            data = resp.json()
+            batch = data.get("values") or []
+            all_values.extend(batch)
+            if len(batch) < max_results:
+                break
+            start_at += max_results
+            if start_at > 1000:
+                break
+        return {"values": all_values}
 
     async def _fetch_all_comments(
         self,

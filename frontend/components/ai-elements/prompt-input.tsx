@@ -57,15 +57,19 @@ export type PromptInputSubmitProps = ComponentProps<typeof Button> & {
 };
 
 export const PromptInputSubmit = ({ status, className, children, ...props }: PromptInputSubmitProps) => {
-  const isGenerating = status === "submitted" || status === "streaming";
-
   let icon = <CornerDownLeft className="h-4 w-4" />;
   if (status === "submitted") icon = <Loader2 className="h-4 w-4 animate-spin" />;
   else if (status === "streaming") icon = <Square className="h-4 w-4" />;
   else if (status === "error") icon = <X className="h-4 w-4" />;
 
   return (
-    <Button type="submit" variant="primary" size="md" className={className} {...props}>
+    <Button
+      type="submit"
+      variant="primary"
+      size="md"
+      className={className}
+      {...props}
+    >
       {children ?? (
         <>
           {icon}

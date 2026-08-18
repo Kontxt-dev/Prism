@@ -8,19 +8,22 @@ import { type ComponentProps, type HTMLAttributes, memo } from "react";
 import { Streamdown } from "streamdown";
 import { cn } from "@/lib/utils";
 
-export type MessageProps = HTMLAttributes<HTMLDivElement> & {
+export type MessageProps = {
   from: UIMessage["role"];
+  className?: string;
+  children?: React.ReactNode;
 };
 
-export const Message = ({ className, from, ...props }: MessageProps) => (
+export const Message = ({ className, from, children }: MessageProps) => (
   <div
     className={cn(
       "group flex w-full max-w-[95%] flex-col gap-2",
       from === "user" ? "is-user ml-auto justify-end" : "is-assistant",
       className,
     )}
-    {...props}
-  />
+  >
+    {children}
+  </div>
 );
 
 export type MessageContentProps = HTMLAttributes<HTMLDivElement>;
@@ -29,8 +32,8 @@ export const MessageContent = ({ children, className, ...props }: MessageContent
   <div
     className={cn(
       "flex w-fit min-w-0 max-w-full flex-col gap-2 overflow-hidden text-[13.5px] leading-relaxed tracking-[-0.011em]",
-      "group-[.is-user]:ml-auto group-[.is-user]:rounded-2xl group-[.is-user]:bg-brand group-[.is-user]:px-4 group-[.is-user]:py-2.5 group-[.is-user]:text-white group-[.is-user]:shadow-btn",
-      "group-[.is-assistant]:w-full group-[.is-assistant]:text-ink",
+      "group-[.is-user]:ml-auto group-[.is-user]:rounded-[12px] group-[.is-user]:bg-brand group-[.is-user]:px-4 group-[.is-user]:py-2.5 group-[.is-user]:text-white group-[.is-user]:shadow-btn",
+      "group-[.is-assistant]:w-full group-[.is-assistant]:rounded-[12px] group-[.is-assistant]:border group-[.is-assistant]:border-line group-[.is-assistant]:bg-surface group-[.is-assistant]:px-4 group-[.is-assistant]:py-3 group-[.is-assistant]:text-ink group-[.is-assistant]:shadow-card",
       className,
     )}
     {...props}

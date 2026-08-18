@@ -32,6 +32,14 @@ class ValidationError(DomainError):
         super().__init__(message, code="validation_error")
 
 
+class AnchorAmbiguousError(ValidationError):
+    """Raised when work anchor resolution has multiple ambiguous matches."""
+
+    def __init__(self, message: str, candidates: list[dict] | None = None) -> None:
+        super().__init__(message)
+        self.candidates = candidates or []
+
+
 class RateLimitError(DomainError):
     def __init__(
         self,

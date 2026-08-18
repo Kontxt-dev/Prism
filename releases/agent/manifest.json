@@ -1,13 +1,13 @@
 {
-    "released_at":  "2026-07-19",
+    "released_at":  "2026-08-14",
     "version":  "1.0.0",
     "artifacts":  [
                       {
-                          "size_bytes":  5891675,
+                          "size_bytes":  5896929,
                           "arch":  "amd64",
                           "platform":  "windows-amd64",
                           "filename":  "PrismAgent-1.0.0-windows-amd64.zip",
-                          "sha256":  "fa172795fa22323460888d8612e0251741ba4e7c0f44d0dc6550b8fa24669360"
+                          "sha256":  "aa0436082851d6afc53e33a07c425cbe6e3a9cb2975ea06ee3d15806f45acf9e"
                       }
                   ],
     "notes":  "Prism Agent desktop app for local code indexing."
