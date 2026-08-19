@@ -14,6 +14,7 @@ logger = get_logger(__name__)
 
 COLLECTION = "prism_symbols"
 CHAT_MEMORY_COLLECTION = "prism_chat_memory"
+CONNECTOR_COLLECTION = "prism_work"
 
 
 class VectorStore:
@@ -202,6 +203,7 @@ class VectorStore:
 
 _vector_store: VectorStore | None = None
 _chat_memory_vector_store: VectorStore | None = None
+_connector_vector_store: VectorStore | None = None
 
 
 def init_vector_store() -> VectorStore | None:
@@ -256,3 +258,33 @@ def close_chat_memory_vector_store() -> None:
 def close_vector_store() -> None:
     global _vector_store
     _vector_store = None
+
+
+def init_connector_vector_store() -> VectorStore | None:
+    global _connector_vector_store
+    if not settings.qdrant_enabled:
+        _connector_vector_store = None
+        return None
+    from app.intelligence.embedder import get_connector_embed_dimension
+
+    try:
+        client = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key or None)
+        _connector_vector_store = VectorStore(
+            client,
+            collection_prefix=CONNECTOR_COLLECTION,
+            dimension=get_connector_embed_dimension(),
+        )
+        return _connector_vector_store
+    except EmbeddingUnavailable as exc:
+        logger.error("qdrant.connector_embedder_unavailable", error=str(exc))
+        _connector_vector_store = None
+        return None
+
+
+def get_connector_vector_store() -> VectorStore | None:
+    return _connector_vector_store
+
+
+def close_connector_vector_store() -> None:
+    global _connector_vector_store
+    _connector_vector_store = None
