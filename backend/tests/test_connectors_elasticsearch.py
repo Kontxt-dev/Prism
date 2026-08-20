@@ -288,13 +288,12 @@ async def test_event_resolver_builds_capped_search_and_live_hits() -> None:
         ]
 
     with patch.object(ElasticsearchService, "search", fake_search):
-        with patch.object(EventResolver, "_warm_digests", AsyncMock()):
-            result = await resolver.resolve(
-                project_id,
-                user_id=user_id,
-                query="checkout 500 last hour",
-                warm_cache=False,
-            )
+        result = await resolver.resolve(
+            project_id,
+            user_id=user_id,
+            query="checkout 500 last hour",
+            warm_cache=False,
+        )
 
     hits = result["hits"]
     assert result["status"] == "ok"
@@ -348,7 +347,7 @@ async def test_event_resolver_falls_back_to_stale_cache() -> None:
     async def boom(*args, **kwargs):
         raise RuntimeError("cluster down")
 
-    with patch.object(EventResolver, "_live_search", boom):
+    with patch.object(EventResolver, "_live_search_es", boom):
         result = await resolver.resolve(project_id, user_id=user_id, query="why errors in logs")
 
     hits = result["hits"]
@@ -615,7 +614,7 @@ async def test_resolve_empty_search_status() -> None:
     async def empty_search(*args, **kwargs):
         return []
 
-    with patch.object(EventResolver, "_live_search", empty_search):
+    with patch.object(EventResolver, "_live_search_es", empty_search):
         result = await resolver.resolve(
             project_id, user_id=user_id, query="why did update fail in the logs recently"
         )
@@ -647,7 +646,7 @@ async def test_resolve_live_failed_without_cache() -> None:
     async def boom(*args, **kwargs):
         raise RuntimeError("connection refused")
 
-    with patch.object(EventResolver, "_live_search", boom):
+    with patch.object(EventResolver, "_live_search_es", boom):
         result = await resolver.resolve(project_id, user_id=user_id, query="errors in logs")
     assert result["status"] == "live_failed"
     assert "connection refused" in (result.get("error") or "")
@@ -689,13 +688,12 @@ async def test_resolve_fail_query_skips_level_filter_without_binding_min_level()
         ]
 
     with patch.object(ElasticsearchService, "search", fake_search):
-        with patch.object(EventResolver, "_warm_digests", AsyncMock()):
-            result = await resolver.resolve(
-                project_id,
-                user_id=user_id,
-                query="why did update task fail in the logs recently",
-                warm_cache=False,
-            )
+        result = await resolver.resolve(
+            project_id,
+            user_id=user_id,
+            query="why did update task fail in the logs recently",
+            warm_cache=False,
+        )
     assert result["status"] == "ok"
     filters = captured["query_dsl"]["query"]["bool"]["filter"]
     # Only time range filter — no level filter

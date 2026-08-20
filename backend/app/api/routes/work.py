@@ -33,6 +33,8 @@ from app.work.adapters.jira.webhooks import JiraWebhookHandler
 from app.work.adapters.notion.service import NotionService
 from app.work.adapters.notion.webhooks import NotionWebhookHandler
 from app.work.adapters.notion.normalizer import NotionNormalizer
+from app.work.adapters.splunk.normalizer import DEFAULT_FIELD_MAP as SPLUNK_DEFAULT_FIELD_MAP
+from app.work.adapters.splunk.service import SplunkService
 from app.work.binding_service import BindingService
 from app.work.adapters.elasticsearch.normalizer import DEFAULT_FIELD_MAP
 from app.work.feedback import FeedbackFlywheel
@@ -58,6 +60,7 @@ def _binding_service(session: AsyncSession = Depends(get_db)) -> BindingService:
         notion_service=NotionService(oauth),
         linear_service=LinearService(oauth),
         elasticsearch_service=ElasticsearchService(oauth),
+        splunk_service=SplunkService(oauth),
         sync_jobs=SyncJobRepository(session),
     )
 
@@ -92,6 +95,15 @@ async def create_project_binding(
                 "field_map": field_map,
                 "kibana_url": body.kibana_url or body.site_url,
                 "min_level": body.min_level or field_map.get("min_level") or "error",
+            }
+        )
+    elif body.provider == "splunk":
+        field_map = {**SPLUNK_DEFAULT_FIELD_MAP, **(body.field_map or {})}
+        external_meta.update(
+            {
+                "field_map": field_map,
+                "sourcetype": body.sourcetype,
+                "splunk_web_url": body.site_url,
             }
         )
     binding = await binding_service.create_binding(

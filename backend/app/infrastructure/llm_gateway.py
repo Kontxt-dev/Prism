@@ -1418,11 +1418,14 @@ class LLMGateway:
         self,
         query: str,
         *,
-        has_es_binding: bool = False,
+        has_log_binding: bool = False,
+        has_es_binding: bool | None = None,
         has_ticket_binding: bool = False,
         timeout_sec: float | None = None,
     ) -> dict[str, Any] | None:
         """Cheap structured intent for classify-with-clarification."""
+        if has_es_binding is not None:
+            has_log_binding = has_log_binding or has_es_binding
         if not self.is_configured():
             return None
         prompt = (
@@ -1441,9 +1444,9 @@ class LLMGateway:
             "}\n"
             "Rules: action=clarify ONLY when the user's goal is ambiguous "
             "(e.g. explain vs implement). If the goal is clearly debug/failure, "
-            "action=proceed and set needs_logs=true when Elasticsearch may help. "
+            "action=proceed and set needs_logs=true when Elasticsearch or Splunk may help. "
             "Do not ask code-vs-logs questions when goal is already debug.\n"
-            f"has_es_binding={has_es_binding} has_ticket_binding={has_ticket_binding}\n"
+            f"has_log_binding={has_log_binding} has_ticket_binding={has_ticket_binding}\n"
             f"Query: {query}"
         )
         model, api_key = self._retrieval_config()

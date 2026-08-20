@@ -30,6 +30,7 @@ from app.services.user_service import UserService
 from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.splunk.service import SplunkService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _device_bearer = HTTPBearer(auto_error=False)
@@ -92,12 +93,19 @@ def get_elasticsearch_service(
     return ElasticsearchService(oauth_repository)
 
 
+def get_splunk_service(
+    oauth_repository: OAuthConnectionRepository = Depends(get_oauth_connection_repository),
+) -> SplunkService:
+    return SplunkService(oauth_repository)
+
+
 def get_connector_service(
     github_service: GitHubService = Depends(get_github_service),
     jira_service: JiraService = Depends(get_jira_service),
     notion_service: NotionService = Depends(get_notion_service),
     linear_service=Depends(get_linear_service),
     elasticsearch_service: ElasticsearchService = Depends(get_elasticsearch_service),
+    splunk_service: SplunkService = Depends(get_splunk_service),
     project_repository: ProjectRepository = Depends(get_project_repository),
     extension_device_repository: ExtensionDeviceRepository = Depends(get_extension_device_repository),
 ) -> ConnectorService:
@@ -107,6 +115,7 @@ def get_connector_service(
         notion_service=notion_service,
         linear_service=linear_service,
         elasticsearch_service=elasticsearch_service,
+        splunk_service=splunk_service,
         project_repository=project_repository,
         extension_device_repository=extension_device_repository,
     )

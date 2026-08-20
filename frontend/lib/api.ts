@@ -941,6 +941,62 @@ export async function listElasticsearchIndices(
   return parseResponse<ElasticsearchIndex[]>(res);
 }
 
+export interface SplunkIndex {
+  name: string;
+  docs: number;
+  datatype?: string | null;
+  timestamp_field?: string | null;
+}
+
+export interface SplunkConnectResult {
+  provider: string;
+  connected: boolean;
+  login?: string | null;
+  instance_identity?: string | null;
+}
+
+export async function testSplunk(
+  accessToken: string,
+  payload: { url: string; token: string; verify_tls?: boolean },
+): Promise<{ ok: boolean; server_name?: string | null; version?: string | null }> {
+  const res = await fetch(apiUrl("/api/v1/connectors/splunk/test"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse(res);
+}
+
+export async function connectSplunk(
+  accessToken: string,
+  payload: { url: string; token: string; verify_tls?: boolean },
+): Promise<SplunkConnectResult> {
+  const res = await fetch(apiUrl("/api/v1/connectors/splunk"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<SplunkConnectResult>(res);
+}
+
+export async function disconnectSplunk(accessToken: string): Promise<void> {
+  const res = await fetch(apiUrl("/api/v1/connectors/splunk"), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function listSplunkIndexes(accessToken: string): Promise<SplunkIndex[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/splunk/indexes"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<SplunkIndex[]>(res);
+}
+
 export async function listProjectBindings(
   accessToken: string,
   projectId: string,
@@ -966,6 +1022,7 @@ export async function createProjectBinding(
     field_map?: Record<string, string>;
     kibana_url?: string;
     min_level?: string;
+    sourcetype?: string;
   },
 ): Promise<ProjectBinding> {
   const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/bindings`), {

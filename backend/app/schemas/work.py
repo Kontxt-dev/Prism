@@ -50,10 +50,11 @@ class CreateProjectBindingRequest(BaseModel):
     # Optional provider-specific metadata (e.g. Notion work database IDs).
     external_meta: dict[str, Any] | None = None
     notion_work_databases: list[str] | None = None
-    # Elasticsearch field map (and other provider-specific meta).
+    # Elasticsearch / Splunk field map (and other provider-specific meta).
     field_map: dict[str, Any] | None = None
     kibana_url: str | None = Field(default=None, max_length=512)
     min_level: str | None = Field(default=None, max_length=32)
+    sourcetype: str | None = Field(default=None, max_length=128)
 
 
 class NotionDatabaseItem(BaseModel):

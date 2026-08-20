@@ -14,6 +14,7 @@ import {
   disconnectJira,
   disconnectLinear,
   disconnectNotion,
+  disconnectSplunk,
   formatApiError,
   getGitHubAuthorizeUrl,
   getJiraAuthorizeUrl,
@@ -76,6 +77,11 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
     label: "Elasticsearch",
     blurb: "Query application logs for incident context; digests cache when the cluster is down.",
     logo: "/connectors/elasticsearch.svg",
+  },
+  splunk: {
+    label: "Splunk",
+    blurb: "Search live Splunk indexes for incident context; digests cache when Splunk is down.",
+    logo: "/connectors/splunk.svg",
   },
   linear: {
     label: "Linear",
@@ -616,6 +622,19 @@ export default function ConnectionsPage() {
     }
   };
 
+  const disconnectSplunkAccount = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      await disconnectSplunk(accessToken);
+      await load();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const activeMeta =
     active === "agent"
       ? tiles.agentTile
@@ -944,6 +963,52 @@ export default function ConnectionsPage() {
                             variant="ghost"
                             size="sm"
                             onClick={() => void disconnectElasticsearchAccount()}
+                            disabled={busy}
+                          >
+                            Disconnect
+                          </Button>
+                        </div>
+                      )}
+                        </>
+                      )}
+                    </div>
+                  ) : active === "splunk" && activeConnector ? (
+                    <div className="space-y-4">
+                      {activeConnector.connected && !isAdmin ? (
+                        <p className="rounded-lg border border-line bg-elevated px-4 py-3 text-[13px] text-ink-soft">
+                          Connected by your team admin · Ready to use
+                        </p>
+                      ) : (
+                        <>
+                      {!activeConnector.connected && (
+                        <div className="space-y-3">
+                          <p className="text-[13px] text-ink-muted">
+                            Connect with your Splunk management URL and token. Bind an index from the
+                            manage page so Prism can query logs for incidents.
+                          </p>
+                          <Link
+                            href="/app/connections/splunk"
+                            className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                          >
+                            Connect Splunk
+                          </Link>
+                        </div>
+                      )}
+                      {activeConnector.connected && (
+                        <div className="flex flex-wrap gap-2">
+                          {activeConnector.login && (
+                            <span className="badge-muted">{activeConnector.login}</span>
+                          )}
+                          <Link
+                            href="/app/connections/splunk"
+                            className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                          >
+                            Manage indexes
+                          </Link>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => void disconnectSplunkAccount()}
                             disabled={busy}
                           >
                             Disconnect

@@ -1137,7 +1137,7 @@ def _pending_intent_from_messages(messages: list[ChatMessage]) -> dict[str, Any]
 
 
 async def _project_binding_flags(db: Any, project_id: UUID) -> tuple[bool, bool]:
-    has_es = False
+    has_log = False
     has_ticket = False
     try:
         from app.core.enums import WorkProvider
@@ -1148,8 +1148,11 @@ async def _project_binding_flags(db: Any, project_id: UUID) -> tuple[bool, bool]
             if not getattr(binding, "is_active", True):
                 continue
             provider = getattr(binding, "provider", "") or ""
-            if provider == WorkProvider.ELASTICSEARCH.value:
-                has_es = True
+            if provider in {
+                WorkProvider.ELASTICSEARCH.value,
+                WorkProvider.SPLUNK.value,
+            }:
+                has_log = True
             elif provider in {
                 WorkProvider.JIRA.value,
                 WorkProvider.NOTION.value,
@@ -1158,7 +1161,7 @@ async def _project_binding_flags(db: Any, project_id: UUID) -> tuple[bool, bool]
                 has_ticket = True
     except Exception as exc:
         logger.warning("chat.binding_probe_failed", error=str(exc))
-    return has_es, has_ticket
+    return has_log, has_ticket
 
 
 class _TitleEmitter:
@@ -2293,10 +2296,10 @@ class ChatService:
             if original:
                 effective_query = f"{original}\nUser clarification: {user_text.strip()}"
 
-        has_es, has_ticket = await _project_binding_flags(self._db, project.id)
+        has_log, has_ticket = await _project_binding_flags(self._db, project.id)
         intent = await plan_intent(
             effective_query,
-            has_es_binding=has_es,
+            has_log_binding=has_log,
             has_ticket_binding=has_ticket,
         )
         search_query_default = effective_query

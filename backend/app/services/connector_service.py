@@ -13,6 +13,7 @@ from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.linear.service import LinearService
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.splunk.service import SplunkService
 
 logger = get_logger(__name__)
 
@@ -28,12 +29,14 @@ class ConnectorService:
         notion_service: NotionService | None = None,
         linear_service: LinearService | None = None,
         elasticsearch_service: ElasticsearchService | None = None,
+        splunk_service: SplunkService | None = None,
     ) -> None:
         self._github = github_service
         self._jira = jira_service
         self._notion = notion_service
         self._linear = linear_service
         self._elasticsearch = elasticsearch_service
+        self._splunk = splunk_service
         self._projects = project_repository
         self._extension_devices = extension_device_repository
 
@@ -108,6 +111,18 @@ class ConnectorService:
             "scopes": None,
         }
 
+    async def splunk_status(self, user_id: UUID) -> dict:
+        if self._splunk is None:
+            return {"provider": "splunk", "configured": False, "connected": False}
+        conn = await self._splunk.get_connection(user_id)
+        return {
+            "provider": "splunk",
+            "configured": self._splunk.is_configured(),
+            "connected": conn is not None,
+            "login": conn.external_login if conn else None,
+            "scopes": None,
+        }
+
     async def linear_status(self, user_id: UUID) -> dict:
         if self._linear is None:
             return {"provider": "linear", "configured": False, "connected": False}
@@ -128,6 +143,7 @@ class ConnectorService:
         jira = await self.jira_status(user_id)
         notion = await self.notion_status(user_id)
         elasticsearch = await self.elasticsearch_status(user_id)
+        splunk = await self.splunk_status(user_id)
         linear = await self.linear_status(user_id)
         return [
             github,
@@ -137,6 +153,7 @@ class ConnectorService:
             jira,
             notion,
             elasticsearch,
+            splunk,
             linear,
             {"provider": "sentry", "configured": False, "connected": False},
             {"provider": "cursor", "configured": False, "connected": False},

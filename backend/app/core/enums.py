@@ -151,3 +151,4 @@ class WorkProvider(StrEnum):
     LINEAR = "linear"
     NOTION = "notion"
     ELASTICSEARCH = "elasticsearch"
+    SPLUNK = "splunk"

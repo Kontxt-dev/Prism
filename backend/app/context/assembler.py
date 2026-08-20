@@ -314,7 +314,7 @@ class ContextAssembler:
             except Exception as exc:
                 logger.warning("assembler.work_resolve_failed", error=str(exc))
 
-        has_es_binding = False
+        has_log_binding = False
         has_ticket_binding = False
         if db_session is not None and include_work:
             try:
@@ -326,8 +326,11 @@ class ContextAssembler:
                     if not getattr(binding, "is_active", True):
                         continue
                     provider = getattr(binding, "provider", "") or ""
-                    if provider == WorkProvider.ELASTICSEARCH.value:
-                        has_es_binding = True
+                    if provider in {
+                        WorkProvider.ELASTICSEARCH.value,
+                        WorkProvider.SPLUNK.value,
+                    }:
+                        has_log_binding = True
                     elif provider in {
                         WorkProvider.JIRA.value,
                         WorkProvider.NOTION.value,
@@ -341,7 +344,7 @@ class ContextAssembler:
 
         intent = await plan_intent(
             query,
-            has_es_binding=has_es_binding,
+            has_log_binding=has_log_binding,
             has_ticket_binding=has_ticket_binding,
         )
 
@@ -637,6 +640,7 @@ class ContextAssembler:
                     "time_gte": resolved.get("time_gte"),
                     "query_terms": resolved.get("query_terms"),
                     "error": resolved.get("error"),
+                    "providers": resolved.get("providers") or [],
                 }
                 trace["event_resolver"] = er_trace
                 if log_hits:
@@ -649,30 +653,30 @@ class ContextAssembler:
                 else:
                     trace["event_resolver_hits"] = 0
                     reason = status
-                    index_hint = resolved.get("index_pattern") or "fastapi-todo-logs"
+                    index_hint = resolved.get("index_pattern") or "your-log-index"
                     if status == "no_binding":
                         msg = (
-                            "Elasticsearch logs requested but unavailable (no_binding). "
-                            "Connect Elasticsearch and bind an index "
+                            "Application logs requested but unavailable (no_binding). "
+                            "Connect Elasticsearch or Splunk and bind an index "
                             f"(e.g. {index_hint}) to this project."
                         )
                     elif status == "live_failed":
                         err = resolved.get("error") or "unknown error"
                         msg = (
-                            f"Elasticsearch logs requested but unavailable (live_failed: {err}). "
-                            "Check cluster URL/API key and Docker host networking."
+                            f"Application logs requested but unavailable (live_failed: {err}). "
+                            "Check connector URL/credentials and Docker host networking."
                         )
                     elif status == "empty_search":
                         msg = (
-                            "Elasticsearch logs requested but unavailable (empty_search). "
+                            "Application logs requested but unavailable (empty_search). "
                             f"Index={index_hint}, window={resolved.get('time_gte')}, "
                             f"terms={resolved.get('query_terms')}. "
                             "Widen the time range or verify documents exist in the bound index."
                         )
                     else:
                         msg = (
-                            f"Elasticsearch logs requested but unavailable ({reason}). "
-                            "Bind an index or check connectivity."
+                            f"Application logs requested but unavailable ({reason}). "
+                            "Bind an Elasticsearch or Splunk index or check connectivity."
                         )
                     event_warnings.append(msg)
             except Exception as exc:
@@ -683,7 +687,7 @@ class ContextAssembler:
                     "error": str(exc),
                 }
                 event_warnings.append(
-                    f"Elasticsearch logs requested but unavailable (live_failed: {exc})."
+                    f"Application logs requested but unavailable (live_failed: {exc})."
                 )
 
         if about_project_setup or prefer_scaffold:

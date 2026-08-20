@@ -70,3 +70,35 @@ class ElasticsearchConnectResponse(BaseModel):
     connected: bool = True
     login: str | None = None
     cluster_identity: str | None = None
+
+
+class SplunkConnectRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=512)
+    token: str = Field(..., min_length=1, max_length=4096)
+    verify_tls: bool = True
+
+
+class SplunkTestRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=512)
+    token: str = Field(..., min_length=1, max_length=4096)
+    verify_tls: bool = True
+
+
+class SplunkTestResponse(BaseModel):
+    ok: bool = True
+    server_name: str | None = None
+    version: str | None = None
+
+
+class SplunkIndexItem(BaseModel):
+    name: str
+    docs: int = 0
+    datatype: str | None = None
+    timestamp_field: str | None = None
+
+
+class SplunkConnectResponse(BaseModel):
+    provider: str = "splunk"
+    connected: bool = True
+    login: str | None = None
+    instance_identity: str | None = None

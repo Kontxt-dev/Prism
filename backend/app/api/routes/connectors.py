@@ -19,6 +19,7 @@ from app.api.intelligence_dependencies import (
     get_linear_service,
     get_notion_service,
     get_project_service,
+    get_splunk_service,
 )
 from app.config import settings
 from app.core.paths import normalize_agent_host_path
@@ -34,6 +35,11 @@ from app.schemas.connectors import (
     GitHubConnectRequest,
     GitHubRepoItem,
     LinkAgentRequest,
+    SplunkConnectRequest,
+    SplunkConnectResponse,
+    SplunkIndexItem,
+    SplunkTestRequest,
+    SplunkTestResponse,
 )
 from app.schemas.work import (
     JiraAuthorizeResponse,
@@ -53,6 +59,7 @@ from app.tasks.github_tasks import schedule_github_index
 from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.splunk.service import SplunkService
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/connectors", tags=["connectors"])
@@ -396,3 +403,70 @@ async def elasticsearch_disconnect(
     elasticsearch_service: ElasticsearchService = Depends(get_elasticsearch_service),
 ) -> None:
     await elasticsearch_service.disconnect(current_user.id)
+
+
+@router.post("/splunk/test", response_model=SplunkTestResponse)
+async def splunk_test(
+    body: SplunkTestRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    splunk_service: SplunkService = Depends(get_splunk_service),
+) -> SplunkTestResponse:
+    _ = current_user
+    info = await splunk_service.ping(
+        url=body.url, token=body.token, verify_tls=body.verify_tls
+    )
+    return SplunkTestResponse(
+        ok=True,
+        server_name=info.get("server_name"),
+        version=info.get("version"),
+    )
+
+
+@router.post(
+    "/splunk",
+    response_model=SplunkConnectResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def splunk_connect(
+    body: SplunkConnectRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    splunk_service: SplunkService = Depends(get_splunk_service),
+    session: AsyncSession = Depends(get_db),
+) -> SplunkConnectResponse:
+    conn = await splunk_service.connect(
+        user_id=current_user.id,
+        url=body.url,
+        token=body.token,
+        verify_tls=body.verify_tls,
+    )
+    await session.commit()
+    return SplunkConnectResponse(
+        connected=True,
+        login=conn.external_login,
+        instance_identity=conn.provider_account_id,
+    )
+
+
+@router.get("/splunk/indexes", response_model=list[SplunkIndexItem])
+async def splunk_list_indexes(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    splunk_service: SplunkService = Depends(get_splunk_service),
+) -> list[SplunkIndexItem]:
+    rows = await splunk_service.list_indexes(current_user.id)
+    return [SplunkIndexItem(**row) for row in rows]
+
+
+@router.delete("/splunk", status_code=status.HTTP_204_NO_CONTENT)
+async def splunk_disconnect(
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    splunk_service: SplunkService = Depends(get_splunk_service),
+) -> None:
+    await splunk_service.disconnect(current_user.id)

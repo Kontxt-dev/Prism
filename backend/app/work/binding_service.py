@@ -18,6 +18,7 @@ from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.linear.service import LinearService
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.splunk.service import SplunkService
 from app.work.sync_orchestrator import SyncOrchestrator
 
 WORK_SYNC_QUEUE = "work:sync:queue"
@@ -35,6 +36,7 @@ class BindingService:
         notion_service: NotionService | None = None,
         linear_service: LinearService | None = None,
         elasticsearch_service: ElasticsearchService | None = None,
+        splunk_service: SplunkService | None = None,
     ) -> None:
         self._session = session
         self._bindings = binding_repo
@@ -43,6 +45,7 @@ class BindingService:
         self._notion = notion_service
         self._linear = linear_service
         self._elasticsearch = elasticsearch_service
+        self._splunk = splunk_service
         self._sync_jobs = sync_jobs
 
     async def create_binding(
@@ -127,6 +130,8 @@ class BindingService:
                 await self._sync_linear_binding(binding, cold=cold)
             elif binding.provider == WorkProvider.ELASTICSEARCH.value:
                 await self._sync_elasticsearch_binding(binding, cold=cold)
+            elif binding.provider == WorkProvider.SPLUNK.value:
+                await self._sync_splunk_binding(binding, cold=cold)
             else:
                 raise ValidationError(f"Unsupported provider: {binding.provider}")
 
@@ -268,6 +273,42 @@ class BindingService:
             field_map=field_map,
             index_pattern=binding.external_resource_id,
             kibana_url=kibana_url,
+            cap=50,
+        )
+        orchestrator = SyncOrchestrator(self._session)
+        await orchestrator.persist_normalized_entities(
+            binding, digests, reconcile_tombstones=True
+        )
+        binding.sync_cursor = datetime.now(UTC).isoformat()
+        binding.sync_status = SyncStatus.READY.value
+        binding.last_synced_at = datetime.now(UTC)
+        binding.last_error = None
+        await self._session.flush()
+
+    async def _sync_splunk_binding(self, binding: ProjectBinding, *, cold: bool) -> None:
+        """Refresh error-signature digests from Splunk (not raw event streams)."""
+        _ = cold
+        if self._splunk is None:
+            from app.repositories.oauth_connection_repository import OAuthConnectionRepository
+
+            self._splunk = SplunkService(OAuthConnectionRepository(self._session))
+
+        meta = dict(binding.external_meta_json or {})
+        field_map = dict(meta.get("field_map") or {})
+        sourcetype = meta.get("sourcetype")
+
+        rows = await self._splunk.fetch_error_sample(
+            binding.user_id,
+            index=binding.external_resource_id,
+            sourcetype=sourcetype,
+            size=40,
+        )
+        from app.work.adapters.splunk.signatures import digests_from_raw_results
+
+        digests = digests_from_raw_results(
+            rows,
+            index=binding.external_resource_id,
+            field_map=field_map,
             cap=50,
         )
         orchestrator = SyncOrchestrator(self._session)

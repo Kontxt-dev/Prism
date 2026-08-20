@@ -88,6 +88,7 @@ _TEMPORAL_EVENT_TERMS = {
     "logs",
     "elasticsearch",
     "kibana",
+    "splunk",
     "error",
     "errors",
     "exception",
@@ -126,6 +127,7 @@ _EVENT_CUE_TERMS = {
     "log",
     "elasticsearch",
     "kibana",
+    "splunk",
     "incident",
 }
 

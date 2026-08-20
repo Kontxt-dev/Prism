@@ -88,7 +88,7 @@ _IMPLEMENT_CUES = {"implement", "add", "build", "create", "support", "change", "
 _LOCATE_CUES = {"where", "find", "locate", "which"}
 _COMPARE_CUES = {"compare", "difference", "vs", "versus", "between"}
 _CONFIG_CUES = {"config", "configuration", "env", "setting", "settings", "docker", "compose"}
-_LOG_TERMS = {"log", "logs", "elasticsearch", "kibana", "trace", "tracing"}
+_LOG_TERMS = {"log", "logs", "elasticsearch", "kibana", "splunk", "trace", "tracing"}
 _TICKET_TERMS = {"jira", "ticket", "issue", "notion", "sprint", "epic", "story"}
 _TIME_HINTS = (
     (re.compile(r"\b(last\s+hour|past\s+hour|1h)\b", re.I), "now-1h"),
@@ -140,11 +140,14 @@ def _goal_ambiguity_question(topic: str) -> str:
 def plan_intent_heuristic(
     query: str,
     *,
-    has_es_binding: bool = False,
+    has_log_binding: bool = False,
+    has_es_binding: bool | None = None,
     has_ticket_binding: bool = False,
     clarify_on_goal_ambiguity: bool | None = None,
 ) -> QueryIntent:
     """Deterministic intent plan (no LLM)."""
+    if has_es_binding is not None:
+        has_log_binding = has_log_binding or has_es_binding
     clarify_flag = (
         settings.intent_clarify_on_goal_ambiguity
         if clarify_on_goal_ambiguity is None
@@ -173,7 +176,7 @@ def plan_intent_heuristic(
         return QueryIntent(
             goal=IntentGoal.DEBUG,
             needs_code=True,
-            needs_logs=has_es_binding or wants_logs_explicit,
+            needs_logs=has_log_binding or wants_logs_explicit,
             needs_tickets=bool(wants_tickets and has_ticket_binding),
             entities=entities,
             time_hint=time_hint,
@@ -189,7 +192,7 @@ def plan_intent_heuristic(
         return QueryIntent(
             goal=IntentGoal.DEBUG,
             needs_code=True,
-            needs_logs=True if has_es_binding or wants_logs_explicit else False,
+            needs_logs=True if has_log_binding or wants_logs_explicit else False,
             needs_tickets=bool(wants_tickets and has_ticket_binding),
             entities=entities,
             time_hint=time_hint,
@@ -217,12 +220,12 @@ def plan_intent_heuristic(
             query_class=qc,
         )
 
-    # Clear debug (why + failure / not able) — fan-out logs when ES bound; no CQ
+    # Clear debug (why + failure / not able) — fan-out logs when log provider bound; no CQ
     if has_debug and (failure_phrase or "why" in words or "what" in words and "happen" in lowered):
         return QueryIntent(
             goal=IntentGoal.DEBUG,
             needs_code=True,
-            needs_logs=bool(has_es_binding),
+            needs_logs=bool(has_log_binding),
             needs_tickets=bool(wants_tickets and has_ticket_binding),
             entities=entities,
             time_hint=time_hint,
@@ -386,7 +389,7 @@ def _intent_from_llm_payload(
     data: dict[str, Any],
     *,
     fallback: QueryIntent,
-    has_es_binding: bool,
+    has_log_binding: bool,
     has_ticket_binding: bool,
 ) -> QueryIntent:
     goal_raw = str(data.get("goal") or fallback.goal.value).lower()
@@ -400,7 +403,7 @@ def _intent_from_llm_payload(
         "clarify" if action_raw == "clarify" else "proceed"
     )
     needs_logs = bool(data.get("needs_logs", fallback.needs_logs))
-    if needs_logs and not has_es_binding and not bool(data.get("force_logs")):
+    if needs_logs and not has_log_binding and not bool(data.get("force_logs")):
         # Still allow needs_logs True so planner can try; binding absence is handled by resolver
         pass
     needs_tickets = bool(data.get("needs_tickets", fallback.needs_tickets)) and (
@@ -432,11 +435,14 @@ def _intent_from_llm_payload(
 async def plan_intent(
     query: str,
     *,
-    has_es_binding: bool = False,
+    has_log_binding: bool = False,
+    has_es_binding: bool | None = None,
     has_ticket_binding: bool = False,
     use_llm: bool | None = None,
 ) -> QueryIntent:
     """Plan intent with heuristics; optionally fill via cheap LLM when unsure."""
+    if has_es_binding is not None:
+        has_log_binding = has_log_binding or has_es_binding
     if not getattr(settings, "intent_clarification_enabled", True):
         classification = classify_query(query)
         return QueryIntent(
@@ -457,7 +463,7 @@ async def plan_intent(
 
     heuristic = plan_intent_heuristic(
         query,
-        has_es_binding=has_es_binding,
+        has_log_binding=has_log_binding,
         has_ticket_binding=has_ticket_binding,
     )
     threshold = float(getattr(settings, "intent_llm_confidence_threshold", 0.65) or 0.65)
@@ -487,7 +493,7 @@ async def plan_intent(
         gateway = get_llm_gateway()
         payload = await gateway.classify_intent_json(
             query,
-            has_es_binding=has_es_binding,
+            has_log_binding=has_log_binding,
             has_ticket_binding=has_ticket_binding,
         )
         if not payload:
@@ -495,7 +501,7 @@ async def plan_intent(
         return _intent_from_llm_payload(
             payload,
             fallback=heuristic,
-            has_es_binding=has_es_binding,
+            has_log_binding=has_log_binding,
             has_ticket_binding=has_ticket_binding,
         )
     except Exception:

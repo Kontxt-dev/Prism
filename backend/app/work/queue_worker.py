@@ -13,6 +13,7 @@ from app.repositories.work_repository import ProjectBindingRepository, SyncJobRe
 from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.splunk.service import SplunkService
 from app.work.binding_service import WORK_SYNC_QUEUE, BindingService
 
 logger = get_logger(__name__)
@@ -46,6 +47,7 @@ async def process_work_sync_queue_once() -> bool:
                 "app.work.adapters.linear.service", fromlist=["LinearService"]
             ).LinearService(OAuthConnectionRepository(session)),
             elasticsearch_service=ElasticsearchService(OAuthConnectionRepository(session)),
+            splunk_service=SplunkService(OAuthConnectionRepository(session)),
             sync_jobs=SyncJobRepository(session),
         )
         try:
