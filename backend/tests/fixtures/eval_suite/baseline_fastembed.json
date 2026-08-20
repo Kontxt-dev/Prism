@@ -1,48 +1,55 @@
 {
-  "avg_file_recall": 0.9090909090909091,
-  "avg_symbol_mrr": 0.7424242424242423,
-  "avg_symbol_precision": 0.49393939393939396,
-  "avg_symbol_recall": 0.7242424242424242,
+  "avg_file_recall": 0.9024390243902439,
+  "avg_symbol_mrr": 0.8028455284552845,
+  "avg_symbol_precision": 0.551219512195122,
+  "avg_symbol_recall": 0.7788617886178861,
   "by_class": {
     "architecture": {
       "class_accuracy": 1.0,
-      "count": 1.0,
+      "count": 3.0,
       "file_recall": 1.0,
-      "mrr": 0.5,
-      "symbol_recall": 0.6666666666666666
+      "mrr": 0.611111111111111,
+      "symbol_recall": 0.7777777777777777
     },
     "config": {
       "class_accuracy": 1.0,
-      "count": 1.0,
-      "file_recall": 1.0,
-      "mrr": 0.3333333333333333,
-      "symbol_recall": 0.3333333333333333
-    },
-    "feature": {
-      "class_accuracy": 0.75,
-      "count": 4.0,
-      "file_recall": 0.875,
-      "mrr": 0.75,
-      "symbol_recall": 0.7
-    },
-    "identifier": {
-      "class_accuracy": 1.0,
       "count": 3.0,
       "file_recall": 1.0,
+      "mrr": 0.5555555555555555,
+      "symbol_recall": 0.5555555555555555
+    },
+    "feature": {
+      "class_accuracy": 0.6818181818181818,
+      "count": 22.0,
+      "file_recall": 0.8863636363636364,
+      "mrr": 0.7765151515151515,
+      "symbol_recall": 0.8
+    },
+    "general": {
+      "class_accuracy": 0.0,
+      "count": 2.0,
+      "file_recall": 1.0,
       "mrr": 1.0,
-      "symbol_recall": 0.8888888888888888
+      "symbol_recall": 0.5
+    },
+    "identifier": {
+      "class_accuracy": 0.875,
+      "count": 8.0,
+      "file_recall": 0.9375,
+      "mrr": 1.0,
+      "symbol_recall": 0.9166666666666666
     },
     "stack_trace": {
       "class_accuracy": 1.0,
-      "count": 2.0,
-      "file_recall": 0.75,
-      "mrr": 0.6666666666666666,
-      "symbol_recall": 0.75
+      "count": 3.0,
+      "file_recall": 0.6666666666666666,
+      "mrr": 0.7777777777777778,
+      "symbol_recall": 0.6666666666666666
     }
   },
-  "case_count": 11,
-  "class_accuracy": 0.9090909090909091,
+  "case_count": 41,
+  "class_accuracy": 0.7560975609756098,
   "mode": "hybrid",
   "suite_name": "prism-phase-e",
-  "suite_version": "1"
+  "suite_version": "2.1"
 }

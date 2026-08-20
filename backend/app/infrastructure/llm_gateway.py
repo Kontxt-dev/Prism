@@ -16,7 +16,16 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 _SUMMARY_MAX_WORDS = 25
-_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+def _using_openai_direct() -> bool:
+    return "api.openai.com" in settings.llm_api_base_url
+
+
+def _max_tokens_key() -> str:
+    # OpenAI's newer models reject "max_tokens" in favor of "max_completion_tokens";
+    # OpenRouter accepts "max_tokens" for every model it proxies, including OpenAI's.
+    return "max_completion_tokens" if _using_openai_direct() else "max_tokens"
 
 
 def _openrouter_headers(api_key: str) -> dict[str, str]:
@@ -175,7 +184,7 @@ class LLMGateway:
         payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
+            _max_tokens_key(): max_tokens,
             "temperature": 0.1,
         }
         if response_format is not None:
@@ -184,7 +193,7 @@ class LLMGateway:
         try:
             async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
                 resp = await client.post(
-                    _OPENROUTER_URL, headers=_openrouter_headers(api_key), json=payload
+                    settings.llm_api_base_url, headers=_openrouter_headers(api_key), json=payload
                 )
         except Exception as exc:
             logger.warning("llm.request_failed", model=model, error=str(exc))
@@ -379,7 +388,7 @@ class LLMGateway:
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
-                "max_tokens": max_tokens,
+                _max_tokens_key(): max_tokens,
                 "temperature": temperature,
                 "stream": True,
             }
@@ -388,7 +397,7 @@ class LLMGateway:
                     httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client,
                     client.stream(
                         "POST",
-                        _OPENROUTER_URL,
+                        settings.llm_api_base_url,
                         headers=_openrouter_headers(api_key),
                         json=payload,
                     ) as response,
@@ -446,14 +455,14 @@ class LLMGateway:
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
-                "max_tokens": max_tokens,
+                _max_tokens_key(): max_tokens,
                 "temperature": temperature,
                 "tools": tools,
                 "tool_choice": "auto",
             }
             async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
                 resp = await client.post(
-                    _OPENROUTER_URL, headers=_openrouter_headers(api_key), json=payload
+                    settings.llm_api_base_url, headers=_openrouter_headers(api_key), json=payload
                 )
             if resp.status_code >= 400:
                 raise RuntimeError(f"OpenRouter error {resp.status_code}: {resp.text[:500]}")

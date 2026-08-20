@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     retrieval_definition_budget: int = 8
     retrieval_listwise_enabled: bool = True
     retrieval_listwise_candidates: int = 40
+    retrieval_voyage_rerank_enabled: bool = False
     retrieval_answerability_enabled: bool = True
     retrieval_answerability_max_rounds: int = 2
     retrieval_answerability_timeout_sec: int = 12
@@ -86,6 +87,7 @@ class Settings(BaseSettings):
 
     openrouter_api_key: str | None = None
     openrouter_model: str = "meta-llama/llama-3.3-70b-instruct"
+    llm_api_base_url: str = "https://openrouter.ai/api/v1/chat/completions"
     llm_max_rpm: int = 60
     llm_max_concurrent: int = 6
     llm_retry_max: int = 3
@@ -115,6 +117,7 @@ class Settings(BaseSettings):
     voyage_api_key: str | None = None
     voyage_embed_output_dimension: int = 1024
     voyage_retry_max: int = 3
+    voyage_rerank_model: str = "rerank-2.5"
 
     github_client_id: str | None = None
     github_client_secret: str | None = None

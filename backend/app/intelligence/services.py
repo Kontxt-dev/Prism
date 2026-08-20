@@ -1746,38 +1746,39 @@ class QueryService:
         except Exception as exc:
             logger.warning("search.listwise_neural_failed", error=str(exc))
 
+        # Voyage rerank-2.5 on a bounded shortlist, falling back to the local
+        # reranker if the Voyage call fails for any reason.
+        if settings.retrieval_voyage_rerank_enabled:
+            try:
+                from app.intelligence.voyage_rerank import voyage_rerank
+
+                shortlist = fused[: settings.retrieval_listwise_candidates]
+                order = await voyage_rerank(query, shortlist, top_k=len(shortlist))
+                if order:
+                    fused = _reorder_by_keys(fused, shortlist, order, tag="voyage_rerank")
+            except Exception as exc:
+                logger.warning("search.voyage_rerank_failed_fallback_local", error=str(exc))
+                try:
+                    from app.intelligence.neural_rerank import neural_rerank
+
+                    shortlist = fused[: settings.retrieval_listwise_candidates]
+                    reordered = neural_rerank(shortlist, query=query, limit=len(shortlist))
+                    for row in reordered:
+                        channels = set(row.get("match_channels") or [])
+                        channels.add("voyage_rerank_fallback_local")
+                        row["match_channels"] = sorted(channels)
+                    fused = reordered + fused[len(shortlist) :]
+                except Exception as fallback_exc:
+                    logger.warning("search.local_rerank_fallback_failed", error=str(fallback_exc))
         # Optional OpenRouter listwise rerank on a bounded shortlist.
-        if settings.retrieval_listwise_enabled and not settings.listwise_neural_enabled:
+        elif settings.retrieval_listwise_enabled and not settings.listwise_neural_enabled:
             try:
                 gateway = get_llm_gateway()
                 if gateway is not None and getattr(gateway, "is_configured", lambda: False)():
                     shortlist = fused[: settings.retrieval_listwise_candidates]
                     order = await gateway.listwise_rerank(query, shortlist)
                     if order:
-                        by_key = {
-                            str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id") or i): h
-                            for i, h in enumerate(shortlist)
-                        }
-                        reordered: list[dict[str, Any]] = []
-                        seen_k: set[str] = set()
-                        for key in order:
-                            row = by_key.get(str(key))
-                            if row is None:
-                                continue
-                            k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
-                            if k in seen_k:
-                                continue
-                            seen_k.add(k)
-                            hit = dict(row)
-                            channels = set(hit.get("match_channels") or [])
-                            channels.add("listwise")
-                            hit["match_channels"] = sorted(channels)
-                            reordered.append(hit)
-                        for row in shortlist:
-                            k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
-                            if k not in seen_k:
-                                reordered.append(row)
-                        fused = reordered + fused[len(shortlist) :]
+                        fused = _reorder_by_keys(fused, shortlist, order, tag="listwise")
             except Exception as exc:  # pragma: no cover
                 logger.warning("search.listwise_failed", error=str(exc))
 
@@ -1837,6 +1838,39 @@ class QueryService:
         for d in defs:
             d["_zone"] = "definitions"
         return primary + defs
+
+
+def _reorder_by_keys(
+    fused: list[dict[str, Any]],
+    shortlist: list[dict[str, Any]],
+    order: list[str],
+    *,
+    tag: str,
+) -> list[dict[str, Any]]:
+    by_key = {
+        str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id") or i): h
+        for i, h in enumerate(shortlist)
+    }
+    reordered: list[dict[str, Any]] = []
+    seen_k: set[str] = set()
+    for key in order:
+        row = by_key.get(str(key))
+        if row is None:
+            continue
+        k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
+        if k in seen_k:
+            continue
+        seen_k.add(k)
+        hit = dict(row)
+        channels = set(hit.get("match_channels") or [])
+        channels.add(tag)
+        hit["match_channels"] = sorted(channels)
+        reordered.append(hit)
+    for row in shortlist:
+        k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
+        if k not in seen_k:
+            reordered.append(row)
+    return reordered + fused[len(shortlist) :]
 
 
 def _format_symbol_hit(
