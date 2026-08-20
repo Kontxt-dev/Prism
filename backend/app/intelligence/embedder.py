@@ -7,7 +7,6 @@ from functools import lru_cache
 from typing import Literal, Protocol
 
 import httpx
-
 from app.config import settings
 from app.core.logging import get_logger
 
@@ -144,11 +143,16 @@ class EmbedderState:
 @lru_cache(maxsize=2)
 def get_embedder_state(purpose: Literal["document", "query"] = "document") -> EmbedderState:
     model_name = get_embed_model()
+    if model_name.startswith("voyage-") and not settings.voyage_api_key:
+        logger.warning(
+            "embedder.voyage_unconfigured_fallback",
+            requested_model=model_name,
+            fallback_model=DEFAULT_EMBED_MODEL,
+        )
+        model_name = DEFAULT_EMBED_MODEL
     dimension = get_embed_dimension(model_name)
     try:
         if model_name.startswith("voyage-"):
-            if not settings.voyage_api_key:
-                raise EmbeddingUnavailable("VOYAGE_API_KEY is not configured")
             embedder: EmbedderProtocol = VoyageEmbedder(
                 model_name,
                 api_key=settings.voyage_api_key,
@@ -162,6 +166,23 @@ def get_embedder_state(purpose: Literal["document", "query"] = "document") -> Em
     except Exception as exc:
         logger.error("embedder.unavailable", model=model_name, error=str(exc))
         raise EmbeddingUnavailable(f"Embedding model unavailable: {model_name}") from exc
+
+
+@lru_cache(maxsize=2)
+def get_connector_embedder_state(purpose: Literal["document", "query"] = "document") -> EmbedderState:
+    model_name = DEFAULT_EMBED_MODEL
+    dimension = get_embed_dimension(model_name)
+    try:
+        embedder = FastEmbedder(model_name)
+        logger.info("connector_embedder.initialized", model=model_name, dimension=dimension, purpose=purpose)
+        return EmbedderState(embedder=embedder, model_name=model_name, dimension=dimension)
+    except Exception as exc:
+        logger.error("connector_embedder.unavailable", model=model_name, error=str(exc))
+        raise EmbeddingUnavailable(f"Embedding model unavailable: {model_name}") from exc
+
+
+def get_connector_embed_dimension() -> int:
+    return get_connector_embedder_state().dimension
 
 
 def get_effective_embed_model() -> str:
@@ -195,6 +216,31 @@ async def embed_texts_async(
         done = min(start + size, total)
         if done < total:
             logger.info("embedder.micro_batch", done=done, total=total)
+    return out
+
+
+async def embed_connector_texts_async(
+    texts: list[str],
+    *,
+    batch_size: int | None = None,
+    purpose: Literal["document", "query"] = "document",
+) -> list[list[float]]:
+    if not texts:
+        return []
+    embedder = get_connector_embedder_state(purpose).embedder
+    size = max(1, batch_size or settings.enrich_embed_micro_batch)
+    if len(texts) <= size:
+        return await asyncio.to_thread(embedder.embed_texts, texts)
+
+    out: list[list[float]] = []
+    total = len(texts)
+    for start in range(0, total, size):
+        chunk = texts[start : start + size]
+        vectors = await asyncio.to_thread(embedder.embed_texts, chunk)
+        out.extend(vectors)
+        done = min(start + size, total)
+        if done < total:
+            logger.info("connector_embedder.micro_batch", done=done, total=total)
     return out
 
 
