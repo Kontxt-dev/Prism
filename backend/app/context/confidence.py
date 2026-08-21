@@ -40,6 +40,9 @@ _CODE_EXTENSIONS = (
     ".scala",
 )
 
+_RELEVANCE_FLOOR = 0.35
+_RELEVANCE_GOOD = 0.50
+
 _DOC_HINTS = (
     "/landing/",
     "/docs/",
@@ -210,6 +213,32 @@ def score_pack_confidence(
             confidence = min(confidence, 0.55 if (grounded or grounded_obls) else 0.35)
         if uncovered_obls:
             confidence = min(confidence, 0.42)
+
+    # Reranker relevance is the only signal that reflects whether the evidence
+    # actually matches the question rather than merely looking like code. It
+    # matters most when no mandatory hop was proven, where every other term
+    # above measures shape alone and a pile of unrelated files can reach 1.0.
+    # A manifest was addressed by name, not matched by similarity, so it is
+    # authoritative for the question that pulled it in. Reranker relevance
+    # scores it poorly -- a dependency list reads nothing like the sentence
+    # asking about it -- so relevance must not veto it.
+    has_manifest = any("manifest" in (h.get("match_channels") or []) for h in hits[:12])
+    rerank_scores = [
+        float(h["rerank_score"]) for h in hits[:12] if h.get("rerank_score") is not None
+    ]
+    if rerank_scores and not scaffold_mode and not has_manifest:
+        best_rel = max(rerank_scores)
+        if best_rel < _RELEVANCE_FLOOR:
+            confidence = min(confidence, 0.35)
+            warnings.append(
+                f"Evidence relevance is low (reranker best {best_rel:.2f}); "
+                "the index may not contain an answer to this question"
+            )
+        elif best_rel < _RELEVANCE_GOOD:
+            confidence = min(confidence, 0.6)
+            warnings.append(
+                f"Evidence only weakly matches the question (reranker best {best_rel:.2f})"
+            )
 
     confidence = max(0.0, min(1.0, confidence))
     if confidence < 0.45 and not scaffold_mode:

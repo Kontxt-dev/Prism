@@ -11,6 +11,19 @@ from app.intelligence.query_classify import QueryClass, QueryClassification
 from app.intelligence.query_literals import extract_query_literals
 
 
+def candidate_key(row: dict[str, Any], index: int | None = None) -> str:
+    """Stable identity for a retrieval hit across rerank round-trips.
+
+    ``index`` must be supplied consistently by every caller in the same
+    round-trip; rows with no hit_id/symbol_id/chunk_id would otherwise collapse
+    onto one key and be deduplicated away.
+    """
+    ident = row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id")
+    if ident:
+        return str(ident)
+    return f"__idx__{index}" if index is not None else f"__obj__{id(row)}"
+
+
 def weighted_rrf_merge(
     channels: dict[str, list[dict[str, Any]]],
     *,

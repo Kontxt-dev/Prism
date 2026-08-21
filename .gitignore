@@ -65,3 +65,7 @@ agent/prism-agent*.exe
 # They're unused (the real UI is agent/desktop/frontend/dist, which reads
 # window.go directly) — tracking them just churns the diff on every build.
 agent/frontend/wailsjs/
+
+# Local .env backups (contain real credentials)
+.env.bak.*
+**/.env.bak.*

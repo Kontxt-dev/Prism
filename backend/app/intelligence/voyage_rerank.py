@@ -9,17 +9,23 @@ import httpx
 from app.config import settings
 from app.core.logging import get_logger
 from app.intelligence.neural_rerank import _build_doc_text
+from app.intelligence.retrieval import candidate_key
 
 logger = get_logger(__name__)
 
 VOYAGE_RERANK_URL = "https://api.voyageai.com/v1/rerank"
+
+_VOYAGE_SUMMARY_CHARS = 1200
+_VOYAGE_CODE_CHARS = 4000
 
 
 class RerankUnavailable(RuntimeError):
     pass
 
 
-def _rerank_sync(query: str, documents: list[str], *, top_k: int) -> list[int]:
+def _rerank_sync(
+    query: str, documents: list[str], *, top_k: int, timeout: float
+) -> list[tuple[int, float]]:
     last_error: Exception | None = None
     for attempt in range(settings.voyage_retry_max):
         try:
@@ -35,14 +41,17 @@ def _rerank_sync(query: str, documents: list[str], *, top_k: int) -> list[int]:
                     "model": settings.voyage_rerank_model,
                     "top_k": top_k,
                 },
-                timeout=30,
+                timeout=timeout,
             )
         except httpx.HTTPError as exc:
             last_error = exc
         else:
             if resp.status_code == 200:
                 data = resp.json()
-                return [int(item["index"]) for item in data["data"]]
+                return [
+                    (int(item["index"]), float(item.get("relevance_score") or 0.0))
+                    for item in data["data"]
+                ]
             last_error = RuntimeError(
                 f"Voyage rerank request failed: {resp.status_code} {resp.text[:500]}"
             )
@@ -70,8 +79,12 @@ async def voyage_rerank(
     candidates: list[dict[str, Any]],
     *,
     top_k: int,
-) -> list[str]:
-    """Return ordered candidate keys (hit_id/symbol_id/chunk_id) best-first."""
+) -> list[tuple[str, float]]:
+    """Return (candidate_key, relevance_score) pairs ordered best-first.
+
+    Callers must fold the relevance score back into each row's ``score``:
+    downstream stages rank by ``score`` and ignore list position.
+    """
     if not candidates:
         return []
     if not settings.voyage_api_key:
@@ -80,8 +93,18 @@ async def voyage_rerank(
     key_order: list[str] = []
     documents: list[str] = []
     for i, row in enumerate(candidates):
-        key_order.append(str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id") or i))
-        documents.append(_build_doc_text(row))
+        key_order.append(candidate_key(row, i))
+        documents.append(
+            _build_doc_text(
+                row,
+                summary_chars=_VOYAGE_SUMMARY_CHARS,
+                code_chars=_VOYAGE_CODE_CHARS,
+            )
+        )
 
-    indices = await asyncio.to_thread(_rerank_sync, query, documents, top_k=top_k)
-    return [key_order[i] for i in indices if 0 <= i < len(key_order)]
+    timeout = float(settings.voyage_rerank_timeout_sec)
+    scored = await asyncio.wait_for(
+        asyncio.to_thread(_rerank_sync, query, documents, top_k=top_k, timeout=timeout),
+        timeout=timeout * settings.voyage_retry_max + 1.0,
+    )
+    return [(key_order[i], score) for i, score in scored if 0 <= i < len(key_order)]

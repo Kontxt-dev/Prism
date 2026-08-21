@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     retrieval_listwise_enabled: bool = True
     retrieval_listwise_candidates: int = 40
     retrieval_voyage_rerank_enabled: bool = False
+    retrieval_voyage_rerank_weight: float = 1.0
     retrieval_answerability_enabled: bool = True
     retrieval_answerability_max_rounds: int = 2
     retrieval_answerability_timeout_sec: int = 12
@@ -118,6 +119,7 @@ class Settings(BaseSettings):
     voyage_embed_output_dimension: int = 1024
     voyage_retry_max: int = 3
     voyage_rerank_model: str = "rerank-2.5"
+    voyage_rerank_timeout_sec: float = 6.0
 
     github_client_id: str | None = None
     github_client_secret: str | None = None

@@ -57,6 +57,18 @@ _SCAFFOLD_INSTRUCTIONS = (
 _MAX_MEMORIES = 5
 _MAX_WORK_ITEMS = 4
 
+_REPO_META_RE = re.compile(
+    r"\b(stack|tech\s?stack|framework|frameworks|technolog\w*|dependenc\w*|"
+    r"librar\w*|packages?|tooling|toolchain|runtime|language\w*|"
+    r"how (?:do i|to) (?:run|start|build|install|set ?up)|what is this (?:project|repo|codebase))\b",
+    re.IGNORECASE,
+)
+
+
+def looks_like_repo_meta(query: str) -> bool:
+    """True for questions about the project itself rather than its behaviour."""
+    return bool(_REPO_META_RE.search(query or ""))
+
 
 @dataclass
 class AssembledContext:
@@ -242,6 +254,26 @@ class ContextAssembler:
                     hit["match_channels"] = sorted(channels)
                     hit["obligation_query"] = oq
                     obligation_hits.append(hit)
+
+        repo_meta = looks_like_repo_meta(query)
+        if repo_meta:
+            try:
+                manifests = self._query.fetch_manifests(project_id, limit=6)
+            except Exception as exc:
+                logger.warning("assembler.manifest_fetch_failed", error=str(exc))
+                manifests = []
+            if manifests:
+                trace["manifest_files"] = [m.get("file_path") for m in manifests]
+                known = {
+                    str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id"))
+                    for h in raw_hits
+                }
+                raw_hits = [
+                    m
+                    for m in manifests
+                    if str(m.get("hit_id") or m.get("symbol_id") or m.get("chunk_id"))
+                    not in known
+                ] + raw_hits
 
         if obligation_hits:
             raw_hits = merge_iterative_hits(
@@ -745,9 +777,15 @@ class ContextAssembler:
         obl_plan: Any | None = None,
         use_llm_judge: bool = True,
     ) -> dict[str, Any]:
-        # Obligation grounding is authoritative when a checklist exists.
+        # Obligation grounding is authoritative only when the checklist has
+        # mandatory hops; a plan made purely of soft obligations proves nothing,
+        # so answerability falls through to the heuristic + LLM judge below.
+        grounded = None
         if obl_plan is not None and getattr(obl_plan, "obligations", None):
-            grounded = ground_obligations(obl_plan, hits, pack=pack)
+            candidate = ground_obligations(obl_plan, hits, pack=pack)
+            if candidate.get("authoritative"):
+                grounded = candidate
+        if grounded is not None:
             # Optionally consult LLM, but never let English prose follow-ups through,
             # and never flip answerable=True when obligations remain uncovered.
             if settings.retrieval_answerability_enabled and use_llm_judge:
@@ -1083,6 +1121,7 @@ def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
         "summary": (hit.get("summary") or "")[:200] or None,
         "code": code,
         "score": hit.get("score"),
+        "rerank_score": hit.get("rerank_score"),
         "match_channels": hit.get("match_channels"),
         "channel_scores": hit.get("channel_scores"),
         "kind": hit.get("kind"),

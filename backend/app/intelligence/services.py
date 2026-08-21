@@ -1206,6 +1206,27 @@ class IngestService:
             self._repo.resolve_edges(project_id)
 
 
+MANIFEST_FILENAMES: tuple[str, ...] = (
+    "package.json",
+    "requirements.txt",
+    "pyproject.toml",
+    "setup.py",
+    "Pipfile",
+    "go.mod",
+    "Cargo.toml",
+    "pom.xml",
+    "build.gradle",
+    "Gemfile",
+    "composer.json",
+    "Dockerfile",
+    "docker-compose.yml",
+    "tsconfig.json",
+    "vite.config.ts",
+    "next.config.js",
+    "README.md",
+)
+
+
 class QueryService:
     def __init__(self, repository: IntelligenceRepository) -> None:
         self._repo = repository
@@ -1753,9 +1774,16 @@ class QueryService:
                 from app.intelligence.voyage_rerank import voyage_rerank
 
                 shortlist = fused[: settings.retrieval_listwise_candidates]
-                order = await voyage_rerank(query, shortlist, top_k=len(shortlist))
-                if order:
-                    fused = _reorder_by_keys(fused, shortlist, order, tag="voyage_rerank")
+                scored = await voyage_rerank(query, shortlist, top_k=len(shortlist))
+                if scored:
+                    fused = _reorder_by_keys(
+                        fused,
+                        shortlist,
+                        [key for key, _ in scored],
+                        tag="voyage_rerank",
+                        relevance=dict(scored),
+                        weight=settings.retrieval_voyage_rerank_weight,
+                    )
             except Exception as exc:
                 logger.warning("search.voyage_rerank_failed_fallback_local", error=str(exc))
                 try:
@@ -1776,9 +1804,18 @@ class QueryService:
                 gateway = get_llm_gateway()
                 if gateway is not None and getattr(gateway, "is_configured", lambda: False)():
                     shortlist = fused[: settings.retrieval_listwise_candidates]
-                    order = await gateway.listwise_rerank(query, shortlist)
+                    order = [str(k) for k in (await gateway.listwise_rerank(query, shortlist) or [])]
                     if order:
-                        fused = _reorder_by_keys(fused, shortlist, order, tag="listwise")
+                        fused = _reorder_by_keys(
+                            fused,
+                            shortlist,
+                            order,
+                            tag="listwise",
+                            relevance={
+                                key: 1.0 - (i / len(order)) for i, key in enumerate(order)
+                            },
+                            weight=settings.retrieval_voyage_rerank_weight,
+                        )
             except Exception as exc:  # pragma: no cover
                 logger.warning("search.listwise_failed", error=str(exc))
 
@@ -1839,6 +1876,70 @@ class QueryService:
             d["_zone"] = "definitions"
         return primary + defs
 
+    def fetch_manifests(
+        self,
+        project_id: UUID | str,
+        *,
+        names: tuple[str, ...] = MANIFEST_FILENAMES,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Return manifest/config files by exact filename.
+
+        Questions about a project's stack are answered by files that describe
+        dependencies, not by files that use them, and those never win a
+        similarity contest against application code. They are addressed by
+        name here instead of hoped for from ranking.
+        """
+        pid = str(project_id)
+        lowered = tuple(n.lower() for n in names)
+        paths = [
+            str(f.get("path") or "").replace("\\", "/")
+            for f in self._repo.list_files(pid)
+        ]
+        matched = [p for p in paths if p and p.lower().endswith(lowered)]
+        if not matched:
+            return []
+
+        # Read chunks rather than symbols: package.json, requirements.txt and
+        # friends carry no code symbols, so a symbol lookup finds nothing for
+        # exactly the files that answer these questions best.
+        chunks = self._repo.list_chunks_by_ids(
+            pid, self._repo.list_chunk_ids_for_paths(pid, matched)
+        )
+        chunks.sort(key=lambda c: (str(c.get("file_path")), int(c.get("chunk_index") or 0)))
+
+        out: list[dict[str, Any]] = []
+        per_file: dict[str, int] = {}
+        for chunk in chunks:
+            path = str(chunk.get("file_path") or "").replace("\\", "/")
+            if per_file.get(path, 0) >= 2:
+                continue
+            per_file[path] = per_file.get(path, 0) + 1
+            out.append(
+                {
+                    "hit_id": f"manifest:{chunk.get('chunk_id')}",
+                    "chunk_id": chunk.get("chunk_id"),
+                    "symbol_id": chunk.get("symbol_id"),
+                    "qualified_name": path,
+                    "name": path.rsplit("/", 1)[-1],
+                    "file_path": path,
+                    "kind": chunk.get("kind") or "file",
+                    "chunk_text": chunk.get("text"),
+                    "body_snippet": chunk.get("text"),
+                    "chunk_start_line": chunk.get("start_line"),
+                    "chunk_end_line": chunk.get("end_line"),
+                    "start_line": chunk.get("start_line"),
+                    "end_line": chunk.get("end_line"),
+                    "score": 1.0,
+                    "source": "manifest",
+                    "query_class": "repo_meta",
+                    "match_channels": ["manifest"],
+                }
+            )
+            if len(out) >= limit:
+                break
+        return out
+
 
 def _reorder_by_keys(
     fused: list[dict[str, Any]],
@@ -1846,30 +1947,54 @@ def _reorder_by_keys(
     order: list[str],
     *,
     tag: str,
+    relevance: dict[str, float] | None = None,
+    weight: float = 1.0,
 ) -> list[dict[str, Any]]:
-    by_key = {
-        str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id") or i): h
-        for i, h in enumerate(shortlist)
-    }
+    """Apply a reranker's ordering to ``fused``.
+
+    When ``relevance`` is given, the reranker's score is folded into each row's
+    ``score`` and non-reranked rows are damped below the reranked block, so
+    later score-ordered stages preserve this ordering rather than discarding it.
+    """
+    from app.intelligence.retrieval import candidate_key
+
+    by_key = {candidate_key(h, i): h for i, h in enumerate(shortlist)}
+    index_of = {candidate_key(h, i): i for i, h in enumerate(shortlist)}
+
+    base_scores = [float(h.get("score") or 0.0) for h in shortlist]
+    score_floor = min(base_scores) if base_scores else 0.0
+    score_ceiling = max(base_scores) if base_scores else 0.0
+    span = max(score_ceiling - score_floor, 1e-6)
+
     reordered: list[dict[str, Any]] = []
     seen_k: set[str] = set()
     for key in order:
-        row = by_key.get(str(key))
-        if row is None:
-            continue
-        k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
-        if k in seen_k:
+        k = str(key)
+        row = by_key.get(k)
+        if row is None or k in seen_k:
             continue
         seen_k.add(k)
         hit = dict(row)
         channels = set(hit.get("match_channels") or [])
         channels.add(tag)
         hit["match_channels"] = sorted(channels)
+        if relevance is not None:
+            rel = float(relevance.get(k, 0.0))
+            hit[f"{tag}_score"] = round(rel, 4)
+            hit["rerank_score"] = round(rel, 4)
+            hit["score"] = score_floor + span * (1.0 + weight * rel)
         reordered.append(hit)
-    for row in shortlist:
-        k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
-        if k not in seen_k:
-            reordered.append(row)
+
+    trailing = [
+        (index_of[k], by_key[k]) for k in by_key if k not in seen_k
+    ]
+    trailing.sort(key=lambda pair: pair[0])
+    for _, row in trailing:
+        hit = dict(row)
+        if relevance is not None:
+            hit["score"] = min(float(hit.get("score") or 0.0), score_floor)
+        reordered.append(hit)
+
     return reordered + fused[len(shortlist) :]
 
 
@@ -1901,6 +2026,7 @@ def _format_symbol_hit(
         "channel_scores": row.get("channel_scores"),
         "channel_ranks": row.get("channel_ranks"),
         "rerank_features": row.get("rerank_features"),
+        "rerank_score": row.get("rerank_score"),
         "definition_reason": row.get("definition_reason"),
         "chunk_id": row.get("chunk_id"),
         "chunk_kind": row.get("chunk_kind"),

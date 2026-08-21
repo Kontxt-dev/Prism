@@ -220,6 +220,27 @@ def is_searchable_term(term: str) -> bool:
     return bool(_SEARCHABLE.match(cleaned))
 
 
+def looks_like_code_term(term: str) -> bool:
+    """True when a term has the shape of an identifier, path, or route.
+
+    Plain English words ("stack", "framework", "project") are legitimate search
+    terms but must never become mandatory proof: no codebase is required to
+    contain the noun a question was phrased with.
+    """
+    t = (term or "").strip()
+    if not t or " " in t:
+        return False
+    if any(ch in t for ch in "./:\\-{}"):
+        return True
+    if "_" in t:
+        return True
+    if any(c.isupper() for c in t[1:]):
+        return True
+    if t.isupper() and len(t) >= 3:
+        return True
+    return any(c.isdigit() for c in t)
+
+
 def sanitize_search_terms(terms: list[str] | None, *, limit: int = 12) -> list[str]:
     """Keep only identifier/path/regex terms; drop English phrases."""
     out: list[str] = []
@@ -555,8 +576,16 @@ def plan_obligations_heuristic(query: str) -> ObligationPlan:
                 limit=10,
             )
             if terms:
+                code_terms = [t for t in terms if looks_like_code_term(t)]
                 obligations.append(
-                    _obl("primary", "Primary answer evidence", terms, [], proof=terms[:4])
+                    _obl(
+                        "primary",
+                        "Primary answer evidence",
+                        terms,
+                        [],
+                        proof=code_terms[:4] or None,
+                        must_ground=bool(code_terms),
+                    )
                 )
         else:
             for i, clause in enumerate(clauses[:6]):
@@ -573,8 +602,16 @@ def plan_obligations_heuristic(query: str) -> ObligationPlan:
                 if not terms:
                     terms = sanitize_search_terms(clause.split(), limit=6)
                 if terms:
+                    code_terms = [t for t in terms if looks_like_code_term(t)]
                     obligations.append(
-                        _obl(f"clause_{i+1}", clause[:120], terms, [], proof=terms[:3])
+                        _obl(
+                            f"clause_{i+1}",
+                            clause[:120],
+                            terms,
+                            [],
+                            proof=code_terms[:3] or None,
+                            must_ground=bool(code_terms),
+                        )
                     )
 
     # Always attach literal pins as a soft obligation when present.
@@ -724,7 +761,11 @@ def ground_obligations(
             uncovered.append(entry)
 
     must = [o for o in plan.obligations if o.must_ground]
-    answerable = bool(must) and len(uncovered) == 0
+    # With no mandatory hops there is nothing mechanical to prove, so the
+    # checklist must not decide answerability -- it defers to the judge rather
+    # than reporting a failure it never actually tested.
+    authoritative = bool(must)
+    answerable = len(uncovered) == 0 if authoritative else True
     if must and not evidence_blob_has_impl(hits, pack) and plan.intent != "compare":
         # Pure docs/landing cannot fully answer impl obligations.
         if answerable:
@@ -748,6 +789,7 @@ def ground_obligations(
     hop_grounded = len(grounded)
     return {
         "answerable": answerable,
+        "authoritative": authoritative,
         "grounded_obligations": grounded,
         "uncovered_obligations": uncovered,
         "grounded_entities": [t for g in grounded for t in g.get("matched_terms") or []][:12],
@@ -756,7 +798,11 @@ def ground_obligations(
         "hop_total": hop_total,
         "hop_grounded": hop_grounded,
         "hop_ratio": (hop_grounded / hop_total) if hop_total else 1.0,
-        "reason": "all_obligations_grounded" if answerable else "uncovered_obligations",
+        "reason": (
+            "uncovered_obligations"
+            if not answerable
+            else ("all_obligations_grounded" if authoritative else "no_mandatory_hops")
+        ),
         "source": "obligation_grounding",
         "intent": plan.intent,
     }
