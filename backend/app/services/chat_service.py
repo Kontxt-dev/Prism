@@ -25,7 +25,7 @@ from app.services.work_formatter import format_work_snapshot, format_work_search
 logger = get_logger(__name__)
 
 _TITLE_MAX = 80
-_CHAT_CONTEXT_BLOCK_MAX_CHARS = 3000
+_CHAT_CONTEXT_BLOCK_MAX_CHARS = 9000
 _CHAT_HISTORY_MAX_MESSAGES = 6
 _MAX_TOOL_ROUNDS = 3
 _TOOL_SEARCH_LIMIT = 6
@@ -47,7 +47,13 @@ _FORCE_ANSWER_PROMPT = (
     "(3) Cite only files present in the tool evidence. "
     "(4) If code evidence is missing, weak, or only demos, say that clearly — "
     "do not invent implementations or file associations. "
-    "(5) Respect any user exclusions (e.g. do not use demos)."
+    "(5) Respect any user exclusions (e.g. do not use demos). "
+    "(6) Every definitive behavioral claim (what code does, does not do, blocks, races, "
+    "buffers, guarantees) must be traceable to code you actually saw in the tool evidence "
+    "above — not to how similar frameworks typically behave. A vague evidence disclaimer "
+    "earlier in your answer does not license a confident claim later in it: if you did not "
+    "see the specific implementing code for a claim, mark that claim itself as inferred or "
+    "unverified at the point you make it, rather than stating it as fact."
 )
 
 _EMPTY_ANSWER_FALLBACK = (
