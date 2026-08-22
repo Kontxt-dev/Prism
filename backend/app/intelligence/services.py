@@ -1224,7 +1224,38 @@ MANIFEST_FILENAMES: tuple[str, ...] = (
     "vite.config.ts",
     "next.config.js",
     "README.md",
+    "CONTRIBUTING.md",
+    "CONTRIBUTING.rst",
+    "CONTRIBUTING.txt",
+    "tox.ini",
+    "Makefile",
 )
+
+_MANIFEST_PRIORITY: tuple[frozenset[str], ...] = (
+    frozenset({
+        "contributing.md", "contributing.rst", "contributing.txt", "tox.ini", "makefile",
+        "setup.py", "pyproject.toml", "package.json", "requirements.txt", "pipfile",
+        "go.mod", "cargo.toml", "pom.xml", "build.gradle", "gemfile", "composer.json",
+    }),
+    frozenset({"readme.md"}),
+    frozenset({"dockerfile", "docker-compose.yml"}),
+    frozenset({"tsconfig.json", "vite.config.ts", "next.config.js"}),
+)
+
+_MANIFEST_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "contributing.md": ("test", "run", "build", "install", "setup", "develop", "contribut"),
+    "contributing.rst": ("test", "run", "build", "install", "setup", "develop", "contribut"),
+    "contributing.txt": ("test", "run", "build", "install", "setup", "develop", "contribut"),
+    "tox.ini": ("test",),
+    "makefile": ("test", "run", "build"),
+}
+
+_DEV_TOOLING_DIRS = frozenset({"scripts", "tools", "dev", "bin"})
+_DEV_TOOLING_QUERY_HINTS = ("test", "run", "build", "install", "setup")
+
+_PRIMARY_REQUIREMENTS_NAMES = frozenset({
+    "default", "base", "main", "prod", "production", "common", "install",
+})
 
 
 class QueryService:
@@ -1880,10 +1911,12 @@ class QueryService:
         self,
         project_id: UUID | str,
         *,
+        query: str = "",
         names: tuple[str, ...] = MANIFEST_FILENAMES,
-        limit: int = 8,
+        limit: int = 6,
+        max_chars_per_file: int = 6000,
     ) -> list[dict[str, Any]]:
-        """Return manifest/config files by exact filename.
+        """Return manifest/config files by exact filename, most-authoritative first.
 
         Questions about a project's stack are answered by files that describe
         dependencies, not by files that use them, and those never win a
@@ -1896,48 +1929,116 @@ class QueryService:
             str(f.get("path") or "").replace("\\", "/")
             for f in self._repo.list_files(pid)
         ]
-        matched = [p for p in paths if p and p.lower().endswith(lowered)]
+
+        def _is_split_requirements(path: str) -> bool:
+            segs = path.lower().split("/")
+            return path.lower().endswith(".txt") and "requirements" in segs[:-1]
+
+        matched = [
+            p for p in paths
+            if p and (p.lower().endswith(lowered) or _is_split_requirements(p))
+        ]
         if not matched:
             return []
+
+        query_lower = (query or "").lower()
+
+        def rank_key(path: str) -> tuple[int, int, str]:
+            base = path.rsplit("/", 1)[-1].lower()
+            tier = next(
+                (i for i, group in enumerate(_MANIFEST_PRIORITY) if base in group),
+                len(_MANIFEST_PRIORITY),
+            )
+            if _is_split_requirements(path):
+                tier = 0
+            depth = path.count("/")
+            keywords = _MANIFEST_KEYWORDS.get(base, ())
+            keyword_hit = any(k in query_lower for k in keywords)
+            if not keyword_hit and _is_split_requirements(path):
+                keyword_hit = any(k in query_lower for k in ("depend", "requirement", "package"))
+            parent_dir = path.rsplit("/", 2)[-2].lower() if "/" in path else ""
+            if not keyword_hit and parent_dir in _DEV_TOOLING_DIRS:
+                keyword_hit = any(h in query_lower for h in _DEV_TOOLING_QUERY_HINTS)
+            not_primary_variant = 1 if (
+                _is_split_requirements(path) and base.rsplit(".", 1)[0] not in _PRIMARY_REQUIREMENTS_NAMES
+            ) else 0
+            return (tier, (0 if keyword_hit else 10) + depth + not_primary_variant, path)
+
+        matched.sort(key=rank_key)
+        selected: list[str] = []
+        split_req_count = 0
+        split_req_cap = max(1, limit // 3)
+        for path in matched:
+            if _is_split_requirements(path):
+                if split_req_count >= split_req_cap:
+                    continue
+                split_req_count += 1
+            selected.append(path)
+            if len(selected) >= limit:
+                break
 
         # Read chunks rather than symbols: package.json, requirements.txt and
         # friends carry no code symbols, so a symbol lookup finds nothing for
         # exactly the files that answer these questions best.
         chunks = self._repo.list_chunks_by_ids(
-            pid, self._repo.list_chunk_ids_for_paths(pid, matched)
+            pid, self._repo.list_chunk_ids_for_paths(pid, selected)
         )
-        chunks.sort(key=lambda c: (str(c.get("file_path")), int(c.get("chunk_index") or 0)))
-
-        out: list[dict[str, Any]] = []
-        per_file: dict[str, int] = {}
+        by_path: dict[str, list[dict[str, Any]]] = {}
         for chunk in chunks:
             path = str(chunk.get("file_path") or "").replace("\\", "/")
-            if per_file.get(path, 0) >= 2:
+            by_path.setdefault(path, []).append(chunk)
+
+        out: list[dict[str, Any]] = []
+        for path in selected:
+            file_chunks = sorted(
+                by_path.get(path, []), key=lambda c: int(c.get("chunk_index") or 0)
+            )
+            if not file_chunks:
                 continue
-            per_file[path] = per_file.get(path, 0) + 1
+            whole = sum(len(str(c.get("text") or "")) for c in file_chunks)
+            if whole <= max_chars_per_file:
+                chosen = file_chunks
+            else:
+                query_words = [w for w in query_lower.split() if len(w) >= 4]
+                relevant = [
+                    c for c in file_chunks
+                    if query_words and any(w in str(c.get("text") or "").lower() for w in query_words)
+                ]
+                rest = [c for c in file_chunks if c not in relevant]
+                chosen = []
+                used = 0
+                for c in relevant + rest:
+                    t = str(c.get("text") or "")
+                    if used + len(t) > max_chars_per_file:
+                        continue
+                    chosen.append(c)
+                    used += len(t)
+                chosen.sort(key=lambda c: int(c.get("chunk_index") or 0))
+            text_parts = [str(c.get("text") or "") for c in chosen]
+            if len(chosen) < len(file_chunks):
+                text_parts.append("... (truncated; some sections of this file omitted)")
+            first, last = file_chunks[0], file_chunks[-1]
             out.append(
                 {
-                    "hit_id": f"manifest:{chunk.get('chunk_id')}",
-                    "chunk_id": chunk.get("chunk_id"),
-                    "symbol_id": chunk.get("symbol_id"),
+                    "hit_id": f"manifest:{first.get('chunk_id')}",
+                    "chunk_id": first.get("chunk_id"),
+                    "symbol_id": first.get("symbol_id"),
                     "qualified_name": path,
                     "name": path.rsplit("/", 1)[-1],
                     "file_path": path,
-                    "kind": chunk.get("kind") or "file",
-                    "chunk_text": chunk.get("text"),
-                    "body_snippet": chunk.get("text"),
-                    "chunk_start_line": chunk.get("start_line"),
-                    "chunk_end_line": chunk.get("end_line"),
-                    "start_line": chunk.get("start_line"),
-                    "end_line": chunk.get("end_line"),
+                    "kind": first.get("kind") or "file",
+                    "chunk_text": "\n".join(text_parts),
+                    "body_snippet": "\n".join(text_parts),
+                    "chunk_start_line": first.get("start_line"),
+                    "chunk_end_line": last.get("end_line"),
+                    "start_line": first.get("start_line"),
+                    "end_line": last.get("end_line"),
                     "score": 1.0,
                     "source": "manifest",
                     "query_class": "repo_meta",
                     "match_channels": ["manifest"],
                 }
             )
-            if len(out) >= limit:
-                break
         return out
 
 

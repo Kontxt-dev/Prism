@@ -30,6 +30,17 @@ _CHAT_HISTORY_MAX_MESSAGES = 6
 _MAX_TOOL_ROUNDS = 3
 _TOOL_SEARCH_LIMIT = 6
 
+_SMALL_TALK_RE = re.compile(
+    r"^\s*(hi|hey|hello|yo|sup|thanks|thank you|thx|ok|okay|cool|great|nice|got it|"
+    r"good morning|good afternoon|good evening|bye|goodbye|see ya)[\s!.,]*$",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_small_talk(text: str) -> bool:
+    stripped = (text or "").strip()
+    return bool(stripped) and len(stripped) <= 40 and bool(_SMALL_TALK_RE.match(stripped))
+
 _FORCE_ANSWER_PROMPT = (
     "Answer the user's latest question now using the tool results above. "
     "Rules: (1) Do not call tools. (2) Never output tool_call / function XML or JSON. "
@@ -57,11 +68,17 @@ _TOOL_SYSTEM_PROMPT = (
     "**When to use which tool**:\n"
     "- User mentions 'KAN-115' or a Jira ticket → call get_work_item first\n"
     "- User asks about 'the auth bug' or similar → call search_work before search_codebase\n"
-    "- User asks about code/implementation → call search_codebase\n"
+    "- User asks about code/implementation, or to write/generate documentation for a system, "
+    "feature, or module in THIS project → call search_codebase. 'Help me document X' is a "
+    "code-comprehension question about X, not a ticket lookup — never route it to search_work "
+    "unless the user names a ticket/page.\n"
     "- User wants full context on a ticket → call inspect_context\n\n"
     "Do NOT call tools for greetings, general programming knowledge, small talk, or reformatting "
-    "text you already have. If you have enough information, answer directly. When you use retrieved "
-    "evidence, cite file paths and line ranges.\n\n"
+    "text you already have. For any other question, you MUST call search_codebase (or the "
+    "appropriate work tool) before answering — never answer a codebase-specific question from "
+    "general knowledge alone, even if the answer seems obvious; codebases diverge from textbook "
+    "behavior in ways only the index reveals. When you use retrieved evidence, cite file paths "
+    "and line ranges.\n\n"
     "CRITICAL:\n"
     "- Use the API tool-calling interface only — NEVER paste <tool_call>, <function=...>, or "
     "raw function-call XML/JSON in your message text.\n"
@@ -253,7 +270,19 @@ _SEARCH_TOOL = {
                 "query": {
                     "type": "string",
                     "description": "Focused search query describing what to find in the codebase.",
-                }
+                },
+                "about_project_setup": {
+                    "type": "boolean",
+                    "description": (
+                        "true if the user's question is about the project's own identity or "
+                        "setup — its tech stack, dependencies, how to build/install/run/test it "
+                        "— rather than about how its code behaves. Judge the user's actual "
+                        "question, not just this search query (which you may have rephrased "
+                        "into keywords). Example true: 'what are the dependencies', 'how do I "
+                        "run the tests'. Example false: 'how does TestClient handle concurrency' "
+                        "— mentions 'tests' but asks about code behavior, not project setup."
+                    ),
+                },
             },
             "required": ["query"],
         },
@@ -599,8 +628,15 @@ class ChatService:
                 seen_search_queries: set[str] = set()
                 yield _status("thinking")
                 await asyncio.sleep(0)
+                first_turn_choice = (
+                    "required"
+                    if not prior and conversation.mode == "chat" and not _looks_like_small_talk(user_text)
+                    else "auto"
+                )
                 decision = _coerce_tool_decision(
-                    await gateway.chat_with_tools(chat_messages_payload, tools=tools)
+                    await gateway.chat_with_tools(
+                        chat_messages_payload, tools=tools, tool_choice=first_turn_choice
+                    )
                 )
 
                 while (
@@ -925,6 +961,9 @@ class ChatService:
                     elif call_name == "search_codebase":
                         search_query = (args.get("query") or "").strip() or user_text
                         search_query = _merge_user_constraints_into_query(user_text, search_query)
+                        about_project_setup = args.get("about_project_setup")
+                        if not isinstance(about_project_setup, bool):
+                            about_project_setup = None
                         yield {
                             "type": "tool-input-available",
                             "toolCallId": call_id,
@@ -960,6 +999,8 @@ class ChatService:
                                     db_session=self._db,
                                     limit=_TOOL_SEARCH_LIMIT,
                                     self_correct=False,
+                                    repo_meta_hint=user_text,
+                                    repo_meta_override=about_project_setup,
                                 )
                                 round_context = assembled.to_retrieved_context()
                                 round_context["project_name"] = project.name

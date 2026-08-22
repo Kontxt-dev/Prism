@@ -222,7 +222,7 @@ def score_pack_confidence(
     # authoritative for the question that pulled it in. Reranker relevance
     # scores it poorly -- a dependency list reads nothing like the sentence
     # asking about it -- so relevance must not veto it.
-    has_manifest = any("manifest" in (h.get("match_channels") or []) for h in hits[:12])
+    has_manifest = any("manifest" in (p.get("match_channels") or []) for p in primary)
     rerank_scores = [
         float(h["rerank_score"]) for h in hits[:12] if h.get("rerank_score") is not None
     ]

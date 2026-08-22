@@ -392,42 +392,56 @@ class LLMGateway:
                 "temperature": temperature,
                 "stream": True,
             }
-            try:
-                async with (
-                    httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client,
-                    client.stream(
-                        "POST",
-                        settings.llm_api_base_url,
-                        headers=_openrouter_headers(api_key),
-                        json=payload,
-                    ) as response,
-                ):
-                    if response.status_code >= 400:
-                        body = await response.aread()
-                        raise RuntimeError(
-                            f"OpenRouter error {response.status_code}: "
-                            f"{body.decode(errors='replace')[:500]}"
-                        )
-                    async for line in response.aiter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data_str = line[len("data:") :].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        choices = chunk.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = (choices[0].get("delta") or {}).get("content")
-                        if delta:
-                            yield delta
-                            await asyncio.sleep(0)
-            except Exception as exc:
-                logger.warning("llm.stream_failed", model=model, error=str(exc))
-                raise
+            yielded_any = False
+            for attempt in range(settings.llm_retry_max):
+                try:
+                    async with (
+                        httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client,
+                        client.stream(
+                            "POST",
+                            settings.llm_api_base_url,
+                            headers=_openrouter_headers(api_key),
+                            json=payload,
+                        ) as response,
+                    ):
+                        if response.status_code >= 400:
+                            body = await response.aread()
+                            raise RuntimeError(
+                                f"OpenRouter error {response.status_code}: "
+                                f"{body.decode(errors='replace')[:500]}"
+                            )
+                        async for line in response.aiter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[len("data:") :].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = (choices[0].get("delta") or {}).get("content")
+                            if delta:
+                                yielded_any = True
+                                yield delta
+                                await asyncio.sleep(0)
+                    return
+                except (httpx.HTTPError, OSError) as exc:
+                    logger.warning(
+                        "llm.stream_failed", model=model, error=str(exc), attempt=attempt + 1
+                    )
+                    # A connection can fail before the stream starts (e.g. DNS) or
+                    # partway through — only retry the former, since re-issuing the
+                    # request after content was already yielded would duplicate it.
+                    if yielded_any or attempt + 1 >= settings.llm_retry_max:
+                        raise
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                except Exception as exc:
+                    logger.warning("llm.stream_failed", model=model, error=str(exc))
+                    raise
 
     async def chat_with_tools(
         self,
@@ -436,6 +450,7 @@ class LLMGateway:
         tools: list[dict[str, Any]],
         max_tokens: int = 2048,
         temperature: float = 0.2,
+        tool_choice: str = "auto",
     ) -> dict[str, Any] | None:
         """One non-streaming turn with tool-calling enabled.
 
@@ -458,12 +473,25 @@ class LLMGateway:
                 _max_tokens_key(): max_tokens,
                 "temperature": temperature,
                 "tools": tools,
-                "tool_choice": "auto",
+                "tool_choice": tool_choice,
             }
-            async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
-                resp = await client.post(
-                    settings.llm_api_base_url, headers=_openrouter_headers(api_key), json=payload
-                )
+            resp = None
+            for attempt in range(settings.llm_retry_max):
+                try:
+                    async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
+                        resp = await client.post(
+                            settings.llm_api_base_url,
+                            headers=_openrouter_headers(api_key),
+                            json=payload,
+                        )
+                    break
+                except (httpx.HTTPError, OSError) as exc:
+                    logger.warning(
+                        "llm.request_failed", model=model, error=str(exc), attempt=attempt + 1
+                    )
+                    if attempt + 1 >= settings.llm_retry_max:
+                        raise
+                    await asyncio.sleep(1.5 * (attempt + 1))
             if resp.status_code >= 400:
                 raise RuntimeError(f"OpenRouter error {resp.status_code}: {resp.text[:500]}")
 

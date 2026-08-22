@@ -98,9 +98,19 @@ def heuristic_answerability(
             has_impl_def = True
             break
 
-    answerable = bool(hits) and (not missing or (len(grounded) >= max(1, len(terms) // 2) and has_impl_def))
-    if missing and not has_impl_def:
-        answerable = False
+    if terms:
+        answerable = bool(hits) and (
+            not missing or (len(grounded) >= max(1, len(terms) // 2) and has_impl_def)
+        )
+        if missing and not has_impl_def:
+            answerable = False
+    else:
+        rerank_scores = [float(h["rerank_score"]) for h in hits[:12] if h.get("rerank_score") is not None]
+        if rerank_scores:
+            answerable = max(rerank_scores) >= 0.35
+        else:
+            best_score = max((float(h.get("score") or 0.0) for h in hits), default=0.0)
+            answerable = bool(hits) and best_score >= 0.08
     followups = list(missing[:6])
     if not followups and not answerable:
         followups = terms[:4]
