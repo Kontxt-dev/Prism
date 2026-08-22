@@ -18,16 +18,6 @@ logger = get_logger(__name__)
 _SUMMARY_MAX_WORDS = 25
 
 
-def _using_openai_direct() -> bool:
-    return "api.openai.com" in settings.llm_api_base_url
-
-
-def _max_tokens_key() -> str:
-    # OpenAI's newer models reject "max_tokens" in favor of "max_completion_tokens";
-    # OpenRouter accepts "max_tokens" for every model it proxies, including OpenAI's.
-    return "max_completion_tokens" if _using_openai_direct() else "max_tokens"
-
-
 def _openrouter_headers(api_key: str) -> dict[str, str]:
     return {
         "Authorization": f"Bearer {api_key}",
@@ -184,7 +174,7 @@ class LLMGateway:
         payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
-            _max_tokens_key(): max_tokens,
+            "max_tokens": max_tokens,
             "temperature": 0.1,
         }
         if response_format is not None:
@@ -388,7 +378,7 @@ class LLMGateway:
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
-                _max_tokens_key(): max_tokens,
+                "max_tokens": max_tokens,
                 "temperature": temperature,
                 "stream": True,
             }
@@ -470,7 +460,7 @@ class LLMGateway:
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
-                _max_tokens_key(): max_tokens,
+                "max_tokens": max_tokens,
                 "temperature": temperature,
                 "tools": tools,
                 "tool_choice": tool_choice,
