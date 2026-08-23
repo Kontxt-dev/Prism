@@ -22,6 +22,7 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://prism:prism@localhost:5432/prism"
     redis_url: str = "redis://localhost:6379/0"
+    redis_socket_timeout_sec: int = 10
 
     frontend_url: str = "http://localhost:3000"
     api_base_url: str = "http://localhost:8000"
@@ -98,6 +99,12 @@ class Settings(BaseSettings):
     retrieval_openrouter_api_key: str | None = None
     retrieval_openrouter_model: str | None = None
 
+    # Indexing queue configuration
+    structural_job_timeout_sec: int = 900
+    # Must exceed job timeout so XAUTOCLAIM never steals in-flight work.
+    structural_recover_idle_ms: int = 1_000_000
+    structural_watchdog_interval_sec: int = 60
+    
     enrich_watchdog_interval_sec: int = 30
     enrich_stale_after_sec: int = 180
     enrich_lock_ttl_sec: int = 300
