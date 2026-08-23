@@ -51,13 +51,18 @@ async def run_initial_scan(
                 if job_id is not None:
                     await mark_job_skipped(job_id, "Project indexing cancelled")
                 return "cancelled"
-            payload = ScanService().build_index_payload(project_id=project_id, root_path=root_path)
+            payload = await asyncio.to_thread(
+                ScanService().build_index_payload,
+                project_id=project_id,
+                root_path=root_path,
+            )
             intel_repo = get_intelligence_repository()
             index_generation, batch_seq = intel_repo.allocate_next_index(
                 str(project_id), source_stream="local"
             )
             ingest = IngestService(intel_repo)
-            file_count, symbol_count = ingest.apply_structural_batch(
+            file_count, symbol_count = await asyncio.to_thread(
+                ingest.apply_structural_batch,
                 project_id=project_id,
                 batch_seq=batch_seq,
                 merkle_root=payload["merkle_root"],
@@ -81,7 +86,7 @@ async def run_initial_scan(
             try:
                 from app.intelligence.idf_stats import refresh_project_idf
 
-                refresh_project_idf(intel_repo, str(project_id))
+                await asyncio.to_thread(refresh_project_idf, intel_repo, str(project_id))
             except Exception as exc:
                 logger.warning("index.idf_refresh_failed", project_id=str(project_id), error=str(exc))
 

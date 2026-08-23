@@ -511,8 +511,8 @@ func (r *Runtime) syncProject(
 		}
 	}
 
-	const maxBatchFiles = 50
-	const maxBatchBytes = 5 * 1024 * 1024
+	const maxBatchFiles = 25
+	const maxBatchBytes = 2 * 1024 * 1024
 	merkleRoot := merkle.BuildRoot(current)
 	unchanged := prevMerkle != "" && prevMerkle == merkleRoot && len(deleted) == 0
 	matchesRemoteBaseline := hybrid && prevMerkle == "" && len(fileUpserts) == 0 && len(deleted) == 0

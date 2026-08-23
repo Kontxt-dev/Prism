@@ -255,6 +255,7 @@ class ProjectService:
         return await self.apply_agent_batch_internal(project, batch=batch)
 
     async def apply_agent_batch_internal(self, project, *, batch: dict) -> tuple:
+        import asyncio
         from app.core.enums import ProjectMode
 
         project_id = project.id
@@ -275,7 +276,8 @@ class ProjectService:
         extra_deleted_symbol_ids: list[str] = []
 
         if file_contents:
-            payload = ScanService().build_payload_from_contents(
+            payload = await asyncio.to_thread(
+                ScanService().build_payload_from_contents,
                 project_id=project_id,
                 entries=file_contents,
                 provenance="local",
@@ -290,7 +292,8 @@ class ProjectService:
 
             root = Path(project.root_path)
             if root.is_dir():
-                payload = ScanService().build_index_payload(
+                payload = await asyncio.to_thread(
+                    ScanService().build_index_payload,
                     project_id=project.id,
                     root_path=str(root),
                     parsed_files=[f["path"] for f in files],
@@ -300,7 +303,8 @@ class ProjectService:
                 edges = payload["edges"]
                 files = payload["files"]
             else:
-                payload = ScanService().build_payload_from_contents(
+                payload = await asyncio.to_thread(
+                    ScanService().build_payload_from_contents,
                     project_id=project_id,
                     entries=[
                         {
@@ -338,7 +342,8 @@ class ProjectService:
                         repo.list_symbol_ids_for_paths(str(project_id), [path])
                     )
                 repo.clear_local_overrides(str(project_id), restore_paths)
-                remote_payload = ScanService().build_index_payload(
+                remote_payload = await asyncio.to_thread(
+                    ScanService().build_index_payload,
                     project_id=project_id,
                     root_path=str(remote_root),
                     parsed_files=restore_paths,
@@ -352,7 +357,8 @@ class ProjectService:
 
         deleted_symbol_ids = list(deletes.get("symbol_ids") or []) + extra_deleted_symbol_ids
 
-        file_count, symbol_count = ingest.apply_structural_batch(
+        file_count, symbol_count = await asyncio.to_thread(
+            ingest.apply_structural_batch,
             project_id=project_id,
             batch_seq=int(batch["batch_seq"]),
             merkle_root=batch.get("merkle_root"),
