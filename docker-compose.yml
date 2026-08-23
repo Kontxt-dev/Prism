@@ -34,7 +34,7 @@ services:
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/6333' || exit 1"]
+      test: ["CMD-SHELL", "sh -c 'exec 3<>/dev/tcp/localhost/6333' || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -52,7 +52,7 @@ services:
       - -index
       - /data/index
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/6070' || exit 1"]
+      test: ["CMD-SHELL", "sh -c 'exec 3<>/dev/tcp/localhost/6070' || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 10
