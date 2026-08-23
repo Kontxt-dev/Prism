@@ -223,6 +223,9 @@ class ContextAssembler:
         if ticket_context_text:
             search_query = f"{search_query} {ticket_context_text}".strip()
         obl_plan = plan_obligations_heuristic(query)
+        from app.intelligence.obligation_planner import plan_obligations
+
+        enterprise_plan = plan_obligations(query)
         trace: dict[str, Any] = {
             "version": 2,
             "query": query,
@@ -237,6 +240,17 @@ class ContextAssembler:
                 }
                 for o in obl_plan.obligations
             ],
+            "enterprise_plan": {
+                "intent": enterprise_plan.intent,
+                "obligations": [
+                    {
+                        "id": o.id,
+                        "description": o.description,
+                        "search_terms": list(o.search_terms),
+                    }
+                    for o in enterprise_plan.obligations
+                ],
+            },
             "rounds": [],
             "pins": [],
             "definitions": [],
@@ -492,6 +506,35 @@ class ContextAssembler:
                     )
                     soft_retried = True
                     search_query = retry_q
+
+        try:
+            from app.intelligence.coverage_pack import select_coverage_pack
+
+            packed = select_coverage_pack(
+                plan=enterprise_plan,
+                candidates=primary_hits + definition_hits,
+                token_budget=6000,
+            )
+            if packed.items:
+                primary_hits = list(packed.items)
+            pack = dict(pack)
+            pack["coverage_pack"] = {
+                "token_estimate": packed.token_estimate,
+                "coverage": packed.coverage,
+                "per_obligation_top": packed.per_obligation_top,
+                "item_count": len(packed.items),
+            }
+            coverage = dict(pack.get("coverage") or {})
+            coverage.update(packed.coverage or {})
+            pack["coverage"] = coverage
+            trace["coverage_pack"] = pack["coverage_pack"]
+        except Exception as exc:
+            logger.warning("assembler.coverage_pack_failed", error=str(exc))
+
+        primary_hits = _authorize_hits(primary_hits, user_id=user_id, project_id=project_id)
+        definition_hits = _authorize_hits(
+            definition_hits, user_id=user_id, project_id=project_id
+        )
 
         symbols = [_compact_symbol(h) for h in primary_hits[: max(limit, 8)]]
         memories: list[dict[str, Any]] = []
@@ -979,6 +1022,42 @@ _MAX_CODE_CHARS = 1200
 # from AssembledContext.symbols (built by _compact_symbol below), not from
 # pack.primary_evidence.
 _MAX_TICKET_CODE_CHARS = 4000
+
+
+def _authorize_hits(
+    hits: list[dict[str, Any]],
+    *,
+    user_id: UUID,
+    project_id: UUID,
+) -> list[dict[str, Any]]:
+    """Filter evidence through enterprise authz; keep originals on unexpected empty."""
+    if not hits:
+        return hits
+    try:
+        from app.enterprise.authz import get_authorization_service
+
+        authz = get_authorization_service()
+        ctx = authz.build_context(user_id=user_id)
+        authz.register_legacy_project_owner(project_id, user_id)
+        tagged: list[dict[str, Any]] = []
+        for hit in hits:
+            row = dict(hit)
+            row["project_id"] = str(project_id)
+            tagged.append(row)
+        filtered = authz.authorize_evidence(ctx, tagged, repository_key="project_id")
+        if not filtered and tagged:
+            authz.audit(
+                ctx=ctx,
+                action="evidence_filter_empty_legacy_keep",
+                resource_type="project",
+                resource_id=str(project_id),
+                details={"input_count": len(tagged), "denied": True},
+            )
+            return tagged
+        return filtered
+    except Exception as exc:
+        logger.warning("assembler.authz_filter_failed", error=str(exc))
+        return hits
 
 
 def is_searchable_or_keep(term: str) -> bool:

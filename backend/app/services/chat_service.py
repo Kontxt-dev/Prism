@@ -28,7 +28,8 @@ _TITLE_MAX = 80
 _CHAT_CONTEXT_BLOCK_MAX_CHARS = 9000
 _CHAT_HISTORY_MAX_MESSAGES = 6
 _MAX_TOOL_ROUNDS = 3
-_TOOL_SEARCH_LIMIT = 6
+# Keep chat evidence density aligned with MCP/assembler defaults (not a thin top-6).
+_TOOL_SEARCH_LIMIT = 12
 
 _SMALL_TALK_RE = re.compile(
     r"^\s*(hi|hey|hello|yo|sup|thanks|thank you|thx|ok|okay|cool|great|nice|got it|"
@@ -40,6 +41,27 @@ _SMALL_TALK_RE = re.compile(
 def _looks_like_small_talk(text: str) -> bool:
     stripped = (text or "").strip()
     return bool(stripped) and len(stripped) <= 40 and bool(_SMALL_TALK_RE.match(stripped))
+
+
+def _parse_symbol_lines(lines: Any) -> tuple[int, int]:
+    """Parse assembler compact 'start-end' line strings into ints."""
+    if isinstance(lines, (list, tuple)) and len(lines) >= 2:
+        try:
+            return int(lines[0]), int(lines[1])
+        except (TypeError, ValueError):
+            return 1, 1
+    text = str(lines or "").strip()
+    if "-" in text:
+        left, _, right = text.partition("-")
+        try:
+            return int(left), int(right or left)
+        except ValueError:
+            return 1, 1
+    try:
+        n = int(text)
+        return n, n
+    except ValueError:
+        return 1, 1
 
 _FORCE_ANSWER_PROMPT = (
     "Answer the user's latest question now using the tool results above. "
@@ -1004,7 +1026,7 @@ class ChatService:
                                     query=search_query,
                                     db_session=self._db,
                                     limit=_TOOL_SEARCH_LIMIT,
-                                    self_correct=False,
+                                    self_correct=True,
                                     repo_meta_hint=user_text,
                                     repo_meta_override=about_project_setup,
                                 )
@@ -1132,6 +1154,52 @@ class ChatService:
 
                 if not answer:
                     answer = _EMPTY_ANSWER_FALLBACK
+
+                try:
+                    from app.intelligence.answer_verifier import verify_answer
+                    from app.intelligence.obligation_planner import (
+                        obligation_coverage,
+                        plan_obligations,
+                    )
+
+                    evidence_rows: list[dict[str, Any]] = []
+                    for sym in context_data.get("symbols") or []:
+                        start_line, end_line = _parse_symbol_lines(sym.get("lines"))
+                        evidence_rows.append(
+                            {
+                                "file_path": sym.get("file_path"),
+                                "start_line": start_line,
+                                "end_line": end_line,
+                                "text": sym.get("code") or sym.get("summary") or "",
+                                "preview": sym.get("summary") or "",
+                                "project_id": str(conversation.project_id),
+                                "authorized": True,
+                            }
+                        )
+                    obl_plan = plan_obligations(user_text)
+                    coverage = obligation_coverage(obl_plan, evidence_rows)
+                    missing = [
+                        str(m.get("id") or m.get("description") or "")
+                        for m in (coverage.get("missing") or [])
+                        if m
+                    ]
+                    report = verify_answer(
+                        answer=answer,
+                        evidence_rows=evidence_rows,
+                        missing_obligations=missing,
+                    )
+                    if report.abstain:
+                        note = (
+                            "Calibrated abstention: evidence does not fully ground this answer; "
+                            "treat claims below as provisional and do not invent code facts. "
+                        )
+                        answer = note + answer
+                    context_data["verification"] = {
+                        **report.to_dict(),
+                        "obligation_coverage": coverage,
+                    }
+                except Exception as exc:
+                    logger.warning("chat.answer_verification_failed", error=str(exc))
 
                 full_text_parts.append(answer)
                 yield {"type": "text-delta", "id": message_id, "delta": answer}

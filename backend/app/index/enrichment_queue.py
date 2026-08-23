@@ -628,13 +628,49 @@ async def _finalize_enrichment(
 
         integrity = reconcile_index_integrity(get_intelligence_repository(), str(project_id))
         if not integrity.get("ok"):
-            logger.warning(
-                "index.enrich.integrity_issues",
+            logger.error(
+                "index.enrich.integrity_blocked_ready",
                 project_id=str(project_id),
                 issues=integrity.get("issues"),
             )
+            project.index_error = (
+                "Semantic readiness blocked: index integrity check failed: "
+                + str(integrity.get("issues") or [])[:3500]
+            )
+            project.enrichment_heartbeat_at = datetime.now(UTC)
+            await session.commit()
+            return False
+        # Fail closed on batch ledger gaps / truncated scans recorded on the project.
+        scan_meta = getattr(project, "stack_json", None) or {}
+        if isinstance(scan_meta, dict) and scan_meta.get("index_truncated"):
+            logger.error(
+                "index.enrich.truncated_scan_blocked_ready",
+                project_id=str(project_id),
+                scan_meta=scan_meta.get("scan_counts"),
+            )
+            project.index_error = "Semantic readiness blocked: index scan was truncated"
+            await session.commit()
+            return False
         if get_intelligence_repository().count_semantic_lag(str(project_id)) > 0:
             return False
+        # Optional Zoekt revision gate — stale exact-search must not claim ready.
+        try:
+            from app.infrastructure.zoekt_client import zoekt_healthcheck
+
+            if settings.zoekt_enabled and not await zoekt_healthcheck():
+                logger.error(
+                    "index.enrich.zoekt_unhealthy_blocked_ready",
+                    project_id=str(project_id),
+                )
+                project.index_error = "Semantic readiness blocked: Zoekt unhealthy"
+                await session.commit()
+                return False
+        except Exception as exc:
+            logger.warning(
+                "index.enrich.zoekt_gate_check_failed",
+                project_id=str(project_id),
+                error=str(exc),
+            )
         project.index_status = IndexStatus.READY_SEMANTIC.value
         project.enrichment_completed = project.enrichment_total
         project.enrichment_stage = "done"
@@ -643,6 +679,11 @@ async def _finalize_enrichment(
         project.enrichment_heartbeat_at = datetime.now(UTC)
         project.index_error = None
         project.semantic_lag = 0
+        snapshot_generation = int(project.index_generation or 0)
+        snapshot_commit = getattr(project, "remote_head_sha", None)
+        snapshot_scan_meta = scan_meta if isinstance(scan_meta, dict) else {}
+        snapshot_integrity_ok = bool(integrity.get("ok"))
+        snapshot_vector_parity_ok = not missing_vectors
         await session.commit()
     try:
         from app.intelligence.idf_stats import refresh_project_idf
@@ -650,6 +691,39 @@ async def _finalize_enrichment(
         refresh_project_idf(get_intelligence_repository(), str(project_id))
     except Exception as exc:
         logger.warning("index.enrich.idf_refresh_failed", project_id=str(project_id), error=str(exc))
+    try:
+        from app.index.snapshot import SnapshotState, get_snapshot_publisher
+
+        pub = get_snapshot_publisher()
+        snap = pub.start_snapshot(
+            repository_id=project_id,
+            index_generation=snapshot_generation,
+            policy_hash=str(snapshot_scan_meta.get("policy_hash") or "default"),
+            commit_sha=snapshot_commit,
+        )
+        pub.transition(snap, SnapshotState.STRUCTURAL_BUILDING)
+        pub.transition(snap, SnapshotState.STRUCTURAL_READY)
+        pub.transition(snap, SnapshotState.SEMANTIC_BUILDING)
+        if snap.state != SnapshotState.CANDIDATE_READY:
+            pub.transition(snap, SnapshotState.CANDIDATE_READY)
+        counts = snapshot_scan_meta.get("scan_counts") or {}
+        pub.set_scan_stats(
+            snap,
+            truncated=bool(snapshot_scan_meta.get("index_truncated")),
+            counts=counts if isinstance(counts, dict) else {},
+        )
+        pub.set_integrity(
+            snap,
+            integrity_ok=snapshot_integrity_ok,
+            vector_parity_ok=snapshot_vector_parity_ok,
+        )
+        pub.publish(snap)
+    except Exception as exc:
+        logger.warning(
+            "index.enrich.snapshot_publish_failed",
+            project_id=str(project_id),
+            error=str(exc),
+        )
     logger.info("index.enrich.done", project_id=str(project_id))
     return True
 
@@ -710,6 +784,33 @@ async def _process_enrichment_job(payload: dict) -> None:
                 project.last_synced_at = datetime.now(UTC)
                 project.enrichment_heartbeat_at = datetime.now(UTC)
                 await session.commit()
+                try:
+                    from app.index.snapshot import SnapshotState, get_snapshot_publisher
+
+                    pub = get_snapshot_publisher()
+                    scan_meta = project.stack_json if isinstance(project.stack_json, dict) else {}
+                    snap = pub.start_snapshot(
+                        repository_id=project_id,
+                        index_generation=int(project.index_generation or 0),
+                        policy_hash=str(scan_meta.get("policy_hash") or "default"),
+                        commit_sha=getattr(project, "remote_head_sha", None),
+                    )
+                    pub.transition(snap, SnapshotState.STRUCTURAL_BUILDING)
+                    pub.transition(snap, SnapshotState.STRUCTURAL_READY)
+                    counts = scan_meta.get("scan_counts") or {}
+                    pub.set_scan_stats(
+                        snap,
+                        truncated=bool(scan_meta.get("index_truncated")),
+                        counts=counts if isinstance(counts, dict) else {},
+                    )
+                    pub.set_integrity(snap, integrity_ok=True, vector_parity_ok=False)
+                    pub.publish(snap, structural_only=True)
+                except Exception as exc:
+                    logger.warning(
+                        "index.enrich.snapshot_structural_publish_failed",
+                        project_id=str(project_id),
+                        error=str(exc),
+                    )
 
             project.index_status = IndexStatus.INDEXING_SEMANTIC.value
             if not project.enrichment_stage or project.enrichment_stage == "queued":

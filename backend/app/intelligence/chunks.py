@@ -80,7 +80,10 @@ def _line_spans_for_parts(
         part_start_line = start_line + body.count("\n", 0, part_start_offset)
         part_end_line = start_line + body.count("\n", 0, part_end_offset)
         spans.append((part_start_line, max(part_start_line, part_end_line)))
-        cursor = max(part_end_offset - OVERLAP_CHARS, part_end_offset)
+        # Advance past the non-overlapping prefix so the next find() starts in the
+        # overlap region of the body (matches _split_body's start = end - OVERLAP).
+        non_overlap = max(len(part) - OVERLAP_CHARS, 1)
+        cursor = part_start_offset + non_overlap
     return spans
 
 

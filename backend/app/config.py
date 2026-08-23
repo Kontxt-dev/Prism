@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     api_base_url: str = "http://localhost:8000"
 
     jwt_secret: str = "change-me"
+    # Separately rotatable encryption secret for OAuth/connector credentials.
+    # When empty, token_crypto falls back to jwt_secret for migration compatibility.
+    data_encryption_key: str = ""
     jwt_access_expire_minutes: int = 60
     session_refresh_expire_days: int = 30
     api_key_salt: str = "change-me"

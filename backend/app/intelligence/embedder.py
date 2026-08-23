@@ -25,7 +25,7 @@ MODEL_DIMENSIONS: dict[str, int] = {
     "voyage-code-4": 1024,
 }
 
-BODY_SNIPPET_MAX_LEN = 500
+BODY_SNIPPET_MAX_LEN = 1800
 
 
 def get_embed_model() -> str:
@@ -294,17 +294,37 @@ def build_embed_text(
     summary: str | None = None,
     file_path: str | None = None,
     body_snippet: str | None = None,
+    language: str | None = None,
+    file_role: str | None = None,
+    repository: str | None = None,
+    revision: str | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    enclosing_symbols: list[str] | None = None,
+    imports: list[str] | None = None,
 ) -> str:
-    parts: list[str] = []
-    if file_path:
-        parts.append(file_path.replace("\\", "/"))
-    parts.append(qualified_name)
-    if signature:
-        parts.append(signature)
+    """Build contextual embed text (Voyage code-4 document semantics friendly)."""
+    from app.intelligence.contextual_index import build_contextual_embed_text
+
+    body_parts: list[str] = []
     if docstring:
-        parts.append(docstring[:300])
+        body_parts.append(docstring[:300])
     if body_snippet:
-        parts.append(body_snippet[:BODY_SNIPPET_MAX_LEN])
+        body_parts.append(body_snippet[:BODY_SNIPPET_MAX_LEN])
     if summary:
-        parts.append(summary[:300])
-    return " | ".join(p for p in parts if p)
+        body_parts.append(summary[:300])
+    body = "\n".join(p for p in body_parts if p)
+    return build_contextual_embed_text(
+        repository=repository,
+        path=(file_path or "").replace("\\", "/"),
+        language=language,
+        file_role=file_role,
+        qualified_symbol=qualified_name,
+        signature=signature,
+        enclosing_symbols=enclosing_symbols,
+        imports=imports,
+        revision=revision,
+        start_line=start_line,
+        end_line=end_line,
+        body=body,
+    )

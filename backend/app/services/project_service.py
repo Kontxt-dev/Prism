@@ -272,6 +272,7 @@ class ProjectService:
         symbols = list(upserts.get("symbols") or [])
         edges = list(upserts.get("edges") or [])
         deleted_paths = list(deletes.get("paths") or [])
+        payload: dict = {}
 
         extra_deleted_symbol_ids: list[str] = []
 

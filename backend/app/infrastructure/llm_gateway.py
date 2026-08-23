@@ -115,12 +115,20 @@ def _parse_summary_payload(raw: str, expected_ids: set[str]) -> dict[str, str]:
     return parsed_out
 
 
+class LlmQuotaExhaustedError(Exception):
+    """OpenRouter/provider quota exhausted (e.g. free-tier daily cap)."""
+
+
 class LLMGateway:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._semaphore = asyncio.Semaphore(settings.llm_max_concurrent)
         self._rpm_tokens = float(settings.llm_max_rpm)
         self._state = LlmRateState(tokens=self._rpm_tokens, last_refill=time.monotonic())
+        self._provider_quota_exhausted = False
+
+    def provider_quota_exhausted(self) -> bool:
+        return self._provider_quota_exhausted
 
     def _refill(self) -> None:
         now = time.monotonic()
@@ -194,6 +202,14 @@ class LLMGateway:
             logger.warning(
                 "llm.request_failed", model=model, status=resp.status_code, error=error_text[:500]
             )
+            if resp.status_code == 429 or "rate limit" in error_text.lower():
+                self._provider_quota_exhausted = True
+                logger.error(
+                    "llm.provider_quota_exhausted",
+                    model=model,
+                    hint="OpenRouter quota hit; summaries will be skipped until reset or credits added",
+                )
+                raise LlmQuotaExhaustedError(error_text[:300])
             # Retry without response_format if the provider rejects it.
             if response_format is not None and "response_format" in error_text.lower():
                 return await self._call_llm(
@@ -223,15 +239,22 @@ class LLMGateway:
                 logger.warning("llm.rate_limited", model=model)
                 return None
             for attempt in range(settings.llm_retry_max):
-                result = await self._call_llm(
-                    model=model,
-                    api_key=api_key,
-                    prompt=prompt,
-                    max_tokens=max_tokens,
-                    response_format=response_format,
-                )
+                if self._provider_quota_exhausted:
+                    return None
+                try:
+                    result = await self._call_llm(
+                        model=model,
+                        api_key=api_key,
+                        prompt=prompt,
+                        max_tokens=max_tokens,
+                        response_format=response_format,
+                    )
+                except LlmQuotaExhaustedError:
+                    return None
                 if result is not None:
                     return result
+                if self._provider_quota_exhausted:
+                    return None
                 if attempt + 1 < settings.llm_retry_max:
                     await asyncio.sleep(1.5 * (attempt + 1))
         return None

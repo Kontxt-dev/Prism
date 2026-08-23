@@ -156,7 +156,7 @@ async def _mark_structural_failed(project_id: UUID, error: str) -> None:
 
 
 async def _process_structural_job(
-    payload: dict[str, Any], 
+    payload: dict[str, Any],
     message_id: str,
 ) -> tuple[bool, int | None]:
     project_id = UUID(payload["project_id"])
@@ -165,12 +165,17 @@ async def _process_structural_job(
     batch_generation = int(batch.get("index_generation", 0))
     last_batch = False
     batch_seq: int | None = int(batch["batch_seq"]) if batch.get("batch_seq") is not None else None
+    # True when the job is finished (applied or intentionally skipped) and the
+    # pending SET entry for this message_id may be removed. False on crash so a
+    # requeue can keep generation membership accurate.
+    drop_pending = False
 
     try:
         async with async_session_factory() as session:
             repo = ProjectRepository(session)
             project = await repo.get_by_id(project_id)
             if project is None:
+                drop_pending = True
                 return False, batch_seq
             if project.user_id != user_id:
                 logger.warning(
@@ -179,6 +184,7 @@ async def _process_structural_job(
                     job_user_id=str(user_id),
                     project_user_id=str(project.user_id),
                 )
+                drop_pending = True
                 return False, batch_seq
             if batch_generation:
                 intel_repo = get_intelligence_repository()
@@ -193,9 +199,11 @@ async def _process_structural_job(
                         project_generation=last_generation,
                         source_stream="agent",
                     )
+                    drop_pending = True
                     return False, batch_seq
             if project.index_status == IndexStatus.CANCELLED.value:
                 logger.info("index.structural.cancelled", project_id=str(project_id))
+                drop_pending = True
                 return False, batch_seq
 
             service = ProjectService(repo)
@@ -203,9 +211,13 @@ async def _process_structural_job(
             await session.commit()
             status = str(batch.get("status") or "")
             last_batch = (not batch.get("has_more")) and status == IndexStatus.READY_STRUCTURAL.value
+            drop_pending = True
             return last_batch, batch_seq
     finally:
-        await _remove_pending(project_id, batch_generation, message_id)
+        if drop_pending:
+            # Remove only after successful apply or intentional skip — never on
+            # apply failure, so enrichment cannot start while a batch is missing.
+            await _remove_pending(project_id, batch_generation, message_id)
 
 
 async def process_structural_queue_once(*, job_timeout_sec: int = 300) -> bool:
@@ -265,6 +277,7 @@ async def process_structural_queue_once(*, job_timeout_sec: int = 300) -> bool:
             payload["retry_count"] = retry_count + 1
             new_message_id = await redis.xadd(STRUCTURAL_QUEUE, {"payload": json.dumps(payload)})
             if project_id:
+                await _remove_pending(UUID(project_id), index_generation, message_id)
                 await _add_pending(UUID(project_id), index_generation, new_message_id)
             logger.info(
                 "index.structural.requeued",
@@ -275,6 +288,7 @@ async def process_structural_queue_once(*, job_timeout_sec: int = 300) -> bool:
             payload["final_error"] = error_msg
             await redis.xadd(STRUCTURAL_DLQ, {"payload": json.dumps(payload)})
             if project_id:
+                await _remove_pending(UUID(project_id), index_generation, message_id)
                 await _mark_structural_failed(UUID(project_id), error_msg)
                 await maybe_schedule_enrichment_after_structural(
                     UUID(project_id),
@@ -305,6 +319,7 @@ async def process_structural_queue_once(*, job_timeout_sec: int = 300) -> bool:
                 STRUCTURAL_QUEUE, {"payload": json.dumps(payload)}
             )
             if project_id:
+                await _remove_pending(UUID(project_id), index_generation, message_id)
                 await _add_pending(UUID(project_id), index_generation, new_message_id)
             await redis.xack(STRUCTURAL_QUEUE, STRUCTURAL_GROUP, message_id)
             return True
@@ -321,6 +336,10 @@ async def process_structural_queue_once(*, job_timeout_sec: int = 300) -> bool:
             payload["retry_count"] = retry_count + 1
             new_message_id = await redis.xadd(STRUCTURAL_QUEUE, {"payload": json.dumps(payload)})
             if project_id:
+                # Handoff pending membership to the requeued message — keep the
+                # generation blocked until apply succeeds, without orphaning the
+                # ACK'd message_id in the SET.
+                await _remove_pending(UUID(project_id), index_generation, message_id)
                 await _add_pending(UUID(project_id), index_generation, new_message_id)
             logger.info(
                 "index.structural.requeued",
@@ -331,6 +350,7 @@ async def process_structural_queue_once(*, job_timeout_sec: int = 300) -> bool:
             payload["final_error"] = str(exc)[:2000]
             await redis.xadd(STRUCTURAL_DLQ, {"payload": json.dumps(payload)})
             if project_id:
+                await _remove_pending(UUID(project_id), index_generation, message_id)
                 await _mark_structural_failed(UUID(project_id), str(exc))
                 await maybe_schedule_enrichment_after_structural(
                     UUID(project_id),

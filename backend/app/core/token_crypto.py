@@ -9,8 +9,18 @@ from app.config import settings
 from app.core.exceptions import ValidationError
 
 
+def _data_encryption_secret() -> str:
+    """Prefer a separately rotatable data key; fall back to JWT only for migration."""
+    dedicated = (getattr(settings, "data_encryption_key", None) or "").strip()
+    if dedicated:
+        return dedicated
+    return settings.jwt_secret
+
+
 def _fernet() -> Fernet:
-    key = base64.urlsafe_b64encode(hashlib.sha256(settings.jwt_secret.encode()).digest())
+    key = base64.urlsafe_b64encode(
+        hashlib.sha256(_data_encryption_secret().encode()).digest()
+    )
     return Fernet(key)
 
 

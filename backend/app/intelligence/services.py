@@ -204,6 +204,25 @@ class ScanService:
         for entry in entries:
             path = entry["path"]
             content = entry.get("content") or ""
+            from app.intelligence.secret_gate import gate_file_for_index
+
+            action, gated_content, reason = gate_file_for_index(path, content)
+            if action == "deny":
+                logger.info(
+                    "index.secret_gate.denied",
+                    path=path,
+                    reason=reason,
+                    project_id=pid,
+                )
+                continue
+            if action == "redact":
+                content = gated_content or ""
+                logger.info(
+                    "index.secret_gate.redacted",
+                    path=path,
+                    reason=reason,
+                    project_id=pid,
+                )
             language = entry.get("language") or "python"
             content_hash = entry.get("content_hash") or sha256_hex(
                 normalize_newlines(content.encode("utf-8"))
@@ -1123,6 +1142,17 @@ class IngestService:
                         summary = summaries.get(sym["symbol_id"])
                         if summary:
                             _apply_summary(sym, summary)
+                elif gateway.provider_quota_exhausted():
+                    logger.warning(
+                        "llm.summary_skipped_quota",
+                        project_id=pid,
+                        batch_size=len(items),
+                    )
+                    for sym in batch:
+                        if not sym.get("summary"):
+                            self._repo.update_symbol_summary_status(
+                                pid, sym["symbol_id"], "skipped"
+                            )
                 else:
                     logger.warning(
                         "llm.summary_batch_empty",
@@ -1132,8 +1162,10 @@ class IngestService:
                     )
 
                 # Quality-preserving backstop: fill any omitted IDs one-by-one.
-                unresolved_syms = [sym for sym in batch if not sym.get("summary")]
-                if unresolved_syms:
+                unresolved_syms = [
+                    sym for sym in batch if not sym.get("summary")
+                ]
+                if unresolved_syms and not gateway.provider_quota_exhausted():
                     logger.info(
                         "llm.summary_single_fill",
                         project_id=pid,
@@ -1147,14 +1179,22 @@ class IngestService:
                         )
                         if summary:
                             _apply_summary(sym, summary)
+                elif unresolved_syms and gateway.provider_quota_exhausted():
+                    for sym in unresolved_syms:
+                        self._repo.update_symbol_summary_status(
+                            pid, sym["symbol_id"], "skipped"
+                        )
 
             if cached_entries:
                 self._repo.set_summary_cache(cached_entries)
             unresolved = [sym["symbol_id"] for sym in batch if not sym.get("summary")]
-            if unresolved:
+            if unresolved and not gateway.provider_quota_exhausted():
                 raise RuntimeError(
                     f"LLM summary incomplete after single-fill for {len(unresolved)} symbol(s)"
                 )
+            if unresolved and gateway.provider_quota_exhausted():
+                for sid in unresolved:
+                    self._repo.update_symbol_summary_status(pid, sid, "skipped")
 
             offset = cursor + len(batch)
             if progress:

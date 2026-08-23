@@ -347,6 +347,29 @@ asyncio.run(schedule_project_enrichment(
 
 ## Monitoring & Alerts
 
+### Enterprise metrics and SLOs
+
+```bash
+# Prometheus text exposition (queue lag, circuit breakers, retrieval counters)
+curl -s http://localhost:8000/api/v1/health/metrics
+
+# SLO snapshot (availability targets, open breakers)
+curl -s http://localhost:8000/api/v1/health/slo | jq
+```
+
+Index publication uses an atomic snapshot state machine
+(`receiving → structural_* → semantic_building → candidate_ready → published`).
+Queries should read the last published snapshot only; structural-only publish is
+allowed when semantic enrichment is degraded. Fail-closed gates block
+`ready_semantic` on integrity failure, truncated scans, or unhealthy Zoekt.
+
+### Pending-SET contract
+
+Structural pending SET membership is removed only after successful apply or an
+explicit requeue/DLQ handoff. Apply failures must not clear pending before a
+replacement message_id is registered, or enrichment can start on a gapped ledger.
+
+
 ### Key Metrics to Alert On
 
 1. **DLQ Depth > 10**

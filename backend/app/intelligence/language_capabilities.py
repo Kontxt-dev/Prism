@@ -35,7 +35,7 @@ DOCUMENT_EXTENSIONS: dict[str, str] = {
     ".proto": "protobuf",
     ".graphql": "graphql",
     ".gql": "graphql",
-    ".env": "dotenv",
+    # Real .env files are excluded by secret_gate — do not treat as indexable docs.
 }
 
 DOCUMENT_LANGUAGES = frozenset(

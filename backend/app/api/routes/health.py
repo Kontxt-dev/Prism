@@ -40,3 +40,22 @@ async def health_check():
         }
     
     return response
+
+
+@router.get("/metrics")
+async def prometheus_metrics():
+    from fastapi.responses import PlainTextResponse
+
+    from app.enterprise.ops import get_metrics_registry
+
+    return PlainTextResponse(
+        get_metrics_registry().render_prometheus(),
+        media_type="text/plain; version=0.0.4",
+    )
+
+
+@router.get("/slo")
+async def slo_snapshot():
+    from app.enterprise.ops import get_metrics_registry
+
+    return get_metrics_registry().slo_snapshot()

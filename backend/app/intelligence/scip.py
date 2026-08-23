@@ -93,16 +93,32 @@ def _load_precise_binary_references(path: Path) -> list[dict[str, Any]]:
 
 
 def _scip_symbol_name(symbol: str | None) -> str | None:
+    """Return a human display name; prefer the last descriptor identifier.
+
+    Canonical SCIP identity must be preserved separately via the full
+    ``scip_symbol`` string — never collapse package-qualified symbols to the
+    short name when storing or matching edges.
+    """
     if not symbol:
         return None
     if symbol.startswith("local "):
         return symbol.split(" ", 1)[1] or None
     import re
 
+    # SCIP descriptors look like: `pkg manager version path/name.`
+    # Keep the full symbol for identity; extract a display label only.
     matches = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", symbol)
     if matches:
         return matches[-1]
     return symbol.strip() or None
+
+
+def scip_canonical_id(symbol: str | None) -> str | None:
+    """Preserve the full SCIP symbol string as the stable identity key."""
+    if not symbol:
+        return None
+    text = symbol.strip()
+    return text or None
 
 
 def _scip_roles(role_value: Any) -> int:
@@ -141,13 +157,21 @@ def _scip_index_to_references(index: dict[str, Any]) -> list[dict[str, Any]]:
             roles = _scip_roles(occ.get("symbol_roles"))
             if roles & _SCIP_ROLE_DEFINITION == 0:
                 continue
+            canonical = scip_canonical_id(occ.get("symbol"))
             name = _scip_symbol_name(occ.get("symbol"))
-            if not name:
+            if not canonical and not name:
                 continue
             start_line, end_line = _json_occurrence_lines(occ)
             if start_line is None:
                 continue
-            definitions.append({"name": name, "start": start_line, "end": end_line})
+            definitions.append(
+                {
+                    "name": name or canonical,
+                    "scip_symbol": canonical,
+                    "start": start_line,
+                    "end": end_line,
+                }
+            )
         definitions.sort(key=lambda item: (item["end"] - item["start"], item["start"]))
 
         for occ in occurrences:
@@ -158,27 +182,33 @@ def _scip_index_to_references(index: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             if roles & (_SCIP_ROLE_READ | _SCIP_ROLE_WRITE | _SCIP_ROLE_IMPORT) == 0:
                 continue
+            target_canonical = scip_canonical_id(occ.get("symbol"))
             target_name = _scip_symbol_name(occ.get("symbol"))
-            if not target_name:
+            if not target_canonical and not target_name:
                 continue
             line, _ = _json_occurrence_lines(occ)
             if line is None:
                 continue
             from_symbol: str | None = None
+            from_canonical: str | None = None
             for definition in definitions:
                 if definition["start"] <= line <= definition["end"]:
                     from_symbol = definition["name"]
+                    from_canonical = definition.get("scip_symbol")
                     break
-            if not from_symbol:
+            if not from_symbol and not from_canonical:
                 continue
             edge_type = "imports" if roles & _SCIP_ROLE_IMPORT else "uses"
             refs.append(
                 {
                     "from_path": rel_path,
-                    "from_symbol": from_symbol,
-                    "to_symbol": target_name,
+                    "from_symbol": from_canonical or from_symbol,
+                    "from_display_name": from_symbol,
+                    "to_symbol": target_canonical or target_name,
+                    "to_display_name": target_name,
                     "edge_type": edge_type,
                     "confidence": 0.98,
+                    "provenance": "compiler",
                 }
             )
     return refs
@@ -214,13 +244,22 @@ def _scip_index_proto_to_references(index: Any) -> list[dict[str, Any]]:
             roles = int(getattr(occ, "symbol_roles", 0))
             if roles & _SCIP_ROLE_DEFINITION == 0:
                 continue
-            name = _scip_symbol_name(getattr(occ, "symbol", None))
-            if not name:
+            raw_sym = getattr(occ, "symbol", None)
+            canonical = scip_canonical_id(raw_sym)
+            name = _scip_symbol_name(raw_sym)
+            if not canonical and not name:
                 continue
             start_line, end_line = _proto_occurrence_lines(occ)
             if start_line is None:
                 continue
-            definitions.append({"name": name, "start": start_line, "end": end_line})
+            definitions.append(
+                {
+                    "name": name or canonical,
+                    "scip_symbol": canonical,
+                    "start": start_line,
+                    "end": end_line,
+                }
+            )
         definitions.sort(key=lambda item: (item["end"] - item["start"], item["start"]))
 
         for occ in occurrences:
@@ -229,27 +268,34 @@ def _scip_index_proto_to_references(index: Any) -> list[dict[str, Any]]:
                 continue
             if roles & (_SCIP_ROLE_READ | _SCIP_ROLE_WRITE | _SCIP_ROLE_IMPORT) == 0:
                 continue
-            target_name = _scip_symbol_name(getattr(occ, "symbol", None))
-            if not target_name:
+            raw_sym = getattr(occ, "symbol", None)
+            target_canonical = scip_canonical_id(raw_sym)
+            target_name = _scip_symbol_name(raw_sym)
+            if not target_canonical and not target_name:
                 continue
             line, _ = _proto_occurrence_lines(occ)
             if line is None:
                 continue
             from_symbol: str | None = None
+            from_canonical: str | None = None
             for definition in definitions:
                 if definition["start"] <= line <= definition["end"]:
                     from_symbol = definition["name"]
+                    from_canonical = definition.get("scip_symbol")
                     break
-            if not from_symbol:
+            if not from_symbol and not from_canonical:
                 continue
             edge_type = "imports" if roles & _SCIP_ROLE_IMPORT else "uses"
             refs.append(
                 {
                     "from_path": rel_path,
-                    "from_symbol": from_symbol,
-                    "to_symbol": target_name,
+                    "from_symbol": from_canonical or from_symbol,
+                    "from_display_name": from_symbol,
+                    "to_symbol": target_canonical or target_name,
+                    "to_display_name": target_name,
                     "edge_type": edge_type,
                     "confidence": 0.98,
+                    "provenance": "compiler",
                 }
             )
     return refs
@@ -294,6 +340,7 @@ def build_precise_edges(
     def resolve(path: str | None, symbol: str | None) -> str | None:
         if not symbol:
             return None
+        # Prefer exact qualified / path matches before collapsing to short names.
         if path:
             hit = by_path_name.get((path, symbol))
             if hit:
@@ -301,23 +348,56 @@ def build_precise_edges(
         matches = by_qname.get(symbol) or []
         if len(matches) == 1:
             return matches[0]["symbol_id"]
+        display = _scip_symbol_name(symbol) if " " in symbol or "`" in symbol else symbol
+        if path and display and display != symbol:
+            hit = by_path_name.get((path, display))
+            if hit:
+                return hit["symbol_id"]
         # Unique short name across project
         name_matches = [
-            s for syms in symbols_by_file.values() for s in syms if s.get("name") == symbol
+            s
+            for syms in symbols_by_file.values()
+            for s in syms
+            if s.get("name") == symbol or s.get("name") == display
         ]
         if len(name_matches) == 1:
             return name_matches[0]["symbol_id"]
         return None
 
     for row in references:
-        from_sid = resolve(row.get("from_path"), row.get("from_symbol"))
-        to_sid = resolve(row.get("to_path"), row.get("to_symbol"))
+        from_key = (
+            row.get("from_symbol")
+            or row.get("from_display_name")
+            or row.get("from_display_name")
+        )
+        to_key = (
+            row.get("to_symbol")
+            or row.get("to_display_name")
+            or row.get("to_display_name")
+        )
+        from_path = row.get("from_path") or row.get("from_path")
+        to_path = row.get("to_path") or row.get("to_path")
+        from_sid = resolve(from_path, from_key)
+        to_sid = resolve(to_path, to_key)
+        if not from_sid:
+            # Retry with display-only identity when canonical SCIP string did not map.
+            from_sid = resolve(
+                from_path,
+                row.get("from_display_name") or row.get("from_display_name"),
+            )
+        if not to_sid:
+            to_sid = resolve(
+                to_path,
+                row.get("to_display_name") or row.get("to_display_name"),
+            )
         if not from_sid:
             continue
-        edge_type = str(row.get("edge_type") or EdgeType.USES).lower()
+        edge_type = str(
+            row.get("edge_type") or row.get("edge_type") or EdgeType.USES
+        ).lower()
         if edge_type not in {e.value for e in EdgeType}:
             edge_type = EdgeType.USES.value
-        target_key = to_sid or str(row.get("to_symbol") or "")
+        target_key = to_sid or str(to_key or "")
         if not target_key:
             continue
         eid = edge_id(from_sid, target_key, edge_type)
@@ -331,11 +411,14 @@ def build_precise_edges(
             "edge_type": edge_type,
             "confidence": min(1.0, max(0.0, confidence)),
             "confidence_label": EdgeConfidence.EXTRACTED.value,
+            "provenance": row.get("provenance") or "compiler",
+            "from_scip_symbol": scip_canonical_id(row.get("from_symbol")),
+            "to_scip_symbol": scip_canonical_id(row.get("to_symbol")),
         }
         if to_sid:
             edge["to_symbol_id"] = to_sid
         else:
-            edge["to_qualified_name"] = row.get("to_symbol")
+            edge["to_qualified_name"] = to_key
         edges.append(edge)
 
     logger.info("scip.precise_edges_built", count=len(edges), input_refs=len(references))
