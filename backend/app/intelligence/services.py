@@ -41,7 +41,7 @@ from app.intelligence.hashing import build_merkle_root, normalize_newlines, sha2
 from app.intelligence.parse_cache import file_content_hash, load_cached, save_cached
 from app.intelligence.parser import parse_file, parsed_from_cache_dict, parsed_to_cache_dict
 from app.intelligence.repository import IntelligenceRepository, qdrant_point_id
-from app.intelligence.scanner import scan_directory
+from app.intelligence.scanner import scan_directory, should_skip_parse_path
 
 logger = get_logger(__name__)
 
@@ -213,6 +213,9 @@ class ScanService:
             raw = content.encode("utf-8")
             file_sources[path] = content
             if is_document_language(language):
+                continue
+            # Skip minified build artifacts — tree-sitter can hang for minutes on them.
+            if should_skip_parse_path(path):
                 continue
             cached = load_cached(cache_base, file_content_hash(raw))
             if cached is not None:

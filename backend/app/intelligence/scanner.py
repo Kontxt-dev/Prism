@@ -17,6 +17,7 @@ DEFAULT_IGNORE_DIRS = {
     "dist",
     "build",
     ".next",
+    "_next",
     "target",
     ".idea",
     ".cursor",
@@ -25,6 +26,33 @@ DEFAULT_IGNORE_DIRS = {
     ".mypy_cache",
     ".ruff_cache",
 }
+
+# Path segments / suffixes that must never be tree-sitter parsed (minified bundles).
+SKIP_PARSE_PATH_MARKERS = (
+    "/_next/",
+    "\\_next\\",
+    "/.next/",
+    "\\.next\\",
+    "/node_modules/",
+    "\\node_modules\\",
+    ".min.js",
+    ".min.css",
+    "/static/web/_next/",
+)
+
+
+def should_skip_parse_path(path: str) -> bool:
+    """Return True for build artifacts / minified bundles that hang tree-sitter."""
+    normalized = path.replace("\\", "/")
+    lower = normalized.lower()
+    if any(marker in lower for marker in ("/_next/", "/.next/", "/node_modules/")):
+        return True
+    if lower.endswith((".min.js", ".min.css", ".map")):
+        return True
+    # Next.js hashed chunk bundles
+    if "/_next/static/chunks/" in lower or "/_next/static/css/" in lower:
+        return True
+    return False
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_FILES = 50_000

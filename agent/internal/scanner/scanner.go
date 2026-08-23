@@ -15,7 +15,7 @@ const maxFileBytes = 2 * 1024 * 1024
 
 var defaultIgnoreDirs = map[string]struct{}{
 	".git": {}, ".hg": {}, ".svn": {}, "node_modules": {}, "__pycache__": {},
-	".venv": {}, "venv": {}, "dist": {}, "build": {}, ".next": {}, "target": {},
+	".venv": {}, "venv": {}, "dist": {}, "build": {}, ".next": {}, "_next": {}, "target": {},
 	".idea": {}, ".cursor": {}, "coverage": {}, ".pytest_cache": {},
 	".mypy_cache": {}, ".ruff_cache": {},
 }
