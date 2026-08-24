@@ -127,6 +127,12 @@ def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None)
     app.add_exception_handler(RequestValidationError, validation_error_handler)
 
     app.include_router(api_router)
+
+    # Root probes for orchestrators / docker healthchecks (also under /api/v1).
+    from app.api.routes.health import health_check, readiness_check
+
+    app.add_api_route("/health", health_check, methods=["GET"])
+    app.add_api_route("/ready", readiness_check, methods=["GET"])
     return app
 
 

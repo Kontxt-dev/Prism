@@ -1,0 +1,30 @@
+name: Nightly live-stack answer quality
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  nightly-eval:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend deps
+        run: |
+          python -m pip install -U pip
+          pip install -e ".[dev]" || pip install -r requirements.txt
+          pip install pytest pytest-asyncio
+      - name: Enterprise + hidden suite contracts
+        run: |
+          python -m pytest tests/test_enterprise_p0.py tests/test_answer_quality.py -q --noconftest
+      - name: Offline release gate script
+        run: python scripts/release_gate.py
+      - name: Quality error budget check
+        run: python scripts/quality_error_budget.py --max-blockers 0
