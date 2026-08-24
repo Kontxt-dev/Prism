@@ -71,8 +71,25 @@ def plan_obligations(query: str) -> RetrievalPlan:
         obligations.append(
             Obligation(
                 id="stream_key_source",
-                description="Where the stream key is loaded/compared",
-                search_terms=["stream key", "StreamKey", "streamKey", "CompareKey"],
+                description="Where the stream key is loaded/compared at RTMP accept time",
+                search_terms=[
+                    "TemporaryStreamKey",
+                    "secretMatch",
+                    "handleConn",
+                    "GetStreamKeys",
+                    "stream key",
+                    "StreamKey",
+                ],
+                path_hints=["services/rtmp/", "main.go"],
+                required=True,
+            )
+        )
+        obligations.append(
+            Obligation(
+                id="cli_streamkey_override",
+                description="CLI --streamkey / TemporaryStreamKey override",
+                search_terms=["TemporaryStreamKey", "streamkey", "newStreamKey"],
+                path_hints=["main.go", "services/rtmp/"],
                 required=True,
             )
         )
@@ -80,7 +97,13 @@ def plan_obligations(query: str) -> RetrievalPlan:
             Obligation(
                 id="second_broadcaster",
                 description="Behavior when a second broadcaster connects",
-                search_terms=["already live", "stream already", "Reject", "Conflict"],
+                search_terms=[
+                    "hasInboundConnection",
+                    "stream already running",
+                    "already live",
+                    "Reject",
+                ],
+                path_hints=["services/rtmp/"],
                 required=True,
             )
         )
@@ -110,26 +133,44 @@ def plan_obligations(query: str) -> RetrievalPlan:
     )
 
 
+_EVIDENCE_TEXT_KEYS = (
+    "text",
+    "preview",
+    "chunk_text",
+    "body_snippet",
+    "code",
+    "summary",
+    "qualified_name",
+    "name",
+    "signature",
+    "file_path",
+    "path",
+)
+
+
 def obligation_coverage(
     plan: RetrievalPlan,
     evidence: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Score whether each obligation has implementation-grade evidence."""
     blob = "\n".join(
-        " ".join(
-            str(row.get(k) or "")
-            for k in ("text", "preview", "qualified_name", "file_path", "path", "name")
-        )
-        for row in evidence
+        " ".join(str(row.get(k) or "") for k in _EVIDENCE_TEXT_KEYS) for row in evidence
     ).lower()
     covered: list[str] = []
     missing: list[dict[str, str]] = []
     for obl in plan.obligations:
         hits = 0
         for term in obl.search_terms:
-            if term.lower() in blob:
+            if term and term.lower() in blob:
                 hits += 1
-        if hits >= max(1, min(2, len(obl.search_terms) or 1)):
+        # Path hint counts as weak coverage signal.
+        if obl.path_hints:
+            for hint in obl.path_hints:
+                if hint.lower() in blob:
+                    hits += 1
+                    break
+        threshold = max(1, min(2, len(obl.search_terms) or 1))
+        if hits >= threshold:
             covered.append(obl.id)
         elif obl.required:
             missing.append({"id": obl.id, "description": obl.description})

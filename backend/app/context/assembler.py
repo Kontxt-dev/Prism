@@ -257,9 +257,72 @@ class ContextAssembler:
             "timings_ms": {},
         }
 
-        raw_hits = await self._query.search(
-            project_id, search_query, limit=max(limit, 12), mode="hybrid"
-        )
+        reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
+        obligation_hits: list[dict[str, Any]] = []
+
+        if getattr(settings, "retrieval_orchestrator_enabled", True):
+            from app.intelligence.retrieval_orchestrator import (
+                RetrievalBudget,
+                RetrievalOrchestrator,
+            )
+
+            voyage_rerank_fn = None
+            if settings.retrieval_voyage_rerank_enabled and settings.voyage_api_key:
+                from app.intelligence.voyage_rerank import voyage_rerank as voyage_rerank_fn
+
+            orch = RetrievalOrchestrator(
+                search_fn=self._query.search,
+                voyage_rerank=voyage_rerank_fn,
+                budget=RetrievalBudget(
+                    max_search_calls=max(
+                        1, int(getattr(settings, "retrieval_max_search_calls", 12) or 12)
+                    ),
+                    max_wall_ms=max(500, int(getattr(settings, "retrieval_wall_ms", 20000) or 20000)),
+                    max_obligation_searches=max(
+                        1, int(settings.retrieval_obligation_max_searches)
+                    ),
+                ),
+            )
+            orch_result = await orch.retrieve(
+                project_id=project_id,
+                query=search_query,
+                limit=max(limit, 12),
+                mode="hybrid",
+            )
+            raw_hits = list(orch_result.hits)
+            trace["orchestrator"] = {
+                "search_calls": orch_result.search_calls,
+                "elapsed_ms": orch_result.elapsed_ms,
+                "stopped_reason": orch_result.stopped_reason,
+                "coverage": orch_result.coverage,
+            }
+            trace["obligation_intent"] = getattr(orch_result.plan, "intent", "impl")
+        else:
+            raw_hits = await self._query.search(
+                project_id, search_query, limit=max(limit, 12), mode="hybrid"
+            )
+            # Per-obligation retrieval: coverage-first (1 term/obligation), then deepen.
+            if settings.retrieval_obligation_loop_enabled and obl_plan.obligations:
+                max_searches = max(1, int(settings.retrieval_obligation_max_searches))
+                obligation_queries = obl_plan.all_search_queries(
+                    limit_per=2, coverage_first=True
+                )[:max_searches]
+                trace["obligation_searches"] = obligation_queries
+                trace["obligation_intent"] = getattr(obl_plan, "intent", "impl")
+                for oq in obligation_queries:
+                    if time.perf_counter() - started > (settings.retrieval_llm_budget_ms / 1000.0) * 0.55:
+                        break
+                    more = await self._query.search(
+                        project_id, oq, limit=max(8, limit // 2), mode="hybrid"
+                    )
+                    for hit in more:
+                        channels = set(hit.get("match_channels") or [])
+                        channels.add("obligation")
+                        hit = dict(hit)
+                        hit["match_channels"] = sorted(channels)
+                        hit["obligation_query"] = oq
+                        obligation_hits.append(hit)
+
         ticket_hit = _ticket_hit(resolved_work_snapshot)
         if ticket_hit:
             # Inject as a real hit (not just into the final symbols list) so
@@ -267,31 +330,6 @@ class ContextAssembler:
             # obligation looking for the ticket key itself (e.g. "KAN-120")
             # can only ever be grounded here, never by code search results.
             raw_hits = [ticket_hit] + raw_hits
-
-        reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
-
-        # Per-obligation retrieval: coverage-first (1 term/obligation), then deepen.
-        obligation_hits: list[dict[str, Any]] = []
-        if settings.retrieval_obligation_loop_enabled and obl_plan.obligations:
-            max_searches = max(1, int(settings.retrieval_obligation_max_searches))
-            obligation_queries = obl_plan.all_search_queries(
-                limit_per=2, coverage_first=True
-            )[:max_searches]
-            trace["obligation_searches"] = obligation_queries
-            trace["obligation_intent"] = getattr(obl_plan, "intent", "impl")
-            for oq in obligation_queries:
-                if time.perf_counter() - started > (settings.retrieval_llm_budget_ms / 1000.0) * 0.55:
-                    break
-                more = await self._query.search(
-                    project_id, oq, limit=max(8, limit // 2), mode="hybrid"
-                )
-                for hit in more:
-                    channels = set(hit.get("match_channels") or [])
-                    channels.add("obligation")
-                    hit = dict(hit)
-                    hit["match_channels"] = sorted(channels)
-                    hit["obligation_query"] = oq
-                    obligation_hits.append(hit)
 
         if repo_meta_override is not None:
             repo_meta = repo_meta_override
@@ -509,14 +547,28 @@ class ContextAssembler:
 
         try:
             from app.intelligence.coverage_pack import select_coverage_pack
+            from app.intelligence.evidence_span import normalize_hits
 
             packed = select_coverage_pack(
                 plan=enterprise_plan,
-                candidates=primary_hits + definition_hits,
+                candidates=normalize_hits(primary_hits + definition_hits),
                 token_budget=6000,
             )
             if packed.items:
-                primary_hits = list(packed.items)
+                primary_hits = normalize_hits(list(packed.items))
+                # Rebuild pack primary_evidence from the same selected list.
+                pack = dict(pack)
+                pack["primary_evidence"] = [
+                    {
+                        "file_path": h.get("file_path"),
+                        "qualified_name": h.get("qualified_name"),
+                        "start_line": h.get("start_line"),
+                        "end_line": h.get("end_line"),
+                        "evidence_id": h.get("evidence_id"),
+                        "chunk_text": h.get("chunk_text") or h.get("text"),
+                    }
+                    for h in primary_hits
+                ]
             pack = dict(pack)
             pack["coverage_pack"] = {
                 "token_estimate": packed.token_estimate,
@@ -1030,34 +1082,35 @@ def _authorize_hits(
     user_id: UUID,
     project_id: UUID,
 ) -> list[dict[str, Any]]:
-    """Filter evidence through enterprise authz; keep originals on unexpected empty."""
+    """Filter evidence through enterprise authz when authz_mode=enterprise.
+
+    In single_user mode (default for personal testing), project ownership APIs
+    already gate access and this layer is a no-op.
+    """
+    from app.config import settings
+
     if not hits:
+        return hits
+    mode = str(getattr(settings, "authz_mode", "single_user") or "single_user").lower()
+    if mode != "enterprise":
         return hits
     try:
         from app.enterprise.authz import get_authorization_service
 
         authz = get_authorization_service()
-        ctx = authz.build_context(user_id=user_id)
         authz.register_legacy_project_owner(project_id, user_id)
+        ctx = authz.build_context(user_id=user_id)
         tagged: list[dict[str, Any]] = []
         for hit in hits:
             row = dict(hit)
             row["project_id"] = str(project_id)
             tagged.append(row)
         filtered = authz.authorize_evidence(ctx, tagged, repository_key="project_id")
-        if not filtered and tagged:
-            authz.audit(
-                ctx=ctx,
-                action="evidence_filter_empty_legacy_keep",
-                resource_type="project",
-                resource_id=str(project_id),
-                details={"input_count": len(tagged), "denied": True},
-            )
-            return tagged
+        # Fail closed in enterprise mode.
         return filtered
     except Exception as exc:
         logger.warning("assembler.authz_filter_failed", error=str(exc))
-        return hits
+        return []
 
 
 def is_searchable_or_keep(term: str) -> bool:

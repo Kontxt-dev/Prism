@@ -46,7 +46,7 @@ def select_coverage_pack(
             pick = _best_for_obligation(obl, remaining, seen)
             if pick is None:
                 continue
-            text = str(pick.get("text") or pick.get("preview") or "")
+            text = _row_text(pick)
             cost = _estimate_tokens(text) + 24
             if used + cost > token_budget:
                 # Skip oversized item; try others later.
@@ -67,7 +67,7 @@ def select_coverage_pack(
         eid = _evidence_key(row)
         if eid in seen:
             continue
-        text = str(row.get("text") or row.get("preview") or "")
+        text = _row_text(row)
         cost = _estimate_tokens(text) + 24
         if used + cost > token_budget:
             continue
@@ -82,6 +82,14 @@ def select_coverage_pack(
         coverage=coverage,
         per_obligation_top=per_obl,
     )
+
+
+def _row_text(row: dict[str, Any]) -> str:
+    for key in ("text", "chunk_text", "body_snippet", "code", "preview", "summary"):
+        value = row.get(key)
+        if value:
+            return str(value)
+    return ""
 
 
 def _evidence_key(row: dict[str, Any]) -> str:
@@ -107,7 +115,19 @@ def _best_for_obligation(
             continue
         blob = " ".join(
             str(row.get(k) or "")
-            for k in ("text", "preview", "qualified_name", "name", "file_path", "path")
+            for k in (
+                "text",
+                "preview",
+                "chunk_text",
+                "body_snippet",
+                "code",
+                "summary",
+                "qualified_name",
+                "name",
+                "signature",
+                "file_path",
+                "path",
+            )
         ).lower()
         term_hits = sum(1 for t in terms if t and t in blob)
         score = float(row.get("score") or row.get("rerank_score") or 0.0) + 0.35 * term_hits
@@ -132,20 +152,33 @@ async def rerank_per_obligation(
     """Rerank shortlists per obligation, then merge without drowning minority hops."""
     if not candidates:
         return []
+    from app.intelligence.retrieval import candidate_key
+
     limit = top_k or plan.rerank_budget
     merged: dict[str, dict[str, Any]] = {}
     for obl in plan.obligations:
         local_query = f"{query}\nObligation: {obl.description}"
         shortlist = _prefer_terms(candidates, obl.search_terms, limit=max(20, limit))
+        by_any_key: dict[str, dict[str, Any]] = {}
+        for i, row in enumerate(shortlist):
+            by_any_key[_evidence_key(row)] = row
+            by_any_key[candidate_key(row, i)] = row
+            if row.get("symbol_id"):
+                by_any_key[str(row["symbol_id"])] = row
+            if row.get("hit_id"):
+                by_any_key[str(row["hit_id"])] = row
+            if row.get("chunk_id"):
+                by_any_key[str(row["chunk_id"])] = row
         try:
             scored = await voyage_rerank(local_query, shortlist, top_k=len(shortlist))
         except Exception:
-            scored = [( _evidence_key(r), float(r.get("score") or 0.0)) for r in shortlist]
+            scored = [(_evidence_key(r), float(r.get("score") or 0.0)) for r in shortlist]
         for rank, (key, score) in enumerate(scored):
-            row = next((r for r in shortlist if _evidence_key(r) == key), None)
+            row = by_any_key.get(str(key))
             if row is None:
                 continue
-            prev = merged.get(key)
+            eid = _evidence_key(row)
+            prev = merged.get(eid)
             boost = float(score) + (0.05 * (len(plan.obligations) - rank if rank < 5 else 0))
             if prev is None or boost > float(prev.get("rerank_score") or 0.0):
                 enriched = dict(row)
@@ -154,7 +187,10 @@ async def rerank_per_obligation(
                 channels = set(enriched.get("match_channels") or [])
                 channels.add(f"obligation:{obl.id}")
                 enriched["match_channels"] = sorted(channels)
-                merged[key] = enriched
+                merged[eid] = enriched
+    if not merged:
+        # Never wipe a non-empty candidate set because of key-format mismatch.
+        return list(candidates)[:limit]
     ordered = sorted(merged.values(), key=lambda r: float(r.get("rerank_score") or 0.0), reverse=True)
     return ordered[:limit]
 
@@ -164,6 +200,18 @@ def _prefer_terms(
 ) -> list[dict[str, Any]]:
     terms_l = [t.lower() for t in terms if t]
     def score(row: dict[str, Any]) -> float:
-        blob = " ".join(str(row.get(k) or "") for k in ("text", "preview", "name", "path", "file_path")).lower()
+        blob = " ".join(
+            str(row.get(k) or "")
+            for k in (
+                "text",
+                "preview",
+                "chunk_text",
+                "body_snippet",
+                "code",
+                "name",
+                "path",
+                "file_path",
+            )
+        ).lower()
         return float(row.get("score") or 0.0) + sum(0.3 for t in terms_l if t in blob)
     return sorted(rows, key=score, reverse=True)[:limit]

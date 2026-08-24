@@ -1,4 +1,9 @@
-"""Answer obligations — searchable checklist for compound code questions."""
+"""Answer obligations — searchable checklist for compound code questions.
+
+Canonical obligation schema for packing/verification/evaluation lives in
+`app.intelligence.obligation_planner`. This module keeps chat/heuristic search-term
+sanitization and grounding helpers used by ContextAssembler.
+"""
 
 from __future__ import annotations
 

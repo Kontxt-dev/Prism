@@ -68,9 +68,9 @@ class Settings(BaseSettings):
     retrieval_graph_gen_limit: int = 80
     retrieval_literal_pin_slots: int = 4
     retrieval_definition_budget: int = 8
-    retrieval_listwise_enabled: bool = True
+    retrieval_listwise_enabled: bool = False
     retrieval_listwise_candidates: int = 40
-    retrieval_voyage_rerank_enabled: bool = False
+    retrieval_voyage_rerank_enabled: bool = True
     retrieval_voyage_rerank_weight: float = 1.0
     retrieval_answerability_enabled: bool = True
     retrieval_answerability_max_rounds: int = 2
@@ -80,6 +80,15 @@ class Settings(BaseSettings):
     retrieval_obligation_max_searches: int = 12
     retrieval_obligation_reserve_slots: int = 6
     retrieval_doc_demotion: float = 0.55
+    # single_user: ACL bypass for personal testing; enterprise: enforce grants.
+    authz_mode: str = "single_user"
+    # Require published/ready snapshot for search when true.
+    retrieval_require_published: bool = False
+    retrieval_orchestrator_enabled: bool = True
+    retrieval_max_search_calls: int = 12
+    retrieval_wall_ms: int = 20000
+    opentelemetry_enabled: bool = False
+    opentelemetry_service_name: str = "prism-backend"
 
     # Neural / listwise reranking (optional; off by default for free local path)
     neural_reranker_enabled: bool = False

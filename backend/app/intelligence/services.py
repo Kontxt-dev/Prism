@@ -1442,7 +1442,21 @@ class QueryService:
             weighted_rrf_merge,
         )
 
+        from app.config import settings
+        from app.intelligence.query_literals import extract_query_literals
+        from app.intelligence.query_parser import apply_constraints, parse_query_constraints
+
         pid = str(project_id)
+        published_generation: int | None = None
+        if getattr(settings, "retrieval_require_published", False):
+            published = self._repo.get_published_manifest(pid)
+            if not published:
+                logger.info("search.unpublished_index_skipped", project_id=pid)
+                return []
+            try:
+                published_generation = int(published.get("index_generation") or 0)
+            except (TypeError, ValueError):
+                published_generation = None
         plan = plan_retrieval(
             query,
             mode=mode,
@@ -1450,9 +1464,6 @@ class QueryService:
             channel_weights=channel_weights,
         )
         classification = plan.classification
-        from app.config import settings
-        from app.intelligence.query_literals import extract_query_literals
-        from app.intelligence.query_parser import apply_constraints, parse_query_constraints
 
         constraints = parse_query_constraints(query)
         corpus_idf: dict[str, float] | None = None
@@ -1841,9 +1852,11 @@ class QueryService:
         except Exception as exc:
             logger.warning("search.listwise_neural_failed", error=str(exc))
 
-        # Voyage rerank-2.5 on a bounded shortlist, falling back to the local
-        # reranker if the Voyage call fails for any reason.
-        if settings.retrieval_voyage_rerank_enabled:
+        # Voyage rerank-2.5 on a bounded shortlist. Skip when the orchestrator
+        # owns per-obligation rerank so we do not stack Voyage on every channel search.
+        if settings.retrieval_voyage_rerank_enabled and not getattr(
+            settings, "retrieval_orchestrator_enabled", False
+        ):
             try:
                 from app.intelligence.voyage_rerank import voyage_rerank
 
@@ -1907,7 +1920,11 @@ class QueryService:
             fused, limit=select_limit, reserved_pins=pin_slots
         )
 
-        if plan.allow_iterative and should_iterate(fused):
+        if (
+            plan.allow_iterative
+            and should_iterate(fused)
+            and not getattr(settings, "retrieval_orchestrator_enabled", False)
+        ):
             expansions = build_expansion_queries(fused, original_query=query, limit=3)
             secondary: list[dict[str, Any]] = []
             for expansion in expansions:
@@ -1948,7 +1965,15 @@ class QueryService:
         defs = formatted[select_limit:]
         for d in defs:
             d["_zone"] = "definitions"
-        return primary + defs
+        out = primary + defs
+        if published_generation is not None:
+            scoped: list[dict[str, Any]] = []
+            for row in out:
+                gen = row.get("index_generation")
+                if gen is None or int(gen) == published_generation:
+                    scoped.append(row)
+            return scoped
+        return out
 
     def fetch_manifests(
         self,
