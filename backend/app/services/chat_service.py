@@ -468,7 +468,59 @@ def _validate_canvas_edits(canvas_content: str, edits: list[dict[str, Any]]) -> 
 
 
 def _status(state: str) -> dict[str, Any]:
-    return {"type": "data-status", "data": {"state": state}}
+    return {"type": "data-status", "data": {"state": state}, "transient": True}
+
+
+class _TitleEmitter:
+    def __init__(self, conversation: ChatConversation, task: "asyncio.Task[str] | None") -> None:
+        self._conversation = conversation
+        self._task = task
+        self._emitted = False
+
+    def poll(self) -> dict[str, Any] | None:
+        if self._emitted or self._task is None:
+            return None
+        if not self._task.done() or self._task.cancelled():
+            return None
+        try:
+            return self._apply(self._task.result())
+        except Exception as exc:
+            logger.warning("chat.title_emit_failed", error=str(exc))
+            self._task = None
+            return None
+
+    async def resolve(self) -> dict[str, Any] | None:
+        if self._emitted or self._task is None:
+            return None
+        try:
+            return self._apply(await self._task)
+        except (asyncio.CancelledError, GeneratorExit):
+            raise
+        except Exception as exc:
+            logger.warning("chat.title_emit_failed", error=str(exc))
+            self._task = None
+            return None
+
+    def settle(self) -> None:
+        if self._task is None or not self._task.done() or self._task.cancelled():
+            return
+        try:
+            title = self._task.result()
+        except Exception:
+            return
+        if title:
+            self._conversation.title = title
+
+    def _apply(self, title: str) -> dict[str, Any] | None:
+        if not title:
+            return None
+        self._conversation.title = title
+        self._emitted = True
+        return {
+            "type": "data-title",
+            "data": {"conversationId": str(self._conversation.id), "title": title},
+            "transient": True,
+        }
 
 
 def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
@@ -636,6 +688,7 @@ class ChatService:
                     user_text, fallback=user_text.strip()[:_TITLE_MAX] or "New chat"
                 )
             )
+        titles = _TitleEmitter(conversation, title_task)
 
         message_id = f"msg_{uuid.uuid4().hex}"
         yield {"type": "start", "messageId": message_id}
@@ -733,8 +786,10 @@ class ChatService:
                                 )
                                 persisted_context = dict(context_data)
                                 persisted_context["canvas_edits"] = edits
-                                if title_task is not None:
-                                    conversation.title = await title_task
+                                title_part = await titles.resolve()
+                                if title_part:
+                                    yield title_part
+                                    await asyncio.sleep(0)
                                 await self._persist_assistant_turn(
                                     conversation, assistant_text, persisted_context
                                 )
@@ -1101,6 +1156,10 @@ class ChatService:
 
                         yield {"type": "finish-step"}
                         await asyncio.sleep(0)
+                        title_part = titles.poll()
+                        if title_part:
+                            yield title_part
+                            await asyncio.sleep(0)
 
                         round_assistant_calls.append(
                             {
@@ -1138,6 +1197,10 @@ class ChatService:
 
                 yield _status("streaming")
                 await asyncio.sleep(0)
+                title_part = titles.poll()
+                if title_part:
+                    yield title_part
+                    await asyncio.sleep(0)
                 yield {"type": "start-step"}
                 await asyncio.sleep(0)
                 yield {"type": "text-start", "id": message_id}
@@ -1276,8 +1339,7 @@ class ChatService:
                 await asyncio.sleep(0)
             except (asyncio.CancelledError, GeneratorExit):
                 logger.info("chat.stream_cancelled", tool_rounds=tool_rounds)
-                if title_task is not None and title_task.done() and not title_task.cancelled():
-                    conversation.title = title_task.result()
+                titles.settle()
                 if full_text_parts:
                     partial_text = "".join(full_text_parts)
                     await self._persist_assistant_turn(conversation, partial_text, context_data)
@@ -1298,8 +1360,10 @@ class ChatService:
                 yield {"type": "finish"}
                 return
 
-        if title_task is not None:
-            conversation.title = await title_task
+        title_part = await titles.resolve()
+        if title_part:
+            yield title_part
+            await asyncio.sleep(0)
 
         assistant_text = (
             _sanitize_assistant_output("".join(full_text_parts)) or _EMPTY_ANSWER_FALLBACK
@@ -1334,6 +1398,7 @@ class ChatService:
                     draft_text, fallback=draft_text.strip()[:_TITLE_MAX] or "Enhanced prompt"
                 )
             )
+        titles = _TitleEmitter(conversation, title_task)
 
         message_id = f"msg_{uuid.uuid4().hex}"
         yield {"type": "start", "messageId": message_id}
@@ -1377,6 +1442,10 @@ class ChatService:
 
                 yield _status("streaming")
                 await asyncio.sleep(0)
+                title_part = titles.poll()
+                if title_part:
+                    yield title_part
+                    await asyncio.sleep(0)
                 yield {"type": "start-step"}
                 await asyncio.sleep(0)
                 yield {"type": "text-start", "id": message_id}
@@ -1391,8 +1460,7 @@ class ChatService:
                 await asyncio.sleep(0)
             except (asyncio.CancelledError, GeneratorExit):
                 logger.info("chat.canvas_generate_cancelled")
-                if title_task is not None and title_task.done() and not title_task.cancelled():
-                    conversation.title = title_task.result()
+                titles.settle()
                 if full_text_parts:
                     partial_text = "".join(full_text_parts)
                     await self._conversations.update_canvas_content(conversation, partial_text)
@@ -1421,8 +1489,10 @@ class ChatService:
                 yield {"type": "finish"}
                 return
 
-        if title_task is not None:
-            conversation.title = await title_task
+        title_part = await titles.resolve()
+        if title_part:
+            yield title_part
+            await asyncio.sleep(0)
 
         canvas_text = _sanitize_canvas_output("".join(full_text_parts) or "(no response)")
         await self._conversations.update_canvas_content(conversation, canvas_text)
