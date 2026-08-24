@@ -1927,7 +1927,7 @@ class IntelligenceRepository:
                 """
                 SELECT COUNT(*) FROM symbols
                 WHERE project_id = ? AND status = 'active'
-                  AND (vector_status != 'ready' OR summary_status = 'pending')
+                  AND vector_status != 'ready'
                 """,
                 (project_id,),
             ).fetchone()[0]

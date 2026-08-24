@@ -250,8 +250,97 @@ class SnapshotPublisher:
         return manifest
 
 
-_publisher = SnapshotPublisher()
+_publisher: SnapshotPublisher | None = None
 
 
 def get_snapshot_publisher() -> SnapshotPublisher:
-    return _publisher
+    """Return a process-local publisher that also persists manifests to disk."""
+    global _publisher
+    if _publisher is not None:
+        return _publisher
+    from pathlib import Path
+
+    from app.config import settings
+
+    store_path = Path(settings.intelligence_db_path).resolve().parent / "snapshots.json"
+    pub = SnapshotPublisher()
+
+    def _load() -> None:
+        if not store_path.is_file():
+            return
+        try:
+            import json
+
+            raw = json.loads(store_path.read_text(encoding="utf-8"))
+            for repo, items in (raw.get("by_repo") or {}).items():
+                manifests: list[SnapshotManifest] = []
+                for item in items:
+                    state = SnapshotState(item.get("state") or SnapshotState.RECEIVING.value)
+                    files = [
+                        FileManifestEntry(
+                            **{
+                                k: v
+                                for k, v in fe.items()
+                                if k in FileManifestEntry.__dataclass_fields__
+                            }
+                        )
+                        if isinstance(fe, dict)
+                        else fe
+                        for fe in (item.get("files") or [])
+                    ]
+                    manifest = SnapshotManifest(
+                        snapshot_id=item["snapshot_id"],
+                        tenant_id=item.get("tenant_id"),
+                        repository_id=item["repository_id"],
+                        commit_sha=item.get("commit_sha"),
+                        index_generation=int(item.get("index_generation") or 0),
+                        policy_hash=str(item.get("policy_hash") or "default"),
+                        state=state,
+                        files=files,
+                        batch_seqs=list(item.get("batch_seqs") or []),
+                        truncated=bool(item.get("truncated")),
+                        scan_counts=dict(item.get("scan_counts") or {}),
+                        integrity_ok=bool(item.get("integrity_ok")),
+                        vector_parity_ok=bool(item.get("vector_parity_ok")),
+                        zoekt_revision=item.get("zoekt_revision"),
+                        published_at=item.get("published_at"),
+                        previous_snapshot_id=item.get("previous_snapshot_id"),
+                        fencing_token=str(item.get("fencing_token") or ""),
+                        error=item.get("error"),
+                        created_at=str(item.get("created_at") or ""),
+                    )
+                    manifests.append(manifest)
+                pub._by_repo[repo] = manifests
+            pub._published = {
+                str(k): str(v) for k, v in (raw.get("published") or {}).items()
+            }
+        except Exception:
+            return
+
+    def _save() -> None:
+        try:
+            import json
+
+            store_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "by_repo": {
+                    repo: [m.to_dict() for m in manifests]
+                    for repo, manifests in pub._by_repo.items()
+                },
+                "published": dict(pub._published),
+            }
+            store_path.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception:
+            return
+
+    original_publish = pub.publish
+
+    def publish_and_persist(manifest: SnapshotManifest, *, structural_only: bool = False):
+        result = original_publish(manifest, structural_only=structural_only)
+        _save()
+        return result
+
+    pub.publish = publish_and_persist  # type: ignore[method-assign]
+    _load()
+    _publisher = pub
+    return pub
