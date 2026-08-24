@@ -122,6 +122,11 @@ func Scan(root string) (ScanResult, error) {
 			return nil
 		}
 
+		if secretDenied(rel) {
+			result.Skip++
+			return nil
+		}
+
 		lang := detectLanguage(rel)
 		if lang == "" {
 			result.Skip++
@@ -218,6 +223,31 @@ func ignored(path string, specs []ignoreSpec) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func secretDenied(rel string) bool {
+	base := strings.ToLower(filepath.Base(rel))
+	if base == ".env.example" || base == ".env.sample" || base == ".env.template" || base == ".env.dist" {
+		return false
+	}
+	if base == ".env" || strings.HasPrefix(base, ".env.") {
+		return true
+	}
+	switch {
+	case strings.HasSuffix(base, ".pem"), strings.HasSuffix(base, ".p12"), strings.HasSuffix(base, ".pfx"),
+		strings.HasSuffix(base, ".key"), strings.HasSuffix(base, ".keystore"), strings.HasSuffix(base, ".jks"):
+		return true
+	}
+	if base == "id_rsa" || base == "id_dsa" || base == "id_ecdsa" || base == "id_ed25519" {
+		return true
+	}
+	if base == "credentials.json" || base == "service-account.json" || base == ".npmrc" || base == ".pypirc" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(rel), "/secrets/") || strings.Contains(strings.ToLower(rel), "\\secrets\\") {
+		return true
 	}
 	return false
 }

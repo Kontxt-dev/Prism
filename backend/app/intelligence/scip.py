@@ -726,3 +726,32 @@ def _scip_index_proto_to_bundle(index: Any) -> dict[str, Any]:
         "precise_symbols": precise_symbols,
         "precise_occurrences": precise_occurrences,
     }
+
+
+def auto_index_if_available(root: Path) -> Path | None:
+    """Discover or generate a SCIP index. Missing toolchain keeps structural fallback."""
+    existing = discover_precise_ref_paths(root)
+    if existing:
+        return existing[0]
+    import shutil
+    import subprocess
+
+    scip_bin = shutil.which("scip")
+    if not scip_bin:
+        return None
+    out_dir = root / ".prism"
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / "index.scip"
+        subprocess.run(
+            [scip_bin, "index", "--output", str(out_path)],
+            cwd=str(root),
+            check=False,
+            timeout=120,
+            capture_output=True,
+        )
+        if out_path.is_file():
+            return out_path
+    except Exception as exc:
+        logger.warning("scip.auto_index_failed", error=str(exc))
+    return None

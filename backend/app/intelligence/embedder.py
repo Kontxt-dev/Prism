@@ -219,6 +219,23 @@ async def embed_texts_async(
     return out
 
 
+_QUERY_EMBED_CACHE: dict[str, list[float]] = {}
+
+
+async def embed_query_cached(query: str) -> list[float]:
+    """Cache normalized query embeddings for the request lifetime / process."""
+    key = " ".join((query or "").split()).lower()
+    if key in _QUERY_EMBED_CACHE:
+        return _QUERY_EMBED_CACHE[key]
+    vectors = await embed_texts_async([query], purpose="query")
+    if vectors:
+        _QUERY_EMBED_CACHE[key] = vectors[0]
+        if len(_QUERY_EMBED_CACHE) > 2048:
+            _QUERY_EMBED_CACHE.pop(next(iter(_QUERY_EMBED_CACHE)))
+        return vectors[0]
+    return []
+
+
 async def embed_connector_texts_async(
     texts: list[str],
     *,
