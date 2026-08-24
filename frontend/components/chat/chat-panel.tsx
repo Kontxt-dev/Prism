@@ -524,6 +524,7 @@ export function ChatPanel({
   initialDraft,
   onDraftConsumed,
   onFirstMessage,
+  onTitleUpdate,
   prefillText,
   onPrefillConsumed,
   emptyStateTitle,
@@ -538,6 +539,7 @@ export function ChatPanel({
   initialDraft?: string | null;
   onDraftConsumed?: () => void;
   onFirstMessage?: () => void;
+  onTitleUpdate?: (title: string) => void;
   /** Inserted into the composer without sending — e.g. a quoted canvas selection. */
   prefillText?: string | null;
   onPrefillConsumed?: () => void;
@@ -567,11 +569,21 @@ export function ChatPanel({
 
   const [statusState, setStatusState] = useState<"thinking" | "searching" | null>(null);
 
+  const onTitleUpdateRef = useRef(onTitleUpdate);
+  useEffect(() => {
+    onTitleUpdateRef.current = onTitleUpdate;
+  }, [onTitleUpdate]);
+
   const { messages, sendMessage, status, error } = useChat({
     id: conversationId,
     transport,
     messages: toUIMessages(initialMessages),
     onData: (dataPart) => {
+      if (dataPart.type === "data-title") {
+        const title = (dataPart.data as { title?: string })?.title;
+        if (title) onTitleUpdateRef.current?.(title);
+        return;
+      }
       if (dataPart.type !== "data-status") return;
       const state = (dataPart.data as { state?: string })?.state;
       setStatusState(state === "thinking" || state === "searching" ? state : null);

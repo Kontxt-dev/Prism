@@ -55,6 +55,15 @@ export default function ChatPage() {
       .finally(() => setProjectsLoading(false));
   }, [accessToken]);
 
+  const applyConversationTitle = useCallback((conversationId: string, title: string) => {
+    setConversations((prev) =>
+      prev.map((c) => (c.id === conversationId && c.title !== title ? { ...c, title } : c)),
+    );
+    setActiveConversation((prev) =>
+      prev && prev.id === conversationId && prev.title !== title ? { ...prev, title } : prev,
+    );
+  }, []);
+
   const loadConversations = useCallback(async () => {
     if (!accessToken || !projectId) return;
     setConversationsLoading(true);
@@ -295,6 +304,7 @@ export default function ChatPage() {
                   projectName={activeProjectName}
                   initialConversation={activeConversation}
                   onEnhanced={() => void loadConversations()}
+                  onTitleUpdate={applyConversationTitle}
                 />
               )
             ) : activeLoading ? (
@@ -311,6 +321,7 @@ export default function ChatPage() {
                 initialDraft={pendingDraft}
                 onDraftConsumed={() => setPendingDraft(null)}
                 onFirstMessage={() => void loadConversations()}
+                onTitleUpdate={(title) => applyConversationTitle(activeConversation.id, title)}
               />
             ) : (
               <NewChatComposer

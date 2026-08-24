@@ -25,12 +25,14 @@ export function EnhancePanel({
   projectName,
   initialConversation,
   onEnhanced,
+  onTitleUpdate,
 }: {
   accessToken: string;
   projectId: string;
   projectName?: string;
   initialConversation?: ChatConversationDetail | null;
   onEnhanced?: () => void;
+  onTitleUpdate?: (conversationId: string, title: string) => void;
 }) {
   const [conversationId, setConversationId] = useState<string | null>(
     initialConversation?.id ?? null,
@@ -110,6 +112,7 @@ export function EnhancePanel({
             setCanvasText(accumulated);
           },
           onStatus: (state) => setStatusState(state),
+          onTitle: (title) => onTitleUpdate?.(convId, title),
           onError: (message) => {
             streamError = message;
           },
@@ -125,7 +128,7 @@ export function EnhancePanel({
         setStatusState(null);
       }
     },
-    [accessToken, projectId, conversationId, onEnhanced],
+    [accessToken, projectId, conversationId, onEnhanced, onTitleUpdate],
   );
 
   const handleSaveCanvas = useCallback(
