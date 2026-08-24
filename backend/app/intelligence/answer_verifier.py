@@ -3,27 +3,44 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+from app.intelligence.evidence_span import (
+    EvidenceSpan,
+    build_evidence_pack,
+    make_evidence_id,
+    source_hash,
+)
+
+# Keep re-exports for existing imports.
+__all__ = [
+    "EvidenceSpan",
+    "Claim",
+    "VerificationReport",
+    "make_evidence_id",
+    "source_hash",
+    "build_evidence_pack",
+    "extract_claims_from_answer",
+    "verify_answer",
+    "render_citation",
+]
 
 
 _CITATION_RE = re.compile(
     r"(?P<path>[\w./\\-]+\.\w+):(?P<start>\d+)(?:-(?P<end>\d+))?"
 )
-
-
-@dataclass
-class EvidenceSpan:
-    evidence_id: str
-    path: str
-    start_line: int
-    end_line: int
-    text: str
-    source_hash: str
-    repository_id: str | None = None
-    snapshot_id: str | None = None
-    authorized: bool = True
+_MARKDOWN_PATH_RE = re.compile(
+    r"[`*]*(?P<path>[\w./\\-]+\.(?:go|py|ts|tsx|js|jsx|rs|java|rb|md))[`*]*"
+    r"(?:\s*\((?:lines?\s*)?(?P<start>\d+)(?:-(?P<end>\d+))?\))?",
+    re.IGNORECASE,
+)
+_STRUCTURED_CLAIM_RE = re.compile(
+    r"\{\s*\"claim\"\s*:.*?\}",
+    re.DOTALL,
+)
 
 
 @dataclass
@@ -32,8 +49,10 @@ class Claim:
     text: str
     kind: str  # observed|inferred|assumption|recommendation
     evidence_ids: list[str] = field(default_factory=list)
+    quotes: list[str] = field(default_factory=list)
     supported: bool | None = None
     notes: str | None = None
+    rendered_citations: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -47,6 +66,7 @@ class VerificationReport:
     missing_obligations: list[str]
     abstain: bool
     confidence: float
+    status: str = "verified_partial"  # verified_complete|verified_partial|insufficient_evidence|...
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -60,72 +80,156 @@ class VerificationReport:
             "missing_obligations": self.missing_obligations,
             "abstain": self.abstain,
             "confidence": self.confidence,
+            "status": self.status,
             "warnings": self.warnings,
         }
 
 
-def make_evidence_id(path: str, start: int, end: int, text: str) -> str:
-    digest = hashlib.sha256(f"{path}:{start}:{end}:{text}".encode()).hexdigest()[:16]
-    return f"e_{digest}"
+def render_citation(span: EvidenceSpan) -> str:
+    return f"{span.path}:{span.start_line}-{span.end_line}"
 
 
-def source_hash(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _index_evidence(evidence: list[EvidenceSpan]) -> dict[str, list[EvidenceSpan]]:
+    by_path: dict[str, list[EvidenceSpan]] = {}
+    for span in evidence:
+        key = span.path.replace("\\", "/")
+        by_path.setdefault(key, []).append(span)
+        # Also index by basename for softer linking.
+        base = key.rsplit("/", 1)[-1]
+        by_path.setdefault(base, []).append(span)
+    return by_path
 
 
-def build_evidence_pack(rows: list[dict[str, Any]]) -> list[EvidenceSpan]:
-    spans: list[EvidenceSpan] = []
-    for row in rows:
-        path = str(row.get("file_path") or row.get("path") or "")
-        if not path:
-            continue
-        start = int(row.get("start_line") or row.get("line") or 1)
-        end = int(row.get("end_line") or start)
-        text = str(row.get("text") or row.get("preview") or row.get("body") or "")
-        eid = str(row.get("evidence_id") or make_evidence_id(path, start, end, text))
-        spans.append(
-            EvidenceSpan(
-                evidence_id=eid,
-                path=path,
-                start_line=start,
-                end_line=end,
-                text=text,
-                source_hash=str(row.get("source_hash") or source_hash(text)),
-                repository_id=str(row.get("project_id") or row.get("repository_id") or "")
-                or None,
-                snapshot_id=row.get("snapshot_id"),
-                authorized=bool(row.get("authorized", True)),
-            )
-        )
-    return spans
+def _pick_span(
+    by_path: dict[str, list[EvidenceSpan]],
+    path: str,
+    start: int | None = None,
+    end: int | None = None,
+) -> EvidenceSpan | None:
+    key = path.replace("\\", "/")
+    candidates = by_path.get(key) or by_path.get(key.rsplit("/", 1)[-1]) or []
+    if not candidates:
+        # Suffix match
+        for stored_path, spans in by_path.items():
+            if stored_path.endswith(key) or key.endswith(stored_path):
+                candidates = spans
+                break
+    if not candidates:
+        return None
+    if start is None:
+        return candidates[0]
+    end = end or start
+    for span in candidates:
+        if span.start_line <= end and span.end_line >= start:
+            return span
+    return candidates[0]
+
+
+def _link_sentence_to_evidence(
+    sentence: str,
+    evidence: list[EvidenceSpan],
+    by_path: dict[str, list[EvidenceSpan]],
+) -> tuple[list[str], list[str]]:
+    evidence_ids: list[str] = []
+    citations: list[str] = []
+
+    for match in _CITATION_RE.finditer(sentence):
+        path = match.group("path")
+        start = int(match.group("start"))
+        end = int(match.group("end") or start)
+        span = _pick_span(by_path, path, start, end)
+        if span:
+            evidence_ids.append(span.evidence_id)
+            citations.append(render_citation(span))
+
+    if not evidence_ids:
+        for match in _MARKDOWN_PATH_RE.finditer(sentence):
+            path = match.group("path")
+            start = int(match.group("start")) if match.group("start") else None
+            end = int(match.group("end")) if match.group("end") else start
+            span = _pick_span(by_path, path, start, end)
+            if span:
+                evidence_ids.append(span.evidence_id)
+                citations.append(render_citation(span))
+
+    if not evidence_ids:
+        # Token-overlap fallback against retrieved spans.
+        best: EvidenceSpan | None = None
+        best_score = 0.0
+        for span in evidence:
+            if _soft_entailment(sentence, span.text):
+                score = _overlap_ratio(sentence, span.text)
+                if score > best_score:
+                    best_score = score
+                    best = span
+        if best and best_score >= 0.2:
+            evidence_ids.append(best.evidence_id)
+            citations.append(render_citation(best))
+
+    # Dedupe preserving order
+    seen: set[str] = set()
+    uniq_ids: list[str] = []
+    for eid in evidence_ids:
+        if eid not in seen:
+            seen.add(eid)
+            uniq_ids.append(eid)
+    return uniq_ids, citations
 
 
 def extract_claims_from_answer(answer: str, evidence: list[EvidenceSpan]) -> list[Claim]:
-    """Lightweight claim extraction: sentences that mention a path citation."""
+    """Extract claims from structured JSON fragments or prose with citations."""
     claims: list[Claim] = []
-    by_path = {e.path.replace("\\", "/"): e for e in evidence}
+    by_path = _index_evidence(evidence)
+    by_id = {e.evidence_id: e for e in evidence}
+
+    # Prefer structured claim objects if the model emitted them.
+    for idx, match in enumerate(_STRUCTURED_CLAIM_RE.finditer(answer or "")):
+        try:
+            payload = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict) or not payload.get("claim"):
+            continue
+        eids = [str(x) for x in (payload.get("evidence_ids") or []) if x in by_id]
+        quotes = [str(q) for q in (payload.get("quotes") or []) if q]
+        kind = str(payload.get("certainty") or payload.get("kind") or "observed")
+        if kind not in {"observed", "inferred", "assumption", "recommendation"}:
+            kind = "observed" if eids else "inferred"
+        citations = [render_citation(by_id[eid]) for eid in eids if eid in by_id]
+        claims.append(
+            Claim(
+                claim_id=f"c{idx + 1}",
+                text=str(payload["claim"]).strip(),
+                kind=kind,
+                evidence_ids=eids,
+                quotes=quotes,
+                rendered_citations=citations,
+            )
+        )
+    if claims:
+        return claims
+
     sentences = re.split(r"(?<=[.!?])\s+", answer or "")
     for idx, sentence in enumerate(sentences):
-        if len(sentence.strip()) < 20:
+        cleaned = sentence.strip()
+        if len(cleaned) < 20:
             continue
-        cites = list(_CITATION_RE.finditer(sentence))
-        evidence_ids: list[str] = []
-        for match in cites:
-            path = match.group("path").replace("\\", "/")
-            span = by_path.get(path)
-            if span:
-                evidence_ids.append(span.evidence_id)
+        # Skip the calibrated abstention prefix as a claim.
+        if cleaned.lower().startswith("calibrated abstention"):
+            continue
+        evidence_ids, citations = _link_sentence_to_evidence(cleaned, evidence, by_path)
         kind = "observed" if evidence_ids else "inferred"
-        if any(w in sentence.lower() for w in ("should", "recommend", "consider")):
+        if any(w in cleaned.lower() for w in ("should", "recommend", "consider")):
             kind = "recommendation"
-        elif any(w in sentence.lower() for w in ("assume", "probably", "likely")):
+        elif any(w in cleaned.lower() for w in ("assume", "probably", "likely")):
             kind = "assumption"
         claims.append(
             Claim(
-                claim_id=f"c{idx+1}",
-                text=sentence.strip(),
+                claim_id=f"c{idx + 1}",
+                text=cleaned,
                 kind=kind,
                 evidence_ids=evidence_ids,
+                rendered_citations=citations,
             )
         )
     return claims
@@ -137,6 +241,7 @@ def verify_answer(
     evidence_rows: list[dict[str, Any]],
     missing_obligations: list[str] | None = None,
     min_citation_precision: float = 0.98,
+    require_quotes: bool = False,
 ) -> VerificationReport:
     evidence = build_evidence_pack(evidence_rows)
     by_id = {e.evidence_id: e for e in evidence}
@@ -147,15 +252,34 @@ def verify_answer(
     hash_mismatches: list[str] = []
     valid_citations = 0
     total_citations = 0
+    observed_supported = 0
+
+    lower_answer = (answer or "").lower()
+    soft_abstain_text = any(
+        marker in lower_answer
+        for marker in (
+            "calibrated abstention",
+            "insufficient evidence",
+            "do not invent",
+            "cannot determine",
+            "abstain",
+        )
+    )
 
     for claim in claims:
         if claim.kind in {"recommendation", "assumption"}:
             claim.supported = True
             continue
         if not claim.evidence_ids:
+            # If answer already abstains and no evidence, treat as supported abstention prose.
+            if soft_abstain_text and not evidence:
+                claim.supported = True
+                claim.notes = "abstention_prose"
+                continue
             claim.supported = False
             unsupported.append(claim.claim_id)
             continue
+
         ok = True
         for eid in claim.evidence_ids:
             total_citations += 1
@@ -167,31 +291,70 @@ def verify_answer(
                 unauthorized.append(eid)
                 ok = False
                 continue
-            # Mechanical quote check: claim should share a non-trivial token with span.
-            if span.text and not _soft_entailment(claim.text, span.text):
-                # Not a hard fail — mark note, still count citation path validity.
-                claim.notes = "weak_overlap"
             if span.source_hash != source_hash(span.text):
                 hash_mismatches.append(eid)
                 ok = False
-            else:
-                valid_citations += 1
+                continue
+            # Quote check when provided.
+            if claim.quotes:
+                if not any(_quote_in_span(q, span.text) for q in claim.quotes):
+                    claim.notes = "quote_mismatch"
+                    if require_quotes:
+                        ok = False
+            elif require_quotes:
+                claim.notes = "missing_quote"
+                ok = False
+            elif span.text and not _soft_entailment(claim.text, span.text):
+                claim.notes = "weak_overlap"
+            valid_citations += 1
         claim.supported = ok
+        if ok and claim.kind == "observed":
+            observed_supported += 1
         if not ok and claim.claim_id not in unsupported:
             unsupported.append(claim.claim_id)
 
     citation_precision = (
-        valid_citations / total_citations if total_citations else 1.0
+        valid_citations / total_citations if total_citations else (1.0 if soft_abstain_text else 1.0)
     )
     missing = list(missing_obligations or [])
-    abstain = bool(missing) or citation_precision < min_citation_precision or (
-        bool(unsupported) and not any(c.supported for c in claims if c.kind == "observed")
-    )
+
+    # Abstain only when the repository cannot prove the answer.
+    # Missing obligations with some linked evidence is a partial answer, not a full abstain.
+    has_linked = any(c.evidence_ids for c in claims)
+    abstain = False
+    if not evidence:
+        abstain = True
+    elif (
+        bool(unsupported)
+        and observed_supported == 0
+        and not has_linked
+        and not soft_abstain_text
+    ):
+        abstain = True
+    if soft_abstain_text and not evidence:
+        abstain = True
+    if citation_precision < min_citation_precision and total_citations > 0 and not has_linked and not evidence:
+        abstain = True
+
+    if abstain and not evidence:
+        status = "insufficient_evidence"
+    elif abstain:
+        status = "verified_partial"
+    elif missing:
+        status = "verified_partial"
+    elif unsupported:
+        status = "verified_partial"
+    else:
+        status = "verified_complete"
+
     confidence = max(
         0.0,
         min(
             1.0,
-            citation_precision * (1.0 - 0.15 * len(missing)) * (0.85 if unsupported else 1.0),
+            citation_precision
+            * (1.0 - 0.15 * len(missing))
+            * (0.85 if unsupported else 1.0)
+            * (0.6 if abstain else 1.0),
         ),
     )
     warnings: list[str] = []
@@ -206,7 +369,8 @@ def verify_answer(
         not abstain
         and not unauthorized
         and not hash_mismatches
-        and citation_precision >= min_citation_precision
+        and (citation_precision >= min_citation_precision or has_linked)
+        and status == "verified_complete"
     )
     return VerificationReport(
         ok=ok,
@@ -218,14 +382,27 @@ def verify_answer(
         missing_obligations=missing,
         abstain=abstain,
         confidence=confidence,
+        status=status,
         warnings=warnings,
     )
 
 
-def _soft_entailment(claim: str, evidence_text: str) -> bool:
+def _quote_in_span(quote: str, text: str) -> bool:
+    q = " ".join((quote or "").split()).lower()
+    t = " ".join((text or "").split()).lower()
+    return bool(q) and q in t
+
+
+def _overlap_ratio(claim: str, evidence_text: str) -> float:
     claim_tokens = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", claim)}
-    evidence_tokens = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", evidence_text)}
+    evidence_tokens = {
+        t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", evidence_text)
+    }
     if not claim_tokens:
-        return True
+        return 1.0
     overlap = claim_tokens & evidence_tokens
-    return len(overlap) / max(1, len(claim_tokens)) >= 0.15
+    return len(overlap) / max(1, len(claim_tokens))
+
+
+def _soft_entailment(claim: str, evidence_text: str) -> bool:
+    return _overlap_ratio(claim, evidence_text) >= 0.15

@@ -601,8 +601,25 @@ class LLMGateway:
             "followup_searches": [],
             "reason": "llm_unavailable",
         }
+        # Deterministic fallback first — never treat timeout as "not answerable"
+        # when heuristic grounding already looks strong.
+        heuristic: dict[str, Any] | None = None
+        try:
+            from app.intelligence.iterative_retrieval import heuristic_answerability
+
+            heur = heuristic_answerability(query, evidence)
+            heuristic = {
+                "answerable": bool(getattr(heur, "answerable", False)),
+                "grounded_entities": list(getattr(heur, "grounded_entities", []) or []),
+                "missing_entities": list(getattr(heur, "missing_entities", []) or []),
+                "followup_searches": list(getattr(heur, "followup_searches", []) or []),
+                "reason": str(getattr(heur, "reason", "heuristic") or "heuristic"),
+            }
+        except Exception:
+            heuristic = None
+
         if not self.is_configured():
-            return empty
+            return heuristic or empty
         compact = []
         for row in evidence[:16]:
             compact.append(
@@ -610,7 +627,13 @@ class LLMGateway:
                     "path": row.get("file_path"),
                     "name": row.get("qualified_name") or row.get("name"),
                     "lines": f"{row.get('start_line')}-{row.get('end_line')}",
-                    "text": str(row.get("chunk_text") or row.get("body_snippet") or "")[:400],
+                    "text": str(
+                        row.get("chunk_text")
+                        or row.get("body_snippet")
+                        or row.get("text")
+                        or row.get("code")
+                        or ""
+                    )[:400],
                 }
             )
         obl_block = ""
@@ -645,8 +668,18 @@ class LLMGateway:
             )
         except Exception as exc:
             logger.warning("llm.answerability_timeout", error=str(exc))
+            if heuristic is not None:
+                out = dict(heuristic)
+                out["reason"] = "llm_timeout_heuristic_fallback"
+                out["source"] = "heuristic_fallback"
+                return out
             return empty
         if not raw:
+            if heuristic is not None:
+                out = dict(heuristic)
+                out["reason"] = "llm_empty_heuristic_fallback"
+                out["source"] = "heuristic_fallback"
+                return out
             return empty
         try:
             data = json.loads(_strip_json_fence(raw))

@@ -28,6 +28,16 @@ interface RetrievedContext {
   warnings?: string[];
   answerability?: { answerable?: boolean };
   contradictions?: string[];
+  verification?: {
+    ok?: boolean;
+    abstain?: boolean;
+    status?: string;
+    confidence?: number;
+    missing_obligations?: string[];
+    unsupported_claims?: string[];
+    citation_precision?: number;
+    obligation_coverage?: { coverage_ratio?: number; complete?: boolean };
+  };
 }
 
 function toUIMessages(records: ChatMessageRecord[]): UIMessage[] {
@@ -308,20 +318,27 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
   const codeEmpty = symbols.length === 0 && definitions.length === 0;
   const workOnly = codeEmpty && workItems.length > 0;
 
-  if (!symbols.length && !definitions.length && !warnings.length && !workItems.length) return null;
+  const verification = context.verification;
+  const verifiedAbstain = verification?.abstain === true || verification?.status === "insufficient_evidence";
+  const verifiedComplete = verification?.status === "verified_complete";
+
+  if (!symbols.length && !definitions.length && !warnings.length && !workItems.length && !verification) return null;
 
   // Cap display confidence when evidence is thin or contradicted by warnings.
-  let displayConfidence = confidence;
-  if (!answerable || warningHeavy) displayConfidence = Math.min(displayConfidence, 0.45);
+  let displayConfidence = typeof verification?.confidence === "number" ? verification.confidence : confidence;
+  if (!answerable || warningHeavy || verifiedAbstain) displayConfidence = Math.min(displayConfidence, 0.45);
   if (workOnly) displayConfidence = Math.min(displayConfidence, 0.55);
   if (codeEmpty && !workItems.length) displayConfidence = Math.min(displayConfidence, 0.4);
+  if (verifiedComplete) displayConfidence = Math.max(displayConfidence, confidence);
 
   const confidenceBadge =
-    displayConfidence >= 0.8
-      ? { label: "high", className: "bg-green-500/10 text-green-700 border-green-200" }
-      : displayConfidence >= 0.5
-        ? { label: "medium", className: "bg-yellow-500/10 text-yellow-700 border-yellow-200" }
-        : { label: "low — verify", className: "bg-red-500/10 text-red-700 border-red-200" };
+    verifiedAbstain
+      ? { label: "abstained", className: "bg-red-500/10 text-red-700 border-red-200" }
+      : displayConfidence >= 0.8
+        ? { label: "verified", className: "bg-green-500/10 text-green-700 border-green-200" }
+        : displayConfidence >= 0.5
+          ? { label: "partial", className: "bg-yellow-500/10 text-yellow-700 border-yellow-200" }
+          : { label: "low — verify", className: "bg-red-500/10 text-red-700 border-red-200" };
 
   const sourceCount = symbols.length + workItems.length;
 
@@ -439,6 +456,22 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
                   </>
                 )}
                 {context.work_source && <div>Work source: {context.work_source}</div>}
+                {verification && (
+                  <>
+                    <div>Verify status: {verification.status || (verification.abstain ? "abstain" : "ok")}</div>
+                    {typeof verification.citation_precision === "number" && (
+                      <div>Citation precision: {verification.citation_precision.toFixed(2)}</div>
+                    )}
+                    {typeof verification.obligation_coverage?.coverage_ratio === "number" && (
+                      <div>
+                        Obligation coverage: {verification.obligation_coverage.coverage_ratio.toFixed(2)}
+                      </div>
+                    )}
+                    {(verification.missing_obligations || []).length > 0 && (
+                      <div>Missing: {(verification.missing_obligations || []).slice(0, 4).join(", ")}</div>
+                    )}
+                  </>
+                )}
               </div>
             )}
 
