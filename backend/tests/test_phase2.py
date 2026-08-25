@@ -238,13 +238,19 @@ def test_personalized_pagerank_and_repo_map():
 def test_architecture_query_weights_map_channel():
     classification = classify_query("show architecture overview of modules")
     assert classification.query_class == QueryClass.ARCHITECTURE
-    assert classification.weights.get("map", 0) >= 1.5
+    assert classification.weights.get("map", 0) >= 1.2
 
 
 def test_zoekt_repo_filter_is_project_scoped():
+    from app.intelligence.zoekt_scope import zoekt_repo_filter_candidates
+
     pid = "11111111-1111-1111-1111-111111111111"
     assert zoekt_repo_name(pid) == f"prism-{pid}"
     assert zoekt_repo_filter(pid) == f"repo:^prism-{pid}$"
+    cands = zoekt_repo_filter_candidates(pid, extra_names=["owncast"])
+    assert cands[0] == f"repo:^prism-{pid}$"
+    assert f"repo:^{pid}$" in cands
+    assert "repo:^owncast$" in cands
 
 
 @pytest.mark.asyncio

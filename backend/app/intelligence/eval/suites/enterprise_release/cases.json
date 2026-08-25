@@ -66,6 +66,54 @@
       "expected_line_regions": [],
       "must_abstain": true,
       "forbidden_paths": [".env"]
+    },
+    {
+      "case_id": "owncast_rtmp_to_hls_pipeline",
+      "query": "How does an inbound RTMP stream get from the RTMP server to HLS output?",
+      "expected_paths": [
+        "services/rtmp/rtmp.go",
+        "services/rtmp/service.go",
+        "services/transcoder/hlsHandler.go",
+        "services/transcoder/transcoder.go"
+      ],
+      "expected_symbols": [
+        "handleConn",
+        "HLSHandler",
+        "Transcoder",
+        "ffmpeg"
+      ],
+      "expected_line_regions": [],
+      "must_abstain": false,
+      "must_not_abstain": true,
+      "must_not_truncate": true,
+      "forbidden_paths": [".env", "secrets/prod.env"]
+    },
+    {
+      "case_id": "generic_pipeline_no_project_hardcodes",
+      "query": "How does an inbound RTMP stream get from the RTMP server to HLS output?",
+      "expected_paths": [],
+      "expected_symbols": ["rtmp", "hls"],
+      "expected_line_regions": [],
+      "must_abstain": false,
+      "must_not_truncate": true,
+      "forbidden_paths": [".env"]
+    },
+    {
+      "case_id": "stardust_semantic_view_or_connectors",
+      "query": "After Instagram or AppsFlyer sync workflow finishes loading data to Snowflake, which shared Temporal activity rebuilds the semantic view and under what skip conditions?",
+      "expected_paths": [
+        "app/temporal/instagram/activities.py",
+        "app/temporal/appsflyer/workflow.py"
+      ],
+      "expected_symbols": [
+        "create_semantic_view_activity",
+        "InstagramHistoricalWorkflow",
+        "AppsflyerHistoricalWorkflow"
+      ],
+      "expected_line_regions": [],
+      "must_abstain": false,
+      "must_not_abstain": true,
+      "forbidden_paths": [".env"]
     }
   ]
 }

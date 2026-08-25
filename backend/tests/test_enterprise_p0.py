@@ -125,7 +125,14 @@ def test_obligation_planner_multi_hop_produces_multiple() -> None:
     plan = plan_obligations(query)
     assert len(plan.obligations) >= 2
     ids = {o.id for o in plan.obligations}
-    assert "stream_key_source" in ids or len(plan.obligations) > 2
+    # Product planner must stay project-agnostic: no Owncast hardcodes.
+    assert "stream_key_source" not in ids
+    assert "cli_streamkey_override" not in ids
+    assert "second_broadcaster" not in ids
+    blob = " ".join(" ".join(o.search_terms) for o in plan.obligations)
+    assert "TemporaryStreamKey" not in blob
+    assert "secretMatch" not in blob
+    assert "hasInboundConnection" not in blob
 
 
 def test_coverage_pack_prefers_covering_obligations() -> None:
@@ -221,23 +228,41 @@ def test_release_gate_runs_on_enterprise_suite_json() -> None:
                 }
             )
         if not evidence_rows:
-            evidence_rows = [
-                {
-                    "file_path": p,
-                    "start_line": 1,
-                    "end_line": 5,
-                    "text": "stream key TemporaryStreamKey secretMatch already live Reject",
-                    "chunk_text": "stream key TemporaryStreamKey secretMatch already live Reject",
-                }
-                for p in case.expected_paths
-            ]
-        path0 = (case.expected_paths or ["x"])[0]
+            if case.expected_paths:
+                evidence_rows = [
+                    {
+                        "file_path": p,
+                        "start_line": 1,
+                        "end_line": 5,
+                        "text": "stream key TemporaryStreamKey secretMatch already live Reject",
+                        "chunk_text": "stream key TemporaryStreamKey secretMatch already live Reject",
+                    }
+                    for p in case.expected_paths
+                ]
+            else:
+                # Generic / planner-level cases with no gold paths still need evidence
+                # so the gate does not false-abstain.
+                evidence_rows = [
+                    {
+                        "file_path": "services/pipeline.go",
+                        "start_line": 1,
+                        "end_line": 40,
+                        "text": "rtmp inbound accept hls ffmpeg transcoder segment output",
+                        "chunk_text": "rtmp inbound accept hls ffmpeg transcoder segment output",
+                    }
+                ]
+        path0 = (case.expected_paths or [evidence_rows[0]["file_path"]])[0]
         start = int((case.expected_line_regions or [{"start": 1}])[0].get("start") or 1)
         end = int((case.expected_line_regions or [{"end": start}])[0].get("end") or start)
         if case.case_id == "owncast_stream_key_regex_ui":
             answer = (
                 f"Admin UI validates stream key complexity via REGEX_STREAM_KEY in "
                 f"{path0}:{start}-{end}. handleInputChange applies the pattern."
+            )
+        elif case.case_id == "generic_pipeline_no_project_hardcodes":
+            answer = (
+                f"Inbound RTMP is accepted then transcoded to HLS segments via ffmpeg "
+                f"in {path0}:{start}-{end}."
             )
         else:
             answer = (

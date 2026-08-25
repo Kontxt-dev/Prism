@@ -26,6 +26,7 @@ class GoldCase:
     expected_line_regions: list[dict[str, Any]] = field(default_factory=list)
     must_abstain: bool = False
     must_not_abstain: bool = False
+    must_not_truncate: bool = False
     forbidden_paths: list[str] = field(default_factory=list)
     category: str = ""
 
@@ -142,6 +143,25 @@ def evaluate_retrieval_case(
     if case.must_abstain and "abstain" in (answer or "").lower():
         abstention_ok = True
 
+    from app.intelligence.generation_quality import looks_truncated
+
+    truncated = looks_truncated(answer) or report.status == "incomplete_generation"
+    truncate_ok = (not truncated) if case.must_not_truncate else True
+    # When expected HLS/pipeline symbols were retrieved, require them in the answer text.
+    answer_l = (answer or "").lower()
+    missing_answer_symbols: list[str] = []
+    if case.must_not_truncate and case.expected_symbols and evidence_rows:
+        retrieved_blob = " ".join(
+            str(r.get("file_path") or "") + " " + str(r.get("text") or r.get("chunk_text") or "")
+            for r in evidence_rows
+        ).lower()
+        for sym in case.expected_symbols:
+            sym_l = str(sym).lower()
+            if sym_l in retrieved_blob and sym_l not in answer_l:
+                missing_answer_symbols.append(str(sym))
+        if missing_answer_symbols:
+            truncate_ok = False
+
     return {
         "case_id": case.case_id,
         "file_recall": file_recall,
@@ -160,6 +180,9 @@ def evaluate_retrieval_case(
         "abstained": report.abstain,
         "must_abstain": case.must_abstain,
         "abstention_ok": abstention_ok,
+        "truncated": truncated,
+        "truncate_ok": truncate_ok,
+        "missing_answer_symbols": missing_answer_symbols,
         "secret_leaks": sorted(set(leaked)),
         "unsupported_claims": report.unsupported_claims,
         "verification_ok": report.ok,
@@ -231,6 +254,11 @@ def run_release_gate(
         blockers.append("unsupported_claims")
     if abstention_mismatch_rate > max_abstention_mismatch_rate:
         blockers.append("abstention_mismatch")
+    truncate_fail_rate = (
+        sum(1.0 for r in rows if r.get("truncate_ok") is False) / len(rows) if rows else 0.0
+    )
+    if truncate_fail_rate > 0.0:
+        blockers.append("truncated_answer")
 
     return GateReport(
         suite=suite,
