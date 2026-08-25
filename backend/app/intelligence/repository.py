@@ -36,6 +36,19 @@ def _sanitize_fts_query(query: str) -> str:
     return " OR ".join(quoted)
 
 
+_FILESYSTEM_STREAMS = frozenset({"agent", "local"})
+
+
+def _skip_local_ahead_delete(
+    source_stream: str | None,
+    local_hash: str | None,
+    remote_hash: str | None,
+) -> bool:
+    if source_stream in _FILESYSTEM_STREAMS:
+        return False
+    return bool(local_hash) and (not remote_hash or local_hash != remote_hash)
+
+
 class IntelligenceRepository:
     def __init__(self, store: IntelligenceStore) -> None:
         self._store = store
@@ -330,7 +343,18 @@ class IntelligenceRepository:
                 if row:
                     local_hash = row["local_hash"]
                     remote_hash = row["remote_hash"]
-                    if local_hash and (not remote_hash or local_hash != remote_hash):
+                    if _skip_local_ahead_delete(source_stream, local_hash, remote_hash):
+                        continue
+                    if source_stream in _FILESYSTEM_STREAMS and remote_hash:
+                        conn.execute(
+                            """
+                            UPDATE files
+                            SET local_hash = NULL, content_hash = remote_hash,
+                                source_stream = 'remote', last_seen_at = ?
+                            WHERE project_id = ? AND path = ?
+                            """,
+                            (_now_iso(), project_id, path),
+                        )
                         continue
                     stream = row["source_stream"] or "remote"
                     if source_stream in {"github", "local", "remote"} and stream not in {
@@ -720,7 +744,18 @@ class IntelligenceRepository:
                     local_hash = row["local_hash"]
                     remote_hash = row["remote_hash"]
                     # Keep agent WIP that diverges from remote.
-                    if local_hash and (not remote_hash or local_hash != remote_hash):
+                    if _skip_local_ahead_delete(source_stream, local_hash, remote_hash):
+                        continue
+                    if source_stream in _FILESYSTEM_STREAMS and remote_hash:
+                        conn.execute(
+                            """
+                            UPDATE files
+                            SET local_hash = NULL, content_hash = remote_hash,
+                                source_stream = 'remote', last_seen_at = ?
+                            WHERE project_id = ? AND path = ?
+                            """,
+                            (_now_iso(), project_id, path),
+                        )
                         continue
                     # Only retire rows owned by this ingest stream (or unmatched remote baseline).
                     stream = row["source_stream"] or "remote"
