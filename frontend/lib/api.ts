@@ -582,6 +582,19 @@ export interface NotionPage {
   last_edited_time?: string | null;
 }
 
+export interface SlackWorkspace {
+  id?: string | null;
+  name?: string | null;
+  url?: string | null;
+}
+
+export interface SlackChannel {
+  id?: string | null;
+  name?: string | null;
+  is_private: boolean;
+  is_member: boolean;
+}
+
 export interface NotionDatabase {
   id: string;
   title?: string | null;
@@ -719,6 +732,41 @@ export async function listNotionPages(accessToken: string): Promise<NotionPage[]
     cache: "no-store",
   });
   return parseResponse<NotionPage[]>(res);
+}
+
+export async function getSlackAuthorizeUrl(accessToken: string): Promise<string> {
+  const res = await fetch(apiUrl("/api/v1/connectors/slack/authorize"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  const body = await parseResponse<{ authorize_url: string }>(res);
+  return body.authorize_url;
+}
+
+export async function disconnectSlack(accessToken: string): Promise<void> {
+  const res = await fetch(apiUrl("/api/v1/connectors/slack"), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function listSlackWorkspaces(accessToken: string): Promise<SlackWorkspace[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/slack/workspaces"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<SlackWorkspace[]>(res);
+}
+
+export async function listSlackChannels(accessToken: string): Promise<SlackChannel[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/slack/channels"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<SlackChannel[]>(res);
 }
 
 export async function listNotionDatabases(accessToken: string): Promise<NotionDatabase[]> {

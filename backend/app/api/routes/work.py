@@ -29,6 +29,7 @@ from app.schemas.work import (
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.jira.webhooks import JiraWebhookHandler
 from app.work.adapters.notion.service import NotionService
+from app.work.adapters.slack.service import SlackService
 from app.work.adapters.notion.webhooks import NotionWebhookHandler
 from app.work.adapters.notion.normalizer import NotionNormalizer
 from app.work.binding_service import BindingService
@@ -54,6 +55,7 @@ def _binding_service(session: AsyncSession = Depends(get_db)) -> BindingService:
         jira_service=JiraService(oauth),
         notion_service=NotionService(oauth),
         linear_service=LinearService(oauth),
+        slack_service=SlackService(OAuthConnectionRepository(session)),
         sync_jobs=SyncJobRepository(session),
     )
 

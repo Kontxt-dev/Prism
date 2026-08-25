@@ -11,10 +11,12 @@ import {
   disconnectGitHub,
   disconnectJira,
   disconnectNotion,
+  disconnectSlack,
   formatApiError,
   getGitHubAuthorizeUrl,
   getJiraAuthorizeUrl,
   getNotionAuthorizeUrl,
+  getSlackAuthorizeUrl,
   listAgentDevices,
   listConnectors,
   listExtensionDevices,
@@ -62,6 +64,11 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
     label: "Notion",
     blurb: "Index Notion pages so GPT can answer from your docs, not just code.",
     logo: "/connectors/notion.svg",
+  },
+  slack: {
+    label: "Slack",
+    blurb: "Index decision threads so GPT can answer from team discussion, not just code.",
+    logo: "/connectors/slack.svg",
   },
   sentry: {
     label: "Sentry",
@@ -551,6 +558,31 @@ export default function ConnectionsPage() {
     }
   };
 
+  const connectSlack = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      window.location.href = await getSlackAuthorizeUrl(accessToken);
+    } catch (err) {
+      setError(formatApiError(err, "Slack connect failed"));
+      setBusy(false);
+    }
+  };
+
+  const disconnectSlackAccount = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      await disconnectSlack(accessToken);
+      await load();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const activeMeta =
     active === "agent"
       ? tiles.agentTile
@@ -818,6 +850,43 @@ export default function ConnectionsPage() {
                         <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
                       )}
                     </div>
+                    ) : active === "slack" && activeConnector ? (
+                      <div className="space-y-4">
+                        {!activeConnector.connected && activeConnector.configured && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => void connectSlack()}
+                            disabled={busy}
+                          >
+                            Connect Slack
+                          </Button>
+                        )}
+                        {activeConnector.connected && (
+                          <div className="flex flex-wrap gap-2">
+                            {activeConnector.login && (
+                              <span className="badge-muted">{activeConnector.login}</span>
+                            )}
+                            <Link
+                              href="/app/connections/slack"
+                              className="inline-flex h-9 items-center rounded-xl bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                            >
+                              Manage channels
+                            </Link>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => void disconnectSlackAccount()}
+                              disabled={busy}
+                            >
+                              Disconnect
+                            </Button>
+                          </div>
+                        )}
+                        {!activeConnector.configured && (
+                          <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
+                        )}
+                      </div>
                   ) : (active === "chatgpt" || active === "claude") && accessToken ? (
                     <ExtensionDetail
                       provider={active}

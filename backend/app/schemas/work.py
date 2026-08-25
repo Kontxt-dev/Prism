@@ -41,6 +41,23 @@ class NotionPageItem(BaseModel):
     last_edited_time: str | None = None
 
 
+class SlackAuthorizeResponse(BaseModel):
+    authorize_url: str
+
+
+class SlackWorkspaceItem(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    url: str | None = None
+
+
+class SlackChannelItem(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    is_private: bool = False
+    is_member: bool = False
+
+
 class CreateProjectBindingRequest(BaseModel):
     provider: str = Field(default="jira", max_length=32)
     external_workspace_id: str = Field(..., min_length=1, max_length=128)
