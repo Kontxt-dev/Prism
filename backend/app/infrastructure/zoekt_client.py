@@ -178,7 +178,10 @@ async def zoekt_healthcheck() -> bool:
         return False
     try:
         async with httpx.AsyncClient(base_url=client._base_url, timeout=client._timeout) as http_client:
-            resp = await http_client.get("/api/search")
+            resp = await http_client.post(
+                "/api/search",
+                json={"Q": "healthcheck", "Opts": {"NumContextLines": 0, "ChunkMatches": False}},
+            )
             return resp.status_code < 500
     except httpx.HTTPError:
         return False
