@@ -46,7 +46,7 @@ type Runtime struct {
 	client      *api.Client
 	indexDB     *indexdb.Store
 	parseCache  *parsecache.Dir
-	fileWatcher *watcher.Watcher
+	fileWatchers map[string]*watcher.Watcher
 	status      Status
 	cancelID    string
 	canceling   bool
@@ -278,14 +278,55 @@ func (r *Runtime) StartDaemon() {
 	r.running = true
 	r.stopCh = make(chan struct{})
 	r.mu.Unlock()
+	r.restoreFileWatchers()
 	go r.daemonLoop()
+}
+
+func (r *Runtime) restoreFileWatchers() {
+	if r.indexDB == nil {
+		return
+	}
+	projects, err := r.indexDB.ListSyncedProjects()
+	if err != nil {
+		r.setMessage(fmt.Sprintf("Watcher restore failed: %v", err))
+		return
+	}
+	live := make([]indexdb.SyncedProject, 0, len(projects))
+	for _, p := range projects {
+		if p.ProjectID == "" || p.RootPath == "" {
+			continue
+		}
+		if _, err := os.Stat(p.RootPath); err != nil {
+			continue
+		}
+		r.startFileWatcher(p.ProjectID, p.RootPath)
+		live = append(live, p)
+	}
+	if len(live) == 0 {
+		return
+	}
+	r.setMessage(fmt.Sprintf("Watching %d project(s) for changes", len(live)))
+	go r.catchUpSync(live)
+}
+
+func (r *Runtime) catchUpSync(projects []indexdb.SyncedProject) {
+	for _, p := range projects {
+		select {
+		case <-r.stopCh:
+			return
+		default:
+		}
+		r.indexMu.Lock()
+		r.syncAndReport(p.ProjectID, p.RootPath)
+		r.indexMu.Unlock()
+	}
 }
 
 func (r *Runtime) StopDaemon() {
 	r.mu.Lock()
-	if r.fileWatcher != nil {
-		r.fileWatcher.Stop()
-		r.fileWatcher = nil
+	for id, fw := range r.fileWatchers {
+		fw.Stop()
+		delete(r.fileWatchers, id)
 	}
 	if !r.running {
 		r.mu.Unlock()
@@ -635,10 +676,34 @@ func (r *Runtime) commitSyncState(
 	_ = r.saveState(rootPath, prev)
 }
 
+func (r *Runtime) syncAndReport(projectID, rootPath string) {
+	gen, merkle, batchSeq, current, deleted, syncErr := r.syncProject(
+		projectID,
+		rootPath,
+		"ready_structural",
+	)
+	if syncErr != nil {
+		if syncErr == ErrIndexNoop || syncErr == ErrIndexCancelled {
+			return
+		}
+		_ = r.client.ReportIndexFailure(projectID, syncErr.Error())
+		return
+	}
+	if err := r.client.ReportIndexComplete(projectID, gen, merkle, batchSeq); err != nil {
+		_ = r.client.ReportIndexFailure(projectID, err.Error())
+		return
+	}
+	r.commitSyncState(projectID, rootPath, gen, batchSeq, merkle, current, deleted)
+}
+
 func (r *Runtime) startFileWatcher(projectID, rootPath string) {
 	r.mu.Lock()
-	if r.fileWatcher != nil {
-		r.fileWatcher.Stop()
+	if r.fileWatchers == nil {
+		r.fileWatchers = make(map[string]*watcher.Watcher)
+	}
+	if existing := r.fileWatchers[projectID]; existing != nil {
+		existing.Stop()
+		delete(r.fileWatchers, projectID)
 	}
 	r.mu.Unlock()
 	fw, err := watcher.New(rootPath, func(root string) {
@@ -646,31 +711,16 @@ func (r *Runtime) startFileWatcher(projectID, rootPath string) {
 			return
 		}
 		defer r.indexMu.Unlock()
-		gen, merkle, batchSeq, current, deleted, syncErr := r.syncProject(
-			projectID,
-			root,
-			"ready_structural",
-		)
-		if syncErr != nil {
-			if syncErr == ErrIndexNoop {
-				return
-			}
-			if syncErr != ErrIndexCancelled {
-				_ = r.client.ReportIndexFailure(projectID, syncErr.Error())
-			}
-			return
-		}
-		if err := r.client.ReportIndexComplete(projectID, gen, merkle, batchSeq); err != nil {
-			_ = r.client.ReportIndexFailure(projectID, err.Error())
-			return
-		}
-		r.commitSyncState(projectID, root, gen, batchSeq, merkle, current, deleted)
+		r.syncAndReport(projectID, root)
 	})
 	if err != nil {
 		return
 	}
 	r.mu.Lock()
-	r.fileWatcher = fw
+	if r.fileWatchers == nil {
+		r.fileWatchers = make(map[string]*watcher.Watcher)
+	}
+	r.fileWatchers[projectID] = fw
 	r.mu.Unlock()
 	_ = fw.Start()
 }
