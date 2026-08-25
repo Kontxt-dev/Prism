@@ -15,15 +15,18 @@ from uuid import UUID
 
 from app.intelligence.coverage_pack import rerank_per_obligation, select_coverage_pack
 from app.intelligence.evidence_span import normalize_hits
+from app.intelligence.rerank_apply import apply_voyage_rerank_to_hits
 from app.intelligence.obligation_planner import (
     RetrievalPlan,
     obligation_coverage,
     plan_obligations,
+    plan_obligations_async,
 )
 
 
 SearchFn = Callable[..., Awaitable[list[dict[str, Any]]]]
 RerankFn = Callable[..., Awaitable[list[tuple[str, float]]]]
+NeighborFn = Callable[[UUID, list[str]], Awaitable[list[dict[str, Any]]] | list[dict[str, Any]]]
 
 
 @dataclass
@@ -43,6 +46,8 @@ class OrchestratorResult:
     elapsed_ms: int
     pack: dict[str, Any] = field(default_factory=dict)
     stopped_reason: str = "complete"
+    retrieval_plan: RetrievalPlan | None = None
+    rerank_plan: RetrievalPlan | None = None
 
 
 class RetrievalOrchestrator:
@@ -54,10 +59,14 @@ class RetrievalOrchestrator:
         search_fn: SearchFn,
         voyage_rerank: RerankFn | None = None,
         budget: RetrievalBudget | None = None,
+        gateway: Any | None = None,
+        neighbor_fn: NeighborFn | None = None,
     ) -> None:
         self._search = search_fn
         self._voyage_rerank = voyage_rerank
         self._budget = budget or RetrievalBudget()
+        self._gateway = gateway
+        self._neighbor_fn = neighbor_fn
 
     async def retrieve(
         self,
@@ -69,7 +78,11 @@ class RetrievalOrchestrator:
         disabled_channels: set[str] | None = None,
     ) -> OrchestratorResult:
         started = time.perf_counter()
-        plan = plan_obligations(query)
+        retrieval_plan = await plan_obligations_async(
+            query, self._gateway, stage="retrieval"
+        )
+        rerank_plan = await plan_obligations_async(query, self._gateway, stage="rerank")
+        plan = rerank_plan
         search_calls = 0
         collected: list[dict[str, Any]] = []
 
@@ -106,7 +119,7 @@ class RetrievalOrchestrator:
 
             # Parallel obligation deepeners (capped).
             obligation_queries: list[str] = []
-            for obl in plan.obligations:
+            for obl in retrieval_plan.obligations:
                 terms = [t for t in obl.search_terms if t][:3]
                 if not terms:
                     continue
@@ -133,9 +146,12 @@ class RetrievalOrchestrator:
 
             # Dedup by evidence key.
             deduped = _dedupe(collected)
+            rerank_passes = 0
+            final_pool: list[dict[str, Any]] = []
 
             # Optional per-obligation rerank.
             if self._voyage_rerank is not None and deduped:
+                rerank_passes = 1
                 before_rerank = list(deduped)
                 try:
                     reranked = await rerank_per_obligation(
@@ -183,6 +199,67 @@ class RetrievalOrchestrator:
                 selected = normalize_hits(packed.items)[: max(limit, plan.pack_budget)]
                 coverage = obligation_coverage(plan, selected)
 
+            # Obligation-aware graph deepen when coverage still incomplete.
+            missing = coverage.get("missing") or []
+            if (
+                missing
+                and self._neighbor_fn is not None
+                and (time.perf_counter() - started) * 1000 < self._budget.max_wall_ms
+            ):
+                seed_ids = [
+                    str(h.get("symbol_id"))
+                    for h in selected
+                    if h.get("symbol_id")
+                ][:8]
+                if seed_ids:
+                    try:
+                        neighbors = self._neighbor_fn(project_id, seed_ids)
+                        if asyncio.iscoroutine(neighbors):
+                            neighbors = await neighbors
+                    except Exception:
+                        neighbors = []
+                    if neighbors:
+                        for hit in neighbors:
+                            channels = set(hit.get("match_channels") or [])
+                            channels.add("graph:obligation")
+                            hit["match_channels"] = sorted(channels)
+                        deduped = _dedupe([*selected, *list(neighbors), *deduped])
+                        packed = select_coverage_pack(
+                            plan=plan,
+                            candidates=deduped,
+                            token_budget=self._budget.pack_token_budget,
+                        )
+                        selected = normalize_hits(packed.items)[
+                            : max(limit, plan.pack_budget)
+                        ]
+                        coverage = obligation_coverage(plan, selected)
+
+            # Pass 2: final merge rerank over all collected candidates.
+            final_pool = _dedupe([*deduped, *selected])
+            if self._voyage_rerank is not None and final_pool:
+                try:
+                    final_reranked = await apply_voyage_rerank_to_hits(
+                        query,
+                        final_pool[:100],
+                        top_k=max(limit, plan.pack_budget, 24),
+                        voyage_rerank_fn=self._voyage_rerank,
+                        tag="voyage_rerank_final",
+                    )
+                    if final_reranked:
+                        rerank_passes = 2
+                        deduped = final_reranked
+                        packed = select_coverage_pack(
+                            plan=plan,
+                            candidates=deduped,
+                            token_budget=self._budget.pack_token_budget,
+                        )
+                        selected = normalize_hits(packed.items)[
+                            : max(limit, plan.pack_budget)
+                        ]
+                        coverage = obligation_coverage(plan, selected)
+                except Exception:
+                    pass
+
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             stopped = "complete" if coverage.get("complete") else "budget_or_partial"
             if elapsed_ms >= self._budget.max_wall_ms:
@@ -200,8 +277,14 @@ class RetrievalOrchestrator:
                     "token_estimate": packed.token_estimate,
                     "per_obligation_top": packed.per_obligation_top,
                     "coverage": coverage,
+                    "plan_source": getattr(plan, "source", "heuristic"),
+                    "retrieval_plan_source": getattr(retrieval_plan, "source", "heuristic"),
+                    "rerank_passes": rerank_passes,
+                    "final_rerank_count": len(final_pool[:100]) if final_pool else 0,
                 },
                 stopped_reason=stopped,
+                retrieval_plan=retrieval_plan,
+                rerank_plan=rerank_plan,
             )
 
 
