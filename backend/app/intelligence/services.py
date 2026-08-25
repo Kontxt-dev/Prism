@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from collections.abc import Awaitable, Callable
@@ -36,7 +37,12 @@ from app.intelligence.graph_build import (
 )
 from app.intelligence.repo_map import build_repo_map, seed_symbol_ids_from_hits
 from app.intelligence.scip import load_precise_index_for_root
-from app.intelligence.zoekt_scope import zoekt_repo_filter
+from app.intelligence.zoekt_scope import (
+    load_zoekt_legacy_basenames,
+    persist_zoekt_aliases_cache,
+    write_zoekt_project_name,
+    zoekt_repo_filter_candidates,
+)
 from app.intelligence.hashing import build_merkle_root, normalize_newlines, sha256_hex
 from app.intelligence.parse_cache import file_content_hash, load_cached, save_cached
 from app.intelligence.parser import parse_file, parsed_from_cache_dict, parsed_to_cache_dict
@@ -77,6 +83,11 @@ class ScanService:
         skip_paths: set[str] | None = None,
     ) -> dict[str, Any]:
         pid = str(project_id)
+        try:
+            write_zoekt_project_name(root_path, pid)
+            persist_zoekt_aliases_cache(pid, root_path)
+        except OSError:
+            pass
         scan = scan_directory(root_path, content_hasher=_hash_file)
         merkle_root = build_merkle_root({f.path: f.content_hash for f in scan.files})
 
@@ -609,6 +620,89 @@ class IngestService:
             progress=progress,
         )
 
+    async def apply_chunk_contexts_batch(
+        self,
+        *,
+        project_id: UUID,
+        file_paths: list[str],
+        root_path: str | None = None,
+        file_cache: Any | None = None,
+    ) -> int:
+        """Generate and persist LLM chunk contexts for a batch of files."""
+        from app.config import settings
+        from app.intelligence.contextual_chunk import FileContentCache, chunk_embed_document
+
+        if not getattr(settings, "contextual_enrichment_enabled", True):
+            return 0
+        if not file_paths:
+            return 0
+
+        gateway = get_llm_gateway()
+        if gateway is None or not gateway.is_configured():
+            return 0
+
+        cache = file_cache if file_cache is not None else FileContentCache()
+        pid = str(project_id)
+        max_file_chars = int(getattr(settings, "contextual_enrichment_max_file_chars", 8000) or 8000)
+        batch_chunks = int(getattr(settings, "contextual_enrichment_batch_chunks", 12) or 12)
+
+        async def _one_file(file_path: str) -> int:
+            chunks = self._repo.list_chunks_for_file_path(pid, file_path)
+            if not chunks:
+                return 0
+            pending = [
+                c
+                for c in chunks
+                if (c.get("context_status") or "pending") in {"pending", "failed"}
+            ]
+            if not pending:
+                return 0
+            content_hash = pending[0].get("content_hash") or ""
+            file_content = cache.get(
+                project_id=pid,
+                file_path=file_path,
+                content_hash=str(content_hash),
+                root_path=root_path,
+                chunks=chunks,
+                max_chars=max_file_chars,
+            )
+            updated = 0
+            for start in range(0, len(pending), batch_chunks):
+                batch = pending[start : start + batch_chunks]
+                contexts = await gateway.generate_chunk_contexts_batch(
+                    file_path=file_path,
+                    file_content=file_content,
+                    chunks=batch,
+                )
+                updates: list[tuple[str, str, str, str]] = []
+                for chunk in batch:
+                    cid = str(chunk["chunk_id"])
+                    ctx = contexts.get(cid)
+                    if not ctx:
+                        continue
+                    enriched = dict(chunk)
+                    enriched["model_context"] = ctx
+                    fts_text = chunk_embed_document(enriched)
+                    ctx_hash = sha256_text(f"{chunk.get('content_hash')}:{ctx}")
+                    updates.append((cid, ctx, ctx_hash, fts_text))
+                if updates:
+                    self._repo.update_chunk_context_batch(pid, updates)
+                    updated += len(updates)
+                else:
+                    self._repo.mark_chunk_context_skipped(
+                        pid, [str(c["chunk_id"]) for c in batch]
+                    )
+            return updated
+
+        parallel = max(1, int(getattr(settings, "contextual_enrichment_parallel_files", 1) or 1))
+        if parallel <= 1 or len(file_paths) <= 1:
+            total = 0
+            for file_path in file_paths:
+                total += await _one_file(file_path)
+            return total
+        results = await asyncio.gather(*[_one_file(fp) for fp in file_paths])
+        return sum(results)
+
     async def apply_embeddings_chunk(
         self,
         *,
@@ -999,10 +1093,23 @@ class IngestService:
         model_name = get_effective_embed_model()
         chunk_texts: list[str] = []
         chunk_hashes: list[str] = []
+        chunks_to_embed: list[dict[str, Any]] = []
+        from app.intelligence.contextual_chunk import chunk_embed_document
+
         for chunk in chunks:
-            text = chunk["text"]
+            text = chunk_embed_document(chunk)
+            embed_hash = sha256_text(text)
+            if (
+                chunk.get("embed_text_hash") == embed_hash
+                and chunk.get("vector_status") == "ready"
+            ):
+                continue
+            chunks_to_embed.append(chunk)
             chunk_texts.append(text)
-            chunk_hashes.append(sha256_text(text))
+            chunk_hashes.append(embed_hash)
+
+        if not chunks_to_embed:
+            return
 
         cached_vectors = self._repo.get_embedding_cache(chunk_hashes, model=model_name)
         chunk_vectors: list[list[float] | None] = []
@@ -1023,7 +1130,10 @@ class IngestService:
             except EmbeddingUnavailable:
                 self._repo.update_chunk_vector_states(
                     str(project_id),
-                    [(chunk["chunk_id"], embed_hash, "unavailable") for chunk, embed_hash in zip(chunks, chunk_hashes, strict=True)],
+                    [
+                        (chunk["chunk_id"], embed_hash, "unavailable")
+                        for chunk, embed_hash in zip(chunks_to_embed, chunk_hashes, strict=True)
+                    ],
                 )
                 return
             gen_iter = iter(generated)
@@ -1038,7 +1148,7 @@ class IngestService:
             if cache_entries:
                 self._repo.set_embedding_cache(cache_entries)
         chunk_points: list[tuple[str, list[float], dict[str, Any]]] = []
-        for chunk, vector, embed_hash in zip(chunks, chunk_vectors, chunk_hashes, strict=True):
+        for chunk, vector, embed_hash in zip(chunks_to_embed, chunk_vectors, chunk_hashes, strict=True):
             if vector is None:
                 continue
             chunk_points.append(
@@ -1061,7 +1171,7 @@ class IngestService:
             str(project_id),
             [
                 (chunk["chunk_id"], embed_hash, "ready")
-                for chunk, embed_hash in zip(chunks, chunk_hashes, strict=True)
+                for chunk, embed_hash in zip(chunks_to_embed, chunk_hashes, strict=True)
             ],
         )
         logger.info(
@@ -1435,6 +1545,7 @@ class QueryService:
         )
         from app.intelligence.query_planner import plan_retrieval
         from app.intelligence.retrieval import (
+            adaptive_channel_weights,
             diversify_hits,
             expand_graph_neighbors,
             feature_rerank,
@@ -1499,42 +1610,55 @@ class QueryService:
         zoekt_client = get_zoekt_client()
         if plan.run_zoekt and zoekt_client is not None:
             try:
-                zoekt_matches = await zoekt_client.search(
-                    query,
-                    limit=channel_limit,
-                    repo_filter=zoekt_repo_filter(pid),
+                legacy = load_zoekt_legacy_basenames(pid)
+                repo_filters = zoekt_repo_filter_candidates(pid, extra_names=legacy)
+                root_name = legacy[0] if legacy else None
+
+                async def _zoekt_with_fallbacks(
+                    search_coro_factory,
+                ) -> list[Any]:
+                    for repo_filter in repo_filters:
+                        matches = await search_coro_factory(repo_filter)
+                        if matches:
+                            return matches
+                    return []
+
+                zoekt_matches = await _zoekt_with_fallbacks(
+                    lambda rf: zoekt_client.search(
+                        query, limit=channel_limit, repo_filter=rf
+                    )
                 )
-                # Fallback for older indexes named by bare project UUID directory.
-                if not zoekt_matches:
-                    zoekt_matches = await zoekt_client.search(
-                        query,
-                        limit=channel_limit,
-                        repo_filter=f"repo:^{pid}$",
-                    )
                 if pin_terms and hasattr(zoekt_client, "search_literals"):
-                    literal_matches = await zoekt_client.search_literals(
-                        pin_terms,
-                        limit=max(pin_slots * 4, 16),
-                        repo_filter=zoekt_repo_filter(pid),
-                    )
-                    if not literal_matches:
-                        literal_matches = await zoekt_client.search_literals(
+                    literal_matches = await _zoekt_with_fallbacks(
+                        lambda rf: zoekt_client.search_literals(
                             pin_terms,
                             limit=max(pin_slots * 4, 16),
-                            repo_filter=f"repo:^{pid}$",
+                            repo_filter=rf,
                         )
+                    )
                 else:
                     literal_matches = []
             except Exception as exc:  # pragma: no cover - best-effort safeguard
                 logger.warning("zoekt.search_error", error=str(exc))
                 zoekt_matches = []
                 literal_matches = []
+                root_name = None
 
             def _ingest_zoekt(matches: list[Any], *, pin: bool) -> None:
+                from app.intelligence.path_normalize import preferred_repo_relative_path
+
                 seen_local: set[str] = set()
                 target = literal_pin_rows if pin else zoekt_rows
                 for match in matches:
-                    row = self._repo.resolve_symbol_at_line(pid, match.file_path, match.line)
+                    norm_path = preferred_repo_relative_path(
+                        match.file_path, project_root_name=root_name
+                    )
+                    row = self._repo.resolve_symbol_at_line(
+                        pid,
+                        match.file_path,
+                        match.line,
+                        project_root_name=root_name,
+                    )
                     if row:
                         symbol_id_value = row.get("symbol_id")
                         hit_key = symbol_id_value or f"zoekt:{match.file_path}:{match.line}"
@@ -1560,7 +1684,7 @@ class QueryService:
                         seen_local.add(hit_key)
                         row = {
                             "hit_id": hit_key if not pin else f"pin:{hit_key}",
-                            "file_path": match.file_path,
+                            "file_path": norm_path or match.file_path,
                             "start_line": match.line,
                             "end_line": match.line,
                             "score": match.score + (2.0 if pin else 0.0),
@@ -1650,6 +1774,15 @@ class QueryService:
             weights = channel_weights
         else:
             weights = classification.weights
+
+        if settings.retrieval_adaptive_rrf_enabled:
+            weights = adaptive_channel_weights(
+                query,
+                weights,
+                corpus_idf,
+                high_idf=float(settings.retrieval_adaptive_rrf_high_idf),
+                low_idf=float(settings.retrieval_adaptive_rrf_low_idf),
+            )
 
         map_rows: list[dict[str, Any]] = []
         map_wanted = plan.run_map
