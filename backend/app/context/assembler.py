@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -64,13 +65,49 @@ class AssembledContext:
     retrieval_trace: dict[str, Any] = field(default_factory=dict)
 
     def to_retrieved_context(self) -> dict[str, Any]:
+        # Compute confidence breakdown
+        confidence_breakdown = {
+            "anchor": 0.0,
+            "code_relevance": self.confidence,
+            "coverage": 1.0 if self.symbols else 0.5,
+        }
+        
+        # Determine retrieval strategy and work source
+        retrieval_strategy = "code_only"
+        work_source = None
+        if self.work_items:
+            retrieval_strategy = "work_anchor_then_code"
+            work_source = "explicit_key" if len(self.work_items) == 1 else "semantic_match"
+            confidence_breakdown["anchor"] = 0.9 if work_source == "explicit_key" else 0.7
+
+        confidence = float(self.confidence or 0.0)
+        warnings = list(self.warnings or [])
+        answerability = self.answerability or {}
+        if answerability.get("answerable") is False:
+            confidence = min(confidence, 0.45)
+        if not self.symbols and self.work_items:
+            confidence = min(confidence, 0.55)
+            if "No high-confidence code links for this work item" not in warnings:
+                warnings.append(
+                    "No high-confidence code links for this work item; do not invent file associations"
+                )
+        if any(
+            re.search(r"incomplete|no retrieval|do not invent|little or no source", w, re.I)
+            for w in warnings
+        ):
+            confidence = min(confidence, 0.45)
+        
         return {
             "symbols": self.symbols,
             "pack": self.pack,
             "memories": self.memories,
             "work_items": self.work_items,
-            "warnings": self.warnings,
-            "confidence": self.confidence,
+            "warnings": warnings,
+            "confidence": confidence,
+            "confidence_breakdown": confidence_breakdown,
+            "work_source": work_source,
+            "anchor_alternatives": [],  # Populated by anchor resolver on ambiguity
+            "retrieval_strategy": retrieval_strategy,
             "query_class": self.query_class,
             "expanded_query": self.expanded_query,
             "soft_retried": self.soft_retried,
@@ -104,6 +141,7 @@ class ContextAssembler:
         include_memory: bool = True,
         include_work: bool = True,
         db_session: Any | None = None,
+        self_correct: bool = True,
     ) -> AssembledContext:
         started = time.perf_counter()
 
@@ -214,7 +252,7 @@ class ContextAssembler:
             definition_hits=definition_hits,
         )
         answer = await self._judge(
-            query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+            query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
         )
         pack = self._apply_coverage(pack, answer)
         confidence, conf_warnings = score_pack_confidence(
@@ -230,7 +268,7 @@ class ContextAssembler:
 
         max_rounds = (
             settings.retrieval_answerability_max_rounds
-            if settings.retrieval_answerability_enabled
+            if settings.retrieval_answerability_enabled and self_correct
             else 0
         )
         while (
@@ -291,7 +329,7 @@ class ContextAssembler:
                 definition_hits=definition_hits,
             )
             answer = await self._judge(
-                query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+                query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
             )
             pack = self._apply_coverage(pack, answer)
             confidence, conf_warnings = score_pack_confidence(
@@ -350,7 +388,7 @@ class ContextAssembler:
                         definition_hits=definition_hits,
                     )
                     answer = await self._judge(
-                        query, primary_hits + definition_hits, pack, obl_plan=obl_plan
+                        query, primary_hits + definition_hits, pack, obl_plan=obl_plan, use_llm_judge=self_correct
                     )
                     pack = self._apply_coverage(pack, answer)
                     confidence, conf_warnings = score_pack_confidence(
@@ -557,13 +595,14 @@ class ContextAssembler:
         pack: dict[str, Any],
         *,
         obl_plan: Any | None = None,
+        use_llm_judge: bool = True,
     ) -> dict[str, Any]:
         # Obligation grounding is authoritative when a checklist exists.
         if obl_plan is not None and getattr(obl_plan, "obligations", None):
             grounded = ground_obligations(obl_plan, hits, pack=pack)
             # Optionally consult LLM, but never let English prose follow-ups through,
             # and never flip answerable=True when obligations remain uncovered.
-            if settings.retrieval_answerability_enabled:
+            if settings.retrieval_answerability_enabled and use_llm_judge:
                 try:
                     gateway = get_llm_gateway()
                     if gateway is not None and gateway.is_configured():
@@ -630,7 +669,7 @@ class ContextAssembler:
             "reason": heuristic.reason,
             "source": heuristic.source,
         }
-        if not settings.retrieval_answerability_enabled:
+        if not (settings.retrieval_answerability_enabled and use_llm_judge):
             return result
         try:
             gateway = get_llm_gateway()

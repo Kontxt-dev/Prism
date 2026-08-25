@@ -21,7 +21,7 @@ class LinkerOrchestrator:
         self._context_relations = ContextRelationRepository(session)
         self._work_entities = WorkEntityRepository(session)
         self._intelligence = get_intelligence_repository()
-        self._explicit = ExplicitLinker()
+        self._explicit = ExplicitLinker(self._intelligence)
         self._structural = StructuralLinker(self._intelligence)
         self._semantic = SemanticLinker(self._intelligence)
         self._historical = HistoricalLinker(session)
@@ -47,6 +47,7 @@ class LinkerOrchestrator:
                 body=entity.body_raw,
                 derived=derived,
                 metadata=metadata,
+                project_id=str(entity.project_id),
             )
         )
         candidates.extend(

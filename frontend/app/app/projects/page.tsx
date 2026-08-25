@@ -1,11 +1,12 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import {
   ArrowRight,
   Check,
+  ChevronDown,
   FolderGit2,
   Monitor,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
   Network,
   GitBranch,
   Layers,
+  Loader2,
 } from "lucide-react";
 import { EmptyState, LoadingState } from "@/components/app/app-shell";
 import { NotionContextPanel } from "@/components/app/notion-context-panel";
@@ -128,10 +130,10 @@ function DeviceCard({
   return (
     <div
       className={cn(
-        "relative w-full rounded-2xl border p-4 text-left transition-all duration-200 ease-premium",
+        "relative w-full rounded-xl border p-4 text-left shadow-card transition-colors",
         selected
-          ? "border-brand/30 bg-brand-soft "
-          : "border-line bg-surface hover:border-line-strong hover:bg-canvas",
+          ? "border-brand/40 bg-brand/[0.05]"
+          : "border-line bg-surface hover:bg-elevated",
       )}
     >
       <button type="button" onClick={onClick} className="w-full text-left">
@@ -191,7 +193,101 @@ function DeviceCard({
   );
 }
 
-function RepoCard({
+function shortenPath(path: string): string {
+  const normalized = path.replace(/\\/g, "/");
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length <= 3) return path;
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
+const LOCAL_PAGE_SIZE = 32;
+const GH_PAGE_SIZE = 100;
+
+function RepoPickerShell({
+  query,
+  onQueryChange,
+  total,
+  shown,
+  placeholder,
+  onReachEnd,
+  hasMore,
+  loadingMore,
+  children,
+}: {
+  query: string;
+  onQueryChange: (v: string) => void;
+  total: number;
+  shown: number;
+  placeholder: string;
+  onReachEnd?: () => void;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  children: React.ReactNode;
+}) {
+  const listRef = useRef<HTMLUListElement>(null);
+  const sentinelRef = useRef<HTMLLIElement>(null);
+
+  useEffect(() => {
+    if (!onReachEnd || !hasMore) return;
+    const root = listRef.current;
+    const sentinel = sentinelRef.current;
+    if (!root || !sentinel) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) onReachEnd();
+      },
+      { root, rootMargin: "120px", threshold: 0 },
+    );
+    io.observe(sentinel);
+    return () => io.disconnect();
+  }, [onReachEnd, hasMore, shown, children]);
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-line bg-surface shadow-card light-edge">
+      <div className="relative border-b border-line bg-elevated/50 px-3 py-3">
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-gradient-to-r from-transparent via-brand/25 to-transparent" />
+        <div className="flex items-center gap-3">
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint" />
+            <input
+              value={query}
+              onChange={(e) => onQueryChange(e.target.value)}
+              placeholder={placeholder}
+              className="premium-input h-10 border-line/80 bg-surface pl-9 text-[13px] shadow-none"
+              aria-label="Filter repositories"
+            />
+          </div>
+          <span className="shrink-0 rounded-md border border-line bg-surface px-2 py-1 text-[11px] font-medium tabular-nums text-ink-muted">
+            {shown === total ? `${total}` : `${shown} / ${total}`}
+          </span>
+        </div>
+      </div>
+      <ul
+        ref={listRef}
+        className="max-h-[min(60vh,520px)] divide-y divide-line/80 overflow-y-auto overscroll-contain"
+      >
+        {children}
+        {(hasMore || loadingMore) && (
+          <li
+            ref={sentinelRef}
+            className="flex items-center justify-center gap-2 px-4 py-3 text-[12px] text-ink-faint"
+          >
+            {loadingMore ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Loading more…
+              </>
+            ) : (
+              "Scroll for more"
+            )}
+          </li>
+        )}
+      </ul>
+    </div>
+  );
+}
+
+function LocalRepoRow({
   repo,
   onIndex,
   busy,
@@ -203,45 +299,121 @@ function RepoCard({
   alreadyIndexed: boolean;
 }) {
   return (
-    <div
+    <li
       className={cn(
-        "group relative flex flex-col gap-3 rounded-2xl border p-4 transition-all duration-200",
-        alreadyIndexed
-          ? "border-emerald-600/20 bg-emerald-50/80"
-          : "border-line bg-surface hover:border-brand/20 hover:bg-brand-soft/50",
+        "group flex items-center gap-3 px-3.5 py-2.5 transition-colors cv-auto",
+        alreadyIndexed ? "bg-emerald-500/[0.04]" : "hover:bg-elevated/80",
       )}
     >
-      <div className="flex items-start gap-3">
-        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-line bg-canvas transition-colors group-hover:border-brand/20">
-          <FolderGit2 className="h-4 w-4 text-ink-muted transition-colors group-hover:text-brand" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <p className="font-medium text-sm text-ink truncate">{repo.name}</p>
-          <p className="mt-0.5 text-[12px] text-ink-faint truncate">{repo.path}</p>
-        </div>
+      <div
+        className={cn(
+          "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border",
+          alreadyIndexed ? "border-emerald-500/20 bg-emerald-500/10" : "border-line bg-canvas",
+        )}
+      >
+        <FolderGit2
+          className={cn(
+            "h-3.5 w-3.5",
+            alreadyIndexed ? "text-emerald-600 dark:text-emerald-300" : "text-ink-muted",
+          )}
+        />
+      </div>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-[13px] font-medium tracking-tight text-ink">{repo.name}</p>
+        <p className="truncate font-mono text-[11px] text-ink-faint" title={repo.path}>
+          {shortenPath(repo.path)}
+        </p>
       </div>
       {alreadyIndexed ? (
-        <span className="badge-emerald self-start">
+        <span className="badge-emerald shrink-0 text-[10px]">
           <Check className="mr-1 h-3 w-3" />
           Indexed
         </span>
       ) : (
         <Button
-          variant="cyan"
+          variant="primary"
           size="sm"
           onClick={onIndex}
           disabled={busy}
-          className="self-start"
+          className="h-8 shrink-0 px-2.5 opacity-90 transition group-hover:opacity-100"
         >
-          <ArrowRight className="h-3.5 w-3.5" />
           Index
         </Button>
       )}
-    </div>
+    </li>
   );
 }
 
-function GitHubRepoCard({
+function LocalRepoGroup({
+  name,
+  items,
+  onIndex,
+  busy,
+  indexedPaths,
+}: {
+  name: string;
+  items: DiscoveredRepo[];
+  onIndex: (repo: DiscoveredRepo) => void;
+  busy: boolean;
+  indexedPaths: Set<string>;
+}) {
+  const [open, setOpen] = useState(false);
+  if (items.length === 1) {
+    const repo = items[0];
+    return (
+      <LocalRepoRow
+        repo={repo}
+        onIndex={() => onIndex(repo)}
+        busy={busy}
+        alreadyIndexed={indexedPaths.has(repo.path)}
+      />
+    );
+  }
+
+  const indexedCount = items.filter((r) => indexedPaths.has(r.path)).length;
+
+  return (
+    <li className="cv-auto">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-elevated/80"
+      >
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-canvas">
+          <FolderGit2 className="h-3.5 w-3.5 text-ink-muted" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[13px] font-medium tracking-tight text-ink">{name}</p>
+          <p className="text-[11px] text-ink-faint">
+            {items.length} locations
+            {indexedCount > 0 ? ` · ${indexedCount} indexed` : ""}
+          </p>
+        </div>
+        <ChevronDown
+          className={cn(
+            "h-4 w-4 shrink-0 text-ink-faint transition-transform duration-200",
+            open && "rotate-180",
+          )}
+        />
+      </button>
+      {open && (
+        <ul className="border-t border-line/70 bg-elevated/30">
+          {items.map((repo) => (
+            <LocalRepoRow
+              key={repo.path}
+              repo={repo}
+              onIndex={() => onIndex(repo)}
+              busy={busy}
+              alreadyIndexed={indexedPaths.has(repo.path)}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+function GitHubRepoRow({
   repo,
   onIndex,
   busy,
@@ -253,42 +425,51 @@ function GitHubRepoCard({
   alreadyIndexed: boolean;
 }) {
   return (
-    <div
+    <li
       className={cn(
-        "group relative flex flex-col gap-3 rounded-2xl border p-4 transition-all duration-200",
-        alreadyIndexed
-          ? "border-emerald-600/20 bg-emerald-50/80"
-          : "border-line bg-surface hover:border-brand/20 hover:bg-brand-soft/50",
+        "group flex items-center gap-3 px-3.5 py-2.5 transition-colors cv-auto",
+        alreadyIndexed ? "bg-emerald-500/[0.04]" : "hover:bg-elevated/80",
       )}
     >
-      <div className="flex items-start gap-3">
-        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-line bg-canvas transition-colors group-hover:border-brand/20">
-          <GithubIcon className="h-4 w-4 text-ink-muted transition-colors group-hover:text-brand" />
+      <div
+        className={cn(
+          "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border",
+          alreadyIndexed ? "border-emerald-500/20 bg-emerald-500/10" : "border-line bg-canvas",
+        )}
+      >
+        <GithubIcon
+          className={cn(
+            "h-3.5 w-3.5",
+            alreadyIndexed ? "text-emerald-600 dark:text-emerald-300" : "text-ink-muted",
+          )}
+        />
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex min-w-0 items-center gap-2">
+          <p className="truncate text-[13px] font-medium tracking-tight text-ink">{repo.name}</p>
+          {repo.private && <span className="badge-muted shrink-0 text-[10px]">Private</span>}
         </div>
-        <div className="min-w-0 flex-1">
-          <p className="font-medium text-sm text-ink truncate">{repo.name}</p>
-          <p className="mt-0.5 text-[12px] text-ink-faint truncate">{repo.full_name}</p>
-        </div>
-        {repo.private && <span className="badge-muted shrink-0">Private</span>}
+        <p className="truncate text-[11px] text-ink-faint" title={repo.full_name}>
+          {repo.full_name}
+        </p>
       </div>
       {alreadyIndexed ? (
-        <span className="badge-emerald self-start">
+        <span className="badge-emerald shrink-0 text-[10px]">
           <Check className="mr-1 h-3 w-3" />
           Indexed
         </span>
       ) : (
         <Button
-          variant="cyan"
+          variant="primary"
           size="sm"
           onClick={onIndex}
           disabled={busy}
-          className="self-start"
+          className="h-8 shrink-0 px-2.5 opacity-90 transition group-hover:opacity-100"
         >
-          <ArrowRight className="h-3.5 w-3.5" />
           Index
         </Button>
       )}
-    </div>
+    </li>
   );
 }
 
@@ -316,8 +497,8 @@ function ProjectCard({
   return (
     <div
       className={cn(
-        "overflow-hidden rounded-xl border transition-all duration-200 ease-premium",
-        selected ? "border-brand/30 bg-brand-soft/40 shadow-card" : "border-line bg-surface",
+        "overflow-hidden rounded-xl border shadow-card transition-colors",
+        selected ? "border-brand/30 bg-brand-soft/40" : "border-line bg-surface hover:bg-elevated",
       )}
     >
       <button type="button" onClick={onClick} className="w-full p-4 text-left">
@@ -567,6 +748,12 @@ function ProjectsPageInner() {
   const [devices, setDevices] = useState<AgentDeviceDetail[]>([]);
   const [gitHubRepos, setGitHubRepos] = useState<GitHubRepo[]>([]);
   const [gitHubConnected, setGitHubConnected] = useState(false);
+  const [githubLoading, setGithubLoading] = useState(false);
+  const [githubLoadingMore, setGithubLoadingMore] = useState(false);
+  const [githubError, setGithubError] = useState<string | null>(null);
+  const [githubPage, setGithubPage] = useState(1);
+  const [githubHasMore, setGithubHasMore] = useState(false);
+  const [localVisible, setLocalVisible] = useState(LOCAL_PAGE_SIZE);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -578,6 +765,8 @@ function ProjectsPageInner() {
   const [workspaceTab, setWorkspaceTab] = useState<"search" | "context" | "insights">("search");
   const [sourceTab, setSourceTab] = useState<"local" | "github">("local");
   const [showGitHubSuccess, setShowGitHubSuccess] = useState(false);
+  const [repoFilter, setRepoFilter] = useState("");
+  const [hideIndexed, setHideIndexed] = useState(true);
 
   const loadAll = useCallback(async () => {
     if (!accessToken) return;
@@ -596,9 +785,26 @@ function ProjectsPageInner() {
       setGitHubConnected(ghConnected);
       
       if (ghConnected) {
-        listGitHubRepos(accessToken).then(setGitHubRepos).catch(() => setGitHubRepos([]));
+        setGithubLoading(true);
+        setGithubError(null);
+        setGithubPage(1);
+        listGitHubRepos(accessToken, { page: 1, per_page: GH_PAGE_SIZE })
+          .then((batch) => {
+            setGitHubRepos(batch);
+            setGithubHasMore(batch.length >= GH_PAGE_SIZE);
+            setGithubPage(1);
+          })
+          .catch((err) => {
+            setGitHubRepos([]);
+            setGithubHasMore(false);
+            setGithubError(formatApiError(err, "Failed to load GitHub repos"));
+          })
+          .finally(() => setGithubLoading(false));
+      } else {
+        setGitHubRepos([]);
+        setGithubHasMore(false);
       }
-      
+
       const onlineDevice = deviceData.find((d) => d.is_online);
       if (onlineDevice) {
         setSelectedDeviceId(onlineDevice.id);
@@ -811,8 +1017,101 @@ function ProjectsPageInner() {
   const selectedDevice = devices.find((d) => d.id === selectedDeviceId) ?? null;
   const selected = projects.find((p) => p.id === selectedId) ?? null;
   const repos = (selectedDevice?.repos_json ?? []) as DiscoveredRepo[];
-  const indexedPaths = new Set(projects.map((p) => p.host_root_path).filter(Boolean));
-  const indexedGitHubRepos = new Set(projects.map((p) => p.github_repo_full_name).filter(Boolean));
+  const indexedPaths = useMemo(
+    () => new Set(projects.map((p) => p.host_root_path).filter(Boolean) as string[]),
+    [projects],
+  );
+  const indexedGitHubRepos = useMemo(
+    () => new Set(projects.map((p) => p.github_repo_full_name).filter(Boolean) as string[]),
+    [projects],
+  );
+
+  const filteredLocalRepos = useMemo(() => {
+    const q = repoFilter.trim().toLowerCase();
+    return repos
+      .filter((repo) => {
+        const indexed = indexedPaths.has(repo.path);
+        if (hideIndexed && indexed) return false;
+        if (!q) return true;
+        return (
+          repo.name.toLowerCase().includes(q) ||
+          repo.path.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const ai = indexedPaths.has(a.path) ? 1 : 0;
+        const bi = indexedPaths.has(b.path) ? 1 : 0;
+        if (ai !== bi) return ai - bi;
+        return a.name.localeCompare(b.name);
+      });
+  }, [repos, repoFilter, hideIndexed, indexedPaths]);
+
+  const localGroups = useMemo(() => {
+    const map = new Map<string, DiscoveredRepo[]>();
+    for (const repo of filteredLocalRepos) {
+      const list = map.get(repo.name) ?? [];
+      list.push(repo);
+      map.set(repo.name, list);
+    }
+    return Array.from(map.entries()).map(([name, items]) => ({ name, items }));
+  }, [filteredLocalRepos]);
+
+  const visibleLocalGroups = useMemo(
+    () => localGroups.slice(0, localVisible),
+    [localGroups, localVisible],
+  );
+
+  useEffect(() => {
+    setLocalVisible(LOCAL_PAGE_SIZE);
+  }, [repoFilter, hideIndexed, selectedDeviceId]);
+
+  const loadMoreLocal = useCallback(() => {
+    setLocalVisible((n) => Math.min(n + LOCAL_PAGE_SIZE, localGroups.length));
+  }, [localGroups.length]);
+
+  const loadMoreGitHub = useCallback(async () => {
+    if (!accessToken || !gitHubConnected || githubLoadingMore || !githubHasMore) return;
+    setGithubLoadingMore(true);
+    try {
+      const next = githubPage + 1;
+      const batch = await listGitHubRepos(accessToken, { page: next, per_page: GH_PAGE_SIZE });
+      setGitHubRepos((prev) => {
+        const seen = new Set(prev.map((r) => r.id));
+        const merged = [...prev];
+        for (const row of batch) {
+          if (!seen.has(row.id)) merged.push(row);
+        }
+        return merged;
+      });
+      setGithubPage(next);
+      setGithubHasMore(batch.length >= GH_PAGE_SIZE);
+    } catch (err) {
+      setGithubError(formatApiError(err, "Failed to load more GitHub repos"));
+      setGithubHasMore(false);
+    } finally {
+      setGithubLoadingMore(false);
+    }
+  }, [accessToken, gitHubConnected, githubLoadingMore, githubHasMore, githubPage]);
+
+  const filteredGitHubRepos = useMemo(() => {
+    const q = repoFilter.trim().toLowerCase();
+    return gitHubRepos
+      .filter((repo) => {
+        const indexed = indexedGitHubRepos.has(repo.full_name);
+        if (hideIndexed && indexed) return false;
+        if (!q) return true;
+        return (
+          repo.name.toLowerCase().includes(q) ||
+          repo.full_name.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const ai = indexedGitHubRepos.has(a.full_name) ? 1 : 0;
+        const bi = indexedGitHubRepos.has(b.full_name) ? 1 : 0;
+        if (ai !== bi) return ai - bi;
+        return a.name.localeCompare(b.name);
+      });
+  }, [gitHubRepos, repoFilter, hideIndexed, indexedGitHubRepos]);
 
   return (
     <Container className="py-10 sm:py-12">
@@ -882,21 +1181,32 @@ function ProjectsPageInner() {
           </p>
         </div>
 
-        <div className="tab-list mb-6">
+        <div
+          className="tab-list mb-6 shadow-card"
+          data-cols="2"
+          style={{ ["--tab-i" as string]: sourceTab === "local" ? 0 : 1 }}
+        >
+          <span className="tab-pill" aria-hidden />
           <button
             type="button"
             className={cn("tab-trigger", sourceTab === "local" && "tab-trigger-active")}
-            onClick={() => setSourceTab("local")}
+            onClick={() => {
+              setSourceTab("local");
+              setRepoFilter("");
+            }}
           >
-            <Monitor className="mr-1.5 h-3.5 w-3.5" />
+            <Monitor className="mr-1.5 inline h-3.5 w-3.5" />
             Local agent
           </button>
           <button
             type="button"
             className={cn("tab-trigger", sourceTab === "github" && "tab-trigger-active")}
-            onClick={() => setSourceTab("github")}
+            onClick={() => {
+              setSourceTab("github");
+              setRepoFilter("");
+            }}
           >
-            <GithubIcon className="mr-1.5 h-3.5 w-3.5" />
+            <GithubIcon className="mr-1.5 inline h-3.5 w-3.5" />
             GitHub
           </button>
         </div>
@@ -947,18 +1257,30 @@ function ProjectsPageInner() {
 
                 {selectedDevice && (
                   <div>
-                    <div className="mb-3">
-                      <h3 className="text-sm font-medium text-ink">
-                        Repositories on {selectedDevice.hostname || selectedDevice.name}
-                      </h3>
-                      <p className="mt-1 text-[12px] text-ink-muted">
-                        Click a repo to start indexing.
-                      </p>
+                    <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-medium tracking-tight text-ink">
+                          Repositories on {selectedDevice.hostname || selectedDevice.name}
+                        </h3>
+                        <p className="mt-1 text-[12px] text-ink-muted">
+                          All discovered repos from this computer. Scroll to load more; duplicate names
+                          are grouped.
+                        </p>
+                      </div>
+                      <label className="flex cursor-pointer items-center gap-2 text-[12px] text-ink-muted">
+                        <input
+                          type="checkbox"
+                          checked={hideIndexed}
+                          onChange={(e) => setHideIndexed(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-line accent-[rgb(var(--brand))]"
+                        />
+                        Hide indexed
+                      </label>
                     </div>
 
                     {!selectedDevice.is_online && repos.length === 0 ? (
-                      <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3">
-                        <p className="text-sm text-amber-800">
+                      <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 dark:border-amber-500/30 dark:bg-amber-500/10">
+                        <p className="text-sm text-amber-800 dark:text-amber-200">
                           Computer is offline — open Kontxt Agent to bring it online.
                         </p>
                       </div>
@@ -969,25 +1291,40 @@ function ProjectsPageInner() {
                         description="Kontxt Agent scans common project folders. Heartbeat refreshes every 15 seconds."
                       />
                     ) : (
-                      <div className="space-y-4">
+                      <div className="space-y-3">
                         {!selectedDevice.is_online && (
-                          <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3">
-                            <p className="text-sm text-amber-800">
+                          <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 dark:border-amber-500/30 dark:bg-amber-500/10">
+                            <p className="text-sm text-amber-800 dark:text-amber-200">
                               Showing last known repositories — bring the agent online to index.
                             </p>
                           </div>
                         )}
-                        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                          {repos.map((repo) => (
-                            <RepoCard
-                              key={repo.path}
-                              repo={repo}
-                              onIndex={() => void handleIndexRepo(repo)}
-                              busy={busy || !selectedDevice.is_online}
-                              alreadyIndexed={indexedPaths.has(repo.path)}
-                            />
-                          ))}
-                        </div>
+                        <RepoPickerShell
+                          query={repoFilter}
+                          onQueryChange={setRepoFilter}
+                          total={localGroups.length}
+                          shown={visibleLocalGroups.length}
+                          placeholder="Filter by name or path…"
+                          hasMore={visibleLocalGroups.length < localGroups.length}
+                          onReachEnd={loadMoreLocal}
+                        >
+                          {localGroups.length === 0 ? (
+                            <li className="px-4 py-10 text-center text-[13px] text-ink-muted">
+                              No repositories match this filter.
+                            </li>
+                          ) : (
+                            visibleLocalGroups.map((group) => (
+                              <LocalRepoGroup
+                                key={group.name}
+                                name={group.name}
+                                items={group.items}
+                                onIndex={(repo) => void handleIndexRepo(repo)}
+                                busy={busy || !selectedDevice.is_online}
+                                indexedPaths={indexedPaths}
+                              />
+                            ))
+                          )}
+                        </RepoPickerShell>
                       </div>
                     )}
                   </div>
@@ -1019,19 +1356,36 @@ function ProjectsPageInner() {
               </div>
             ) : (
               <div>
-                <div className="mb-3 flex items-center justify-between">
-                  <h3 className="text-sm font-medium text-ink">GitHub repositories</h3>
-                  {gitHubRepos.length > 0 && (
-                    <span className="badge-muted">{gitHubRepos.length}</span>
-                  )}
+                <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-medium tracking-tight text-ink">GitHub repositories</h3>
+                    <p className="mt-1 text-[12px] text-ink-muted">
+                      Filter the list, then index what you need.
+                    </p>
+                  </div>
+                  <label className="flex cursor-pointer items-center gap-2 text-[12px] text-ink-muted">
+                    <input
+                      type="checkbox"
+                      checked={hideIndexed}
+                      onChange={(e) => setHideIndexed(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-line accent-[rgb(var(--brand))]"
+                    />
+                    Hide indexed
+                  </label>
                 </div>
 
-                {loading ? (
-                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                    {[0, 1, 2].map((i) => (
-                      <div key={i} className="skeleton h-24 rounded-xl" />
+                {githubLoading ? (
+                  <div className="overflow-hidden rounded-xl border border-line">
+                    {[0, 1, 2, 3, 4].map((i) => (
+                      <div key={i} className="skeleton h-12 border-b border-line last:border-0" />
                     ))}
                   </div>
+                ) : githubError ? (
+                  <EmptyState
+                    icon={GithubIcon}
+                    title="Couldn't load repositories"
+                    description={githubError}
+                  />
                 ) : gitHubRepos.length === 0 ? (
                   <EmptyState
                     icon={GithubIcon}
@@ -1039,25 +1393,36 @@ function ProjectsPageInner() {
                     description="Connect a GitHub account with repository access."
                   />
                 ) : (
-                  <div>
-                    <div className="mb-4">
-                      <Input
-                        placeholder="Search repositories..."
-                        className="max-w-md"
-                      />
-                    </div>
-                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                      {gitHubRepos.slice(0, 50).map((repo) => (
-                        <GitHubRepoCard
+                  <RepoPickerShell
+                    query={repoFilter}
+                    onQueryChange={setRepoFilter}
+                    total={
+                      hideIndexed
+                        ? gitHubRepos.filter((r) => !indexedGitHubRepos.has(r.full_name)).length
+                        : gitHubRepos.length
+                    }
+                    shown={filteredGitHubRepos.length}
+                    placeholder="Filter by name or owner/repo…"
+                    hasMore={githubHasMore && !repoFilter.trim()}
+                    loadingMore={githubLoadingMore}
+                    onReachEnd={() => void loadMoreGitHub()}
+                  >
+                    {filteredGitHubRepos.length === 0 ? (
+                      <li className="px-4 py-10 text-center text-[13px] text-ink-muted">
+                        No repositories match this filter.
+                      </li>
+                    ) : (
+                      filteredGitHubRepos.map((repo) => (
+                        <GitHubRepoRow
                           key={repo.id}
                           repo={repo}
                           onIndex={() => void handleIndexGitHubRepo(repo)}
                           busy={busy}
                           alreadyIndexed={indexedGitHubRepos.has(repo.full_name)}
                         />
-                      ))}
-                    </div>
-                  </div>
+                      ))
+                    )}
+                  </RepoPickerShell>
                 )}
               </div>
             )}
@@ -1115,29 +1480,29 @@ function ProjectsPageInner() {
           </div>
 
           <div className="mt-5">
-            <div className="tab-list">
-            <button
-              type="button"
-              className={cn("tab-trigger", workspaceTab === "search" && "tab-trigger-active")}
-              onClick={() => setWorkspaceTab("search")}
-            >
-              Search
-            </button>
-            <button
-              type="button"
-              className={cn("tab-trigger", workspaceTab === "context" && "tab-trigger-active")}
-              onClick={() => setWorkspaceTab("context")}
-            >
-              Work context
-            </button>
-            <button
-              type="button"
-              className={cn("tab-trigger", workspaceTab === "insights" && "tab-trigger-active")}
-              onClick={() => setWorkspaceTab("insights")}
-              disabled={!(insights && selected.index_status === "ready_semantic")}
-            >
-              Insights
-            </button>
+            <div className="tab-list shadow-card">
+              <button
+                type="button"
+                className={cn("tab-trigger", workspaceTab === "search" && "tab-trigger-active")}
+                onClick={() => setWorkspaceTab("search")}
+              >
+                Search
+              </button>
+              <button
+                type="button"
+                className={cn("tab-trigger", workspaceTab === "context" && "tab-trigger-active")}
+                onClick={() => setWorkspaceTab("context")}
+              >
+                Work context
+              </button>
+              <button
+                type="button"
+                className={cn("tab-trigger", workspaceTab === "insights" && "tab-trigger-active")}
+                onClick={() => setWorkspaceTab("insights")}
+                disabled={!(insights && selected.index_status === "ready_semantic")}
+              >
+                Insights
+              </button>
             </div>
           </div>
 

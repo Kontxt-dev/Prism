@@ -40,6 +40,55 @@ def mean_reciprocal_rank(retrieved: list[str], expected: list[str]) -> float:
     return 0.0
 
 
+def ndcg_at_k(retrieved: list[str], expected: list[str], k: int) -> float:
+    """Normalized Discounted Cumulative Gain at k (binary relevance)."""
+    import math
+
+    if k <= 0:
+        return 0.0
+    expected_norm = _normalize_hits(expected)
+    if not expected_norm:
+        return 1.0
+    remaining = set(expected_norm)
+    top = _normalize_hits(retrieved[:k])
+    dcg = 0.0
+    for i, hit in enumerate(top, start=1):
+        matched = None
+        for exp in list(remaining):
+            if _hit_matches(hit, {exp}):
+                matched = exp
+                break
+        if matched is None:
+            continue
+        remaining.discard(matched)
+        dcg += 1.0 / math.log2(i + 1)
+    ideal_rels = min(k, len(expected_norm))
+    idcg = sum(1.0 / math.log2(i + 1) for i in range(1, ideal_rels + 1))
+    if idcg <= 0:
+        return 0.0
+    return min(1.0, dcg / idcg)
+
+
+def exclusion_respect_rate(
+    retrieved_paths: list[str],
+    excluded_terms: list[str],
+    *,
+    k: int = 5,
+) -> float:
+    """1.0 if none of the top-k paths contain excluded terms; else 0.0."""
+    if not excluded_terms:
+        return 1.0
+    top = _normalize_hits(retrieved_paths[:k])
+    excl = [e.strip().lower() for e in excluded_terms if e and e.strip()]
+    if not excl:
+        return 1.0
+    for path in top:
+        for term in excl:
+            if term in path:
+                return 0.0
+    return 1.0
+
+
 def _hit_matches(hit: str, expected_set: set[str]) -> bool:
     for exp in expected_set:
         if hit == exp or hit.endswith(f".{exp}") or exp.endswith(f".{hit}"):

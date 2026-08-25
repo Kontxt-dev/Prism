@@ -1,6 +1,7 @@
 package repos
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,6 +136,24 @@ func shouldSkipDir(name string) bool {
 	default:
 		return strings.HasPrefix(name, ".") && name != ".git"
 	}
+}
+
+// Describe validates a user-picked folder and builds a Repo from it, for
+// manual "add a repo" flows outside the auto-discovery scan roots. Git
+// metadata is optional — a folder without .git is still indexable.
+func Describe(path string) (Repo, error) {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	if clean == "" || clean == "." {
+		return Repo{}, errors.New("enter a folder path")
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		return Repo{}, errors.New("folder not found")
+	}
+	if !info.IsDir() {
+		return Repo{}, errors.New("path is not a folder")
+	}
+	return describeRepo(clean), nil
 }
 
 func describeRepo(root string) Repo {

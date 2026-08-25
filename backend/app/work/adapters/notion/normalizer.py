@@ -84,6 +84,34 @@ def _page_title(page: dict[str, Any]) -> str:
     return "Untitled"
 
 
+def _extract_properties(page: dict[str, Any]) -> dict[str, Any]:
+    """Extract structured properties from a Notion page."""
+    properties = page.get("properties") or {}
+    extracted = {}
+    
+    for key, prop in properties.items():
+        if not isinstance(prop, dict):
+            continue
+        prop_type = prop.get("type")
+        
+        if prop_type == "select" and prop.get("select"):
+            if key.lower() in ("status", "state"):
+                extracted["status"] = prop["select"].get("name")
+        elif prop_type == "multi_select":
+            if key.lower() in ("tags", "labels", "categories"):
+                extracted["labels"] = [opt.get("name") for opt in prop.get("multi_select", [])]
+        elif prop_type == "people":
+            if key.lower() in ("assignee", "owner", "assigned to"):
+                people = prop.get("people", [])
+                if people:
+                    extracted["assignee"] = people[0].get("name")
+                    extracted["assignee_id"] = people[0].get("id")
+        elif prop_type == "rich_text" and key.lower() in ("jira key", "jira", "issue key"):
+            extracted["jira_key"] = _rich_text_to_plain(prop.get("rich_text"))
+    
+    return extracted
+
+
 class NotionNormalizer:
     def normalize_page(
         self,
@@ -91,7 +119,19 @@ class NotionNormalizer:
         *,
         blocks: list[dict[str, Any]],
         workspace_id: str,
+        as_work_item: bool = False,
     ) -> NormalizedWorkEntity:
+        """Normalize a Notion page to a work entity.
+        
+        Args:
+            page: Notion page object from API
+            blocks: Page blocks from API
+            workspace_id: Notion workspace ID
+            as_work_item: If True, treat as work_item; else as document
+            
+        Returns:
+            Normalized work entity
+        """
         page_id = page.get("id") or ""
         title = _page_title(page)
         body_raw = _blocks_to_text(blocks)
@@ -105,18 +145,27 @@ class NotionNormalizer:
             except ValueError:
                 source_updated_at = None
 
+        # Extract properties for work items
+        props = _extract_properties(page) if as_work_item else {}
+        
+        # Store blocks for section-aware chunking
+        metadata = {
+            "page_id": page_id,
+            "workspace_id": workspace_id,
+            "last_edited_time": last_edited,
+            "blocks_json": blocks,  # Store for section chunker
+        }
+        if props:
+            metadata.update(props)
+
         return NormalizedWorkEntity(
-            entity_type="document",
+            entity_type="work_item" if as_work_item else "document",
             provider="notion",
             external_id=f"notion:{page_id}",
             title=title,
             body_raw=body_raw,
-            status=None,
+            status=props.get("status"),
             external_url=page.get("url"),
-            metadata_json={
-                "page_id": page_id,
-                "workspace_id": workspace_id,
-                "last_edited_time": last_edited,
-            },
+            metadata_json=metadata,
             source_updated_at=source_updated_at or datetime.now(UTC),
         )

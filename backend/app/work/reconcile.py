@@ -31,6 +31,9 @@ async def reconcile_stale_bindings_once(stale_minutes: int = 30) -> int:
             jira_service=JiraService(OAuthConnectionRepository(session)),
             notion_service=NotionService(OAuthConnectionRepository(session)),
             slack_service=SlackService(OAuthConnectionRepository(session)),
+            linear_service=__import__(
+                "app.work.adapters.linear.service", fromlist=["LinearService"]
+            ).LinearService(OAuthConnectionRepository(session)),
             sync_jobs=SyncJobRepository(session),
         )
         from sqlalchemy import select

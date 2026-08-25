@@ -10,6 +10,7 @@ from app.repositories.extension_device_repository import ExtensionDeviceReposito
 from app.repositories.project_repository import ProjectRepository
 from app.services.github_service import GitHubService
 from app.work.adapters.jira.service import JiraService
+from app.work.adapters.linear.service import LinearService
 from app.work.adapters.notion.service import NotionService
 from app.work.adapters.slack.service import SlackService
 
@@ -26,11 +27,13 @@ class ConnectorService:
         jira_service: JiraService | None = None,
         notion_service: NotionService | None = None,
         slack_service: SlackService | None = None,
+        linear_service: LinearService | None = None,
     ) -> None:
         self._github = github_service
         self._jira = jira_service
         self._notion = notion_service
         self._slack = slack_service
+        self._linear = linear_service
         self._projects = project_repository
         self._extension_devices = extension_device_repository
 
@@ -102,20 +105,30 @@ class ConnectorService:
             "scopes": conn.scopes if conn else None,
         }
 
+    async def linear_status(self, user_id: UUID) -> dict:
+        if self._linear is None:
+            return {"provider": "linear", "configured": False, "connected": False}
+        conn = await self._linear.get_connection(user_id)
+        return {
+            "provider": "linear",
+            "configured": self._linear.is_configured(),
+            "connected": conn is not None,
+            "login": conn.external_login if conn else None,
+            "scopes": conn.scopes if conn else None,
+        }
+
     async def list_connectors(self, user_id: UUID) -> list[dict]:
         github = await self.github_status(user_id)
         chatgpt = await self.chatgpt_status(user_id)
         claude = await self.claude_status(user_id)
         jira = await self.jira_status(user_id)
         notion = await self.notion_status(user_id)
-        slack = await self.slack_status(user_id)
         return [
             github,
             chatgpt,
             claude,
             jira,
             notion,
-            slack,
             {"provider": "sentry", "configured": False, "connected": False},
             {"provider": "cursor", "configured": False, "connected": False},
         ]

@@ -528,11 +528,19 @@ export async function disconnectGitHub(accessToken: string): Promise<void> {
   }
 }
 
-export async function listGitHubRepos(accessToken: string): Promise<GitHubRepo[]> {
-  const res = await fetch(apiUrl("/api/v1/connectors/github/repos"), {
-    headers: authHeaders(accessToken),
-    cache: "no-store",
-  });
+export async function listGitHubRepos(
+  accessToken: string,
+  opts?: { page?: number; per_page?: number },
+): Promise<GitHubRepo[]> {
+  const page = opts?.page ?? 1;
+  const per_page = opts?.per_page ?? 100;
+  const res = await fetch(
+    apiUrl(`/api/v1/connectors/github/repos?page=${page}&per_page=${per_page}`),
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    },
+  );
   return parseResponse<GitHubRepo[]>(res);
 }
 
@@ -585,6 +593,12 @@ export interface SlackChannel {
   name?: string | null;
   is_private: boolean;
   is_member: boolean;
+}
+
+export interface NotionDatabase {
+  id: string;
+  title?: string | null;
+  url?: string | null;
 }
 
 export interface ProjectBinding {
@@ -755,6 +769,14 @@ export async function listSlackChannels(accessToken: string): Promise<SlackChann
   return parseResponse<SlackChannel[]>(res);
 }
 
+export async function listNotionDatabases(accessToken: string): Promise<NotionDatabase[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/notion/databases"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<NotionDatabase[]>(res);
+}
+
 export async function listProjectBindings(
   accessToken: string,
   projectId: string,
@@ -775,6 +797,8 @@ export async function createProjectBinding(
     external_resource_id: string;
     site_url?: string;
     site_name?: string;
+    external_meta?: Record<string, unknown>;
+    notion_work_databases?: string[];
   },
 ): Promise<ProjectBinding> {
   const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/bindings`), {
@@ -799,6 +823,52 @@ export async function triggerBindingSync(
     },
   );
   return parseResponse<{ job_id: string; status: string }>(res);
+}
+
+export interface OpsHealth {
+  status: string;
+  projects: number;
+  active_bindings: number;
+  work_entities: number;
+  failed_sync_jobs: number;
+  dlq_depth: number;
+  bindings: Array<{
+    id: string;
+    project_id: string;
+    provider: string;
+    sync_status: string | null;
+    last_error: string | null;
+  }>;
+  indexing: Array<{ project_id: string; name: string; index_status: string | null }>;
+}
+
+export interface OpsDlqResponse {
+  count: number;
+  items: Array<Record<string, unknown>>;
+}
+
+export async function getOpsHealth(accessToken: string): Promise<OpsHealth> {
+  const res = await fetch(apiUrl("/api/v1/ops/health"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<OpsHealth>(res);
+}
+
+export async function getOpsDlq(accessToken: string, limit = 20): Promise<OpsDlqResponse> {
+  const res = await fetch(apiUrl(`/api/v1/ops/dlq?limit=${limit}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<OpsDlqResponse>(res);
+}
+
+export async function retryOpsDlq(accessToken: string): Promise<{ retried: number }> {
+  const res = await fetch(apiUrl("/api/v1/ops/dlq/retry"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<{ retried: number }>(res);
 }
 
 export async function listWorkItems(
@@ -1033,8 +1103,121 @@ export async function manualCompleteGptSession(
 ): Promise<{ session_id: string; status: string; completed_at: string | null }> {
   const res = await fetch(apiUrl("/api/v1/gpt/sessions/manual-complete"), {
     method: "POST",
-    headers: { ...authHeaders(accessToken), "Content-Type": "application/json" },
+    headers: authHeaders(accessToken),
     body: JSON.stringify(body),
   });
   return parseResponse(res);
+}
+
+// ---- Chat -----------------------------------------------------------------
+
+export type ChatMode = "chat" | "enhance";
+
+export interface WorkPin {
+  type: "jira_key" | "notion_url" | "notion_id";
+  value: string;
+  display: string;
+}
+
+export interface ChatConversation {
+  id: string;
+  project_id: string;
+  mode: ChatMode;
+  title: string | null;
+  canvas_content: string | null;
+  pinned_work_keys: { pins: WorkPin[] } | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  retrieved_context: Record<string, unknown> | null;
+  created_at: string | null;
+}
+
+export interface ChatConversationDetail extends ChatConversation {
+  messages: ChatMessageRecord[];
+}
+
+export function chatApiUrl(path: string): string {
+  return apiUrl(`/api/v1/chat${path}`);
+}
+
+export async function createChatConversation(
+  accessToken: string,
+  body: { project_id: string; mode: ChatMode },
+): Promise<ChatConversation> {
+  const res = await fetch(chatApiUrl("/conversations"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ChatConversation>(res);
+}
+
+export async function listChatConversations(
+  accessToken: string,
+  filters: { project_id?: string; mode?: ChatMode } = {},
+): Promise<ChatConversation[]> {
+  const params = new URLSearchParams();
+  if (filters.project_id) params.set("project_id", filters.project_id);
+  if (filters.mode) params.set("mode", filters.mode);
+  const res = await fetch(chatApiUrl(`/conversations?${params.toString()}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ChatConversation[]>(res);
+}
+
+export async function getChatConversation(
+  accessToken: string,
+  conversationId: string,
+): Promise<ChatConversationDetail> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ChatConversationDetail>(res);
+}
+
+export async function renameChatConversation(
+  accessToken: string,
+  conversationId: string,
+  title: string,
+): Promise<ChatConversation> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}`), {
+    method: "PATCH",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({ title }),
+  });
+  return parseResponse<ChatConversation>(res);
+}
+
+export async function deleteChatConversation(
+  accessToken: string,
+  conversationId: string,
+): Promise<void> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}`), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function updateCanvasContent(
+  accessToken: string,
+  conversationId: string,
+  content: string,
+): Promise<ChatConversation> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}/canvas`), {
+    method: "PATCH",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({ content }),
+  });
+  return parseResponse<ChatConversation>(res);
 }
