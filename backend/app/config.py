@@ -74,7 +74,8 @@ class Settings(BaseSettings):
     retrieval_voyage_rerank_weight: float = 1.0
     retrieval_answerability_enabled: bool = True
     retrieval_answerability_max_rounds: int = 2
-    retrieval_answerability_timeout_sec: int = 12
+    # Judge must not starve on slow free/paid models; soft-degrade on timeout.
+    retrieval_answerability_timeout_sec: int = 30
     retrieval_llm_budget_ms: int = 18000
     retrieval_obligation_loop_enabled: bool = True
     retrieval_obligation_max_searches: int = 12
@@ -87,6 +88,9 @@ class Settings(BaseSettings):
     retrieval_orchestrator_enabled: bool = True
     retrieval_max_search_calls: int = 12
     retrieval_wall_ms: int = 20000
+    # LLM sub-question decomposition for obligations (retrieval model / gpt-4o-mini).
+    retrieval_llm_obligations_enabled: bool = True
+    retrieval_llm_obligations_timeout_sec: float = 4.0
     opentelemetry_enabled: bool = False
     opentelemetry_service_name: str = "prism-backend"
 
@@ -98,6 +102,19 @@ class Settings(BaseSettings):
     listwise_ambiguity_threshold: float = 0.1
     corpus_idf_enabled: bool = True
     dependency_aware_enabled: bool = True
+    retrieval_adaptive_rrf_enabled: bool = True
+    retrieval_adaptive_rrf_high_idf: float = 3.0
+    retrieval_adaptive_rrf_low_idf: float = 2.0
+
+    contextual_enrichment_enabled: bool = True
+    contextual_enrichment_model: str = "openai/gpt-4o-mini"
+    contextual_enrichment_max_file_chars: int = 8000
+    contextual_enrichment_batch_chunks: int = 12
+    contextual_enrichment_file_batch: int = 4
+    contextual_enrichment_parallel_files: int = 1
+    # When true, next enrichment scheduling resets chunk contexts and re-embeds.
+    force_contextual_reenrich: bool = False
+    enrichment_legacy_sequential_enabled: bool = False
 
     openrouter_api_key: str | None = None
     openrouter_model: str = "meta-llama/llama-3.3-70b-instruct"
@@ -107,6 +124,9 @@ class Settings(BaseSettings):
     llm_retry_max: int = 3
     llm_timeout_sec: int = 90
     llm_summary_batch_size: int = 8
+    # Tool rounds stay short; final answers use a larger budget.
+    llm_tool_max_tokens: int = 1024
+    llm_answer_max_tokens: int = 8192
 
     retrieval_openrouter_api_key: str | None = None
     retrieval_openrouter_model: str | None = None
