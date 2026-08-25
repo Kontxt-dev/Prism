@@ -12,11 +12,13 @@ from uuid import UUID
 from app.context.assembler import ContextAssembler
 from app.context.pin_parser import extract_pins
 from app.context.prompt_block import format_context_block
+from app.config import settings
 from app.core.exceptions import NotFoundError, ValidationError, AnchorAmbiguousError
 from app.core.logging import get_logger
 from app.db.models.chat_conversation import ChatConversation
 from app.db.models.chat_message import ChatMessage
 from app.infrastructure.llm_gateway import get_llm_gateway
+from app.intelligence.generation_quality import looks_truncated
 from app.intelligence.query_parser import parse_query_constraints
 from app.repositories.chat_repository import ChatConversationRepository, ChatMessageRepository
 from app.repositories.project_repository import ProjectRepository
@@ -75,7 +77,14 @@ _FORCE_ANSWER_PROMPT = (
     "above — not to how similar frameworks typically behave. A vague evidence disclaimer "
     "earlier in your answer does not license a confident claim later in it: if you did not "
     "see the specific implementing code for a claim, mark that claim itself as inferred or "
-    "unverified at the point you make it, rather than stating it as fact."
+    "unverified at the point you make it, rather than stating it as fact. "
+    "(7) Complete the full answer — do not stop mid-sentence or mid-list. "
+    "For pipeline questions, cover the end-to-end path with citations."
+)
+
+_CONTINUE_ANSWER_PROMPT = (
+    "Continue from the last complete sentence. Do not restart. "
+    "Finish the remaining steps with citations from the tool evidence."
 )
 
 _EMPTY_ANSWER_FALLBACK = (
@@ -261,6 +270,79 @@ def _coerce_tool_decision(decision: dict[str, Any] | None) -> dict[str, Any] | N
         "tool_calls": calls,
         "content": content_str or None,
     }
+
+
+async def _stream_completion(
+    gateway: Any,
+    messages: list[dict[str, Any]],
+    *,
+    max_tokens: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Stream one completion; return (sanitized_text, meta)."""
+    meta: dict[str, Any] = {}
+    parts: list[str] = []
+    async for delta in gateway.stream_chat(
+        messages,
+        max_tokens=max_tokens if max_tokens is not None else settings.llm_answer_max_tokens,
+        meta=meta,
+    ):
+        parts.append(delta)
+    return _sanitize_assistant_output("".join(parts)), meta
+
+
+async def generate_final_answer(
+    gateway: Any,
+    messages: list[dict[str, Any]],
+    *,
+    tool_turn_content: str | None = None,
+    force_prompt: str = _FORCE_ANSWER_PROMPT,
+    continue_prompt: str = _CONTINUE_ANSWER_PROMPT,
+) -> tuple[str, dict[str, Any]]:
+    """Always produce the published answer via stream_chat (never raw tool-turn stubs).
+
+    Returns (answer, generation_meta) where generation_meta includes finish_reason,
+    continued, chars, and optionally used_tool_fallback.
+    """
+    payload = list(messages)
+    payload.append({"role": "user", "content": force_prompt})
+    gen_meta: dict[str, Any] = {
+        "finish_reason": None,
+        "continued": False,
+        "chars": 0,
+        "used_tool_fallback": False,
+    }
+    answer = ""
+    try:
+        answer, stream_meta = await _stream_completion(gateway, payload)
+        gen_meta["finish_reason"] = stream_meta.get("finish_reason")
+        gen_meta["chars"] = int(stream_meta.get("chars") or len(answer))
+    except Exception as exc:
+        logger.warning("chat.final_stream_failed", error=str(exc))
+        if tool_turn_content and not looks_truncated(tool_turn_content):
+            answer = tool_turn_content
+            gen_meta["used_tool_fallback"] = True
+            gen_meta["finish_reason"] = "tool_fallback"
+            gen_meta["chars"] = len(answer)
+        else:
+            answer = ""
+
+    if answer and (
+        gen_meta.get("finish_reason") == "length" or looks_truncated(answer)
+    ):
+        payload.append({"role": "assistant", "content": answer})
+        payload.append({"role": "user", "content": continue_prompt})
+        try:
+            cont, cont_meta = await _stream_completion(gateway, payload)
+            if cont:
+                answer = f"{answer.rstrip()}\n{cont}".strip()
+                gen_meta["continued"] = True
+                gen_meta["chars"] = len(answer)
+                if cont_meta.get("finish_reason"):
+                    gen_meta["finish_reason"] = cont_meta.get("finish_reason")
+        except Exception as exc:
+            logger.warning("chat.continue_stream_failed", error=str(exc))
+
+    return answer, gen_meta
 
 
 def _merge_user_constraints_into_query(user_text: str, search_query: str) -> str:
@@ -1207,26 +1289,23 @@ class ChatService:
                 await asyncio.sleep(0)
 
                 # Drop leftover structured/text tool intents — we must answer now.
-                if decision and (decision.get("tool_calls") or []):
-                    decision = {
-                        **decision,
-                        "tool_calls": [],
-                        "content": _strip_tool_markup(decision.get("content") or "") or None,
-                    }
+                tool_turn_content: str | None = None
+                if decision:
+                    tool_turn_content = _sanitize_assistant_output(
+                        decision.get("content") or ""
+                    ) or None
+                    if decision.get("tool_calls"):
+                        decision = {
+                            **decision,
+                            "tool_calls": [],
+                            "content": tool_turn_content,
+                        }
 
-                answer = ""
-                if decision and not (decision.get("tool_calls") or []):
-                    answer = _sanitize_assistant_output(decision.get("content") or "")
-
-                if not answer:
-                    chat_messages_payload.append(
-                        {"role": "user", "content": _FORCE_ANSWER_PROMPT}
-                    )
-                    streamed: list[str] = []
-                    async for delta in gateway.stream_chat(chat_messages_payload):
-                        streamed.append(delta)
-                    answer = _sanitize_assistant_output("".join(streamed))
-
+                answer, gen_meta = await generate_final_answer(
+                    gateway,
+                    chat_messages_payload,
+                    tool_turn_content=tool_turn_content,
+                )
                 if not answer:
                     answer = _EMPTY_ANSWER_FALLBACK
 
@@ -1274,7 +1353,38 @@ class ChatService:
                         evidence_rows=evidence_rows,
                         missing_obligations=missing,
                     )
-                    if report.unsupported_claims and not report.abstain:
+                    # Verifier flagged incomplete generation — one more continue after the
+                    # length/truncation continue (at most one incomplete pass).
+                    if (
+                        getattr(report, "status", None) == "incomplete_generation"
+                        and not gen_meta.get("incomplete_continue")
+                    ):
+                        cont_payload = list(chat_messages_payload)
+                        cont_payload.append({"role": "assistant", "content": answer})
+                        cont_payload.append(
+                            {"role": "user", "content": _CONTINUE_ANSWER_PROMPT}
+                        )
+                        try:
+                            cont, cont_meta = await _stream_completion(gateway, cont_payload)
+                            gen_meta["incomplete_continue"] = True
+                            if cont:
+                                answer = f"{answer.rstrip()}\n{cont}".strip()
+                                gen_meta["continued"] = True
+                                gen_meta["chars"] = len(answer)
+                                if cont_meta.get("finish_reason"):
+                                    gen_meta["finish_reason"] = cont_meta.get("finish_reason")
+                                report = verify_answer(
+                                    answer=answer,
+                                    evidence_rows=evidence_rows,
+                                    missing_obligations=missing,
+                                )
+                        except Exception as cont_exc:
+                            logger.warning(
+                                "chat.incomplete_continue_failed", error=str(cont_exc)
+                            )
+                    if report.unsupported_claims and not report.abstain and report.status != (
+                        "incomplete_generation"
+                    ):
                         repair_prompt = (
                             "Repair pass: keep only claims supported by the evidence below. "
                             "Drop unsupported claims. Cite as path:start-end with a verbatim quote.\n"
@@ -1282,11 +1392,10 @@ class ChatService:
                             "Rewrite the answer."
                         )
                         chat_messages_payload.append({"role": "user", "content": repair_prompt})
-                        repaired: list[str] = []
-                        async for delta in gateway.stream_chat(chat_messages_payload):
-                            repaired.append(delta)
-                        repaired_text = _sanitize_assistant_output("".join(repaired))
-                        if repaired_text:
+                        repaired_text, _repair_meta = await _stream_completion(
+                            gateway, chat_messages_payload
+                        )
+                        if repaired_text and not looks_truncated(repaired_text):
                             answer = repaired_text
                             report = verify_answer(
                                 answer=answer,
@@ -1297,7 +1406,10 @@ class ChatService:
                         "insufficient_evidence" if report.abstain else "verified_complete"
                     )
                     # Hard abstention: replace answer when evidence is insufficient.
-                    if status == "insufficient_evidence" or (
+                    # Do not rewrite incomplete_generation into abstain prose.
+                    if status == "incomplete_generation":
+                        pass
+                    elif status == "insufficient_evidence" or (
                         report.abstain and not evidence_rows
                     ):
                         answer = (
@@ -1317,9 +1429,16 @@ class ChatService:
                         **report.to_dict(),
                         "obligation_coverage": coverage,
                         "status": status,
+                        "finish_reason": gen_meta.get("finish_reason"),
+                        "continued": bool(gen_meta.get("continued")),
+                        "chars": int(gen_meta.get("chars") or len(answer)),
                     }
                     # Prefer verified confidence for UI when available.
-                    if isinstance(context_data.get("confidence"), (int, float)):
+                    if status == "incomplete_generation":
+                        # Honest partial — do not crush confidence as if evidence was missing.
+                        if not isinstance(context_data.get("confidence"), (int, float)):
+                            context_data["confidence"] = float(report.confidence)
+                    elif isinstance(context_data.get("confidence"), (int, float)):
                         context_data["confidence"] = min(
                             float(context_data["confidence"]),
                             float(report.confidence),
@@ -1328,6 +1447,15 @@ class ChatService:
                         context_data["confidence"] = float(report.confidence)
                 except Exception as exc:
                     logger.warning("chat.answer_verification_failed", error=str(exc))
+                    context_data.setdefault("verification", {})
+                    if isinstance(context_data["verification"], dict):
+                        context_data["verification"].update(
+                            {
+                                "finish_reason": gen_meta.get("finish_reason"),
+                                "continued": bool(gen_meta.get("continued")),
+                                "chars": int(gen_meta.get("chars") or len(answer)),
+                            }
+                        )
 
                 full_text_parts.append(answer)
                 yield {"type": "text-delta", "id": message_id, "delta": answer}

@@ -65,6 +65,14 @@ _SCAFFOLD_INSTRUCTIONS = (
 _MAX_MEMORIES = 5
 _MAX_WORK_ITEMS = 4
 
+_ANSWERABILITY_TIMEOUT_REASONS = frozenset(
+    {
+        "judge_timeout_degraded",
+        "llm_timeout_heuristic_fallback",
+        "llm_empty_heuristic_fallback",
+    }
+)
+
 _REPO_META_RE = re.compile(
     r"\b(stack|tech\s?stack|framework|frameworks|technolog\w*|dependenc\w*|"
     r"librar\w*|packages?|tooling|toolchain|runtime|language\w*|"
@@ -128,7 +136,11 @@ class AssembledContext:
         confidence = float(self.confidence or 0.0)
         warnings = list(self.warnings or [])
         answerability = self.answerability or {}
-        if answerability.get("answerable") is False:
+        ans_reason = str(answerability.get("reason") or answerability.get("llm_reason") or "")
+        if (
+            answerability.get("answerable") is False
+            and ans_reason not in _ANSWERABILITY_TIMEOUT_REASONS
+        ):
             confidence = min(confidence, 0.45)
         if not self.symbols and self.work_items:
             confidence = min(confidence, 0.55)
@@ -270,9 +282,46 @@ class ContextAssembler:
             if settings.retrieval_voyage_rerank_enabled and settings.voyage_api_key:
                 from app.intelligence.voyage_rerank import voyage_rerank as voyage_rerank_fn
 
+            def _obligation_neighbors(pid: UUID, seed_ids: list[str]) -> list[dict]:
+                from app.intelligence.dependency_aware import retrieve_dependencies
+                from app.intelligence.retrieval import expand_graph_neighbors
+
+                rows: list[dict] = []
+                try:
+                    neighbor_map = self._query._repo.list_neighbor_symbols(  # noqa: SLF001
+                        str(pid), seed_ids, limit_per=4
+                    )
+                    seed_rows = [{"symbol_id": sid} for sid in seed_ids]
+                    rows.extend(
+                        expand_graph_neighbors(seed_rows, neighbor_map=neighbor_map or {})
+                    )
+                except Exception:
+                    pass
+                if getattr(settings, "dependency_aware_enabled", True):
+                    try:
+                        dar = retrieve_dependencies(
+                            self._query._repo,  # noqa: SLF001
+                            str(pid),
+                            seed_ids,
+                            hops=2,
+                            limit=24,
+                        )
+                        rows.extend(dar or [])
+                    except Exception:
+                        pass
+                for row in rows:
+                    channels = set(row.get("match_channels") or [])
+                    channels.add("graph")
+                    row["match_channels"] = sorted(channels)
+                return rows
+
+            from app.infrastructure.llm_gateway import get_llm_gateway
+
             orch = RetrievalOrchestrator(
                 search_fn=self._query.search,
                 voyage_rerank=voyage_rerank_fn,
+                gateway=get_llm_gateway(),
+                neighbor_fn=_obligation_neighbors,
                 budget=RetrievalBudget(
                     max_search_calls=max(
                         1, int(getattr(settings, "retrieval_max_search_calls", 12) or 12)
@@ -290,13 +339,57 @@ class ContextAssembler:
                 mode="hybrid",
             )
             raw_hits = list(orch_result.hits)
+            orch_plan = orch_result.plan
             trace["orchestrator"] = {
                 "search_calls": orch_result.search_calls,
                 "elapsed_ms": orch_result.elapsed_ms,
                 "stopped_reason": orch_result.stopped_reason,
                 "coverage": orch_result.coverage,
+                "plan_source": getattr(orch_plan, "source", "heuristic"),
+                "pack": dict(orch_result.pack or {}),
             }
-            trace["obligation_intent"] = getattr(orch_result.plan, "intent", "impl")
+            if orch_result.retrieval_plan is not None:
+                trace["retrieval_plan"] = {
+                    "intent": getattr(orch_result.retrieval_plan, "intent", "general"),
+                    "source": getattr(orch_result.retrieval_plan, "source", "heuristic"),
+                    "obligations": [
+                        {
+                            "id": o.id,
+                            "description": o.description,
+                            "search_terms": list(o.search_terms),
+                        }
+                        for o in (orch_result.retrieval_plan.obligations or [])
+                    ],
+                }
+            if orch_result.rerank_plan is not None:
+                trace["rerank_plan"] = {
+                    "intent": getattr(orch_result.rerank_plan, "intent", "general"),
+                    "source": getattr(orch_result.rerank_plan, "source", "heuristic"),
+                    "obligations": [
+                        {
+                            "id": o.id,
+                            "description": o.description,
+                            "search_terms": list(o.search_terms),
+                        }
+                        for o in (orch_result.rerank_plan.obligations or [])
+                    ],
+                }
+            # Prefer the orchestrator's rerank-stage plan for enterprise coverage.
+            if orch_plan is not None:
+                enterprise_plan = orch_plan
+                trace["enterprise_plan"] = {
+                    "intent": getattr(orch_plan, "intent", "general"),
+                    "source": getattr(orch_plan, "source", "heuristic"),
+                    "obligations": [
+                        {
+                            "id": o.id,
+                            "description": o.description,
+                            "search_terms": list(o.search_terms),
+                        }
+                        for o in (orch_plan.obligations or [])
+                    ],
+                }
+            trace["obligation_intent"] = getattr(orch_plan, "intent", "impl")
         else:
             raw_hits = await self._query.search(
                 project_id, search_query, limit=max(limit, 12), mode="hybrid"
@@ -460,6 +553,25 @@ class ContextAssembler:
                 limit=max(limit * 3, 36),
                 secondary_boost=0.95,
             )
+            wall_ms = max(500, int(getattr(settings, "retrieval_wall_ms", 20000) or 20000))
+            if (
+                settings.retrieval_voyage_rerank_enabled
+                and settings.voyage_api_key
+                and (time.perf_counter() - started) * 1000 < wall_ms - 2000
+            ):
+                from app.intelligence.rerank_apply import apply_voyage_rerank_to_hits
+                from app.intelligence.voyage_rerank import voyage_rerank as voyage_rerank_fn
+
+                try:
+                    merged = await apply_voyage_rerank_to_hits(
+                        query,
+                        merged,
+                        top_k=max(limit * 3, 36),
+                        voyage_rerank_fn=voyage_rerank_fn,
+                        tag="voyage_rerank_iterative",
+                    )
+                except Exception as exc:
+                    logger.warning("assembler.iterative_rerank_failed", error=str(exc))
             primary_hits, definition_hits = _split_zones(
                 merged,
                 limit=max(limit, 12),
@@ -627,6 +739,12 @@ class ContextAssembler:
                     for u in (answer.get("uncovered_obligations") or [])[:6]
                 )
             )
+        ans_reason = str(answer.get("reason") or answer.get("llm_reason") or "")
+        if ans_reason in _ANSWERABILITY_TIMEOUT_REASONS or ans_reason == "judge_timeout_degraded":
+            warnings.append(
+                "Answerability judge timed out (judge_timeout_degraded); "
+                "using evidence-strength heuristic"
+            )
         if memories:
             pack = dict(pack)
             pack["memories"] = memories[:_MAX_MEMORIES]
@@ -638,7 +756,11 @@ class ContextAssembler:
             instructions = _SCAFFOLD_INSTRUCTIONS
         else:
             instructions = _DEFAULT_INSTRUCTIONS
-            if is_low_confidence(confidence) or not answer.get("answerable", True):
+            timeout_degraded = ans_reason in _ANSWERABILITY_TIMEOUT_REASONS
+            # Never fail-loud solely because the judge timed out when soft-degraded.
+            if timeout_degraded and answer.get("answerable", True):
+                instructions = _DEFAULT_INSTRUCTIONS
+            elif is_low_confidence(confidence) or not answer.get("answerable", True):
                 missing = ", ".join((answer.get("missing_entities") or [])[:6]) or "key entities"
                 instructions = f"{_FAIL_LOUD_INSTRUCTIONS} Uncovered: {missing}."
 
@@ -926,6 +1048,8 @@ class ContextAssembler:
                                     "end_line": h.get("chunk_end_line") or h.get("end_line"),
                                     "chunk_text": h.get("chunk_text") or h.get("body_snippet"),
                                     "name": h.get("name"),
+                                    "kind": h.get("kind"),
+                                    "match_channels": h.get("match_channels"),
                                 }
                                 for h in hits[:16]
                             ],
@@ -937,6 +1061,7 @@ class ContextAssembler:
                                 }
                                 for o in obl_plan.obligations
                             ],
+                            pack=pack,
                         )
                         if judged.get("reason") != "llm_unavailable":
                             llm_follow = sanitize_search_terms(
@@ -964,6 +1089,11 @@ class ContextAssembler:
                             ):
                                 grounded["answerable"] = True
                             # Ignore LLM answerable=False when all obligations grounded.
+                            # Timeout degrade must not flip a grounded pack to fail-loud.
+                            elif judged.get("reason") in _ANSWERABILITY_TIMEOUT_REASONS:
+                                if not grounded.get("uncovered_obligations"):
+                                    grounded["answerable"] = True
+                                    grounded["llm_reason"] = "judge_timeout_degraded"
                 except Exception as exc:
                     logger.warning("assembler.answerability_failed", error=str(exc))
             return grounded
@@ -994,9 +1124,12 @@ class ContextAssembler:
                             "end_line": h.get("chunk_end_line") or h.get("end_line"),
                             "chunk_text": h.get("chunk_text") or h.get("body_snippet"),
                             "name": h.get("name"),
+                            "kind": h.get("kind"),
+                            "match_channels": h.get("match_channels"),
                         }
                         for h in hits[:16]
                     ],
+                    pack=pack,
                 )
                 if judged.get("reason") != "llm_unavailable":
                     judged["source"] = "llm"
@@ -1006,6 +1139,13 @@ class ContextAssembler:
                     judged["missing_entities"] = sanitize_search_terms(
                         list(judged.get("missing_entities") or []), limit=12
                     ) or list(judged.get("missing_entities") or [])
+                    # Timeout must not paint insufficient when evidence is already strong.
+                    if judged.get("reason") in _ANSWERABILITY_TIMEOUT_REASONS:
+                        if judged.get("answerable") is False and len(hits) >= 8:
+                            judged = dict(judged)
+                            judged["answerable"] = True
+                            judged["reason"] = "judge_timeout_degraded"
+                            judged["followup_searches"] = []
                     return judged
         except Exception as exc:
             logger.warning("assembler.answerability_failed", error=str(exc))

@@ -243,6 +243,24 @@ def verify_answer(
     min_citation_precision: float = 0.98,
     require_quotes: bool = False,
 ) -> VerificationReport:
+    from app.intelligence.generation_quality import looks_truncated
+
+    # Incomplete generation is not insufficient evidence — flag honestly.
+    if looks_truncated(answer):
+        return VerificationReport(
+            ok=False,
+            claims=[],
+            citation_precision=1.0,
+            unsupported_claims=[],
+            unauthorized_citations=[],
+            hash_mismatches=[],
+            missing_obligations=list(missing_obligations or []),
+            abstain=False,
+            confidence=0.55,
+            status="incomplete_generation",
+            warnings=["Answer appears truncated mid-generation"],
+        )
+
     evidence = build_evidence_pack(evidence_rows)
     by_id = {e.evidence_id: e for e in evidence}
     claims = extract_claims_from_answer(answer, evidence)

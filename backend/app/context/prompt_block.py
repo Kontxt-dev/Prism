@@ -13,6 +13,14 @@ _DEFAULT_INSTRUCTIONS = (
     "If evidence is thin, say so — do not invent modules."
 )
 
+_ANSWERABILITY_TIMEOUT_REASONS = frozenset(
+    {
+        "judge_timeout_degraded",
+        "llm_timeout_heuristic_fallback",
+        "llm_empty_heuristic_fallback",
+    }
+)
+
 
 def format_context_block(data: dict[str, Any]) -> str:
     symbols = data.get("symbols") or []
@@ -27,6 +35,12 @@ def format_context_block(data: dict[str, Any]) -> str:
     confidence = data.get("confidence")
     answerability = data.get("answerability") or {}
     scaffold_mode = data.get("mode") == "scaffold"
+    ans_reason = str(answerability.get("reason") or answerability.get("llm_reason") or "")
+    # Timeout degrade must not paint the header "insufficient" by itself.
+    show_insufficient = (
+        answerability.get("answerable") is False
+        and ans_reason not in _ANSWERABILITY_TIMEOUT_REASONS
+    )
 
     conf = f"confidence={confidence:.2f}" if isinstance(confidence, (int, float)) else None
     header_bits = [
@@ -36,7 +50,7 @@ def format_context_block(data: dict[str, Any]) -> str:
             f"class={data['query_class']}" if data.get("query_class") else None,
             conf,
             "mode=scaffold" if scaffold_mode else (
-                "insufficient" if answerability.get("answerable") is False else None
+                "insufficient" if show_insufficient else None
             ),
         ]
         if b
