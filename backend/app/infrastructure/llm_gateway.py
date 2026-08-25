@@ -370,28 +370,180 @@ class LLMGateway:
         )
         return collected
 
-    async def complete(self, prompt: str) -> str | None:
+    async def complete(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = 120,
+        response_format: dict[str, Any] | None = None,
+    ) -> str | None:
         model, api_key = self._retrieval_config()
         if not model or not api_key:
             return None
 
-        return await self._complete_with_retry(model=model, api_key=api_key, prompt=prompt)
+        return await self._complete_with_retry(
+            model=model,
+            api_key=api_key,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        )
+
+    async def plan_obligations(self, query: str) -> list[dict[str, Any]]:
+        """Decompose a code question into 2–4 generic retrieval obligations.
+
+        Uses the retrieval model. Never invents project-specific APIs or paths.
+        """
+        q = (query or "").strip()
+        if not q:
+            return []
+        # Decomposition must use the retrieval model slot (gpt-4o-mini), not primary chat.
+        model, api_key = self._retrieval_config()
+        if not model or not api_key:
+            return []
+        prompt = (
+            "Break this software codebase question into 2-4 independent searchable "
+            "sub-questions (obligations).\n"
+            "Each obligation is ONE retrievable concept (a pipeline step, handler, "
+            "config surface, or data flow hop).\n"
+            "CRITICAL RULES:\n"
+            "- Use ONLY concepts and words from the question (plus common domain "
+            "words like protocol names).\n"
+            "- Do NOT invent identifiers, class names, function names, file paths, "
+            "or APIs that are not in the question.\n"
+            "- search_terms must be short lowercase tokens or phrases from the "
+            "question (e.g. rtmp, hls, transcode, stream key) — never CamelCase APIs.\n"
+            "- When the question lists distinct entities joined by OR or either "
+            "(e.g. Instagram or AppsFlyer), emit a separate required obligation "
+            "for EACH entity with entity-specific search_terms plus shared tail "
+            "words from the question.\n"
+            "- path_hints must be empty unless the user named a real path.\n"
+            "Return ONLY JSON:\n"
+            '{"obligations":[{"id":"o1","description":"...","search_terms":["..."],'
+            '"required":true}]}\n\n'
+            f"Question: {q}"
+        )
+        raw = await self.complete(
+            prompt,
+            max_tokens=512,
+            response_format={"type": "json_object"},
+        )
+        if not raw:
+            return []
+        try:
+            data = json.loads(_strip_json_fence(raw))
+        except json.JSONDecodeError:
+            try:
+                raw2 = await self.complete(
+                    "Fix into valid JSON with key obligations (array of objects with "
+                    f"id, description, search_terms, required).\nRaw:\n{raw[:2000]}",
+                    max_tokens=512,
+                    response_format={"type": "json_object"},
+                )
+                data = json.loads(_strip_json_fence(raw2 or "")) if raw2 else {}
+            except Exception:
+                return []
+        if not isinstance(data, dict):
+            return []
+        rows = data.get("obligations")
+        if not isinstance(rows, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for row in rows[:4]:
+            if isinstance(row, dict):
+                out.append(row)
+        return out
+
+    def _contextual_enrichment_config(self) -> tuple[str | None, str | None]:
+        model = (getattr(settings, "contextual_enrichment_model", None) or "").strip() or None
+        api_key = (settings.openrouter_api_key or "").strip() or None
+        if model and api_key:
+            return model, api_key
+        return self._retrieval_config()
+
+    async def generate_chunk_contexts_batch(
+        self,
+        *,
+        file_path: str,
+        file_content: str,
+        chunks: list[dict[str, Any]],
+    ) -> dict[str, str]:
+        """Return chunk_id -> short retrieval context (one LLM call per batch)."""
+        if not chunks:
+            return {}
+        model, api_key = self._contextual_enrichment_config()
+        if not model or not api_key:
+            return {}
+
+        max_file_chars = int(
+            getattr(settings, "contextual_enrichment_max_file_chars", 8000) or 8000
+        )
+        lines = []
+        for idx, chunk in enumerate(chunks, start=1):
+            lines.append(
+                f'{idx}. chunk_id={chunk.get("chunk_id")} lines={chunk.get("start_line")}-'
+                f'{chunk.get("end_line")}\n```\n{(chunk.get("text") or "")[:1200]}\n```'
+            )
+        prompt = (
+            "For each code chunk below, write 1-2 sentences explaining what the chunk "
+            "does in the context of the whole file. Focus on behavior, callers/callees, "
+            "and pipeline role. Do not invent APIs not visible in the file.\n"
+            "Return ONLY JSON:\n"
+            '{"contexts":[{"chunk_id":"<id>","context":"<text>"}]}\n'
+            f"File: {file_path}\n\n"
+            f"File excerpt:\n{file_content[:max_file_chars]}\n\n"
+            "Chunks:\n" + "\n\n".join(lines)
+        )
+        raw = await self._complete_with_retry(
+            model=model,
+            api_key=api_key,
+            prompt=prompt,
+            max_tokens=min(4096, 120 * max(1, len(chunks))),
+            response_format={"type": "json_object"},
+        )
+        if not raw:
+            return {}
+        try:
+            data = json.loads(_strip_json_fence(raw))
+        except json.JSONDecodeError:
+            return {}
+        rows = data.get("contexts") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return {}
+        out: dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            cid = str(row.get("chunk_id") or "").strip()
+            ctx = str(row.get("context") or "").strip()
+            if cid and ctx:
+                out[cid] = ctx[:400]
+        return out
 
     async def stream_chat(
         self,
         messages: list[dict[str, str]],
         *,
-        max_tokens: int = 2048,
+        max_tokens: int | None = None,
         temperature: float = 0.2,
+        meta: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
         """Yield text deltas for a multi-turn chat completion.
 
         Reuses the same rate-limit gate as one-shot completions so chat
         streaming can't bypass the existing RPM/concurrency budget.
+
+        When ``meta`` is provided it is filled with ``finish_reason`` and ``chars``.
         """
         model, api_key = self._resolve_model()
         if not model or not api_key:
+            if meta is not None:
+                meta["finish_reason"] = None
+                meta["chars"] = 0
             return
+
+        if max_tokens is None:
+            max_tokens = int(settings.llm_answer_max_tokens)
 
         async with self._semaphore:
             if not await self._acquire():
@@ -406,6 +558,8 @@ class LLMGateway:
                 "stream": True,
             }
             yielded_any = False
+            finish_reason: str | None = None
+            chars = 0
             for attempt in range(settings.llm_retry_max):
                 try:
                     async with (
@@ -436,11 +590,25 @@ class LLMGateway:
                             choices = chunk.get("choices") or []
                             if not choices:
                                 continue
-                            delta = (choices[0].get("delta") or {}).get("content")
+                            choice0 = choices[0] or {}
+                            fr = choice0.get("finish_reason")
+                            if fr:
+                                finish_reason = str(fr)
+                            delta = (choice0.get("delta") or {}).get("content")
                             if delta:
                                 yielded_any = True
+                                chars += len(delta)
                                 yield delta
                                 await asyncio.sleep(0)
+                    if meta is not None:
+                        meta["finish_reason"] = finish_reason
+                        meta["chars"] = chars
+                    logger.info(
+                        "llm.stream_done",
+                        model=model,
+                        finish_reason=finish_reason,
+                        chars=chars,
+                    )
                     return
                 except (httpx.HTTPError, OSError) as exc:
                     logger.warning(
@@ -450,10 +618,16 @@ class LLMGateway:
                     # partway through — only retry the former, since re-issuing the
                     # request after content was already yielded would duplicate it.
                     if yielded_any or attempt + 1 >= settings.llm_retry_max:
+                        if meta is not None:
+                            meta["finish_reason"] = finish_reason or "error"
+                            meta["chars"] = chars
                         raise
                     await asyncio.sleep(1.5 * (attempt + 1))
                 except Exception as exc:
                     logger.warning("llm.stream_failed", model=model, error=str(exc))
+                    if meta is not None:
+                        meta["finish_reason"] = finish_reason or "error"
+                        meta["chars"] = chars
                     raise
 
     async def chat_with_tools(
@@ -461,19 +635,22 @@ class LLMGateway:
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]],
-        max_tokens: int = 2048,
+        max_tokens: int | None = None,
         temperature: float = 0.2,
         tool_choice: str = "auto",
     ) -> dict[str, Any] | None:
         """One non-streaming turn with tool-calling enabled.
 
-        Returns {"content": str | None, "tool_calls": [{"id", "name", "arguments"}]}
-        so the caller can decide whether the model wants to invoke a tool before
-        committing to a (streamed) final answer.
+        Returns {"content", "tool_calls", "finish_reason"} so the caller can
+        decide whether the model wants to invoke a tool before committing to a
+        (streamed) final answer.
         """
         model, api_key = self._resolve_model()
         if not model or not api_key:
             return None
+
+        if max_tokens is None:
+            max_tokens = int(settings.llm_tool_max_tokens)
 
         async with self._semaphore:
             if not await self._acquire():
@@ -508,7 +685,10 @@ class LLMGateway:
             if resp.status_code >= 400:
                 raise RuntimeError(f"OpenRouter error {resp.status_code}: {resp.text[:500]}")
 
-            message = resp.json()["choices"][0]["message"]
+            choice0 = (resp.json().get("choices") or [{}])[0] or {}
+            message = choice0.get("message") or {}
+            finish_reason = choice0.get("finish_reason")
+            content = message.get("content")
             calls = [
                 {
                     "id": tc["id"],
@@ -517,7 +697,18 @@ class LLMGateway:
                 }
                 for tc in (message.get("tool_calls") or [])
             ]
-            return {"content": message.get("content"), "tool_calls": calls}
+            logger.info(
+                "llm.chat_tools_done",
+                model=model,
+                finish_reason=finish_reason,
+                content_length=len(content or ""),
+                tool_call_count=len(calls),
+            )
+            return {
+                "content": content,
+                "tool_calls": calls,
+                "finish_reason": finish_reason,
+            }
 
     async def listwise_rerank(
         self,
@@ -589,6 +780,7 @@ class LLMGateway:
         *,
         timeout_sec: float | None = None,
         obligations: list[dict[str, Any]] | None = None,
+        pack: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Judge whether evidence can answer the query with citations.
@@ -607,7 +799,7 @@ class LLMGateway:
         try:
             from app.intelligence.iterative_retrieval import heuristic_answerability
 
-            heur = heuristic_answerability(query, evidence)
+            heur = heuristic_answerability(query, evidence, pack=pack)
             heuristic = {
                 "answerable": bool(getattr(heur, "answerable", False)),
                 "grounded_entities": list(getattr(heur, "grounded_entities", []) or []),
@@ -664,23 +856,17 @@ class LLMGateway:
             raw = await asyncio.wait_for(
                 self.complete(prompt),
                 timeout=timeout_sec
-                or float(getattr(settings, "retrieval_answerability_timeout_sec", 12)),
+                or float(getattr(settings, "retrieval_answerability_timeout_sec", 30)),
             )
         except Exception as exc:
             logger.warning("llm.answerability_timeout", error=str(exc))
-            if heuristic is not None:
-                out = dict(heuristic)
-                out["reason"] = "llm_timeout_heuristic_fallback"
-                out["source"] = "heuristic_fallback"
-                return out
-            return empty
+            return _answerability_timeout_fallback(
+                heuristic, evidence, pack=pack, empty=empty, reason="llm_timeout_heuristic_fallback"
+            )
         if not raw:
-            if heuristic is not None:
-                out = dict(heuristic)
-                out["reason"] = "llm_empty_heuristic_fallback"
-                out["source"] = "heuristic_fallback"
-                return out
-            return empty
+            return _answerability_timeout_fallback(
+                heuristic, evidence, pack=pack, empty=empty, reason="llm_empty_heuristic_fallback"
+            )
         try:
             data = json.loads(_strip_json_fence(raw))
         except json.JSONDecodeError:
@@ -712,6 +898,65 @@ class LLMGateway:
             "followup_searches": followups,
             "reason": str(data.get("reason") or "")[:300],
         }
+
+
+def _evidence_has_impl_def(evidence: list[dict[str, Any]]) -> bool:
+    for h in evidence[:12]:
+        path = (h.get("file_path") or "").lower()
+        kind = (h.get("kind") or "").lower()
+        if "/test" in path or "/example" in path or "/demo" in path:
+            continue
+        if kind in {"function", "method", "class", "constant"} or "definition" in (
+            h.get("match_channels") or []
+        ):
+            return True
+        # Hits without kind still count when they look like implementation paths.
+        if path.endswith((".go", ".py", ".ts", ".tsx", ".js", ".rs", ".java")) and (
+            h.get("qualified_name") or h.get("name") or h.get("chunk_text") or h.get("text")
+        ):
+            return True
+    return False
+
+
+def _pack_coverage_ratio(pack: dict[str, Any] | None) -> float | None:
+    if not pack:
+        return None
+    coverage = pack.get("coverage") or {}
+    ratio = coverage.get("coverage_ratio")
+    if isinstance(ratio, (int, float)):
+        return float(ratio)
+    grounded = coverage.get("grounded_obligations") or []
+    uncovered = coverage.get("uncovered_obligations") or []
+    total = len(grounded) + len(uncovered)
+    if total:
+        return len(grounded) / total
+    return None
+
+
+def _answerability_timeout_fallback(
+    heuristic: dict[str, Any] | None,
+    evidence: list[dict[str, Any]],
+    *,
+    pack: dict[str, Any] | None,
+    empty: dict[str, Any],
+    reason: str,
+) -> dict[str, Any]:
+    """On judge timeout/empty: soft-degrade to answerable when evidence is strong."""
+    base = dict(heuristic) if heuristic is not None else dict(empty)
+    base["source"] = "heuristic_fallback"
+    coverage_ratio = _pack_coverage_ratio(pack)
+    strong = len(evidence) >= 8 and (
+        bool(base.get("answerable"))
+        or _evidence_has_impl_def(evidence)
+        or (coverage_ratio is not None and coverage_ratio >= 0.7)
+    )
+    if strong:
+        base["answerable"] = True
+        base["reason"] = "judge_timeout_degraded"
+        base["followup_searches"] = []
+        return base
+    base["reason"] = reason
+    return base
 
 
 _gateway: LLMGateway | None = None
