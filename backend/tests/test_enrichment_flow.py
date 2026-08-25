@@ -238,3 +238,12 @@ def test_compute_enrichment_total_covers_symbols_and_chunks():
 
     assert _compute_enrichment_total(need_summary=2, symbol_count=100, chunk_count=50) == 153
     assert _compute_enrichment_total(need_summary=0, symbol_count=0, chunk_count=0) == 1
+
+
+def test_valid_enrichment_steps_include_chunk_contexts():
+    from app.index.enrichment_queue import VALID_STEPS
+
+    assert "chunk_contexts" in VALID_STEPS
+    assert VALID_STEPS == frozenset(
+        {"summaries", "chunk_contexts", "embeddings", "chunk_embeddings", "graph", "finalize"}
+    )
