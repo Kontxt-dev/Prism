@@ -125,6 +125,9 @@ services:
       dockerfile: Dockerfile
       target: production
     restart: unless-stopped
+    # Scale for parallel context + embed: docker compose up -d --scale index-worker=2
+    deploy:
+      replicas: 1
     env_file:
       - ./backend/.env
     environment:
