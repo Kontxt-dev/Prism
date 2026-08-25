@@ -26,7 +26,7 @@ interface RetrievedContext {
   retrieval_strategy?: string;
   query_class?: string | null;
   warnings?: string[];
-  answerability?: { answerable?: boolean };
+  answerability?: { answerable?: boolean; reason?: string; llm_reason?: string };
   contradictions?: string[];
   verification?: {
     ok?: boolean;
@@ -37,6 +37,9 @@ interface RetrievedContext {
     unsupported_claims?: string[];
     citation_precision?: number;
     obligation_coverage?: { coverage_ratio?: number; complete?: boolean };
+    finish_reason?: string | null;
+    continued?: boolean;
+    chars?: number;
   };
 }
 
@@ -311,9 +314,14 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
   const workItems = context.work_items ?? [];
   const confidence = context.confidence ?? 0;
   const breakdown = context.confidence_breakdown;
-  const answerable = context.answerability?.answerable !== false;
+  const ansReason = context.answerability?.reason || context.answerability?.llm_reason || "";
+  const timeoutDegraded = /judge_timeout_degraded|llm_timeout_heuristic_fallback|llm_empty_heuristic_fallback/.test(
+    ansReason,
+  );
+  const answerable = context.answerability?.answerable !== false || timeoutDegraded;
   const warningHeavy = warnings.some((w) =>
-    /incomplete|no retrieval|insufficient|do not invent|skewed toward|little or no source/i.test(w),
+    /incomplete|no retrieval|insufficient|do not invent|skewed toward|little or no source/i.test(w)
+    && !/judge_timeout_degraded|evidence-strength heuristic/i.test(w),
   );
   const codeEmpty = symbols.length === 0 && definitions.length === 0;
   const workOnly = codeEmpty && workItems.length > 0;
@@ -321,19 +329,25 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
   const verification = context.verification;
   const verifiedAbstain = verification?.abstain === true || verification?.status === "insufficient_evidence";
   const verifiedComplete = verification?.status === "verified_complete";
+  const incompleteGeneration = verification?.status === "incomplete_generation";
 
   if (!symbols.length && !definitions.length && !warnings.length && !workItems.length && !verification) return null;
 
   // Cap display confidence when evidence is thin or contradicted by warnings.
   let displayConfidence = typeof verification?.confidence === "number" ? verification.confidence : confidence;
-  if (!answerable || warningHeavy || verifiedAbstain) displayConfidence = Math.min(displayConfidence, 0.45);
+  if ((!answerable && !timeoutDegraded) || (warningHeavy && !timeoutDegraded) || verifiedAbstain) {
+    displayConfidence = Math.min(displayConfidence, 0.45);
+  }
   if (workOnly) displayConfidence = Math.min(displayConfidence, 0.55);
   if (codeEmpty && !workItems.length) displayConfidence = Math.min(displayConfidence, 0.4);
   if (verifiedComplete) displayConfidence = Math.max(displayConfidence, confidence);
+  if (incompleteGeneration) displayConfidence = Math.min(displayConfidence, 0.55);
 
   const confidenceBadge =
     verifiedAbstain
       ? { label: "abstained", className: "bg-red-500/10 text-red-700 border-red-200" }
+      : incompleteGeneration
+        ? { label: "incomplete", className: "bg-yellow-500/10 text-yellow-700 border-yellow-200" }
       : displayConfidence >= 0.8
         ? { label: "verified", className: "bg-green-500/10 text-green-700 border-green-200" }
         : displayConfidence >= 0.5
@@ -356,8 +370,11 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
               {confidenceBadge.label}
             </span>
           )}
-          {context.answerability?.answerable === false && (
+          {context.answerability?.answerable === false && !timeoutDegraded && (
             <span className="badge-muted text-[10px]">insufficient</span>
+          )}
+          {timeoutDegraded && (
+            <span className="badge-muted text-[10px]">judge degraded</span>
           )}
         </span>
         {open ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
