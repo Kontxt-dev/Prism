@@ -18,6 +18,7 @@ from app.core.logging import get_logger
 from app.db.models.chat_conversation import ChatConversation
 from app.db.models.chat_message import ChatMessage
 from app.infrastructure.llm_gateway import get_llm_gateway
+from app.intelligence.file_listing import listing_summary
 from app.intelligence.generation_quality import looks_truncated
 from app.intelligence.query_parser import parse_query_constraints
 from app.repositories.chat_repository import ChatConversationRepository, ChatMessageRepository
@@ -29,7 +30,7 @@ logger = get_logger(__name__)
 _TITLE_MAX = 80
 _CHAT_CONTEXT_BLOCK_MAX_CHARS = 9000
 _CHAT_HISTORY_MAX_MESSAGES = 6
-_MAX_TOOL_ROUNDS = 3
+_MAX_TOOL_ROUNDS = 4
 _MAX_CANVAS_HISTORY = 20
 # Keep chat evidence density aligned with MCP/assembler defaults (not a thin top-6).
 _TOOL_SEARCH_LIMIT = 12
@@ -97,6 +98,9 @@ _TOOL_SYSTEM_PROMPT = (
     "You are Prism, a coding assistant for this project. You have access to several tools:\n\n"
     "- **search_codebase**: Retrieves code, file paths, line ranges from this project's index. "
     "Call it for questions about code implementation, architecture, or conventions.\n"
+    "- **list_files**: Lists indexed folders/files, or globs for files by name. Returns paths "
+    "only, no code. Use it to find files search ranks poorly — entrypoints, manifests, config, "
+    "routing — and to check whether a file exists before saying it doesn't.\n"
     "- **get_work_item**: Fetch a specific Jira ticket or Notion page by key (e.g., KAN-115) or URL. "
     "When the user mentions a ticket key or page, call this FIRST to get requirements and linked code.\n"
     "- **search_work**: Search Jira tickets and Notion pages by natural language. Use this for "
@@ -110,7 +114,18 @@ _TOOL_SYSTEM_PROMPT = (
     "feature, or module in THIS project → call search_codebase. 'Help me document X' is a "
     "code-comprehension question about X, not a ticket lookup — never route it to search_work "
     "unless the user names a ticket/page.\n"
-    "- User wants full context on a ticket → call inspect_context\n\n"
+    "- User wants full context on a ticket → call inspect_context\n"
+    "- User asks where something lives, what a folder holds, which entrypoint/manifest/config "
+    "a project uses, or names a file you have not seen → call list_files. Similarity search is "
+    "bad at small structural files (main.py, App.tsx, go.mod, index.ts, route tables); listing "
+    "is exact. You may call list_files and search_codebase in the same round.\n\n"
+    "**Before you say evidence is missing**: you MUST have tried list_files — glob for the "
+    "filename (e.g. pattern 'go.mod', '*.tsx') or list the directory the code would live in — "
+    "and then run one more search_codebase with different terms (a filename, a symbol, or a "
+    "path you saw in the listing). Abstain only after discovery came back empty. An answer that "
+    "omits a file you could have found by listing a folder is a wrong answer, not a cautious "
+    "one. Listings prove a file exists but are NOT citable evidence: to cite a file, search it "
+    "first and quote the returned span.\n\n"
     "Do NOT call tools for greetings, general programming knowledge, small talk, or reformatting "
     "text you already have. For any other question, you MUST call search_codebase (or the "
     "appropriate work tool) before answering — never answer a codebase-specific question from "
@@ -457,6 +472,45 @@ _SEARCH_TOOL = {
     },
 }
 
+_LIST_FILES_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "list_files",
+        "description": (
+            "List the files and folders Prism has indexed for this project, or glob for "
+            "files by name. Use this to find files that similarity search misses — "
+            "entrypoints (main.py, App.tsx, index.ts), manifests (go.mod, package.json), "
+            "config, and anything you only know the location or filename of. Cheap and "
+            "exact: prefer it over guessing whether a file exists. It returns paths only, "
+            "not code — call search_codebase afterwards to get citable evidence."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Directory to list, relative to the repo root (e.g. 'backend/app/api'). "
+                        "Omit for the root. A bare folder name ('server') resolves to its full "
+                        "path when unambiguous. Lists one level: subfolders with file counts, "
+                        "plus the files directly inside."
+                    ),
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": (
+                        "Optional glob matched against the whole path: '*' stops at '/', '**' "
+                        "crosses directories. A bare name searches the entire tree, so "
+                        "'go.mod' means '**/go.mod'. Examples: 'go.mod', '*.tsx', "
+                        "'**/routes/*.py'. Combine with `path` to glob inside one subtree."
+                    ),
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
 _GET_WORK_TOOL = {
     "type": "function",
     "function": {
@@ -782,7 +836,7 @@ class ChatService:
                 user_text = cleaned_text or user_text
 
         # Add work tools if work recall factory is available
-        tools = [_SEARCH_TOOL]
+        tools = [_SEARCH_TOOL, _LIST_FILES_TOOL]
         work_tools_available = (
             self._assembler._work_recall_factory is not None and self._db is not None
         )
@@ -857,6 +911,7 @@ class ChatService:
             try:
                 tool_rounds = 0
                 seen_search_queries: set[str] = set()
+                seen_listings: set[str] = set()
                 yield _status("thinking")
                 await asyncio.sleep(0)
                 first_turn_choice = (
@@ -1297,6 +1352,65 @@ class ChatService:
                                         "type": "tool-output-error",
                                         "toolCallId": call_id,
                                         "errorText": str(exc) or "Search failed",
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                        elif call_name == "list_files":
+                            list_path = (args.get("path") or "").strip() or None
+                            list_pattern = (args.get("pattern") or "").strip() or None
+                            yield {
+                                "type": "tool-input-available",
+                                "toolCallId": call_id,
+                                "toolName": "list_files",
+                                "input": {"path": list_path, "pattern": list_pattern},
+                                "dynamic": True,
+                            }
+                            await asyncio.sleep(0)
+
+                            listing_key = f"{(list_path or '').lower()}|{(list_pattern or '').lower()}"
+                            if listing_key in seen_listings:
+                                tool_result = (
+                                    "You already listed this exact path/pattern. Try a "
+                                    "different directory or pattern, call search_codebase "
+                                    "on what you found, or answer with what you have."
+                                )
+                                yield {
+                                    "type": "tool-output-error",
+                                    "toolCallId": call_id,
+                                    "errorText": tool_result,
+                                    "dynamic": True,
+                                }
+                                await asyncio.sleep(0)
+                            else:
+                                seen_listings.add(listing_key)
+                                try:
+                                    listing = self._assembler.list_files(
+                                        project.id, path=list_path, pattern=list_pattern
+                                    )
+                                    tool_result = listing.render()
+                                    yield {
+                                        "type": "tool-output-available",
+                                        "toolCallId": call_id,
+                                        "output": listing_summary(listing),
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                                except Exception as exc:
+                                    logger.warning(
+                                        "chat.list_files_failed",
+                                        error=str(exc),
+                                        path=list_path,
+                                        pattern=list_pattern,
+                                    )
+                                    tool_result = (
+                                        "Listing the file index failed. Do NOT invent file "
+                                        "paths — use search_codebase, or say Prism could not "
+                                        "read the index."
+                                    )
+                                    yield {
+                                        "type": "tool-output-error",
+                                        "toolCallId": call_id,
+                                        "errorText": str(exc) or "Listing failed",
                                         "dynamic": True,
                                     }
                                     await asyncio.sleep(0)

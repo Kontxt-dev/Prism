@@ -30,6 +30,7 @@ from app.intelligence.embedder import (
 from app.intelligence.hashing import sha256_text
 from app.intelligence.document_chunks import build_document_chunks, is_document_language
 from app.intelligence.file_class import classify_file
+from app.intelligence.file_listing import ListingResult, build_listing
 from app.intelligence.graph_build import (
     _drop_superseded_ambiguous_calls,
     build_cross_file_edges,
@@ -2107,6 +2108,19 @@ class QueryService:
                     scoped.append(row)
             return scoped
         return out
+
+    def list_project_files(
+        self,
+        project_id: UUID | str,
+        *,
+        path: str | None = None,
+        pattern: str | None = None,
+    ) -> ListingResult:
+        """List a directory level, or glob the tree, over the indexed inventory."""
+        paths = [
+            str(f.get("path") or "") for f in self._repo.list_files(str(project_id))
+        ]
+        return build_listing(paths, path=path, pattern=pattern)
 
     def fetch_manifests(
         self,

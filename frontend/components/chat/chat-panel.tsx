@@ -2,7 +2,7 @@
 
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { ChevronDown, ChevronUp, Link2, MessageCircle, PenLine, Search, X } from "lucide-react";
+import { ChevronDown, ChevronUp, FolderTree, Link2, MessageCircle, PenLine, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Conversation,
@@ -63,6 +63,11 @@ interface SearchToolOutput {
   confidence?: number;
   result_count?: number;
   files?: string[];
+  kind?: "tree" | "glob" | "not_found";
+  path?: string;
+  pattern?: string;
+  directory_count?: number;
+  file_count?: number;
 }
 
 interface SearchToolPart {
@@ -70,7 +75,7 @@ interface SearchToolPart {
   toolName: string;
   toolCallId: string;
   state: "input-streaming" | "input-available" | "output-available" | "output-error";
-  input?: { query?: string };
+  input?: { query?: string; path?: string | null; pattern?: string | null };
   output?: SearchToolOutput;
   errorText?: string;
 }
@@ -79,8 +84,25 @@ function getToolParts(message: UIMessage): SearchToolPart[] {
   return (message.parts ?? []).filter(
     (p) =>
       (p as { type?: string }).type === "dynamic-tool" &&
-      (p as { toolName?: string }).toolName === "search_codebase",
+      ((p as { toolName?: string }).toolName === "search_codebase" ||
+        (p as { toolName?: string }).toolName === "list_files"),
   ) as unknown as SearchToolPart[];
+}
+
+function listingLabel(part: SearchToolPart, state: "running" | "done" | "failed") {
+  const pattern = part.input?.pattern ?? part.output?.pattern;
+  const path = part.input?.path ?? part.output?.path;
+  const target = pattern ? `"${pattern}"` : path ? `${path}/` : "the file tree";
+
+  if (state === "running") return `Browsing ${target}`;
+  if (state === "failed") return `Could not browse ${target}`;
+  if (part.output?.kind === "not_found") return `No match for ${target}`;
+
+  const count = part.output?.file_count ?? 0;
+  const plural = count === 1 ? "" : "s";
+  if (part.output?.kind === "glob") return `Found ${count} file${plural} matching ${target}`;
+  const dirs = part.output?.directory_count ?? 0;
+  return `Listed ${target} — ${dirs} folder${dirs === 1 ? "" : "s"}, ${count} file${plural}`;
 }
 
 function ToolCallCard({ part }: { part: SearchToolPart }) {
@@ -89,16 +111,24 @@ function ToolCallCard({ part }: { part: SearchToolPart }) {
   const failed = part.state === "output-error";
   const done = part.state === "output-available";
   const files = part.output?.files ?? [];
+  const isListing = part.toolName === "list_files";
+  const Icon = isListing ? FolderTree : Search;
 
   return (
     <div className="mb-2 w-full border-l-2 border-line pl-2.5 text-[11px] text-ink-muted">
       <div className="flex items-center gap-2">
-        <Search className={`h-3.5 w-3.5 shrink-0 ${running ? "animate-pulse" : ""}`} />
+        <Icon className={`h-3.5 w-3.5 shrink-0 ${running ? "animate-pulse" : ""}`} />
         <span>
-          {running && `Searching codebase${query ? ` for "${query}"` : "…"}`}
-          {done &&
-            `Searched codebase${query ? ` for "${query}"` : ""} — ${part.output?.result_count ?? 0} result${part.output?.result_count === 1 ? "" : "s"}`}
-          {failed && `Search failed${query ? ` for "${query}"` : ""}`}
+          {isListing
+            ? listingLabel(part, running ? "running" : failed ? "failed" : "done")
+            : (
+              <>
+                {running && `Searching codebase${query ? ` for "${query}"` : "…"}`}
+                {done &&
+                  `Searched codebase${query ? ` for "${query}"` : ""} — ${part.output?.result_count ?? 0} result${part.output?.result_count === 1 ? "" : "s"}`}
+                {failed && `Search failed${query ? ` for "${query}"` : ""}`}
+              </>
+            )}
         </span>
         {done && typeof part.output?.confidence === "number" && (
           <span className="text-[10px] text-ink-faint">confidence {part.output.confidence.toFixed(2)}</span>

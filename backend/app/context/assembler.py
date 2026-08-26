@@ -26,6 +26,7 @@ from app.intelligence.iterative_retrieval import (
     heuristic_answerability,
     merge_iterative_hits,
 )
+from app.intelligence.file_listing import ListingResult
 from app.intelligence.query_planner import plan_retrieval
 from app.intelligence.services import QueryService
 from app.services.chat_memory_service import ChatMemoryService
@@ -188,6 +189,16 @@ class ContextAssembler:
         self._query = query_service
         self._memory = memory_service
         self._work_recall_factory = work_recall_factory
+
+    def list_files(
+        self,
+        project_id: UUID,
+        *,
+        path: str | None = None,
+        pattern: str | None = None,
+    ) -> ListingResult:
+        """Structural lookup over the file index — no retrieval, no ranking."""
+        return self._query.list_project_files(project_id, path=path, pattern=pattern)
 
     async def assemble(
         self,

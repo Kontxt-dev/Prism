@@ -26,6 +26,14 @@ DOCUMENT_LANGUAGES = frozenset(
         "dotenv",
         "makefile",
         "cmake",
+        "gomod",
+        "gradle",
+        "ini",
+        "html",
+        "css",
+        "vue",
+        "svelte",
+        "astro",
     }
 )
 
@@ -94,7 +102,7 @@ def _split_document(
         return _split_markdown(text, max_chunk_chars=max_chunk_chars)
     if language in {"yaml", "yml"}:
         return _split_keyed(text, _YAML_KEY_RE, kind="config_section", max_chunk_chars=max_chunk_chars)
-    if language == "toml":
+    if language in {"toml", "ini"}:
         return _split_keyed(text, _TOML_SECTION_RE, kind="config_section", max_chunk_chars=max_chunk_chars)
     if language == "json":
         return _split_json(path, text, max_chunk_chars=max_chunk_chars)

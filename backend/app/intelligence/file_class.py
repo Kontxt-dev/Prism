@@ -59,6 +59,16 @@ def classify_file(path: str) -> str:
         "package.json",
         "tsconfig.json",
         "cargo.toml",
+        "go.mod",
+        "go.sum",
+        "go.work",
+        "go.work.sum",
+        "pipfile",
+        "gemfile",
+        "rakefile",
+        "procfile",
+        "tox.ini",
+        "setup.cfg",
     } or base.startswith(".env") or base.startswith("dockerfile"):
         return "config"
     if any(
