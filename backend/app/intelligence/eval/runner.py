@@ -19,7 +19,7 @@ from app.intelligence.recall_metrics import (
     recall_at_k,
 )
 from app.intelligence.repository import IntelligenceRepository
-from app.intelligence.services import QueryService, ScanService
+from app.intelligence.services import IngestService, QueryService, ScanService
 from app.intelligence.store import IntelligenceStore
 
 
@@ -87,7 +87,7 @@ class EvalRunner:
         self._query = QueryService(repository)
 
     @classmethod
-    def index_suite_src(
+    async def index_suite_src(
         cls,
         *,
         suite: EvalSuite,
@@ -124,6 +124,15 @@ class EvalRunner:
             edges=payload["edges"],
             chunks=chunks,
             replace_snapshot=True,
+        )
+
+        ingest = IngestService(repo)
+        project_uuid = UUID(project_id)
+        await ingest._apply_symbol_vectors(
+            project_uuid, repo.list_active_symbols_detailed(project_id), []
+        )
+        await ingest._upsert_code_chunk_vectors(
+            project_uuid, repo.list_active_code_chunks(project_id)
         )
         return project_id, repo
 
@@ -276,7 +285,7 @@ async def run_eval_suite(
     channel_weights: dict[str, float] | None = None,
 ) -> EvalReport:
     suite = load_eval_suite(suite_dir)
-    project_id, repo = EvalRunner.index_suite_src(suite=suite, db_path=db_path)
+    project_id, repo = await EvalRunner.index_suite_src(suite=suite, db_path=db_path)
     runner = EvalRunner(repo, project_id)
     return await runner.evaluate_suite(
         suite,

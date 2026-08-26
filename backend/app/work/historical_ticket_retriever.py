@@ -14,9 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.intelligence.dependencies import get_intelligence_repository, get_intelligence_store
 
-from app.intelligence.embedder import embed_texts_async
+from app.intelligence.embedder import embed_connector_texts_async
 
-from app.infrastructure.qdrant_client import get_vector_store
+from app.infrastructure.qdrant_client import get_connector_vector_store
 
 from app.repositories.work_repository import ContextRelationRepository, WorkEntityRepository
 
@@ -94,11 +94,11 @@ class HistoricalTicketRetriever:
 
 
 
-        vector_store = get_vector_store()
+        vector_store = get_connector_vector_store()
 
         if vector_store is not None:
 
-            vectors = await embed_texts_async([query_text])
+            vectors = await embed_connector_texts_async([query_text])
 
             if vectors and vectors[0]:
 

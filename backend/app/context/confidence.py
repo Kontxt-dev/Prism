@@ -20,6 +20,29 @@ _IMPL_HINTS = (
     "evaluator",
 )
 
+_CODE_EXTENSIONS = (
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".go",
+    ".rs",
+    ".java",
+    ".rb",
+    ".php",
+    ".c",
+    ".cpp",
+    ".h",
+    ".cs",
+    ".kt",
+    ".swift",
+    ".scala",
+)
+
+_RELEVANCE_FLOOR = 0.35
+_RELEVANCE_GOOD = 0.50
+
 _DOC_HINTS = (
     "/landing/",
     "/docs/",
@@ -41,6 +64,7 @@ def score_pack_confidence(
     pack: dict[str, Any] | None = None,
     query: str | None = None,
     answerability: dict[str, Any] | None = None,
+    scaffold_mode: bool = False,
 ) -> tuple[float, list[str]]:
     """Return (confidence 0..1, warning list) for a retrieval pack.
 
@@ -59,7 +83,12 @@ def score_pack_confidence(
     multi_channel = sum(1 for h in hits[:8] if len(h.get("match_channels") or []) >= 2)
     files = {(h.get("file_path") or "").replace("\\", "/").lower() for h in hits[:12]}
     files.discard("")
-    impl_hits = sum(1 for f in files if any(x in f for x in _IMPL_HINTS))
+    impl_hits = sum(
+        1
+        for f in files
+        if any(x in f for x in _IMPL_HINTS)
+        or (f.endswith(_CODE_EXTENSIONS) and not any(x in f for x in _DOC_HINTS))
+    )
     doc_hits = sum(1 for f in files if any(x in f for x in _DOC_HINTS))
 
     test_like = 0
@@ -119,7 +148,7 @@ def score_pack_confidence(
         confidence += 0.12
     if definitions:
         confidence += 0.06
-    if doc_hits >= 2 and impl_hits == 0:
+    if doc_hits >= 2 and impl_hits == 0 and not scaffold_mode:
         confidence -= 0.2
         warnings.append("Evidence skewed toward docs/landing; prefer implementation files")
     if test_like >= 3 and def_like == 0:
@@ -127,63 +156,92 @@ def score_pack_confidence(
         warnings.append("Evidence skewed toward tests/examples without implementation definitions")
 
     entity_total = len(grounded) + len(uncovered)
-    if entity_total:
+    if entity_total and not scaffold_mode:
         coverage_ratio = len(grounded) / entity_total
         confidence += 0.20 * coverage_ratio
         if uncovered:
             confidence -= min(0.35, 0.12 * len(uncovered))
             warnings.append("Missing evidence for: " + ", ".join(uncovered[:6]))
 
-    # Per-obligation checklist: hop-complete scoring.
-    uncovered_obls = list((answerability or {}).get("uncovered_obligations") or [])
-    grounded_obls = list((answerability or {}).get("grounded_obligations") or [])
-    if not uncovered_obls and pack:
-        uncovered_obls = list((pack.get("coverage") or {}).get("uncovered_obligations") or [])
-        grounded_obls = list((pack.get("coverage") or {}).get("grounded_obligations") or [])
+    uncovered_obls: list[Any] = []
+    grounded_obls: list[Any] = []
+    if not scaffold_mode:
+        # Per-obligation checklist: hop-complete scoring.
+        uncovered_obls = list((answerability or {}).get("uncovered_obligations") or [])
+        grounded_obls = list((answerability or {}).get("grounded_obligations") or [])
+        if not uncovered_obls and pack:
+            uncovered_obls = list((pack.get("coverage") or {}).get("uncovered_obligations") or [])
+            grounded_obls = list((pack.get("coverage") or {}).get("grounded_obligations") or [])
 
-    hop_total = int((answerability or {}).get("hop_total") or 0)
-    hop_grounded = int((answerability or {}).get("hop_grounded") or 0)
-    if not hop_total and (grounded_obls or uncovered_obls):
-        hop_total = len(grounded_obls) + len(uncovered_obls)
-        hop_grounded = len(grounded_obls)
-    hop_ratio = (hop_grounded / hop_total) if hop_total else None
+        hop_total = int((answerability or {}).get("hop_total") or 0)
+        hop_grounded = int((answerability or {}).get("hop_grounded") or 0)
+        if not hop_total and (grounded_obls or uncovered_obls):
+            hop_total = len(grounded_obls) + len(uncovered_obls)
+            hop_grounded = len(grounded_obls)
+        hop_ratio = (hop_grounded / hop_total) if hop_total else None
 
-    if hop_ratio is not None:
-        # Blend shape score with hop completeness — never claim 1.0 with missing hops.
-        confidence = 0.35 * confidence + 0.65 * (0.15 + 0.85 * hop_ratio)
-        if hop_ratio < 1.0:
+        if hop_ratio is not None:
+            # Blend shape score with hop completeness — never claim 1.0 with missing hops.
+            confidence = 0.35 * confidence + 0.65 * (0.15 + 0.85 * hop_ratio)
+            if hop_ratio < 1.0:
+                confidence = min(confidence, 0.42)
+                labels = [
+                    (u.get("id") if isinstance(u, dict) else str(u)) for u in uncovered_obls[:6]
+                ]
+                warnings.append("Uncovered obligations: " + ", ".join(str(x) for x in labels if x))
+            elif answerability and answerability.get("answerable") is True:
+                confidence = max(confidence, 0.72)
+                confidence += 0.08
+        elif uncovered_obls:
             confidence = min(confidence, 0.42)
             labels = [
                 (u.get("id") if isinstance(u, dict) else str(u)) for u in uncovered_obls[:6]
             ]
             warnings.append("Uncovered obligations: " + ", ".join(str(x) for x in labels if x))
-        elif answerability and answerability.get("answerable") is True:
-            confidence = max(confidence, 0.72)
+        elif grounded_obls and answerability and answerability.get("answerable") is True:
+            confidence += 0.06
+
+        if answerability and answerability.get("answerable") is False:
+            confidence = min(confidence, 0.42)
+            reason = answerability.get("reason") or "answerability_failed"
+            warnings.append(f"Answerability check failed ({reason})")
+        elif answerability and answerability.get("answerable") is True and hop_ratio is None:
             confidence += 0.08
-    elif uncovered_obls:
-        confidence = min(confidence, 0.42)
-        labels = [
-            (u.get("id") if isinstance(u, dict) else str(u)) for u in uncovered_obls[:6]
-        ]
-        warnings.append("Uncovered obligations: " + ", ".join(str(x) for x in labels if x))
-    elif grounded_obls and answerability and answerability.get("answerable") is True:
-        confidence += 0.06
 
-    if answerability and answerability.get("answerable") is False:
-        confidence = min(confidence, 0.42)
-        reason = answerability.get("reason") or "answerability_failed"
-        warnings.append(f"Answerability check failed ({reason})")
-    elif answerability and answerability.get("answerable") is True and hop_ratio is None:
-        confidence += 0.08
+        # Hard cap when required entities/hops remain uncovered.
+        if uncovered or uncovered_obls:
+            confidence = min(confidence, 0.55 if (grounded or grounded_obls) else 0.35)
+        if uncovered_obls:
+            confidence = min(confidence, 0.42)
 
-    # Hard cap when required entities/hops remain uncovered.
-    if uncovered or uncovered_obls:
-        confidence = min(confidence, 0.55 if (grounded or grounded_obls) else 0.35)
-    if uncovered_obls:
-        confidence = min(confidence, 0.42)
+    # Reranker relevance is the only signal that reflects whether the evidence
+    # actually matches the question rather than merely looking like code. It
+    # matters most when no mandatory hop was proven, where every other term
+    # above measures shape alone and a pile of unrelated files can reach 1.0.
+    # A manifest was addressed by name, not matched by similarity, so it is
+    # authoritative for the question that pulled it in. Reranker relevance
+    # scores it poorly -- a dependency list reads nothing like the sentence
+    # asking about it -- so relevance must not veto it.
+    has_manifest = any("manifest" in (p.get("match_channels") or []) for p in primary)
+    rerank_scores = [
+        float(h["rerank_score"]) for h in hits[:12] if h.get("rerank_score") is not None
+    ]
+    if rerank_scores and not scaffold_mode and not has_manifest:
+        best_rel = max(rerank_scores)
+        if best_rel < _RELEVANCE_FLOOR:
+            confidence = min(confidence, 0.35)
+            warnings.append(
+                f"Evidence relevance is low (reranker best {best_rel:.2f}); "
+                "the index may not contain an answer to this question"
+            )
+        elif best_rel < _RELEVANCE_GOOD:
+            confidence = min(confidence, 0.6)
+            warnings.append(
+                f"Evidence only weakly matches the question (reranker best {best_rel:.2f})"
+            )
 
     confidence = max(0.0, min(1.0, confidence))
-    if confidence < 0.45:
+    if confidence < 0.45 and not scaffold_mode:
         warnings.append(
             "Evidence confidence is low — answer only from cited Prism spans; "
             "say if the index does not contain enough detail"

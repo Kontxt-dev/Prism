@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from collections.abc import Awaitable, Callable
@@ -36,12 +37,17 @@ from app.intelligence.graph_build import (
 )
 from app.intelligence.repo_map import build_repo_map, seed_symbol_ids_from_hits
 from app.intelligence.scip import load_precise_index_for_root
-from app.intelligence.zoekt_scope import zoekt_repo_filter
+from app.intelligence.zoekt_scope import (
+    load_zoekt_legacy_basenames,
+    persist_zoekt_aliases_cache,
+    write_zoekt_project_name,
+    zoekt_repo_filter_candidates,
+)
 from app.intelligence.hashing import build_merkle_root, normalize_newlines, sha256_hex
 from app.intelligence.parse_cache import file_content_hash, load_cached, save_cached
 from app.intelligence.parser import parse_file, parsed_from_cache_dict, parsed_to_cache_dict
 from app.intelligence.repository import IntelligenceRepository, qdrant_point_id
-from app.intelligence.scanner import scan_directory
+from app.intelligence.scanner import scan_directory, should_skip_parse_path
 
 logger = get_logger(__name__)
 
@@ -77,6 +83,11 @@ class ScanService:
         skip_paths: set[str] | None = None,
     ) -> dict[str, Any]:
         pid = str(project_id)
+        try:
+            write_zoekt_project_name(root_path, pid)
+            persist_zoekt_aliases_cache(pid, root_path)
+        except OSError:
+            pass
         scan = scan_directory(root_path, content_hasher=_hash_file)
         merkle_root = build_merkle_root({f.path: f.content_hash for f in scan.files})
 
@@ -204,6 +215,25 @@ class ScanService:
         for entry in entries:
             path = entry["path"]
             content = entry.get("content") or ""
+            from app.intelligence.secret_gate import gate_file_for_index
+
+            action, gated_content, reason = gate_file_for_index(path, content)
+            if action == "deny":
+                logger.info(
+                    "index.secret_gate.denied",
+                    path=path,
+                    reason=reason,
+                    project_id=pid,
+                )
+                continue
+            if action == "redact":
+                content = gated_content or ""
+                logger.info(
+                    "index.secret_gate.redacted",
+                    path=path,
+                    reason=reason,
+                    project_id=pid,
+                )
             language = entry.get("language") or "python"
             content_hash = entry.get("content_hash") or sha256_hex(
                 normalize_newlines(content.encode("utf-8"))
@@ -213,6 +243,9 @@ class ScanService:
             raw = content.encode("utf-8")
             file_sources[path] = content
             if is_document_language(language):
+                continue
+            # Skip minified build artifacts — tree-sitter can hang for minutes on them.
+            if should_skip_parse_path(path):
                 continue
             cached = load_cached(cache_base, file_content_hash(raw))
             if cached is not None:
@@ -586,6 +619,89 @@ class IngestService:
             limit=len(pending),
             progress=progress,
         )
+
+    async def apply_chunk_contexts_batch(
+        self,
+        *,
+        project_id: UUID,
+        file_paths: list[str],
+        root_path: str | None = None,
+        file_cache: Any | None = None,
+    ) -> int:
+        """Generate and persist LLM chunk contexts for a batch of files."""
+        from app.config import settings
+        from app.intelligence.contextual_chunk import FileContentCache, chunk_embed_document
+
+        if not getattr(settings, "contextual_enrichment_enabled", True):
+            return 0
+        if not file_paths:
+            return 0
+
+        gateway = get_llm_gateway()
+        if gateway is None or not gateway.is_configured():
+            return 0
+
+        cache = file_cache if file_cache is not None else FileContentCache()
+        pid = str(project_id)
+        max_file_chars = int(getattr(settings, "contextual_enrichment_max_file_chars", 8000) or 8000)
+        batch_chunks = int(getattr(settings, "contextual_enrichment_batch_chunks", 12) or 12)
+
+        async def _one_file(file_path: str) -> int:
+            chunks = self._repo.list_chunks_for_file_path(pid, file_path)
+            if not chunks:
+                return 0
+            pending = [
+                c
+                for c in chunks
+                if (c.get("context_status") or "pending") in {"pending", "failed"}
+            ]
+            if not pending:
+                return 0
+            content_hash = pending[0].get("content_hash") or ""
+            file_content = cache.get(
+                project_id=pid,
+                file_path=file_path,
+                content_hash=str(content_hash),
+                root_path=root_path,
+                chunks=chunks,
+                max_chars=max_file_chars,
+            )
+            updated = 0
+            for start in range(0, len(pending), batch_chunks):
+                batch = pending[start : start + batch_chunks]
+                contexts = await gateway.generate_chunk_contexts_batch(
+                    file_path=file_path,
+                    file_content=file_content,
+                    chunks=batch,
+                )
+                updates: list[tuple[str, str, str, str]] = []
+                for chunk in batch:
+                    cid = str(chunk["chunk_id"])
+                    ctx = contexts.get(cid)
+                    if not ctx:
+                        continue
+                    enriched = dict(chunk)
+                    enriched["model_context"] = ctx
+                    fts_text = chunk_embed_document(enriched)
+                    ctx_hash = sha256_text(f"{chunk.get('content_hash')}:{ctx}")
+                    updates.append((cid, ctx, ctx_hash, fts_text))
+                if updates:
+                    self._repo.update_chunk_context_batch(pid, updates)
+                    updated += len(updates)
+                else:
+                    self._repo.mark_chunk_context_skipped(
+                        pid, [str(c["chunk_id"]) for c in batch]
+                    )
+            return updated
+
+        parallel = max(1, int(getattr(settings, "contextual_enrichment_parallel_files", 1) or 1))
+        if parallel <= 1 or len(file_paths) <= 1:
+            total = 0
+            for file_path in file_paths:
+                total += await _one_file(file_path)
+            return total
+        results = await asyncio.gather(*[_one_file(fp) for fp in file_paths])
+        return sum(results)
 
     async def apply_embeddings_chunk(
         self,
@@ -977,10 +1093,23 @@ class IngestService:
         model_name = get_effective_embed_model()
         chunk_texts: list[str] = []
         chunk_hashes: list[str] = []
+        chunks_to_embed: list[dict[str, Any]] = []
+        from app.intelligence.contextual_chunk import chunk_embed_document
+
         for chunk in chunks:
-            text = chunk["text"]
+            text = chunk_embed_document(chunk)
+            embed_hash = sha256_text(text)
+            if (
+                chunk.get("embed_text_hash") == embed_hash
+                and chunk.get("vector_status") == "ready"
+            ):
+                continue
+            chunks_to_embed.append(chunk)
             chunk_texts.append(text)
-            chunk_hashes.append(sha256_text(text))
+            chunk_hashes.append(embed_hash)
+
+        if not chunks_to_embed:
+            return
 
         cached_vectors = self._repo.get_embedding_cache(chunk_hashes, model=model_name)
         chunk_vectors: list[list[float] | None] = []
@@ -1001,7 +1130,10 @@ class IngestService:
             except EmbeddingUnavailable:
                 self._repo.update_chunk_vector_states(
                     str(project_id),
-                    [(chunk["chunk_id"], embed_hash, "unavailable") for chunk, embed_hash in zip(chunks, chunk_hashes, strict=True)],
+                    [
+                        (chunk["chunk_id"], embed_hash, "unavailable")
+                        for chunk, embed_hash in zip(chunks_to_embed, chunk_hashes, strict=True)
+                    ],
                 )
                 return
             gen_iter = iter(generated)
@@ -1016,7 +1148,7 @@ class IngestService:
             if cache_entries:
                 self._repo.set_embedding_cache(cache_entries)
         chunk_points: list[tuple[str, list[float], dict[str, Any]]] = []
-        for chunk, vector, embed_hash in zip(chunks, chunk_vectors, chunk_hashes, strict=True):
+        for chunk, vector, embed_hash in zip(chunks_to_embed, chunk_vectors, chunk_hashes, strict=True):
             if vector is None:
                 continue
             chunk_points.append(
@@ -1039,7 +1171,7 @@ class IngestService:
             str(project_id),
             [
                 (chunk["chunk_id"], embed_hash, "ready")
-                for chunk, embed_hash in zip(chunks, chunk_hashes, strict=True)
+                for chunk, embed_hash in zip(chunks_to_embed, chunk_hashes, strict=True)
             ],
         )
         logger.info(
@@ -1120,6 +1252,17 @@ class IngestService:
                         summary = summaries.get(sym["symbol_id"])
                         if summary:
                             _apply_summary(sym, summary)
+                elif gateway.provider_quota_exhausted():
+                    logger.warning(
+                        "llm.summary_skipped_quota",
+                        project_id=pid,
+                        batch_size=len(items),
+                    )
+                    for sym in batch:
+                        if not sym.get("summary"):
+                            self._repo.update_symbol_summary_status(
+                                pid, sym["symbol_id"], "skipped"
+                            )
                 else:
                     logger.warning(
                         "llm.summary_batch_empty",
@@ -1129,8 +1272,10 @@ class IngestService:
                     )
 
                 # Quality-preserving backstop: fill any omitted IDs one-by-one.
-                unresolved_syms = [sym for sym in batch if not sym.get("summary")]
-                if unresolved_syms:
+                unresolved_syms = [
+                    sym for sym in batch if not sym.get("summary")
+                ]
+                if unresolved_syms and not gateway.provider_quota_exhausted():
                     logger.info(
                         "llm.summary_single_fill",
                         project_id=pid,
@@ -1144,14 +1289,22 @@ class IngestService:
                         )
                         if summary:
                             _apply_summary(sym, summary)
+                elif unresolved_syms and gateway.provider_quota_exhausted():
+                    for sym in unresolved_syms:
+                        self._repo.update_symbol_summary_status(
+                            pid, sym["symbol_id"], "skipped"
+                        )
 
             if cached_entries:
                 self._repo.set_summary_cache(cached_entries)
             unresolved = [sym["symbol_id"] for sym in batch if not sym.get("summary")]
-            if unresolved:
+            if unresolved and not gateway.provider_quota_exhausted():
                 raise RuntimeError(
                     f"LLM summary incomplete after single-fill for {len(unresolved)} symbol(s)"
                 )
+            if unresolved and gateway.provider_quota_exhausted():
+                for sid in unresolved:
+                    self._repo.update_symbol_summary_status(pid, sid, "skipped")
 
             offset = cursor + len(batch)
             if progress:
@@ -1204,6 +1357,58 @@ class IngestService:
         if cross:
             self._repo.upsert_edges(project_id, cross)
             self._repo.resolve_edges(project_id)
+
+
+MANIFEST_FILENAMES: tuple[str, ...] = (
+    "package.json",
+    "requirements.txt",
+    "pyproject.toml",
+    "setup.py",
+    "Pipfile",
+    "go.mod",
+    "Cargo.toml",
+    "pom.xml",
+    "build.gradle",
+    "Gemfile",
+    "composer.json",
+    "Dockerfile",
+    "docker-compose.yml",
+    "tsconfig.json",
+    "vite.config.ts",
+    "next.config.js",
+    "README.md",
+    "CONTRIBUTING.md",
+    "CONTRIBUTING.rst",
+    "CONTRIBUTING.txt",
+    "tox.ini",
+    "Makefile",
+)
+
+_MANIFEST_PRIORITY: tuple[frozenset[str], ...] = (
+    frozenset({
+        "contributing.md", "contributing.rst", "contributing.txt", "tox.ini", "makefile",
+        "setup.py", "pyproject.toml", "package.json", "requirements.txt", "pipfile",
+        "go.mod", "cargo.toml", "pom.xml", "build.gradle", "gemfile", "composer.json",
+    }),
+    frozenset({"readme.md"}),
+    frozenset({"dockerfile", "docker-compose.yml"}),
+    frozenset({"tsconfig.json", "vite.config.ts", "next.config.js"}),
+)
+
+_MANIFEST_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "contributing.md": ("test", "run", "build", "install", "setup", "develop", "contribut"),
+    "contributing.rst": ("test", "run", "build", "install", "setup", "develop", "contribut"),
+    "contributing.txt": ("test", "run", "build", "install", "setup", "develop", "contribut"),
+    "tox.ini": ("test",),
+    "makefile": ("test", "run", "build"),
+}
+
+_DEV_TOOLING_DIRS = frozenset({"scripts", "tools", "dev", "bin"})
+_DEV_TOOLING_QUERY_HINTS = ("test", "run", "build", "install", "setup")
+
+_PRIMARY_REQUIREMENTS_NAMES = frozenset({
+    "default", "base", "main", "prod", "production", "common", "install",
+})
 
 
 class QueryService:
@@ -1340,6 +1545,7 @@ class QueryService:
         )
         from app.intelligence.query_planner import plan_retrieval
         from app.intelligence.retrieval import (
+            adaptive_channel_weights,
             diversify_hits,
             expand_graph_neighbors,
             feature_rerank,
@@ -1347,7 +1553,21 @@ class QueryService:
             weighted_rrf_merge,
         )
 
+        from app.config import settings
+        from app.intelligence.query_literals import extract_query_literals
+        from app.intelligence.query_parser import apply_constraints, parse_query_constraints
+
         pid = str(project_id)
+        published_generation: int | None = None
+        if getattr(settings, "retrieval_require_published", False):
+            published = self._repo.get_published_manifest(pid)
+            if not published:
+                logger.info("search.unpublished_index_skipped", project_id=pid)
+                return []
+            try:
+                published_generation = int(published.get("index_generation") or 0)
+            except (TypeError, ValueError):
+                published_generation = None
         plan = plan_retrieval(
             query,
             mode=mode,
@@ -1355,9 +1575,6 @@ class QueryService:
             channel_weights=channel_weights,
         )
         classification = plan.classification
-        from app.config import settings
-        from app.intelligence.query_literals import extract_query_literals
-        from app.intelligence.query_parser import apply_constraints, parse_query_constraints
 
         constraints = parse_query_constraints(query)
         corpus_idf: dict[str, float] | None = None
@@ -1393,42 +1610,55 @@ class QueryService:
         zoekt_client = get_zoekt_client()
         if plan.run_zoekt and zoekt_client is not None:
             try:
-                zoekt_matches = await zoekt_client.search(
-                    query,
-                    limit=channel_limit,
-                    repo_filter=zoekt_repo_filter(pid),
+                legacy = load_zoekt_legacy_basenames(pid)
+                repo_filters = zoekt_repo_filter_candidates(pid, extra_names=legacy)
+                root_name = legacy[0] if legacy else None
+
+                async def _zoekt_with_fallbacks(
+                    search_coro_factory,
+                ) -> list[Any]:
+                    for repo_filter in repo_filters:
+                        matches = await search_coro_factory(repo_filter)
+                        if matches:
+                            return matches
+                    return []
+
+                zoekt_matches = await _zoekt_with_fallbacks(
+                    lambda rf: zoekt_client.search(
+                        query, limit=channel_limit, repo_filter=rf
+                    )
                 )
-                # Fallback for older indexes named by bare project UUID directory.
-                if not zoekt_matches:
-                    zoekt_matches = await zoekt_client.search(
-                        query,
-                        limit=channel_limit,
-                        repo_filter=f"repo:^{pid}$",
-                    )
                 if pin_terms and hasattr(zoekt_client, "search_literals"):
-                    literal_matches = await zoekt_client.search_literals(
-                        pin_terms,
-                        limit=max(pin_slots * 4, 16),
-                        repo_filter=zoekt_repo_filter(pid),
-                    )
-                    if not literal_matches:
-                        literal_matches = await zoekt_client.search_literals(
+                    literal_matches = await _zoekt_with_fallbacks(
+                        lambda rf: zoekt_client.search_literals(
                             pin_terms,
                             limit=max(pin_slots * 4, 16),
-                            repo_filter=f"repo:^{pid}$",
+                            repo_filter=rf,
                         )
+                    )
                 else:
                     literal_matches = []
             except Exception as exc:  # pragma: no cover - best-effort safeguard
                 logger.warning("zoekt.search_error", error=str(exc))
                 zoekt_matches = []
                 literal_matches = []
+                root_name = None
 
             def _ingest_zoekt(matches: list[Any], *, pin: bool) -> None:
+                from app.intelligence.path_normalize import preferred_repo_relative_path
+
                 seen_local: set[str] = set()
                 target = literal_pin_rows if pin else zoekt_rows
                 for match in matches:
-                    row = self._repo.resolve_symbol_at_line(pid, match.file_path, match.line)
+                    norm_path = preferred_repo_relative_path(
+                        match.file_path, project_root_name=root_name
+                    )
+                    row = self._repo.resolve_symbol_at_line(
+                        pid,
+                        match.file_path,
+                        match.line,
+                        project_root_name=root_name,
+                    )
                     if row:
                         symbol_id_value = row.get("symbol_id")
                         hit_key = symbol_id_value or f"zoekt:{match.file_path}:{match.line}"
@@ -1454,7 +1684,7 @@ class QueryService:
                         seen_local.add(hit_key)
                         row = {
                             "hit_id": hit_key if not pin else f"pin:{hit_key}",
-                            "file_path": match.file_path,
+                            "file_path": norm_path or match.file_path,
                             "start_line": match.line,
                             "end_line": match.line,
                             "score": match.score + (2.0 if pin else 0.0),
@@ -1545,6 +1775,15 @@ class QueryService:
         else:
             weights = classification.weights
 
+        if settings.retrieval_adaptive_rrf_enabled:
+            weights = adaptive_channel_weights(
+                query,
+                weights,
+                corpus_idf,
+                high_idf=float(settings.retrieval_adaptive_rrf_high_idf),
+                low_idf=float(settings.retrieval_adaptive_rrf_low_idf),
+            )
+
         map_rows: list[dict[str, Any]] = []
         map_wanted = plan.run_map
         if map_wanted:
@@ -1598,7 +1837,7 @@ class QueryService:
         semantic_rows: list[dict[str, Any]] = []
         if plan.run_dense and vector_store is not None:
             try:
-                vectors = await embed_texts_async([query])
+                vectors = await embed_texts_async([query], purpose="query")
             except EmbeddingUnavailable as exc:
                 logger.warning("index.search.embedding_unavailable", error=str(exc))
                 vectors = []
@@ -1746,38 +1985,57 @@ class QueryService:
         except Exception as exc:
             logger.warning("search.listwise_neural_failed", error=str(exc))
 
+        # Voyage rerank-2.5 on a bounded shortlist. Skip when the orchestrator
+        # owns per-obligation rerank so we do not stack Voyage on every channel search.
+        if settings.retrieval_voyage_rerank_enabled and not getattr(
+            settings, "retrieval_orchestrator_enabled", False
+        ):
+            try:
+                from app.intelligence.voyage_rerank import voyage_rerank
+
+                shortlist = fused[: settings.retrieval_listwise_candidates]
+                scored = await voyage_rerank(query, shortlist, top_k=len(shortlist))
+                if scored:
+                    fused = _reorder_by_keys(
+                        fused,
+                        shortlist,
+                        [key for key, _ in scored],
+                        tag="voyage_rerank",
+                        relevance=dict(scored),
+                        weight=settings.retrieval_voyage_rerank_weight,
+                    )
+            except Exception as exc:
+                logger.warning("search.voyage_rerank_failed_fallback_local", error=str(exc))
+                try:
+                    from app.intelligence.neural_rerank import neural_rerank
+
+                    shortlist = fused[: settings.retrieval_listwise_candidates]
+                    reordered = neural_rerank(shortlist, query=query, limit=len(shortlist))
+                    for row in reordered:
+                        channels = set(row.get("match_channels") or [])
+                        channels.add("voyage_rerank_fallback_local")
+                        row["match_channels"] = sorted(channels)
+                    fused = reordered + fused[len(shortlist) :]
+                except Exception as fallback_exc:
+                    logger.warning("search.local_rerank_fallback_failed", error=str(fallback_exc))
         # Optional OpenRouter listwise rerank on a bounded shortlist.
-        if settings.retrieval_listwise_enabled and not settings.listwise_neural_enabled:
+        elif settings.retrieval_listwise_enabled and not settings.listwise_neural_enabled:
             try:
                 gateway = get_llm_gateway()
                 if gateway is not None and getattr(gateway, "is_configured", lambda: False)():
                     shortlist = fused[: settings.retrieval_listwise_candidates]
-                    order = await gateway.listwise_rerank(query, shortlist)
+                    order = [str(k) for k in (await gateway.listwise_rerank(query, shortlist) or [])]
                     if order:
-                        by_key = {
-                            str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id") or i): h
-                            for i, h in enumerate(shortlist)
-                        }
-                        reordered: list[dict[str, Any]] = []
-                        seen_k: set[str] = set()
-                        for key in order:
-                            row = by_key.get(str(key))
-                            if row is None:
-                                continue
-                            k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
-                            if k in seen_k:
-                                continue
-                            seen_k.add(k)
-                            hit = dict(row)
-                            channels = set(hit.get("match_channels") or [])
-                            channels.add("listwise")
-                            hit["match_channels"] = sorted(channels)
-                            reordered.append(hit)
-                        for row in shortlist:
-                            k = str(row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id"))
-                            if k not in seen_k:
-                                reordered.append(row)
-                        fused = reordered + fused[len(shortlist) :]
+                        fused = _reorder_by_keys(
+                            fused,
+                            shortlist,
+                            order,
+                            tag="listwise",
+                            relevance={
+                                key: 1.0 - (i / len(order)) for i, key in enumerate(order)
+                            },
+                            weight=settings.retrieval_voyage_rerank_weight,
+                        )
             except Exception as exc:  # pragma: no cover
                 logger.warning("search.listwise_failed", error=str(exc))
 
@@ -1795,7 +2053,11 @@ class QueryService:
             fused, limit=select_limit, reserved_pins=pin_slots
         )
 
-        if plan.allow_iterative and should_iterate(fused):
+        if (
+            plan.allow_iterative
+            and should_iterate(fused)
+            and not getattr(settings, "retrieval_orchestrator_enabled", False)
+        ):
             expansions = build_expansion_queries(fused, original_query=query, limit=3)
             secondary: list[dict[str, Any]] = []
             for expansion in expansions:
@@ -1836,7 +2098,206 @@ class QueryService:
         defs = formatted[select_limit:]
         for d in defs:
             d["_zone"] = "definitions"
-        return primary + defs
+        out = primary + defs
+        if published_generation is not None:
+            scoped: list[dict[str, Any]] = []
+            for row in out:
+                gen = row.get("index_generation")
+                if gen is None or int(gen) == published_generation:
+                    scoped.append(row)
+            return scoped
+        return out
+
+    def fetch_manifests(
+        self,
+        project_id: UUID | str,
+        *,
+        query: str = "",
+        names: tuple[str, ...] = MANIFEST_FILENAMES,
+        limit: int = 6,
+        max_chars_per_file: int = 6000,
+    ) -> list[dict[str, Any]]:
+        """Return manifest/config files by exact filename, most-authoritative first.
+
+        Questions about a project's stack are answered by files that describe
+        dependencies, not by files that use them, and those never win a
+        similarity contest against application code. They are addressed by
+        name here instead of hoped for from ranking.
+        """
+        pid = str(project_id)
+        lowered = tuple(n.lower() for n in names)
+        paths = [
+            str(f.get("path") or "").replace("\\", "/")
+            for f in self._repo.list_files(pid)
+        ]
+
+        def _is_split_requirements(path: str) -> bool:
+            segs = path.lower().split("/")
+            return path.lower().endswith(".txt") and "requirements" in segs[:-1]
+
+        matched = [
+            p for p in paths
+            if p and (p.lower().endswith(lowered) or _is_split_requirements(p))
+        ]
+        if not matched:
+            return []
+
+        query_lower = (query or "").lower()
+
+        def rank_key(path: str) -> tuple[int, int, str]:
+            base = path.rsplit("/", 1)[-1].lower()
+            tier = next(
+                (i for i, group in enumerate(_MANIFEST_PRIORITY) if base in group),
+                len(_MANIFEST_PRIORITY),
+            )
+            if _is_split_requirements(path):
+                tier = 0
+            depth = path.count("/")
+            keywords = _MANIFEST_KEYWORDS.get(base, ())
+            keyword_hit = any(k in query_lower for k in keywords)
+            if not keyword_hit and _is_split_requirements(path):
+                keyword_hit = any(k in query_lower for k in ("depend", "requirement", "package"))
+            parent_dir = path.rsplit("/", 2)[-2].lower() if "/" in path else ""
+            if not keyword_hit and parent_dir in _DEV_TOOLING_DIRS:
+                keyword_hit = any(h in query_lower for h in _DEV_TOOLING_QUERY_HINTS)
+            not_primary_variant = 1 if (
+                _is_split_requirements(path) and base.rsplit(".", 1)[0] not in _PRIMARY_REQUIREMENTS_NAMES
+            ) else 0
+            return (tier, (0 if keyword_hit else 10) + depth + not_primary_variant, path)
+
+        matched.sort(key=rank_key)
+        selected: list[str] = []
+        split_req_count = 0
+        split_req_cap = max(1, limit // 3)
+        for path in matched:
+            if _is_split_requirements(path):
+                if split_req_count >= split_req_cap:
+                    continue
+                split_req_count += 1
+            selected.append(path)
+            if len(selected) >= limit:
+                break
+
+        # Read chunks rather than symbols: package.json, requirements.txt and
+        # friends carry no code symbols, so a symbol lookup finds nothing for
+        # exactly the files that answer these questions best.
+        chunks = self._repo.list_chunks_by_ids(
+            pid, self._repo.list_chunk_ids_for_paths(pid, selected)
+        )
+        by_path: dict[str, list[dict[str, Any]]] = {}
+        for chunk in chunks:
+            path = str(chunk.get("file_path") or "").replace("\\", "/")
+            by_path.setdefault(path, []).append(chunk)
+
+        out: list[dict[str, Any]] = []
+        for path in selected:
+            file_chunks = sorted(
+                by_path.get(path, []), key=lambda c: int(c.get("chunk_index") or 0)
+            )
+            if not file_chunks:
+                continue
+            whole = sum(len(str(c.get("text") or "")) for c in file_chunks)
+            if whole <= max_chars_per_file:
+                chosen = file_chunks
+            else:
+                query_words = [w for w in query_lower.split() if len(w) >= 4]
+                relevant = [
+                    c for c in file_chunks
+                    if query_words and any(w in str(c.get("text") or "").lower() for w in query_words)
+                ]
+                rest = [c for c in file_chunks if c not in relevant]
+                chosen = []
+                used = 0
+                for c in relevant + rest:
+                    t = str(c.get("text") or "")
+                    if used + len(t) > max_chars_per_file:
+                        continue
+                    chosen.append(c)
+                    used += len(t)
+                chosen.sort(key=lambda c: int(c.get("chunk_index") or 0))
+            text_parts = [str(c.get("text") or "") for c in chosen]
+            if len(chosen) < len(file_chunks):
+                text_parts.append("... (truncated; some sections of this file omitted)")
+            first, last = file_chunks[0], file_chunks[-1]
+            out.append(
+                {
+                    "hit_id": f"manifest:{first.get('chunk_id')}",
+                    "chunk_id": first.get("chunk_id"),
+                    "symbol_id": first.get("symbol_id"),
+                    "qualified_name": path,
+                    "name": path.rsplit("/", 1)[-1],
+                    "file_path": path,
+                    "kind": first.get("kind") or "file",
+                    "chunk_text": "\n".join(text_parts),
+                    "body_snippet": "\n".join(text_parts),
+                    "chunk_start_line": first.get("start_line"),
+                    "chunk_end_line": last.get("end_line"),
+                    "start_line": first.get("start_line"),
+                    "end_line": last.get("end_line"),
+                    "score": 1.0,
+                    "source": "manifest",
+                    "query_class": "repo_meta",
+                    "match_channels": ["manifest"],
+                }
+            )
+        return out
+
+
+def _reorder_by_keys(
+    fused: list[dict[str, Any]],
+    shortlist: list[dict[str, Any]],
+    order: list[str],
+    *,
+    tag: str,
+    relevance: dict[str, float] | None = None,
+    weight: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Apply a reranker's ordering to ``fused``.
+
+    When ``relevance`` is given, the reranker's score is folded into each row's
+    ``score`` and non-reranked rows are damped below the reranked block, so
+    later score-ordered stages preserve this ordering rather than discarding it.
+    """
+    from app.intelligence.retrieval import candidate_key
+
+    by_key = {candidate_key(h, i): h for i, h in enumerate(shortlist)}
+    index_of = {candidate_key(h, i): i for i, h in enumerate(shortlist)}
+
+    base_scores = [float(h.get("score") or 0.0) for h in shortlist]
+    score_floor = min(base_scores) if base_scores else 0.0
+    score_ceiling = max(base_scores) if base_scores else 0.0
+    span = max(score_ceiling - score_floor, 1e-6)
+
+    reordered: list[dict[str, Any]] = []
+    seen_k: set[str] = set()
+    for key in order:
+        k = str(key)
+        row = by_key.get(k)
+        if row is None or k in seen_k:
+            continue
+        seen_k.add(k)
+        hit = dict(row)
+        channels = set(hit.get("match_channels") or [])
+        channels.add(tag)
+        hit["match_channels"] = sorted(channels)
+        if relevance is not None:
+            rel = float(relevance.get(k, 0.0))
+            hit[f"{tag}_score"] = round(rel, 4)
+            hit["rerank_score"] = round(rel, 4)
+            hit["score"] = score_floor + span * (1.0 + weight * rel)
+        reordered.append(hit)
+
+    trailing = [
+        (index_of[k], by_key[k]) for k in by_key if k not in seen_k
+    ]
+    trailing.sort(key=lambda pair: pair[0])
+    for _, row in trailing:
+        hit = dict(row)
+        if relevance is not None:
+            hit["score"] = min(float(hit.get("score") or 0.0), score_floor)
+        reordered.append(hit)
+
+    return reordered + fused[len(shortlist) :]
 
 
 def _format_symbol_hit(
@@ -1867,6 +2328,7 @@ def _format_symbol_hit(
         "channel_scores": row.get("channel_scores"),
         "channel_ranks": row.get("channel_ranks"),
         "rerank_features": row.get("rerank_features"),
+        "rerank_score": row.get("rerank_score"),
         "definition_reason": row.get("definition_reason"),
         "chunk_id": row.get("chunk_id"),
         "chunk_kind": row.get("chunk_kind"),

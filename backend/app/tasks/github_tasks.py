@@ -187,7 +187,8 @@ async def run_github_index(
                 ]
         parsed_files = list(changed_paths) if changed_paths is not None else None
 
-        payload = ScanService().build_index_payload(
+        payload = await asyncio.to_thread(
+            ScanService().build_index_payload,
             project_id=project_id,
             root_path=str(clone_root),
             parsed_files=parsed_files,
@@ -219,7 +220,8 @@ async def run_github_index(
             str(project_id), source_stream="github"
         )
         ingest = IngestService(intel_repo)
-        file_count, symbol_count = ingest.apply_structural_batch(
+        file_count, symbol_count = await asyncio.to_thread(
+            ingest.apply_structural_batch,
             project_id=project_id,
             batch_seq=batch_seq,
             merkle_root=payload["merkle_root"],

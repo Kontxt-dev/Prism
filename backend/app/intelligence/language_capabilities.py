@@ -35,7 +35,7 @@ DOCUMENT_EXTENSIONS: dict[str, str] = {
     ".proto": "protobuf",
     ".graphql": "graphql",
     ".gql": "graphql",
-    ".env": "dotenv",
+    # Real .env files are excluded by secret_gate — do not treat as indexable docs.
 }
 
 DOCUMENT_LANGUAGES = frozenset(
@@ -69,7 +69,11 @@ def _available_structural_languages() -> set[str]:
     return available
 
 
-def capability_for_language(language: str | None) -> LanguageCapability:
+def capability_for_language(
+    language: str | None,
+    *,
+    has_scip_index: bool = False,
+) -> LanguageCapability:
     lang = (language or "").lower().strip()
     if not lang:
         return LanguageCapability(
@@ -98,12 +102,20 @@ def capability_for_language(language: str | None) -> LanguageCapability:
     }
 
     if lang in available:
+        if has_scip_index and lang in scip_langs:
+            return LanguageCapability(
+                language=lang,
+                tier="precise",
+                parser_available=True,
+                scip_supported=True,
+                notes="Compiler/SCIP index present; tree-sitter is fallback only",
+            )
         return LanguageCapability(
             language=lang,
             tier="structural",
             parser_available=True,
             scip_supported=lang in scip_langs,
-            notes="Tree-sitter structural indexing available",
+            notes="Tree-sitter structural indexing; SCIP precise tier when an index is published",
         )
     if lang in DETECTED_ONLY:
         return LanguageCapability(

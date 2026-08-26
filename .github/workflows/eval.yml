@@ -25,3 +25,9 @@ jobs:
         run: python -m pytest tests/test_query_constraints.py -q --noconftest
       - name: Offline eval gate (block >3% regression)
         run: python scripts/eval_gate.py --threshold 0.03
+      - name: Enterprise release goldens (schema + abstention contract)
+        run: python -m pytest tests/test_enterprise_p0.py::test_release_gate_runs_on_enterprise_suite_json tests/test_answer_quality.py -q --noconftest
+      - name: Release gate + error budget scripts
+        run: |
+          python scripts/release_gate.py
+          python scripts/quality_error_budget.py --max-blockers 0

@@ -61,6 +61,7 @@ class ExtensionContextResponse(BaseModel):
     answerability: dict | None = None
     retrieval_trace: dict | None = None
     architecture_note: str | None = None
+    mode: str = "grounded"
     instructions: str = (
         "Answer ONLY using the Prism evidence below. Cite file paths and line ranges. "
         "If evidence is thin or missing, say so — do not invent modules or APIs."

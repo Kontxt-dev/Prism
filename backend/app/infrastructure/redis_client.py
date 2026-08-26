@@ -11,7 +11,7 @@ async def init_redis() -> Redis:
         settings.redis_url,
         decode_responses=True,
         socket_connect_timeout=5,
-        socket_timeout=10,
+        socket_timeout=settings.redis_socket_timeout_sec,
         health_check_interval=30,
         retry_on_timeout=True,
         max_connections=50,

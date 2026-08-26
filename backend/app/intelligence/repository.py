@@ -36,6 +36,19 @@ def _sanitize_fts_query(query: str) -> str:
     return " OR ".join(quoted)
 
 
+_FILESYSTEM_STREAMS = frozenset({"agent", "local"})
+
+
+def _skip_local_ahead_delete(
+    source_stream: str | None,
+    local_hash: str | None,
+    remote_hash: str | None,
+) -> bool:
+    if source_stream in _FILESYSTEM_STREAMS:
+        return False
+    return bool(local_hash) and (not remote_hash or local_hash != remote_hash)
+
+
 class IntelligenceRepository:
     def __init__(self, store: IntelligenceStore) -> None:
         self._store = store
@@ -330,7 +343,18 @@ class IntelligenceRepository:
                 if row:
                     local_hash = row["local_hash"]
                     remote_hash = row["remote_hash"]
-                    if local_hash and (not remote_hash or local_hash != remote_hash):
+                    if _skip_local_ahead_delete(source_stream, local_hash, remote_hash):
+                        continue
+                    if source_stream in _FILESYSTEM_STREAMS and remote_hash:
+                        conn.execute(
+                            """
+                            UPDATE files
+                            SET local_hash = NULL, content_hash = remote_hash,
+                                source_stream = 'remote', last_seen_at = ?
+                            WHERE project_id = ? AND path = ?
+                            """,
+                            (_now_iso(), project_id, path),
+                        )
                         continue
                     stream = row["source_stream"] or "remote"
                     if source_stream in {"github", "local", "remote"} and stream not in {
@@ -610,8 +634,26 @@ class IntelligenceRepository:
                         text = excluded.text,
                         evidence_id = excluded.evidence_id,
                         evidence_json = excluded.evidence_json,
-                        embed_text_hash = COALESCE(code_chunks.embed_text_hash, excluded.embed_text_hash),
-                        vector_status = code_chunks.vector_status,
+                        embed_text_hash = CASE
+                            WHEN excluded.content_hash != code_chunks.content_hash THEN NULL
+                            ELSE COALESCE(code_chunks.embed_text_hash, excluded.embed_text_hash)
+                        END,
+                        vector_status = CASE
+                            WHEN excluded.content_hash != code_chunks.content_hash THEN 'pending'
+                            ELSE code_chunks.vector_status
+                        END,
+                        context_status = CASE
+                            WHEN excluded.content_hash != code_chunks.content_hash THEN 'pending'
+                            ELSE COALESCE(code_chunks.context_status, 'pending')
+                        END,
+                        model_context = CASE
+                            WHEN excluded.content_hash != code_chunks.content_hash THEN NULL
+                            ELSE code_chunks.model_context
+                        END,
+                        context_hash = CASE
+                            WHEN excluded.content_hash != code_chunks.content_hash THEN NULL
+                            ELSE code_chunks.context_hash
+                        END,
                         status = 'active',
                         index_generation = excluded.index_generation,
                         last_seen_at = excluded.last_seen_at
@@ -702,7 +744,18 @@ class IntelligenceRepository:
                     local_hash = row["local_hash"]
                     remote_hash = row["remote_hash"]
                     # Keep agent WIP that diverges from remote.
-                    if local_hash and (not remote_hash or local_hash != remote_hash):
+                    if _skip_local_ahead_delete(source_stream, local_hash, remote_hash):
+                        continue
+                    if source_stream in _FILESYSTEM_STREAMS and remote_hash:
+                        conn.execute(
+                            """
+                            UPDATE files
+                            SET local_hash = NULL, content_hash = remote_hash,
+                                source_stream = 'remote', last_seen_at = ?
+                            WHERE project_id = ? AND path = ?
+                            """,
+                            (_now_iso(), project_id, path),
+                        )
                         continue
                     # Only retire rows owned by this ingest stream (or unmatched remote baseline).
                     stream = row["source_stream"] or "remote"
@@ -1090,18 +1143,32 @@ class IntelligenceRepository:
             "unresolved_edges": [dict(r) for r in unresolved],
         }
 
-    def resolve_symbol_at_line(self, project_id: str, path: str, line: int) -> dict[str, Any] | None:
-        row = self._store.fetchone(
-            """
-            SELECT * FROM symbols
-            WHERE project_id = ? AND file_path = ? AND status = 'active'
-              AND start_line <= ? AND end_line >= ?
-            ORDER BY (end_line - start_line) ASC
-            LIMIT 1
-            """,
-            (project_id, path, line, line),
-        )
-        return dict(row) if row else None
+    def resolve_symbol_at_line(
+        self,
+        project_id: str,
+        path: str,
+        line: int,
+        *,
+        project_root_name: str | None = None,
+    ) -> dict[str, Any] | None:
+        from app.intelligence.path_normalize import normalize_repo_relative_path
+
+        for candidate in normalize_repo_relative_path(
+            path, project_root_name=project_root_name
+        ):
+            row = self._store.fetchone(
+                """
+                SELECT * FROM symbols
+                WHERE project_id = ? AND file_path = ? AND status = 'active'
+                  AND start_line <= ? AND end_line >= ?
+                ORDER BY (end_line - start_line) ASC
+                LIMIT 1
+                """,
+                (project_id, candidate, line, line),
+            )
+            if row:
+                return dict(row)
+        return None
 
     def get_symbol(self, project_id: str, symbol_id_value: str) -> dict[str, Any] | None:
         row = self._store.fetchone(
@@ -1646,7 +1713,7 @@ class IntelligenceRepository:
             """
             SELECT 1 FROM files
             WHERE project_id = ? AND status = 'active'
-              AND (file_path = ? OR file_path LIKE ?)
+              AND (path = ? OR path LIKE ?)
             LIMIT 1
             """,
             (project_id, needle, f"%/{needle}"),
@@ -1841,7 +1908,7 @@ class IntelligenceRepository:
             """
             SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status
+                   embed_text_hash, vector_status, model_context, context_status, context_hash
             FROM code_chunks
             WHERE project_id = ? AND status = 'active'
             ORDER BY file_path, chunk_index
@@ -1891,7 +1958,7 @@ class IntelligenceRepository:
             f"""
             SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status
+                   embed_text_hash, vector_status, model_context, context_status, context_hash
             FROM code_chunks
             WHERE project_id = ? AND status = 'active'
               AND chunk_id IN ({placeholders})
@@ -1905,7 +1972,8 @@ class IntelligenceRepository:
             """
             SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status, evidence_id, evidence_json
+                   embed_text_hash, vector_status, evidence_id, evidence_json,
+                   model_context, context_status, context_hash
             FROM code_chunks
             WHERE project_id = ? AND status = 'active' AND chunk_id = ?
             """,
@@ -1921,20 +1989,133 @@ class IntelligenceRepository:
                 result["evidence_json"] = None
         return result
 
+    def list_chunk_context_file_paths(self, project_id: str) -> list[str]:
+        rows = self._store.fetchall(
+            """
+            SELECT DISTINCT file_path
+            FROM code_chunks
+            WHERE project_id = ? AND status = 'active'
+              AND COALESCE(context_status, 'pending') IN ('pending', 'failed')
+            ORDER BY file_path
+            """,
+            (project_id,),
+        )
+        return [str(r["file_path"]) for r in rows]
+
+    def list_chunks_for_file_path(self, project_id: str, file_path: str) -> list[dict[str, Any]]:
+        rows = self._store.fetchall(
+            """
+            SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
+                   start_line, end_line, content_hash, text, index_generation,
+                   embed_text_hash, vector_status, model_context, context_status, context_hash
+            FROM code_chunks
+            WHERE project_id = ? AND status = 'active' AND file_path = ?
+            ORDER BY chunk_index, start_line
+            """,
+            (project_id, file_path),
+        )
+        return [dict(r) for r in rows]
+
+    def update_chunk_context_batch(
+        self,
+        project_id: str,
+        updates: list[tuple[str, str, str, str]],
+    ) -> None:
+        """Update model_context; each row is (chunk_id, model_context, context_hash, fts_text)."""
+        if not updates:
+            return
+        with self._store.connection() as conn:
+            for chunk_id, model_context, context_hash, fts_text in updates:
+                conn.execute(
+                    """
+                    UPDATE code_chunks
+                    SET model_context = ?, context_status = 'ready', context_hash = ?,
+                        vector_status = 'pending', embed_text_hash = NULL
+                    WHERE project_id = ? AND chunk_id = ?
+                    """,
+                    (model_context, context_hash, project_id, chunk_id),
+                )
+                conn.execute("DELETE FROM code_chunks_fts WHERE chunk_id = ?", (chunk_id,))
+                conn.execute(
+                    """
+                    INSERT INTO code_chunks_fts (chunk_id, file_path, text)
+                    SELECT chunk_id, file_path, ?
+                    FROM code_chunks WHERE project_id = ? AND chunk_id = ?
+                    """,
+                    (fts_text, project_id, chunk_id),
+                )
+
+    def mark_chunk_context_skipped(self, project_id: str, chunk_ids: list[str]) -> None:
+        if not chunk_ids:
+            return
+        placeholders = ",".join("?" for _ in chunk_ids)
+        self._store.execute(
+            f"""
+            UPDATE code_chunks
+            SET context_status = 'skipped'
+            WHERE project_id = ? AND chunk_id IN ({placeholders})
+            """,
+            (project_id, *chunk_ids),
+        )
+
+    def reset_chunk_contexts_for_reenrich(self, project_id: str) -> int:
+        """Mark all active chunks for contextual re-enrichment + vector re-embed."""
+        with self._store.connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE code_chunks
+                SET context_status = 'pending',
+                    model_context = NULL,
+                    context_hash = NULL,
+                    vector_status = 'pending',
+                    embed_text_hash = NULL
+                WHERE project_id = ? AND status = 'active'
+                """,
+                (project_id,),
+            )
+            return int(cur.rowcount or 0)
+
+    def reset_chunk_contexts_for_files(
+        self, project_id: str, file_paths: list[str]
+    ) -> int:
+        """Reset context + embed state only for chunks in the given files."""
+        if not file_paths:
+            return 0
+        placeholders = ",".join("?" for _ in file_paths)
+        with self._store.connection() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE code_chunks
+                SET context_status = 'pending',
+                    model_context = NULL,
+                    context_hash = NULL,
+                    vector_status = 'pending',
+                    embed_text_hash = NULL
+                WHERE project_id = ? AND status = 'active'
+                  AND file_path IN ({placeholders})
+                """,
+                (project_id, *file_paths),
+            )
+            return int(cur.rowcount or 0)
+
     def count_semantic_lag(self, project_id: str) -> int:
         with self._store.connection() as conn:
             symbol_pending = conn.execute(
                 """
                 SELECT COUNT(*) FROM symbols
                 WHERE project_id = ? AND status = 'active'
-                  AND (vector_status != 'ready' OR summary_status = 'pending')
+                  AND vector_status != 'ready'
                 """,
                 (project_id,),
             ).fetchone()[0]
             chunk_pending = conn.execute(
                 """
                 SELECT COUNT(*) FROM code_chunks
-                WHERE project_id = ? AND status = 'active' AND vector_status != 'ready'
+                WHERE project_id = ? AND status = 'active'
+                  AND (
+                    vector_status != 'ready'
+                    OR COALESCE(context_status, 'pending') IN ('pending', 'failed')
+                  )
                 """,
                 (project_id,),
             ).fetchone()[0]

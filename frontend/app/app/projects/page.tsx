@@ -39,6 +39,7 @@ import {
   listGitHubRepos,
   listProjects,
   reindexProject,
+  reenrichProjectContext,
   revokeAgentDevice,
   searchSymbols,
   type AgentDeviceDetail,
@@ -67,6 +68,7 @@ const STATUS_LABELS: Record<string, string> = {
 const ENRICHMENT_STAGE_LABELS: Record<string, string> = {
   queued: "Queued",
   summaries: "Summarizing symbols",
+  chunk_contexts: "Generating chunk context",
   embeddings: "Embedding symbols",
   chunk_embeddings: "Embedding code",
   graph: "Building graph",
@@ -477,6 +479,7 @@ function ProjectCard({
   selected,
   onClick,
   onReindex,
+  onReenrichContext,
   onCancel,
   onDelete,
   busy,
@@ -485,6 +488,7 @@ function ProjectCard({
   selected: boolean;
   onClick: () => void;
   onReindex: () => void;
+  onReenrichContext: () => void;
   onCancel: () => void;
   onDelete: () => void;
   busy: boolean;
@@ -492,6 +496,9 @@ function ProjectCard({
   const mode = modeLabel(project);
   const statusLabel = STATUS_LABELS[project.index_status] ?? project.index_status;
   const indexing = isIndexing(project.index_status);
+  const canReenrichContext =
+    !indexing &&
+    (project.index_status === "ready_semantic" || project.index_status === "ready_structural");
 
   return (
     <div
@@ -570,6 +577,7 @@ function ProjectCard({
               {project.enrichment_total}
               {(project.enrichment_stage === "embeddings" ||
                 project.enrichment_stage === "chunk_embeddings" ||
+                project.enrichment_stage === "chunk_contexts" ||
                 project.enrichment_stage === "summaries") &&
                 (project.enrichment_offset ?? 0) > 0 && (
                   <span className="text-ink-faint"> · offset {project.enrichment_offset}</span>
@@ -587,7 +595,19 @@ function ProjectCard({
               Stop indexing
             </Button>
           )}
-          <Button variant="ghost" size="sm" onClick={onReindex} disabled={busy}>
+          {canReenrichContext && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={onReenrichContext}
+              disabled={busy}
+              title="Regenerate LLM chunk context and re-embed — no agent rescan"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Re-enrich context
+            </Button>
+          )}
+          <Button variant="ghost" size="sm" onClick={onReindex} disabled={busy || indexing}>
             <RotateCcw className="h-3.5 w-3.5" />
             Reindex
           </Button>
@@ -951,6 +971,19 @@ function ProjectsPageInner() {
       setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));
     } catch (err) {
       setError(formatApiError(err, "Failed to reindex"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReenrichContext = async (projectId: string) => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      const updated = await reenrichProjectContext(accessToken, projectId);
+      setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));
+    } catch (err) {
+      setError(formatApiError(err, "Failed to re-enrich context"));
     } finally {
       setBusy(false);
     }
@@ -1457,6 +1490,7 @@ function ProjectsPageInner() {
                 selected={selectedId === project.id}
                 onClick={() => setSelectedId(project.id)}
                 onReindex={() => void handleReindex(project.id)}
+                onReenrichContext={() => void handleReenrichContext(project.id)}
                 onCancel={() => void handleCancel(project.id)}
                 onDelete={() => void handleDelete(project.id)}
                 busy={busy}

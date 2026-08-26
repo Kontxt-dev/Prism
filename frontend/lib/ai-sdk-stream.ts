@@ -2,6 +2,7 @@ export interface AiSdkStreamHandlers {
   onTextDelta?: (delta: string) => void;
   onDataContext?: (data: Record<string, unknown>) => void;
   onStatus?: (state: string) => void;
+  onTitle?: (title: string) => void;
   onFinish?: () => void;
   onError?: (message: string) => void;
 }
@@ -41,6 +42,11 @@ export async function parseAiSdkStream(
           case "data-context":
             handlers.onDataContext?.((part.data ?? {}) as Record<string, unknown>);
             break;
+          case "data-title": {
+            const title = (part.data as { title?: string } | undefined)?.title;
+            if (title) handlers.onTitle?.(title);
+            break;
+          }
           case "data-status": {
             const state = (part.data as { state?: string } | undefined)?.state;
             if (state) handlers.onStatus?.(state);

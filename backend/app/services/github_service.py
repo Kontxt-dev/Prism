@@ -251,6 +251,16 @@ class GitHubService:
             )
 
         head = await self._run_git(["git", "-C", str(dest), "rev-parse", "HEAD"])
+        try:
+            from app.intelligence.zoekt_scope import (
+                persist_zoekt_aliases_cache,
+                write_zoekt_project_name,
+            )
+
+            write_zoekt_project_name(dest, str(project_id))
+            persist_zoekt_aliases_cache(str(project_id), dest)
+        except OSError:
+            pass
         return dest, head.stdout.strip()
 
     async def diff_paths(

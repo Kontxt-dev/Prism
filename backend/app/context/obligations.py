@@ -1,4 +1,9 @@
-"""Answer obligations — searchable checklist for compound code questions."""
+"""Answer obligations — searchable checklist for compound code questions.
+
+Canonical obligation schema for packing/verification/evaluation lives in
+`app.intelligence.obligation_planner`. This module keeps chat/heuristic search-term
+sanitization and grounding helpers used by ContextAssembler.
+"""
 
 from __future__ import annotations
 
@@ -220,6 +225,27 @@ def is_searchable_term(term: str) -> bool:
     return bool(_SEARCHABLE.match(cleaned))
 
 
+def looks_like_code_term(term: str) -> bool:
+    """True when a term has the shape of an identifier, path, or route.
+
+    Plain English words ("stack", "framework", "project") are legitimate search
+    terms but must never become mandatory proof: no codebase is required to
+    contain the noun a question was phrased with.
+    """
+    t = (term or "").strip()
+    if not t or " " in t:
+        return False
+    if any(ch in t for ch in "./:\\-{}"):
+        return True
+    if "_" in t:
+        return True
+    if any(c.isupper() for c in t[1:]):
+        return True
+    if t.isupper() and len(t) >= 3:
+        return True
+    return any(c.isdigit() for c in t)
+
+
 def sanitize_search_terms(terms: list[str] | None, *, limit: int = 12) -> list[str]:
     """Keep only identifier/path/regex terms; drop English phrases."""
     out: list[str] = []
@@ -288,265 +314,6 @@ def plan_obligations_heuristic(query: str) -> ObligationPlan:
     ):
         intent = "compare"
 
-    # --- Revocation / token lifecycle (include route + final check hop) ---
-    if any(
-        t in ql
-        for t in (
-            "revok",
-            "revocation",
-            "pub/sub",
-            "pubsub",
-            "redis",
-            "websocket",
-            "web socket",
-        )
-    ) and any(t in ql for t in ("token", "revok", "sdk", "cache", "sign", "check")):
-        obligations.extend(
-            [
-                _obl(
-                    "revoke_route",
-                    "HTTP revoke entrypoint / route handler",
-                    [
-                        "/tokens/revoke",
-                        "tokens/revoke",
-                        "revoke_token",
-                        *list(literals.routes)[:3],
-                    ],
-                    ["tokens.py", "router", "routes"],
-                    proof=["revoke_token", "/tokens/revoke", "tokens/revoke"],
-                    min_proof=1,
-                ),
-                _obl(
-                    "revoke_db",
-                    "DB write when token is revoked",
-                    ["revoke_token", "TokenStatus.revoked", "revoked"],
-                    ["token_service", "tokens.py"],
-                    proof=["revoke_token", "TokenStatus.revoked"],
-                    min_proof=1,
-                ),
-                _obl(
-                    "revoke_sign",
-                    "What is signed in the revocation payload",
-                    [
-                        "sign_revocation",
-                        "revocation_signing",
-                        "_canonical_payload",
-                        "REVOCATION_KID",
-                    ],
-                    ["revocation_signing"],
-                    proof=["sign_revocation", "_canonical_payload", "REVOCATION_KID"],
-                    min_proof=1,
-                ),
-                _obl(
-                    "revoke_redis",
-                    "Redis pub/sub fan-out of revocation",
-                    [
-                        "publish_revocation",
-                        "start_revocation_subscriber",
-                        "CHANNEL",
-                        "revocations",
-                    ],
-                    ["revocation_pubsub", "ws_manager"],
-                    proof=["publish_revocation", "start_revocation_subscriber", "revocations"],
-                    min_proof=1,
-                ),
-                _obl(
-                    "revoke_ws_sdk",
-                    "WebSocket push updating SDK cache",
-                    [
-                        "broadcast_revocation_payload",
-                        "onRevoked",
-                        "revokedTokens",
-                        "verifyRevocationPayload",
-                        "verify_revocation",
-                    ],
-                    ["websocket.js", "enforcement.js", "ws_manager"],
-                    proof=[
-                        "broadcast_revocation_payload",
-                        "onRevoked",
-                        "revokedTokens",
-                        "verifyRevocationPayload",
-                    ],
-                    min_proof=1,
-                ),
-            ]
-        )
-        if any(t in ql for t in ("check", "reject", "next ", "sdk")):
-            obligations.append(
-                _obl(
-                    "revoke_check",
-                    "SDK check() rejects after revocation",
-                    [
-                        "revokedTokens",
-                        "token_revoked",
-                        "check",
-                        "Enforcement.check",
-                        "enforcement.js",
-                    ],
-                    ["enforcement.js", "enforcement.py", "policy"],
-                    proof=["revokedTokens", "token_revoked", "Enforcement.check"],
-                    min_proof=1,
-                )
-            )
-
-    # --- Consent / require_consent flow ---
-    if "consent" in ql or "require_consent" in ql:
-        obligations.extend(
-            [
-                _obl(
-                    "consent_evaluate",
-                    "evaluate path for require_consent",
-                    ["require_consent", "create_consent_request", "pending_consent"],
-                    ["evaluator.py", "policy_service"],
-                    proof=["require_consent", "create_consent_request", "pending_consent"],
-                    min_proof=1,
-                ),
-                _obl(
-                    "consent_delivery",
-                    "UI delivery to extension/mobile",
-                    [
-                        "consent/ws",
-                        "consent_request",
-                        "send_consent_push",
-                        "broadcast",
-                    ],
-                    ["consent", "service-worker", "browser-extension"],
-                    proof=["consent_request", "send_consent_push", "consent/ws"],
-                    min_proof=1,
-                ),
-                _obl(
-                    "consent_decision",
-                    "POST consent decision handler + storage",
-                    [
-                        "submit_consent_decision",
-                        "set_decision",
-                        "ConsentDecision",
-                        "/consent/decision",
-                        "DECISION_PATH",
-                    ],
-                    ["consent.py", "consent_manager"],
-                    proof=["submit_consent_decision", "set_decision", "ConsentDecision"],
-                    min_proof=1,
-                ),
-                _obl(
-                    "consent_reeval",
-                    "Re-evaluate after decision (or absence of consumption)",
-                    ["pending_consent", "require_consent", "set_decision"],
-                    ["evaluator.py", "consent"],
-                    proof=["pending_consent", "require_consent", "set_decision"],
-                    min_proof=1,
-                ),
-            ]
-        )
-
-    # --- Package / SDK comparison ---
-    if intent == "compare" or (
-        ("ref-sdk" in ql or "ref_sdk" in ql)
-        and ("enforcement" in ql or "sdk" in ql)
-    ):
-        intent = "compare"
-        pkgs = list(literals.packages) or ["ref-sdk-node", "ref-sdk-py"]
-        obligations.extend(
-            [
-                _obl(
-                    "sdk_enforcement",
-                    "Enforcement SDK check/policy implementation",
-                    [
-                        "Enforcement",
-                        "check_policy",
-                        "checkPolicy",
-                        "Enforcement.check",
-                        "alloist_enforce",
-                    ],
-                    ["enforcement", "packages/enforcement", "enforcement_py"],
-                    proof=["Enforcement", "check_policy", "checkPolicy", "alloist_enforce"],
-                    min_proof=1,
-                ),
-                _obl(
-                    "sdk_ref",
-                    "Reference / verify SDK implementation",
-                    [*pkgs, "verify", "verifyToken", "verify_token", "RefSdk"],
-                    ["ref-sdk", "ref_sdk"],
-                    proof=[*pkgs, "verifyToken", "verify_token"],
-                    min_proof=1,
-                ),
-                _obl(
-                    "sdk_intent_docs",
-                    "When to use enforcement vs ref-sdk (docs OK)",
-                    [*pkgs, "README", "enforcement"],
-                    ["README.md", "readme"],
-                    proof=[*pkgs, "enforcement"],
-                    min_proof=1,
-                    role="doc",
-                    must_ground=False,
-                ),
-            ]
-        )
-
-    # --- Condition DSL parse + evaluate ---
-    if any(
-        t in ql
-        for t in (
-            "condition",
-            "metadata.",
-            ":gt:",
-            ":lt:",
-            ":eq:",
-            "amount:gt",
-            "parse_condition",
-            "evaluate_conditions",
-        )
-    ) or literals.conditions:
-        cond_pins = list(literals.conditions)[:4] or list(literals.scopes)[:4]
-        dotted = list(literals.dotted_fields)[:3]
-        obligations.extend(
-            [
-                _obl(
-                    "cond_parse",
-                    "Parse condition DSL into structured form",
-                    [
-                        "parse_condition",
-                        "parseCondition",
-                        *cond_pins,
-                        *dotted,
-                    ],
-                    ["cli", "parser", "conditions"],
-                    proof=["parse_condition", "parseCondition", *cond_pins[:2]],
-                    min_proof=1,
-                ),
-                _obl(
-                    "cond_eval",
-                    "Evaluate parsed conditions against metadata",
-                    [
-                        "evaluate_conditions",
-                        "evaluateConditions",
-                        "_get_nested",
-                        "get_nested",
-                        *dotted,
-                    ],
-                    ["evaluator.py", "evaluator"],
-                    proof=["evaluate_conditions", "evaluateConditions", "_get_nested"],
-                    min_proof=1,
-                ),
-            ]
-        )
-
-    # --- Generic action→scope / mapping ---
-    if ("map" in ql or "mapping" in ql) and (
-        "scope" in ql or "action" in ql or ":" in q or any(":" in t for t in pin)
-    ):
-        obligations.append(
-            _obl(
-                "action_scope_map",
-                "Action name to required scope mapping",
-                ["ACTION_SCOPE_MAP", "check_policy", "checkPolicy", *pin],
-                ["policy.py", "policy.js", "enforcement"],
-                proof=["ACTION_SCOPE_MAP", "check_policy", "checkPolicy"],
-                min_proof=1,
-            )
-        )
-
-    # If no domain template matched, build obligations from clauses + literals.
     if not obligations:
         clauses = _split_clauses(q)
         if len(clauses) <= 1:
@@ -555,8 +322,16 @@ def plan_obligations_heuristic(query: str) -> ObligationPlan:
                 limit=10,
             )
             if terms:
+                code_terms = [t for t in terms if looks_like_code_term(t)]
                 obligations.append(
-                    _obl("primary", "Primary answer evidence", terms, [], proof=terms[:4])
+                    _obl(
+                        "primary",
+                        "Primary answer evidence",
+                        terms,
+                        [],
+                        proof=code_terms[:4] or None,
+                        must_ground=bool(code_terms),
+                    )
                 )
         else:
             for i, clause in enumerate(clauses[:6]):
@@ -573,8 +348,16 @@ def plan_obligations_heuristic(query: str) -> ObligationPlan:
                 if not terms:
                     terms = sanitize_search_terms(clause.split(), limit=6)
                 if terms:
+                    code_terms = [t for t in terms if looks_like_code_term(t)]
                     obligations.append(
-                        _obl(f"clause_{i+1}", clause[:120], terms, [], proof=terms[:3])
+                        _obl(
+                            f"clause_{i+1}",
+                            clause[:120],
+                            terms,
+                            [],
+                            proof=code_terms[:3] or None,
+                            must_ground=bool(code_terms),
+                        )
                     )
 
     # Always attach literal pins as a soft obligation when present.
@@ -604,24 +387,6 @@ def expansion_ident_guesses(text: str) -> list[str]:
         out.append(m.group(1))
     for m in re.finditer(r"\b([a-z]+(?:[A-Z][a-z0-9]+)+)\b", text or ""):
         out.append(m.group(1))
-    # Map common verbs to symbol prefixes
-    lower = (text or "").lower()
-    if "revok" in lower:
-        out.extend(["revoke_token", "sign_revocation", "publish_revocation", "revokedTokens"])
-    if "sign" in lower and "revok" in lower:
-        out.extend(["sign_revocation", "_canonical_payload"])
-    if "consent" in lower:
-        out.extend(["create_consent_request", "set_decision", "submit_consent_decision"])
-    if "websocket" in lower or "web socket" in lower:
-        out.extend(["broadcast_revocation_payload", "onRevoked", "revokedTokens"])
-    if "redis" in lower or "pub/sub" in lower or "pubsub" in lower:
-        out.extend(["publish_revocation", "start_revocation_subscriber"])
-    if "check()" in lower or " check" in lower:
-        out.extend(["revokedTokens", "token_revoked", "Enforcement.check"])
-    if "condition" in lower or ":gt:" in lower or "metadata." in lower:
-        out.extend(["parse_condition", "evaluate_conditions", "_get_nested"])
-    if "ref-sdk" in lower or "ref_sdk" in lower:
-        out.extend(["ref-sdk-node", "ref-sdk-py", "verifyToken"])
     return out
 
 
@@ -724,7 +489,11 @@ def ground_obligations(
             uncovered.append(entry)
 
     must = [o for o in plan.obligations if o.must_ground]
-    answerable = bool(must) and len(uncovered) == 0
+    # With no mandatory hops there is nothing mechanical to prove, so the
+    # checklist must not decide answerability -- it defers to the judge rather
+    # than reporting a failure it never actually tested.
+    authoritative = bool(must)
+    answerable = len(uncovered) == 0 if authoritative else True
     if must and not evidence_blob_has_impl(hits, pack) and plan.intent != "compare":
         # Pure docs/landing cannot fully answer impl obligations.
         if answerable:
@@ -748,6 +517,7 @@ def ground_obligations(
     hop_grounded = len(grounded)
     return {
         "answerable": answerable,
+        "authoritative": authoritative,
         "grounded_obligations": grounded,
         "uncovered_obligations": uncovered,
         "grounded_entities": [t for g in grounded for t in g.get("matched_terms") or []][:12],
@@ -756,30 +526,80 @@ def ground_obligations(
         "hop_total": hop_total,
         "hop_grounded": hop_grounded,
         "hop_ratio": (hop_grounded / hop_total) if hop_total else 1.0,
-        "reason": "all_obligations_grounded" if answerable else "uncovered_obligations",
+        "reason": (
+            "uncovered_obligations"
+            if not answerable
+            else ("all_obligations_grounded" if authoritative else "no_mandatory_hops")
+        ),
         "source": "obligation_grounding",
         "intent": plan.intent,
     }
 
 
+_BUILD_VERB_RE = re.compile(
+    r"\b(implement|add|create|build|introduce|set ?up|scaffold|write a new)\b", re.IGNORECASE
+)
+
+
+def looks_like_new_feature(query: str, query_class: str, answer: dict[str, Any]) -> bool:
+    """True when the query reads as "build something new" and nothing was
+    actually verified against real evidence.
+    """
+    if query_class not in {"feature", "general"}:
+        return False
+    if not _BUILD_VERB_RE.search(query or ""):
+        return False
+    source = answer.get("source")
+    if source in {"obligation_grounding", "obligation+llm"}:
+        grounded = answer.get("grounded_obligations") or []
+        uncovered = answer.get("uncovered_obligations") or []
+        total = len(grounded) + len(uncovered)
+        return total > 0 and (len(grounded) == 0 or len(uncovered) / total >= 0.5)
+    if source == "heuristic":
+        return not extract_query_literals(query).pin_terms(limit=1)
+    return False
+
+
+_CODE_EXTENSIONS = (
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".go",
+    ".rs",
+    ".java",
+    ".rb",
+    ".php",
+    ".c",
+    ".cpp",
+    ".h",
+    ".cs",
+    ".kt",
+    ".swift",
+    ".scala",
+)
+
+
 def evidence_blob_has_impl(hits: list[dict[str, Any]], pack: dict[str, Any] | None = None) -> bool:
-    paths: list[str] = []
+    entries: list[tuple[str, str]] = []
     for h in hits[:16]:
-        paths.append((h.get("file_path") or "").lower())
+        entries.append(((h.get("file_path") or "").lower(), (h.get("kind") or "").lower()))
     for zone in ("primary_evidence", "definitions"):
         for item in ((pack or {}).get(zone) or []):
-            paths.append((item.get("file_path") or "").lower())
-    impl_needles = (
-        "/backend/",
-        "/packages/",
-        "/src/",
-        "/lib/",
-        "enforcement",
-        "token_service",
-        "policy_service",
-        "evaluator",
-    )
+            entries.append(((item.get("file_path") or "").lower(), (item.get("kind") or "").lower()))
+    impl_needles = ("/backend/", "/packages/", "/src/", "/lib/")
     doc_needles = ("/docs/", "readme", "testing_guide", "/landing/", "/demo", "/demos/")
-    has_impl = any(any(n in p for n in impl_needles) for p in paths if p)
-    only_docs = paths and all(any(n in p for n in doc_needles) or not p for p in paths)
-    return has_impl and not only_docs
+    has_impl = False
+    saw_non_doc = False
+    for path, kind in entries:
+        if not path:
+            continue
+        if any(n in path for n in doc_needles):
+            continue
+        saw_non_doc = True
+        if any(n in path for n in impl_needles):
+            has_impl = True
+        elif path.endswith(_CODE_EXTENSIONS) or kind in {"function", "method", "class", "constant"}:
+            has_impl = True
+    return has_impl and saw_non_doc

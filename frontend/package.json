@@ -4,7 +4,7 @@
   "private": true,
   "description": "Kontxt product app — login, dashboard, projects (marketing is in the web repo)",
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev --turbo",
     "build": "next build",
     "start": "next start",
     "lint": "next lint",

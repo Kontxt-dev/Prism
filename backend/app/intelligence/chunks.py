@@ -45,8 +45,18 @@ def _split_body(body: str, *, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
     while start < len(body):
         end = min(len(body), start + max_chars)
         if end < len(body):
-            # Prefer split on whitespace near the window edge
-            split_at = body.rfind(" ", start + max_chars // 2, end)
+            window = body[start:end]
+            # Prefer AST-ish boundaries (closing braces, blank lines) then whitespace.
+            split_at = -1
+            for token in ("\n}\n", "\n}\r\n", "\n\n", "};\n"):
+                idx = window.rfind(token)
+                if idx > max_chars // 4:
+                    split_at = start + idx + len(token)
+                    break
+            if split_at <= start:
+                split_at = body.rfind("\n", start + max_chars // 2, end)
+            if split_at <= start:
+                split_at = body.rfind(" ", start + max_chars // 2, end)
             if split_at > start:
                 end = split_at
         parts.append(body[start:end].strip())
@@ -80,7 +90,10 @@ def _line_spans_for_parts(
         part_start_line = start_line + body.count("\n", 0, part_start_offset)
         part_end_line = start_line + body.count("\n", 0, part_end_offset)
         spans.append((part_start_line, max(part_start_line, part_end_line)))
-        cursor = max(part_end_offset - OVERLAP_CHARS, part_end_offset)
+        # Advance past the non-overlapping prefix so the next find() starts in the
+        # overlap region of the body (matches _split_body's start = end - OVERLAP).
+        non_overlap = max(len(part) - OVERLAP_CHARS, 1)
+        cursor = part_start_offset + non_overlap
     return spans
 
 

@@ -34,7 +34,7 @@ services:
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/6333' || exit 1"]
+      test: ["CMD-SHELL", "sh -c 'exec 3<>/dev/tcp/localhost/6333' || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -52,7 +52,7 @@ services:
       - -index
       - /data/index
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/6070' || exit 1"]
+      test: ["CMD-SHELL", "sh -c 'exec 3<>/dev/tcp/localhost/6070' || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -102,6 +102,12 @@ services:
       - github_clones:/data/github-clones
       - ./releases/agent:/data/agent-releases:ro
       - .:/workspace:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 40s
     depends_on:
       postgres:
         condition: service_healthy
@@ -119,6 +125,9 @@ services:
       dockerfile: Dockerfile
       target: production
     restart: unless-stopped
+    # Scale for parallel context + embed: docker compose up -d --scale index-worker=2
+    deploy:
+      replicas: 1
     env_file:
       - ./backend/.env
     environment:

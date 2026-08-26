@@ -157,6 +157,7 @@ async def call_tool(
                 "project_id": str(result["project"].id),
                 "project_name": result["project"].name,
                 "confidence": result.get("confidence"),
+                "answerability": result.get("answerability"),
                 "query_class": result.get("query_class"),
                 "warnings": result.get("warnings") or [],
                 "instructions": result.get("instructions"),
@@ -194,6 +195,7 @@ async def call_tool(
                 "symbols": [GPTContextSymbol(**s).model_dump() for s in result["symbols"]],
                 "pack": result.get("pack"),
                 "confidence": result.get("confidence"),
+                "answerability": result.get("answerability"),
             },
         }
 

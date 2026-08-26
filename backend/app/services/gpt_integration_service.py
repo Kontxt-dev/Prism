@@ -129,6 +129,7 @@ class GPTIntegrationService:
             "instructions": assembled.instructions,
             "answerability": assembled.answerability,
             "retrieval_trace": assembled.retrieval_trace,
+            "mode": assembled.mode,
         }
 
     async def complete_session(
