@@ -30,6 +30,7 @@ _TITLE_MAX = 80
 _CHAT_CONTEXT_BLOCK_MAX_CHARS = 9000
 _CHAT_HISTORY_MAX_MESSAGES = 6
 _MAX_TOOL_ROUNDS = 3
+_MAX_CANVAS_HISTORY = 20
 # Keep chat evidence density aligned with MCP/assembler defaults (not a thin top-6).
 _TOOL_SEARCH_LIMIT = 12
 
@@ -131,17 +132,70 @@ _TOOL_SYSTEM_PROMPT = (
     "implementation questions (webhooks, endpoints, handlers)."
 )
 
-_CANVAS_SYSTEM_PROMPT = (
-    "You are Prism's prompt composer. Rewrite the user's draft into a clear, complete, "
-    "evidence-grounded prompt for a coding agent (like Claude Code or Cursor) to execute.\n\n"
-    "OUTPUT CONTRACT (strict):\n"
-    "1. Output ONLY the final composed prompt — no preamble, no meta-commentary, no tool dumps.\n"
-    "2. NEVER paste raw tool call JSON, function arguments, XML tool tags, or search result blobs.\n"
-    "3. Cite files as `path:start-end` when evidence supports them; do not invent paths.\n"
-    "4. Prefer concrete, actionable steps the agent can execute.\n"
-    "5. If evidence is thin, say so plainly inside the prompt rather than guessing.\n"
-    "6. Respect user exclusions (e.g. 'do not use X') — omit excluded demos/paths.\n"
-)
+_TARGET_AGENT_LABELS: dict[str, str] = {
+    "claude_code": "Claude Code",
+    "cursor": "Cursor",
+    "copilot": "GitHub Copilot",
+    "generic": "a coding agent",
+}
+
+_TARGET_AGENT_NOTES: dict[str, str] = {
+    "claude_code": (
+        "Target agent is Claude Code: it can read/search/edit files and run shell commands "
+        "itself. Write the prompt as an imperative task brief, not a tutorial — trust it to "
+        "locate exact lines from the citations rather than pasting full file contents."
+    ),
+    "cursor": (
+        "Target agent is Cursor: it works best from an imperative task brief with precise "
+        "file/line citations it can jump to directly. Avoid narrating how to open files."
+    ),
+    "copilot": (
+        "Target agent is GitHub Copilot: keep the brief self-contained and step-ordered, since "
+        "it has weaker autonomous repo exploration — spell out which files to open in order."
+    ),
+    "generic": (
+        "No specific target agent was named — write a self-contained brief that works for any "
+        "coding agent (does not assume a particular tool's autonomy or file-access style)."
+    ),
+}
+
+
+def _build_canvas_system_prompt(target_agent: str | None) -> str:
+    key = (target_agent or "generic").strip().lower()
+    if key not in _TARGET_AGENT_LABELS:
+        key = "generic"
+    agent_label = _TARGET_AGENT_LABELS[key]
+    agent_note = _TARGET_AGENT_NOTES[key]
+    return (
+        f"You are Prism's prompt composer. Rewrite the user's draft into a clear, complete, "
+        f"evidence-grounded prompt for {agent_label} to execute.\n\n"
+        f"{agent_note}\n\n"
+        "OUTPUT CONTRACT (strict):\n"
+        "1. Output ONLY the final composed prompt — no preamble, no meta-commentary, no tool dumps.\n"
+        "2. NEVER paste raw tool call JSON, function arguments, XML tool tags, or search result blobs.\n"
+        "3. Cite files as `path:start-end` when evidence supports them; do not invent paths.\n"
+        "4. Prefer concrete, actionable steps the agent can execute.\n"
+        "5. Respect user exclusions (e.g. 'do not use X') — omit excluded demos/paths.\n"
+        "6. Complete the full prompt — do not stop mid-sentence or mid-section.\n\n"
+        "STRUCTURE — use these sections, in this order, as markdown headings. Omit a section "
+        "entirely (heading included) if it would be empty or redundant for this request; never "
+        "pad a section just to fill it in:\n"
+        "## Task — one or two sentences stating the goal.\n"
+        "## Context — the relevant evidence from this codebase, cited `path:start-end`, with a "
+        "short verbatim quote per citation. This is what makes the prompt evidence-grounded — "
+        "thin or absent evidence goes in Open Questions instead, not invented here.\n"
+        "## Requirements — the concrete behavior/changes needed, as a list.\n"
+        "## Acceptance Criteria — how to verify the work is done (tests, behaviors, edge cases).\n"
+        "## Files Likely Touched — a bullet list of `path` (or `path:start-end`) the agent will "
+        "probably need to change, drawn only from retrieved evidence.\n"
+        "## Out of Scope — explicit exclusions, either stated by the user or implied by the "
+        "evidence (e.g. adjacent code that looks related but isn't part of this change).\n"
+        "## Open Questions — include ONLY when the draft is ambiguous, underspecified, or the "
+        "retrieved evidence is thin/contradictory. List the specific assumptions you made or "
+        "questions the user should answer before an agent runs with this prompt. Do not guess "
+        "at specifics you're unsure of elsewhere in the prompt — surface the uncertainty here "
+        "instead.\n"
+    )
 
 
 def _strip_tool_markup(text: str) -> str:
@@ -549,8 +603,8 @@ def _validate_canvas_edits(canvas_content: str, edits: list[dict[str, Any]]) -> 
     return None
 
 
-def _status(state: str) -> dict[str, Any]:
-    return {"type": "data-status", "data": {"state": state}, "transient": True}
+def _status(state: str, **extra: Any) -> dict[str, Any]:
+    return {"type": "data-status", "data": {"state": state, **extra}, "transient": True}
 
 
 class _TitleEmitter:
@@ -740,17 +794,27 @@ class ChatService:
             tools.append(_CANVAS_EDIT_TOOL)
             system_prompt = (
                 f"{_TOOL_SYSTEM_PROMPT}\n\nThe user is reviewing this generated prompt (the "
-                f"'canvas'):\n\n{conversation.canvas_content}\n\nTwo kinds of edit requests, "
+                f"'canvas'):\n\n{conversation.canvas_content}\n\nThree kinds of messages, "
                 "handled differently:\n"
-                "1. MECHANICAL — translate, shorten, reformat, fix wording, reorder, or any "
-                "change using text you already have. No search needed: call "
+                "1. MECHANICAL EDIT — translate, shorten, reformat, fix wording, reorder, or "
+                "any change using text you already have. No search needed: call "
                 "propose_canvas_edit directly, quoting the exact text to replace.\n"
-                "2. NEEDS GROUNDING — 'add more context', 'enhance/expand this point', 'why is "
-                "X needed', 'fill in missing details', or anything asking for facts not "
-                "already in the canvas. Call search_codebase FIRST to find the real code/"
-                "usage/callers behind that part, THEN call propose_canvas_edit using what you "
-                "found. Do not invent plausible-sounding detail — an elaboration not grounded "
-                "in retrieved evidence is worse than no elaboration.\n"
+                "2. GROUNDED EDIT REQUEST — 'add more context', 'enhance/expand this point', "
+                "'fill in missing details', or anything explicitly asking you to change the "
+                "canvas using facts not already in it. Call search_codebase FIRST to find the "
+                "real code/usage/callers behind that part, THEN call propose_canvas_edit using "
+                "what you found. Do not invent plausible-sounding detail — an elaboration not "
+                "grounded in retrieved evidence is worse than no elaboration.\n"
+                "3. PLAIN QUESTION — the user just asks something ('what's the pattern for X', "
+                "'why is Y needed'), with no explicit edit instruction. Search and answer it "
+                "normally in chat. BUT: if your answer resolves — fully or partially — an item "
+                "listed under the canvas's '## Open Questions' section (or fills a gap the "
+                "canvas flagged elsewhere as unspecified/assumed), you MUST ALSO call "
+                "propose_canvas_edit in that same turn to fold the resolved answer into the "
+                "canvas (e.g. replacing the relevant Open Questions bullet, or removing it if "
+                "nothing about it remains open) — do not leave the canvas stating a question is "
+                "open once you and the user both know the answer. A plain question that doesn't "
+                "touch anything the canvas flagged as open or missing needs no edit.\n"
                 "If several spots need changing, include all of them as separate entries in "
                 "one propose_canvas_edit call instead of calling it multiple times. The user "
                 "must approve before anything applies."
@@ -1184,6 +1248,19 @@ class ChatService:
                                     tool_result = (
                                         context_block or "No relevant evidence found in the codebase."
                                     )
+                                    if (
+                                        conversation.mode == "enhance"
+                                        and conversation.canvas_content
+                                        and "## Open Questions" in conversation.canvas_content
+                                    ):
+                                        tool_result += (
+                                            "\n\n[Reminder: the canvas has an '## Open Questions' "
+                                            "section. If the evidence above answers or narrows any "
+                                            "item listed there, you MUST call propose_canvas_edit "
+                                            "now — in this same round, before replying in chat — to "
+                                            "fold the answer into the canvas (replace or remove that "
+                                            "bullet). Do not leave a resolved question marked open.]"
+                                        )
                                     context_data = _merge_retrieved_context(context_data, round_context)
 
                                     symbols = round_context.get("symbols") or []
@@ -1507,7 +1584,12 @@ class ChatService:
         yield {"type": "finish"}
 
     async def generate_canvas(
-        self, user_id: UUID, conversation_id: UUID, draft_text: str
+        self,
+        user_id: UUID,
+        conversation_id: UUID,
+        draft_text: str,
+        *,
+        target_agent: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         conversation = await self._require_conversation(user_id, conversation_id)
         if conversation.mode != "enhance":
@@ -1515,6 +1597,14 @@ class ChatService:
         project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
         if project is None:
             raise NotFoundError("Project", str(conversation.project_id))
+
+        pins, cleaned_draft = extract_pins(draft_text)
+        if pins:
+            conversation.pinned_work_keys = {
+                "pins": [{"type": p.type, "value": p.value, "display": p.display} for p in pins]
+            }
+            await self._conversations.touch(conversation)
+            draft_text = cleaned_draft or draft_text
 
         await self._messages.add(
             ChatMessage(conversation_id=conversation_id, role="user", content=draft_text)
@@ -1557,13 +1647,21 @@ class ChatService:
                 )
                 context_data = assembled.to_retrieved_context()
                 context_data["project_name"] = project.name
+                yield _status("grounding", sources=len(context_data.get("symbols") or []))
+                await asyncio.sleep(0)
                 context_block = format_context_block(context_data)
+                if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
+                    context_block = (
+                        context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
+                        + "\n... (truncated)\n[/Prism context]"
+                    )
+                canvas_system_prompt = _build_canvas_system_prompt(target_agent)
                 system_prompt = (
-                    f"{_CANVAS_SYSTEM_PROMPT}\n{context_block}"
+                    f"{canvas_system_prompt}\n{context_block}"
                     if context_block
-                    else _CANVAS_SYSTEM_PROMPT
+                    else canvas_system_prompt
                 )
-                canvas_messages = [
+                canvas_messages: list[dict[str, Any]] = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": draft_text},
                 ]
@@ -1578,10 +1676,30 @@ class ChatService:
                 await asyncio.sleep(0)
                 yield {"type": "text-start", "id": message_id}
                 await asyncio.sleep(0)
-                async for delta in gateway.stream_chat(canvas_messages):
+                stream_meta: dict[str, Any] = {}
+                async for delta in gateway.stream_chat(canvas_messages, meta=stream_meta):
                     full_text_parts.append(delta)
                     yield {"type": "text-delta", "id": message_id, "delta": delta}
                     await asyncio.sleep(0)
+
+                # One continuation pass if the model was cut off mid-section — keeps
+                # a truncated canvas from being saved and shown as final.
+                full_so_far = "".join(full_text_parts)
+                if stream_meta.get("finish_reason") == "length" or looks_truncated(full_so_far):
+                    yield _status("continuing")
+                    await asyncio.sleep(0)
+                    continuation_messages = canvas_messages + [
+                        {"role": "assistant", "content": full_so_far},
+                        {"role": "user", "content": _CONTINUE_ANSWER_PROMPT},
+                    ]
+                    try:
+                        async for delta in gateway.stream_chat(continuation_messages):
+                            full_text_parts.append(delta)
+                            yield {"type": "text-delta", "id": message_id, "delta": delta}
+                            await asyncio.sleep(0)
+                    except Exception as cont_exc:
+                        logger.warning("chat.canvas_continue_failed", error=str(cont_exc))
+
                 yield {"type": "text-end", "id": message_id}
                 await asyncio.sleep(0)
                 yield {"type": "finish-step"}
@@ -1642,9 +1760,57 @@ class ChatService:
         yield {"type": "finish"}
 
     async def update_canvas(
-        self, user_id: UUID, conversation_id: UUID, content: str
+        self,
+        user_id: UUID,
+        conversation_id: UUID,
+        content: str,
+        *,
+        checkpoint: bool = False,
+        label: str | None = None,
     ) -> ChatConversation:
         conversation = await self._require_conversation(user_id, conversation_id)
         if conversation.mode != "enhance":
             raise ValidationError("Only 'enhance' conversations have a canvas")
+        if checkpoint and conversation.canvas_content and conversation.canvas_content != content:
+            history = list(conversation.canvas_history or [])
+            history.append(
+                {
+                    "id": uuid.uuid4().hex,
+                    "content": conversation.canvas_content,
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "label": label,
+                }
+            )
+            conversation.canvas_history = history[-_MAX_CANVAS_HISTORY:]
         return await self._conversations.update_canvas_content(conversation, content)
+
+    async def list_canvas_revisions(
+        self, user_id: UUID, conversation_id: UUID
+    ) -> list[dict[str, Any]]:
+        conversation = await self._require_conversation(user_id, conversation_id)
+        if conversation.mode != "enhance":
+            raise ValidationError("Only 'enhance' conversations have a canvas")
+        return list(conversation.canvas_history or [])
+
+    async def restore_canvas_revision(
+        self, user_id: UUID, conversation_id: UUID, revision_id: str
+    ) -> ChatConversation:
+        conversation = await self._require_conversation(user_id, conversation_id)
+        if conversation.mode != "enhance":
+            raise ValidationError("Only 'enhance' conversations have a canvas")
+        history = list(conversation.canvas_history or [])
+        idx = next((i for i, entry in enumerate(history) if entry.get("id") == revision_id), None)
+        if idx is None:
+            raise NotFoundError("CanvasRevision", revision_id)
+        entry = history.pop(idx)
+        if conversation.canvas_content:
+            history.append(
+                {
+                    "id": uuid.uuid4().hex,
+                    "content": conversation.canvas_content,
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "label": "Before restore",
+                }
+            )
+        conversation.canvas_history = history[-_MAX_CANVAS_HISTORY:]
+        return await self._conversations.update_canvas_content(conversation, entry["content"])
