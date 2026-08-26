@@ -25,23 +25,6 @@ def _openrouter_headers(api_key: str) -> dict[str, str]:
     }
 
 
-_MAX_COMPLETION_TOKENS_MODEL_RE = re.compile(r"^(gpt-5|o1|o3|o4)(\D|$)")
-
-
-def _needs_max_completion_tokens(model: str) -> bool:
-    """GPT-5 and o-series "reasoning" models reject `max_tokens` — the API requires
-    `max_completion_tokens` instead. Older models (gpt-4o, gpt-4.1, ...) still need
-    `max_tokens`, so this has to be picked per request rather than hardcoded."""
-    name = (model or "").strip().lower()
-    name = name.rsplit("/", 1)[-1]  # strip OpenRouter-style "openai/gpt-5-mini" prefixes
-    return bool(_MAX_COMPLETION_TOKENS_MODEL_RE.match(name))
-
-
-def _set_token_limit(payload: dict[str, Any], model: str, max_tokens: int) -> None:
-    key = "max_completion_tokens" if _needs_max_completion_tokens(model) else "max_tokens"
-    payload[key] = max_tokens
-
-
 @dataclass
 class LlmRateState:
     tokens: float
@@ -199,9 +182,9 @@ class LLMGateway:
         payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
             "temperature": 0.1,
         }
-        _set_token_limit(payload, model, max_tokens)
         if response_format is not None:
             payload["response_format"] = response_format
 
@@ -570,10 +553,10 @@ class LLMGateway:
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
+                "max_tokens": max_tokens,
                 "temperature": temperature,
                 "stream": True,
             }
-            _set_token_limit(payload, model, max_tokens)
             yielded_any = False
             finish_reason: str | None = None
             chars = 0
@@ -677,11 +660,11 @@ class LLMGateway:
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
+                "max_tokens": max_tokens,
                 "temperature": temperature,
                 "tools": tools,
                 "tool_choice": tool_choice,
             }
-            _set_token_limit(payload, model, max_tokens)
             resp = None
             for attempt in range(settings.llm_retry_max):
                 try:
