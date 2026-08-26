@@ -18,18 +18,32 @@ const ENHANCE_SUGGESTIONS = [
   "Write tests for…",
 ];
 
+export const TARGET_AGENT_OPTIONS = [
+  { value: "generic", label: "Any agent" },
+  { value: "claude_code", label: "Claude Code" },
+  { value: "cursor", label: "Cursor" },
+  { value: "copilot", label: "Copilot" },
+] as const;
+
+export type TargetAgent = (typeof TARGET_AGENT_OPTIONS)[number]["value"];
+
 export function NewChatComposer({
   projectName,
   onStart,
   variant = "chat",
   error,
   textareaRef,
+  targetAgent,
+  onTargetAgentChange,
 }: {
   projectName?: string;
   onStart: (text: string) => void;
   variant?: "chat" | "enhance";
   error?: string | null;
   textareaRef?: Ref<HTMLTextAreaElement>;
+  /** enhance variant only: which coding agent the composed prompt should target. */
+  targetAgent?: TargetAgent;
+  onTargetAgentChange?: (agent: TargetAgent) => void;
 }) {
   const [value, setValue] = useState("");
   const localRef = useRef<HTMLTextAreaElement>(null);
@@ -99,6 +113,27 @@ export function NewChatComposer({
         {error && (
           <div className="w-full max-w-md rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
             {error}
+          </div>
+        )}
+
+        {isEnhance && onTargetAgentChange && (
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            <span className="text-[11px] text-ink-faint">Target:</span>
+            {TARGET_AGENT_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => onTargetAgentChange(opt.value)}
+                className={cn(
+                  "rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition",
+                  (targetAgent ?? "generic") === opt.value
+                    ? "border-brand/30 bg-brand-soft text-brand"
+                    : "border-line bg-surface/80 text-ink-muted hover:border-brand/20 hover:text-ink",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
         )}
 

@@ -4,13 +4,16 @@ import { ChevronDown, ChevronUp, MessageSquareText } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatPanel } from "@/components/chat/chat-panel";
 import { CanvasPane, type CanvasPaneHandle } from "@/components/chat/canvas-pane";
-import { NewChatComposer } from "@/components/chat/new-chat-composer";
+import { NewChatComposer, TARGET_AGENT_OPTIONS, type TargetAgent } from "@/components/chat/new-chat-composer";
 import {
   chatApiUrl,
   createChatConversation,
   formatApiError,
   getApiBaseUrl,
+  listCanvasRevisions,
+  restoreCanvasRevision,
   updateCanvasContent,
+  type CanvasRevision,
   type ChatConversationDetail,
 } from "@/lib/api";
 import { parseAiSdkStream } from "@/lib/ai-sdk-stream";
@@ -18,6 +21,7 @@ import { parseAiSdkStream } from "@/lib/ai-sdk-stream";
 type Phase = "idle" | "generating" | "ready";
 
 const AUTO_APPLY_STORAGE_KEY = "prism_enhance_auto_apply";
+const TARGET_AGENT_STORAGE_KEY = "prism_enhance_target_agent";
 
 export function EnhancePanel({
   accessToken,
@@ -42,18 +46,33 @@ export function EnhancePanel({
   const [error, setError] = useState<string | null>(null);
   const [quoted, setQuoted] = useState<string | null>(null);
   const [statusState, setStatusState] = useState<string | null>(null);
+  const [sourcesFound, setSourcesFound] = useState<number | null>(null);
   const [autoApply, setAutoApply] = useState(false);
   const [originalRequest, setOriginalRequest] = useState<string | null>(
     initialConversation?.messages?.[0]?.content ?? null,
   );
   const [showOriginalRequest, setShowOriginalRequest] = useState(false);
+  const [targetAgent, setTargetAgent] = useState<TargetAgent>("generic");
+  const [revisions, setRevisions] = useState<CanvasRevision[]>([]);
+  const [revisionsLoading, setRevisionsLoading] = useState(false);
   const canvasRef = useRef<CanvasPaneHandle>(null);
   const draftInputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     setAutoApply(window.localStorage.getItem(AUTO_APPLY_STORAGE_KEY) === "1");
+    const savedAgent = window.localStorage.getItem(TARGET_AGENT_STORAGE_KEY);
+    if (savedAgent && TARGET_AGENT_OPTIONS.some((o) => o.value === savedAgent)) {
+      setTargetAgent(savedAgent as TargetAgent);
+    }
   }, []);
+
+  const handleTargetAgentChange = (agent: TargetAgent) => {
+    setTargetAgent(agent);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(TARGET_AGENT_STORAGE_KEY, agent);
+    }
+  };
 
   const toggleAutoApply = () => {
     setAutoApply((prev) => {
@@ -80,6 +99,8 @@ export function EnhancePanel({
       setCanvasText("");
       setOriginalRequest(draftText);
       setShowOriginalRequest(false);
+      setRevisions([]);
+      setSourcesFound(null);
 
       try {
         let convId = conversationId;
@@ -101,7 +122,7 @@ export function EnhancePanel({
         const res = await fetch(chatApiUrl(`/conversations/${convId}/canvas/generate`), {
           method: "POST",
           headers,
-          body: JSON.stringify({ draft_text: draftText }),
+          body: JSON.stringify({ draft_text: draftText, target_agent: targetAgent }),
         });
 
         let accumulated = "";
@@ -111,7 +132,12 @@ export function EnhancePanel({
             accumulated += delta;
             setCanvasText(accumulated);
           },
-          onStatus: (state) => setStatusState(state),
+          onStatus: (state, data) => {
+            setStatusState(state);
+            if (state === "grounding" && typeof data?.sources === "number") {
+              setSourcesFound(data.sources);
+            }
+          },
           onTitle: (title) => onTitleUpdate?.(convId, title),
           onError: (message) => {
             streamError = message;
@@ -128,14 +154,44 @@ export function EnhancePanel({
         setStatusState(null);
       }
     },
-    [accessToken, projectId, conversationId, onEnhanced, onTitleUpdate],
+    [accessToken, projectId, conversationId, onEnhanced, onTitleUpdate, targetAgent],
   );
 
   const handleSaveCanvas = useCallback(
-    (content: string) => {
+    (content: string, opts?: { checkpoint?: boolean; label?: string }) => {
       setCanvasText(content);
       if (!conversationId) return;
-      void updateCanvasContent(accessToken, conversationId, content).catch(() => {});
+      void updateCanvasContent(accessToken, conversationId, content, opts).catch(() => {});
+    },
+    [accessToken, conversationId],
+  );
+
+  const handleRequestRevisions = useCallback(async () => {
+    if (!conversationId) return;
+    setRevisionsLoading(true);
+    try {
+      const list = await listCanvasRevisions(accessToken, conversationId);
+      setRevisions(list);
+    } catch {
+      // Leave the previous list in place; the dropdown just shows what it has.
+    } finally {
+      setRevisionsLoading(false);
+    }
+  }, [accessToken, conversationId]);
+
+  const handleRestoreRevision = useCallback(
+    async (revisionId: string) => {
+      if (!conversationId) return;
+      try {
+        const conversation = await restoreCanvasRevision(accessToken, conversationId, revisionId);
+        const restored = conversation.canvas_content ?? "";
+        setCanvasText(restored);
+        canvasRef.current?.setContent(restored);
+        const list = await listCanvasRevisions(accessToken, conversationId);
+        setRevisions(list);
+      } catch (err) {
+        setError(formatApiError(err, "Failed to restore that version"));
+      }
     },
     [accessToken, conversationId],
   );
@@ -147,6 +203,8 @@ export function EnhancePanel({
         projectName={projectName}
         error={error}
         textareaRef={draftInputRef}
+        targetAgent={targetAgent}
+        onTargetAgentChange={handleTargetAgentChange}
         onStart={(text) => void generate(text)}
       />
     );
@@ -172,6 +230,11 @@ export function EnhancePanel({
               autoApply={autoApply}
               onToggleAutoApply={toggleAutoApply}
               statusState={statusState}
+              sourcesFound={sourcesFound}
+              revisions={revisions}
+              revisionsLoading={revisionsLoading}
+              onRequestRevisions={handleRequestRevisions}
+              onRestoreRevision={handleRestoreRevision}
             />
           </div>
         </div>
