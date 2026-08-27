@@ -11,6 +11,19 @@ from app.intelligence.query_classify import QueryClass, QueryClassification
 from app.intelligence.query_literals import extract_query_literals
 
 
+def candidate_key(row: dict[str, Any], index: int | None = None) -> str:
+    """Stable identity for a retrieval hit across rerank round-trips.
+
+    ``index`` must be supplied consistently by every caller in the same
+    round-trip; rows with no hit_id/symbol_id/chunk_id would otherwise collapse
+    onto one key and be deduplicated away.
+    """
+    ident = row.get("hit_id") or row.get("symbol_id") or row.get("chunk_id")
+    if ident:
+        return str(ident)
+    return f"__idx__{index}" if index is not None else f"__obj__{id(row)}"
+
+
 def weighted_rrf_merge(
     channels: dict[str, list[dict[str, Any]]],
     *,
@@ -66,6 +79,75 @@ def weighted_rrf_merge(
         }
         hit["channel_ranks"] = dict(channel_ranks.get(sid) or {})
         out.append(hit)
+    return out
+
+
+def adaptive_channel_weights(
+    query: str,
+    base_weights: dict[str, float],
+    corpus_idf: dict[str, float] | None,
+    *,
+    high_idf: float = 3.0,
+    low_idf: float = 2.0,
+) -> dict[str, float]:
+    """Query-adaptive RRF multipliers: sparse for rare terms, dense for common."""
+    from app.intelligence.idf_stats import idf_weight
+
+    tokens = [
+        t.lower()
+        for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]+", query or "")
+        if len(t) > 1
+    ]
+    if not tokens:
+        return dict(base_weights)
+
+    mean_idf = sum(idf_weight(t, corpus_idf, n_docs_fallback=100) for t in tokens) / len(
+        tokens
+    )
+
+    if mean_idf > high_idf:
+        multipliers = {
+            "exact": 1.25,
+            "exact_code": 1.3,
+            "zoekt": 1.25,
+            "sparse": 1.2,
+            "bm25": 1.2,
+            "lexical": 1.1,
+            "dense": 0.92,
+            "graph": 1.0,
+            "map": 0.95,
+            "path": 1.05,
+        }
+    elif mean_idf < low_idf:
+        multipliers = {
+            "exact": 1.05,
+            "exact_code": 0.95,
+            "zoekt": 0.95,
+            "sparse": 0.92,
+            "bm25": 0.92,
+            "lexical": 0.95,
+            "dense": 1.2,
+            "graph": 1.05,
+            "map": 1.15,
+            "path": 1.0,
+        }
+    else:
+        multipliers = {
+            "exact": 1.1,
+            "exact_code": 1.05,
+            "zoekt": 1.05,
+            "sparse": 1.0,
+            "bm25": 1.0,
+            "lexical": 1.0,
+            "dense": 1.0,
+            "graph": 1.0,
+            "map": 1.05,
+            "path": 1.0,
+        }
+
+    out: dict[str, float] = {}
+    for channel, weight in base_weights.items():
+        out[channel] = float(weight) * multipliers.get(channel, 1.0)
     return out
 
 
@@ -180,6 +262,39 @@ def _role_features(path: str, kind: str, name: str, query_idents: set[str]) -> d
         "is_constant": 1.0 if k == "constant" else 0.0,
         "name_only_usage": name_only_usage,
     }
+
+
+def _code_role_boost(
+    name: str,
+    kind: str,
+    file_path: str,
+    *,
+    query_class: str,
+) -> float:
+    """Boost shared activities/workflows; demote generic worker runners."""
+    if query_class not in {
+        "behavioral",
+        "multi_hop",
+        "feature",
+        "architecture",
+        "general",
+    }:
+        return 0.0
+
+    p = (file_path or "").replace("\\", "/").lower()
+    n = (name or "").lower()
+    k = (kind or "").lower()
+
+    boost = 0.0
+    if any(x in p for x in ("/shared/", "shared_activities", "/workflows/", "/activities/")):
+        if k in {"function", "method", "class", "activity"} and not n.startswith("run_"):
+            boost += 0.22
+    if n.endswith("_activity") or n.endswith("_workflow"):
+        boost += 0.12
+    if n.startswith("run_") or "worker" in n or "runner" in n:
+        if "/worker" in p or "/runners/" in p or n.startswith("run_"):
+            boost -= 0.15
+    return boost
 
 
 def feature_rerank(
@@ -324,8 +439,6 @@ def feature_rerank(
                         )
                     ):
                         doc_penalty = max(doc_penalty, 0.9)
-                if "stripe_block_demo" in path or "stripe_demo" in path:
-                    doc_penalty = max(doc_penalty, 0.85)
                 # Extra penalty when the hit is markdown/docs without an impl kind.
                 if path.endswith(".md") or "/docs/" in path:
                     doc_penalty = max(doc_penalty, 0.7)
@@ -347,6 +460,13 @@ def feature_rerank(
             - 0.10 * roles["is_test"]
             - 0.25 * roles["name_only_usage"]
         )
+        code_role = _code_role_boost(
+            name,
+            kind,
+            path,
+            query_class=classification.query_class.value,
+        )
+        role_boost += code_role
 
         pin_bonus = 0.35 if "literal_pin" in (row.get("match_channels") or []) else 0.0
         channel_bonus = 0.03 * len(row.get("match_channels") or [])
@@ -370,6 +490,7 @@ def feature_rerank(
             "path_boost": path_boost,
             "literal_cooccur": literal_cooccur,
             "role_boost": round(role_boost, 3),
+            "code_role_boost": round(code_role, 3),
             **{k: v for k, v in roles.items()},
         }
         reranked.append(hit)

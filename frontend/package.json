@@ -4,7 +4,7 @@
   "private": true,
   "description": "Kontxt product app — login, dashboard, projects (marketing is in the web repo)",
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev --turbo",
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
@@ -25,6 +25,7 @@
     "geist": "^1.7.2",
     "lucide-react": "^1.21.0",
     "next": "^14.2.0",
+    "ogl": "^1.0.11",
     "react": "^18.3.0",
     "react-dom": "^18.3.0",
     "streamdown": "^2.5.0",

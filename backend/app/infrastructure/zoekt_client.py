@@ -62,6 +62,33 @@ class ZoektClient:
                     return matches
         return matches
 
+    async def search_literals(
+        self,
+        terms: list[str],
+        *,
+        limit: int = 20,
+        repo_filter: str | None = None,
+    ) -> list[ZoektMatch]:
+        """Search multiple exact/literal terms and merge unique matches."""
+        from app.intelligence.query_literals import zoekt_literal_query
+
+        merged: list[ZoektMatch] = []
+        seen: set[tuple[str, int]] = set()
+        per_term = max(3, limit // max(1, len(terms)))
+        for term in terms:
+            zq = zoekt_literal_query(term)
+            if not zq:
+                continue
+            for match in await self.search(zq, limit=per_term, repo_filter=repo_filter):
+                key = (match.file_path, match.line)
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(match)
+                if len(merged) >= limit:
+                    return merged
+        return merged
+
 
 def _decode_zoekt_bytes(value: object) -> str | None:
     """Decode Zoekt JSON byte fields (often base64) into UTF-8 text."""
@@ -132,33 +159,6 @@ def _parse_file_match(file_match: object) -> list[ZoektMatch]:
         )
     return out
 
-    async def search_literals(
-        self,
-        terms: list[str],
-        *,
-        limit: int = 20,
-        repo_filter: str | None = None,
-    ) -> list[ZoektMatch]:
-        """Search multiple exact/literal terms and merge unique matches."""
-        from app.intelligence.query_literals import zoekt_literal_query
-
-        merged: list[ZoektMatch] = []
-        seen: set[tuple[str, int]] = set()
-        per_term = max(3, limit // max(1, len(terms)))
-        for term in terms:
-            zq = zoekt_literal_query(term)
-            if not zq:
-                continue
-            for match in await self.search(zq, limit=per_term, repo_filter=repo_filter):
-                key = (match.file_path, match.line)
-                if key in seen:
-                    continue
-                seen.add(key)
-                merged.append(match)
-                if len(merged) >= limit:
-                    return merged
-        return merged
-
 
 _zoekt_client: ZoektClient | None = None
 
@@ -178,7 +178,10 @@ async def zoekt_healthcheck() -> bool:
         return False
     try:
         async with httpx.AsyncClient(base_url=client._base_url, timeout=client._timeout) as http_client:
-            resp = await http_client.get("/api/search")
+            resp = await http_client.post(
+                "/api/search",
+                json={"Q": "healthcheck", "Opts": {"NumContextLines": 0, "ChunkMatches": False}},
+            )
             return resp.status_code < 500
     except httpx.HTTPError:
         return False

@@ -26,8 +26,21 @@ interface RetrievedContext {
   retrieval_strategy?: string;
   query_class?: string | null;
   warnings?: string[];
-  answerability?: { answerable?: boolean };
+  answerability?: { answerable?: boolean; reason?: string; llm_reason?: string };
   contradictions?: string[];
+  verification?: {
+    ok?: boolean;
+    abstain?: boolean;
+    status?: string;
+    confidence?: number;
+    missing_obligations?: string[];
+    unsupported_claims?: string[];
+    citation_precision?: number;
+    obligation_coverage?: { coverage_ratio?: number; complete?: boolean };
+    finish_reason?: string | null;
+    continued?: boolean;
+    chars?: number;
+  };
 }
 
 function toUIMessages(records: ChatMessageRecord[]): UIMessage[] {
@@ -301,27 +314,45 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
   const workItems = context.work_items ?? [];
   const confidence = context.confidence ?? 0;
   const breakdown = context.confidence_breakdown;
-  const answerable = context.answerability?.answerable !== false;
+  const ansReason = context.answerability?.reason || context.answerability?.llm_reason || "";
+  const timeoutDegraded = /judge_timeout_degraded|llm_timeout_heuristic_fallback|llm_empty_heuristic_fallback/.test(
+    ansReason,
+  );
+  const answerable = context.answerability?.answerable !== false || timeoutDegraded;
   const warningHeavy = warnings.some((w) =>
-    /incomplete|no retrieval|insufficient|do not invent|skewed toward|little or no source/i.test(w),
+    /incomplete|no retrieval|insufficient|do not invent|skewed toward|little or no source/i.test(w)
+    && !/judge_timeout_degraded|evidence-strength heuristic/i.test(w),
   );
   const codeEmpty = symbols.length === 0 && definitions.length === 0;
   const workOnly = codeEmpty && workItems.length > 0;
 
-  if (!symbols.length && !definitions.length && !warnings.length && !workItems.length) return null;
+  const verification = context.verification;
+  const verifiedAbstain = verification?.abstain === true || verification?.status === "insufficient_evidence";
+  const verifiedComplete = verification?.status === "verified_complete";
+  const incompleteGeneration = verification?.status === "incomplete_generation";
+
+  if (!symbols.length && !definitions.length && !warnings.length && !workItems.length && !verification) return null;
 
   // Cap display confidence when evidence is thin or contradicted by warnings.
-  let displayConfidence = confidence;
-  if (!answerable || warningHeavy) displayConfidence = Math.min(displayConfidence, 0.45);
+  let displayConfidence = typeof verification?.confidence === "number" ? verification.confidence : confidence;
+  if ((!answerable && !timeoutDegraded) || (warningHeavy && !timeoutDegraded) || verifiedAbstain) {
+    displayConfidence = Math.min(displayConfidence, 0.45);
+  }
   if (workOnly) displayConfidence = Math.min(displayConfidence, 0.55);
   if (codeEmpty && !workItems.length) displayConfidence = Math.min(displayConfidence, 0.4);
+  if (verifiedComplete) displayConfidence = Math.max(displayConfidence, confidence);
+  if (incompleteGeneration) displayConfidence = Math.min(displayConfidence, 0.55);
 
   const confidenceBadge =
-    displayConfidence >= 0.8
-      ? { label: "high", className: "bg-green-500/10 text-green-700 border-green-200" }
-      : displayConfidence >= 0.5
-        ? { label: "medium", className: "bg-yellow-500/10 text-yellow-700 border-yellow-200" }
-        : { label: "low — verify", className: "bg-red-500/10 text-red-700 border-red-200" };
+    verifiedAbstain
+      ? { label: "abstained", className: "bg-red-500/10 text-red-700 border-red-200" }
+      : incompleteGeneration
+        ? { label: "incomplete", className: "bg-yellow-500/10 text-yellow-700 border-yellow-200" }
+      : displayConfidence >= 0.8
+        ? { label: "verified", className: "bg-green-500/10 text-green-700 border-green-200" }
+        : displayConfidence >= 0.5
+          ? { label: "partial", className: "bg-yellow-500/10 text-yellow-700 border-yellow-200" }
+          : { label: "low — verify", className: "bg-red-500/10 text-red-700 border-red-200" };
 
   const sourceCount = symbols.length + workItems.length;
 
@@ -339,8 +370,11 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
               {confidenceBadge.label}
             </span>
           )}
-          {context.answerability?.answerable === false && (
+          {context.answerability?.answerable === false && !timeoutDegraded && (
             <span className="badge-muted text-[10px]">insufficient</span>
+          )}
+          {timeoutDegraded && (
+            <span className="badge-muted text-[10px]">judge degraded</span>
           )}
         </span>
         {open ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -439,6 +473,22 @@ function CitationsPanel({ context }: { context: RetrievedContext }) {
                   </>
                 )}
                 {context.work_source && <div>Work source: {context.work_source}</div>}
+                {verification && (
+                  <>
+                    <div>Verify status: {verification.status || (verification.abstain ? "abstain" : "ok")}</div>
+                    {typeof verification.citation_precision === "number" && (
+                      <div>Citation precision: {verification.citation_precision.toFixed(2)}</div>
+                    )}
+                    {typeof verification.obligation_coverage?.coverage_ratio === "number" && (
+                      <div>
+                        Obligation coverage: {verification.obligation_coverage.coverage_ratio.toFixed(2)}
+                      </div>
+                    )}
+                    {(verification.missing_obligations || []).length > 0 && (
+                      <div>Missing: {(verification.missing_obligations || []).slice(0, 4).join(", ")}</div>
+                    )}
+                  </>
+                )}
               </div>
             )}
 
@@ -491,6 +541,7 @@ export function ChatPanel({
   initialDraft,
   onDraftConsumed,
   onFirstMessage,
+  onTitleUpdate,
   prefillText,
   onPrefillConsumed,
   emptyStateTitle,
@@ -505,6 +556,7 @@ export function ChatPanel({
   initialDraft?: string | null;
   onDraftConsumed?: () => void;
   onFirstMessage?: () => void;
+  onTitleUpdate?: (title: string) => void;
   /** Inserted into the composer without sending — e.g. a quoted canvas selection. */
   prefillText?: string | null;
   onPrefillConsumed?: () => void;
@@ -534,11 +586,21 @@ export function ChatPanel({
 
   const [statusState, setStatusState] = useState<"thinking" | "searching" | null>(null);
 
+  const onTitleUpdateRef = useRef(onTitleUpdate);
+  useEffect(() => {
+    onTitleUpdateRef.current = onTitleUpdate;
+  }, [onTitleUpdate]);
+
   const { messages, sendMessage, status, error } = useChat({
     id: conversationId,
     transport,
     messages: toUIMessages(initialMessages),
     onData: (dataPart) => {
+      if (dataPart.type === "data-title") {
+        const title = (dataPart.data as { title?: string })?.title;
+        if (title) onTitleUpdateRef.current?.(title);
+        return;
+      }
       if (dataPart.type !== "data-status") return;
       const state = (dataPart.data as { state?: string })?.state;
       setStatusState(state === "thinking" || state === "searching" ? state : null);
@@ -580,7 +642,7 @@ export function ChatPanel({
   const pins = pinnedWorkKeys?.pins ?? [];
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <Conversation>
         <PinsBar pins={pins} />
         <ConversationContent className="mx-auto w-full max-w-5xl">
@@ -633,16 +695,13 @@ export function ChatPanel({
         <ConversationScrollButton />
       </Conversation>
 
-      <div className="shrink-0 border-t border-line px-6 py-4">
-        <PromptInput
-          onSubmit={submit}
-          className="mx-auto max-w-4xl"
-        >
+      <div className="shrink-0 border-t border-line bg-surface/60 px-5 py-4">
+        <PromptInput onSubmit={submit} className="composer-shell mx-auto max-w-4xl gap-2 p-2">
           <PromptInputTextarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Message this project…"
-            className="min-h-[52px]"
+            className="min-h-[52px] border-0 bg-transparent shadow-none focus:shadow-none"
             disabled={busy}
           />
           <PromptInputSubmit status={status} disabled={busy || !input.trim()} />

@@ -9,6 +9,7 @@ from app.config import settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_db, init_db
 from app.index.enrichment_queue import (
+    ENRICH_CHUNK_CONTEXT_QUEUE,
     ENRICH_CHUNK_QUEUE,
     ENRICH_GRAPH_QUEUE,
     ENRICH_QUEUE,
@@ -24,31 +25,34 @@ logger = get_logger(__name__)
 
 
 def _queues_for_worker(worker_index: int, concurrency: int) -> list[str]:
+    legacy = settings.enrichment_legacy_sequential_enabled
+    drain_queue = [ENRICH_QUEUE] if legacy else []
     if concurrency <= 1:
         return [
+            ENRICH_CHUNK_CONTEXT_QUEUE,
             ENRICH_SYMBOL_QUEUE,
             ENRICH_CHUNK_QUEUE,
             ENRICH_SUMMARY_QUEUE,
             ENRICH_GRAPH_QUEUE,
-            ENRICH_QUEUE,
+            *drain_queue,
         ]
     if concurrency == 2:
         return (
-            [ENRICH_SYMBOL_QUEUE, ENRICH_SUMMARY_QUEUE, ENRICH_QUEUE]
+            [ENRICH_CHUNK_CONTEXT_QUEUE, ENRICH_SUMMARY_QUEUE, *drain_queue]
             if worker_index == 0
-            else [ENRICH_CHUNK_QUEUE, ENRICH_GRAPH_QUEUE]
+            else [ENRICH_CHUNK_QUEUE, ENRICH_SYMBOL_QUEUE, ENRICH_GRAPH_QUEUE]
         )
     if concurrency == 3:
         groups = [
-            [ENRICH_SYMBOL_QUEUE, ENRICH_QUEUE],
+            [ENRICH_CHUNK_CONTEXT_QUEUE, *drain_queue],
             [ENRICH_CHUNK_QUEUE],
-            [ENRICH_SUMMARY_QUEUE, ENRICH_GRAPH_QUEUE],
+            [ENRICH_SUMMARY_QUEUE, ENRICH_SYMBOL_QUEUE, ENRICH_GRAPH_QUEUE],
         ]
         return groups[worker_index]
     groups = [
-        [ENRICH_SYMBOL_QUEUE, ENRICH_QUEUE],
+        [ENRICH_CHUNK_CONTEXT_QUEUE, ENRICH_SUMMARY_QUEUE, *drain_queue],
         [ENRICH_CHUNK_QUEUE],
-        [ENRICH_SUMMARY_QUEUE],
+        [ENRICH_SYMBOL_QUEUE],
         [ENRICH_GRAPH_QUEUE],
     ]
     return groups[worker_index % len(groups)]

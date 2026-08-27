@@ -11,8 +11,8 @@ from app.core.logging import get_logger
 from app.db.models.project_binding import ProjectBinding
 from app.db.models.work_entity import WorkEntity
 from app.intelligence.dependencies import get_intelligence_store
-from app.intelligence.embedder import embed_texts_async
-from app.infrastructure.qdrant_client import get_vector_store
+from app.intelligence.embedder import embed_connector_texts_async
+from app.infrastructure.qdrant_client import get_connector_vector_store
 from app.repositories.work_repository import (
     EntityTimelineRepository,
     ProjectBindingRepository,
@@ -467,10 +467,10 @@ class SyncOrchestrator:
                 text=full_text,
             )
 
-        vector_store = get_vector_store()
+        vector_store = get_connector_vector_store()
         if vector_store is not None and chunks:
             texts = [c["text"] for c in chunks]
-            vectors = await embed_texts_async(texts)
+            vectors = await embed_connector_texts_async(texts)
             points = []
             for chunk, vector in zip(chunks, vectors, strict=False):
                 points.append(

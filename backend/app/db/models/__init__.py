@@ -8,6 +8,12 @@ from app.db.models.extension_device import ExtensionDevice
 from app.db.models.index_job import IndexJob
 from app.db.models.memory_fact import MemoryFact
 from app.db.models.oauth_connection import OAuthConnection
+from app.db.models.organization import (
+    AuditEvent,
+    Organization,
+    OrganizationMembership,
+    RepositoryGrant,
+)
 from app.db.models.project import Project
 from app.db.models.project_binding import ProjectBinding
 from app.db.models.sync_job import SyncJob
@@ -16,23 +22,22 @@ from app.db.models.work_entity import WorkEntity
 from app.db.models.work_relation import WorkRelation
 
 __all__ = [
-    
-    
     "AgentDevice",
+    "AuditEvent",
     "ChatbotSession",
     "ChatConversation",
     "ChatMessage",
     "ExtensionDevice",
-   
     "ContextRelation",
     "EntityTimeline",
     "IndexJob",
     "MemoryFact",
     "OAuthConnection",
-   
+    "Organization",
+    "OrganizationMembership",
     "Project",
-   
     "ProjectBinding",
+    "RepositoryGrant",
     "SyncJob",
     "User",
     "WorkEntity",

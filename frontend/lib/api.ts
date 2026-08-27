@@ -360,6 +360,18 @@ export async function reindexProject(accessToken: string, projectId: string): Pr
   return parseResponse<Project>(res);
 }
 
+/** Re-run chunk-context LLM enrichment + re-embed without a full structural rescan. */
+export async function reenrichProjectContext(
+  accessToken: string,
+  projectId: string,
+): Promise<Project> {
+  const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/reenrich-context`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<Project>(res);
+}
+
 export async function cancelProjectIndex(accessToken: string, projectId: string): Promise<Project> {
   const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/cancel`), {
     method: "POST",
@@ -528,11 +540,19 @@ export async function disconnectGitHub(accessToken: string): Promise<void> {
   }
 }
 
-export async function listGitHubRepos(accessToken: string): Promise<GitHubRepo[]> {
-  const res = await fetch(apiUrl("/api/v1/connectors/github/repos"), {
-    headers: authHeaders(accessToken),
-    cache: "no-store",
-  });
+export async function listGitHubRepos(
+  accessToken: string,
+  opts?: { page?: number; per_page?: number },
+): Promise<GitHubRepo[]> {
+  const page = opts?.page ?? 1;
+  const per_page = opts?.per_page ?? 100;
+  const res = await fetch(
+    apiUrl(`/api/v1/connectors/github/repos?page=${page}&per_page=${per_page}`),
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    },
+  );
   return parseResponse<GitHubRepo[]>(res);
 }
 

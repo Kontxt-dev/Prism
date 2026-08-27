@@ -242,17 +242,38 @@ function formatContextBlock(data) {
     typeof data.confidence === "number"
       ? `confidence=${data.confidence.toFixed(2)}`
       : null;
+  const scaffoldMode = data.mode === "scaffold";
   const headerBits = [
     data.project_name,
     data.query_class ? `class=${data.query_class}` : null,
     conf,
-    data.answerability && data.answerability.answerable === false ? "insufficient" : null,
+    scaffoldMode
+      ? "mode=scaffold"
+      : data.answerability && data.answerability.answerable === false
+      ? "insufficient"
+      : null,
   ].filter(Boolean);
 
-  const evidence = (data.symbols || []).slice(0, 10).map((s) => {
+  const renderSymbol = (s) => {
     const header = `- ${s.qualified_name} (${s.file_path}:${s.lines})${s.summary ? " — " + s.summary : ""}`;
     return s.code ? `${header}\n\`\`\`\n${s.code}\n\`\`\`` : header;
-  });
+  };
+
+  const docsSymbols = [];
+  const sharedSymbols = [];
+  const analogousSymbols = [];
+  if (scaffoldMode) {
+    for (const s of data.symbols || []) {
+      const channels = s.match_channels || [];
+      if (channels.includes("scaffold_docs")) docsSymbols.push(s);
+      else if (channels.includes("scaffold_shared")) sharedSymbols.push(s);
+      else analogousSymbols.push(s);
+    }
+  }
+
+  const evidence = (scaffoldMode ? analogousSymbols : data.symbols || [])
+    .slice(0, 10)
+    .map(renderSymbol);
 
   const definitions = (data.pack?.definitions || []).slice(0, 8).map((d) => {
     const header = `- ${d.qualified_name || d.kind || "def"} (${d.file_path}:${d.start_line}-${d.end_line})`;
@@ -291,12 +312,24 @@ function formatContextBlock(data) {
   const factLines = memories.filter((m) => m.includes("FACT:"));
   const priorLines = memories.filter((m) => !m.includes("FACT:"));
 
+  const evidenceLabel = scaffoldMode ? "ANALOGOUS EXISTING FEATURES" : "PRIMARY EVIDENCE";
   const sections = [
     `RULES: ${instructions}`,
-    evidence.length ? `PRIMARY EVIDENCE:\n${evidence.join("\n\n")}` : null,
+    evidence.length ? `${evidenceLabel}:\n${evidence.join("\n\n")}` : null,
     definitions.length ? `DEFINITIONS (followed):\n${definitions.join("\n\n")}` : null,
-    uncovered.length ? `UNCOVERED ENTITIES:\n${uncovered.join("\n")}` : null,
-    uncoveredObl.length ? `UNCOVERED OBLIGATIONS:\n${uncoveredObl.join("\n")}` : null,
+    ...(scaffoldMode
+      ? [
+          sharedSymbols.length
+            ? `SHARED UTILITIES & TYPES:\n${sharedSymbols.slice(0, 8).map(renderSymbol).join("\n\n")}`
+            : null,
+          docsSymbols.length
+            ? `PROJECT CONVENTIONS / DOCS:\n${docsSymbols.slice(0, 6).map(renderSymbol).join("\n\n")}`
+            : null,
+        ]
+      : [
+          uncovered.length ? `UNCOVERED ENTITIES:\n${uncovered.join("\n")}` : null,
+          uncoveredObl.length ? `UNCOVERED OBLIGATIONS:\n${uncoveredObl.join("\n")}` : null,
+        ]),
     factLines.length ? `VERIFIED FACTS (Prism memory):\n${factLines.join("\n")}` : null,
     priorLines.length ? `RELATED PRIOR QUERIES (not authoritative):\n${priorLines.join("\n")}` : null,
     work.length ? `RELATED WORK:\n${work.join("\n")}` : null,

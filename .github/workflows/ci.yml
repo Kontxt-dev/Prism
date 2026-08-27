@@ -24,3 +24,6 @@ jobs:
       - name: Layer 0 + architecture goldens
         run: |
           python -m pytest tests/test_layer0_coverage.py tests/test_architecture_goldens.py tests/test_context_brain.py -q --noconftest
+      - name: Enterprise P0 + quality gates
+        run: |
+          python -m pytest tests/test_enterprise_p0.py tests/test_answer_quality.py -q --noconftest

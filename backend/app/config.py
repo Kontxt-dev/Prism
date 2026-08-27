@@ -22,11 +22,15 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://prism:prism@localhost:5432/prism"
     redis_url: str = "redis://localhost:6379/0"
+    redis_socket_timeout_sec: int = 10
 
     frontend_url: str = "http://localhost:3000"
     api_base_url: str = "http://localhost:8000"
 
     jwt_secret: str = "change-me"
+    # Separately rotatable encryption secret for OAuth/connector credentials.
+    # When empty, token_crypto falls back to jwt_secret for migration compatibility.
+    data_encryption_key: str = ""
     jwt_access_expire_minutes: int = 60
     session_refresh_expire_days: int = 30
     api_key_salt: str = "change-me"
@@ -64,16 +68,31 @@ class Settings(BaseSettings):
     retrieval_graph_gen_limit: int = 80
     retrieval_literal_pin_slots: int = 4
     retrieval_definition_budget: int = 8
-    retrieval_listwise_enabled: bool = True
+    retrieval_listwise_enabled: bool = False
     retrieval_listwise_candidates: int = 40
+    retrieval_voyage_rerank_enabled: bool = True
+    retrieval_voyage_rerank_weight: float = 1.0
     retrieval_answerability_enabled: bool = True
     retrieval_answerability_max_rounds: int = 2
-    retrieval_answerability_timeout_sec: int = 12
+    # Judge must not starve on slow free/paid models; soft-degrade on timeout.
+    retrieval_answerability_timeout_sec: int = 30
     retrieval_llm_budget_ms: int = 18000
     retrieval_obligation_loop_enabled: bool = True
     retrieval_obligation_max_searches: int = 12
     retrieval_obligation_reserve_slots: int = 6
     retrieval_doc_demotion: float = 0.55
+    # single_user: ACL bypass for personal testing; enterprise: enforce grants.
+    authz_mode: str = "single_user"
+    # Require published/ready snapshot for search when true.
+    retrieval_require_published: bool = False
+    retrieval_orchestrator_enabled: bool = True
+    retrieval_max_search_calls: int = 12
+    retrieval_wall_ms: int = 20000
+    # LLM sub-question decomposition for obligations (retrieval model / gpt-4o-mini).
+    retrieval_llm_obligations_enabled: bool = True
+    retrieval_llm_obligations_timeout_sec: float = 4.0
+    opentelemetry_enabled: bool = False
+    opentelemetry_service_name: str = "prism-backend"
 
     # Neural / listwise reranking (optional; off by default for free local path)
     neural_reranker_enabled: bool = False
@@ -83,18 +102,41 @@ class Settings(BaseSettings):
     listwise_ambiguity_threshold: float = 0.1
     corpus_idf_enabled: bool = True
     dependency_aware_enabled: bool = True
+    retrieval_adaptive_rrf_enabled: bool = True
+    retrieval_adaptive_rrf_high_idf: float = 3.0
+    retrieval_adaptive_rrf_low_idf: float = 2.0
+
+    contextual_enrichment_enabled: bool = True
+    contextual_enrichment_model: str = "openai/gpt-4o-mini"
+    contextual_enrichment_max_file_chars: int = 8000
+    contextual_enrichment_batch_chunks: int = 12
+    contextual_enrichment_file_batch: int = 4
+    contextual_enrichment_parallel_files: int = 1
+    # When true, next enrichment scheduling resets chunk contexts and re-embeds.
+    force_contextual_reenrich: bool = False
+    enrichment_legacy_sequential_enabled: bool = False
 
     openrouter_api_key: str | None = None
     openrouter_model: str = "meta-llama/llama-3.3-70b-instruct"
+    llm_api_base_url: str = "https://openrouter.ai/api/v1/chat/completions"
     llm_max_rpm: int = 60
     llm_max_concurrent: int = 6
     llm_retry_max: int = 3
     llm_timeout_sec: int = 90
     llm_summary_batch_size: int = 8
+    # Tool rounds stay short; final answers use a larger budget.
+    llm_tool_max_tokens: int = 1024
+    llm_answer_max_tokens: int = 8192
 
     retrieval_openrouter_api_key: str | None = None
     retrieval_openrouter_model: str | None = None
 
+    # Indexing queue configuration
+    structural_job_timeout_sec: int = 900
+    # Must exceed job timeout so XAUTOCLAIM never steals in-flight work.
+    structural_recover_idle_ms: int = 1_000_000
+    structural_watchdog_interval_sec: int = 60
+    
     enrich_watchdog_interval_sec: int = 30
     enrich_stale_after_sec: int = 180
     enrich_lock_ttl_sec: int = 300
@@ -111,6 +153,12 @@ class Settings(BaseSettings):
 
     embed_model: str = "jinaai/jina-embeddings-v2-base-code"
     chat_memory_embed_model: str = "BAAI/bge-small-en-v1.5"
+
+    voyage_api_key: str | None = None
+    voyage_embed_output_dimension: int = 1024
+    voyage_retry_max: int = 3
+    voyage_rerank_model: str = "rerank-2.5"
+    voyage_rerank_timeout_sec: float = 6.0
 
     github_client_id: str | None = None
     github_client_secret: str | None = None

@@ -4,10 +4,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Check, Eye, EyeOff } from "lucide-react";
-import { AuthShell, RedirectIfAuthed } from "@/components/auth/auth-shell";
+import { AuthFormMotion } from "@/components/auth/auth-brand-panel";
+import { RedirectIfAuthed } from "@/components/auth/auth-shell";
 import { useAuth } from "@/components/providers/auth-provider";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { authContent } from "@/config/site";
 import { formatApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -121,20 +120,15 @@ function SignupForm() {
   };
 
   return (
-    <AuthShell
-      title="Create your account"
-      subtitle={subtitles[step]}
-      footer={
-        <>
-          Already have an account?{" "}
-          <Link href="/login" className="text-ink-soft hover:text-brand transition-colors">
-            Sign in
-          </Link>
-        </>
-      }
-    >
-      {/* Step progress */}
-      <div className="mb-7 flex items-center gap-2">
+    <AuthFormMotion from="left" className="w-full">
+      <div className="text-center">
+        <h1 className="font-display text-[2rem] font-semibold leading-tight tracking-[-0.03em] text-ink sm:text-[2.15rem]">
+          Create account
+        </h1>
+        <p className="mt-2.5 text-[13.5px] leading-relaxed text-ink-muted">{subtitles[step]}</p>
+      </div>
+
+      <div className="mt-7 mb-6 flex items-center gap-2">
         {STEPS.map((s, i) => {
           const done = i < stepIndex;
           const active = i === stepIndex;
@@ -144,9 +138,10 @@ function SignupForm() {
                 <div
                   className={cn(
                     "flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold transition-all",
-                    done && "bg-emerald-50 text-emerald-600 ring-1 ring-emerald-200",
-                    active && "bg-brand text-white shadow-sm",
-                    !done && !active && "bg-canvas border border-line text-ink-faint",
+                    done &&
+                      "bg-emerald-50 text-emerald-600 ring-1 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-400 dark:ring-emerald-500/30",
+                    active && "bg-ink text-canvas shadow-sm",
+                    !done && !active && "border border-line bg-canvas text-ink-faint",
                   )}
                 >
                   {done ? <Check className="h-2.5 w-2.5" /> : i + 1}
@@ -166,7 +161,7 @@ function SignupForm() {
                 <div
                   className={cn(
                     "mb-4 h-px w-6 shrink-0 rounded-full transition-colors",
-                    done ? "bg-emerald-200" : "bg-line",
+                    done ? "bg-emerald-200 dark:bg-emerald-500/40" : "bg-line",
                   )}
                 />
               )}
@@ -179,7 +174,7 @@ function SignupForm() {
         {step === "credentials" && (
           <>
             <Field label="Email" htmlFor="email">
-              <Input
+              <input
                 id="email"
                 type="email"
                 autoComplete="email"
@@ -187,11 +182,12 @@ function SignupForm() {
                 placeholder="you@company.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
+                className={fieldClassName()}
               />
             </Field>
             <Field label="Password" htmlFor="password">
               <div className="relative">
-                <Input
+                <input
                   id="password"
                   type={showPw ? "text" : "password"}
                   autoComplete="new-password"
@@ -200,20 +196,21 @@ function SignupForm() {
                   placeholder="At least 8 characters"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  className="pr-11"
+                  className={cn(fieldClassName(), "pr-11")}
                 />
                 <button
                   type="button"
                   onClick={() => setShowPw((v) => !v)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-ink-muted hover:text-ink-soft transition-colors"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-ink-faint transition hover:text-ink-muted"
                   tabIndex={-1}
+                  aria-label={showPw ? "Hide password" : "Show password"}
                 >
                   {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
             </Field>
             <Field label="Confirm password" htmlFor="confirmPassword">
-              <Input
+              <input
                 id="confirmPassword"
                 type="password"
                 autoComplete="new-password"
@@ -222,6 +219,7 @@ function SignupForm() {
                 placeholder="Repeat your password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
+                className={fieldClassName()}
               />
             </Field>
           </>
@@ -230,7 +228,7 @@ function SignupForm() {
         {step === "profile" && (
           <>
             <Field label="Full name" htmlFor="fullName">
-              <Input
+              <input
                 id="fullName"
                 type="text"
                 autoComplete="name"
@@ -238,26 +236,29 @@ function SignupForm() {
                 placeholder="Jane Doe"
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
+                className={fieldClassName()}
               />
             </Field>
             <Field label="Company" htmlFor="company">
-              <Input
+              <input
                 id="company"
                 type="text"
                 autoComplete="organization"
                 placeholder="Acme Inc (optional)"
                 value={company}
                 onChange={(e) => setCompany(e.target.value)}
+                className={fieldClassName()}
               />
             </Field>
             <Field label="Job title" htmlFor="jobTitle">
-              <Input
+              <input
                 id="jobTitle"
                 type="text"
                 autoComplete="organization-title"
                 placeholder="Engineering lead (optional)"
                 value={jobTitle}
                 onChange={(e) => setJobTitle(e.target.value)}
+                className={fieldClassName()}
               />
             </Field>
           </>
@@ -265,10 +266,8 @@ function SignupForm() {
 
         {step === "terms" && (
           <>
-            <div className="max-h-52 overflow-y-auto rounded-xl border border-line bg-surface p-4 scrollbar-thin">
-              <p className="font-display text-sm font-semibold text-ink">
-                {authContent.termsTitle}
-              </p>
+            <div className="max-h-52 overflow-y-auto rounded-xl border border-line bg-elevated p-4 scrollbar-thin">
+              <p className="font-display text-sm font-semibold text-ink">{authContent.termsTitle}</p>
               <div className="mt-4 space-y-4">
                 {authContent.termsSections.map((section) => (
                   <div key={section.title}>
@@ -278,13 +277,11 @@ function SignupForm() {
                 ))}
               </div>
             </div>
-            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-surface p-4 transition hover:border-line-strong">
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-elevated p-4 transition hover:border-line-strong">
               <div
                 className={cn(
                   "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-all",
-                  termsAccepted
-                    ? "border-brand bg-brand/10"
-                    : "border-line-strong bg-transparent",
+                  termsAccepted ? "border-brand bg-brand/10" : "border-line-strong bg-transparent",
                 )}
               >
                 <input
@@ -304,44 +301,63 @@ function SignupForm() {
         )}
 
         {error && (
-          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3">
-            <p className="text-sm text-red-700">{error}</p>
+          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 dark:border-red-500/25 dark:bg-red-500/10">
+            <p className="text-sm text-red-700 dark:text-red-300">{error}</p>
           </div>
         )}
 
         <div className="flex gap-3 pt-2">
           {step !== "credentials" && (
-            <Button
+            <button
               type="button"
-              variant="ghost"
-              size="lg"
               onClick={goBack}
-              className="flex-1"
+              className={cn(
+                "flex h-12 flex-1 items-center justify-center rounded-xl border border-line bg-surface",
+                "text-[14px] font-medium text-ink-soft transition hover:bg-elevated",
+              )}
             >
               Back
-            </Button>
+            </button>
           )}
-          <Button
+          <button
             type="submit"
-            variant="primary"
-            size="lg"
             disabled={submitting}
-            className={step !== "credentials" ? "flex-1" : "w-full"}
+            className={cn(
+              "flex h-12 items-center justify-center rounded-xl bg-ink text-[14px] font-semibold text-canvas",
+              "transition hover:opacity-90 active:scale-[0.99]",
+              "disabled:pointer-events-none disabled:opacity-50",
+              step !== "credentials" ? "flex-1" : "w-full",
+            )}
           >
             {submitting ? (
-              <>
-                <div className="dot-indexing" />
+              <span className="flex items-center gap-2">
+                <span className="dot-indexing" />
                 Creating…
-              </>
+              </span>
             ) : step === "terms" ? (
               "Create account"
             ) : (
               "Continue"
             )}
-          </Button>
+          </button>
         </div>
       </form>
-    </AuthShell>
+
+      <p className="mt-8 text-center text-[13.5px] text-ink-muted">
+        Already have an account?{" "}
+        <Link href="/login" className="font-semibold text-ink hover:underline">
+          Sign in
+        </Link>
+      </p>
+    </AuthFormMotion>
+  );
+}
+
+function fieldClassName() {
+  return cn(
+    "h-12 w-full rounded-xl border-0 bg-elevated px-4 text-[14px] text-ink",
+    "placeholder:text-ink-faint outline-none transition",
+    "focus:ring-2 focus:ring-ink/10",
   );
 }
 
@@ -356,10 +372,7 @@ function Field({
 }) {
   return (
     <div>
-      <label
-        htmlFor={htmlFor}
-        className="mb-2 block text-[13px] font-medium text-ink-soft"
-      >
+      <label htmlFor={htmlFor} className="mb-2 block text-[13px] font-medium text-ink-soft">
         {label}
       </label>
       {children}

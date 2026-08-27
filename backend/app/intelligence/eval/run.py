@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from app.infrastructure.qdrant_client import init_vector_store
 from app.intelligence.eval.compare import compare_reports, load_baseline, save_baseline
 from app.intelligence.eval.runner import run_eval_suite_sync
 
@@ -46,6 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tolerance", type=float, default=0.02)
     parser.add_argument("--json", action="store_true", help="Print full report JSON")
     args = parser.parse_args(argv)
+
+    init_vector_store()
 
     disabled_channels = {c.strip().lower() for c in args.disable_channels.split(",") if c.strip()}
     # Accept both legacy "sparse" and honest "bm25" names.

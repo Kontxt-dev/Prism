@@ -9,8 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import NotFoundError, AnchorAmbiguousError
 from app.db.models.work_entity import WorkEntity
 from app.intelligence.dependencies import get_intelligence_store
-from app.intelligence.embedder import embed_texts_async
-from app.infrastructure.qdrant_client import get_vector_store
+from app.intelligence.embedder import embed_connector_texts_async
+from app.infrastructure.qdrant_client import get_connector_vector_store
 from app.repositories.work_repository import WorkEntityRepository
 from app.work.adapters.jira.normalizer import JiraNormalizer
 from app.work.work_intelligence_repository import WorkIntelligenceRepository
@@ -131,9 +131,9 @@ class AnchorResolver:
                 if eid:
                     scores[eid] = max(scores.get(eid, 0), 0.55 + max(0, 0.35 - (rank - 1) * 0.02))
 
-        vector_store = get_vector_store()
+        vector_store = get_connector_vector_store()
         if vector_store is not None:
-            vectors = await embed_texts_async([message])
+            vectors = await embed_connector_texts_async([message])
             if vectors and vectors[0]:
                 hits = vector_store.search(
                     project_id=project_id,

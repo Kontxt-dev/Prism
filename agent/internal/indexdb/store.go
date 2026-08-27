@@ -73,6 +73,31 @@ func (s *Store) SaveSyncState(projectID, rootPath string, generation, batchSeq i
 	return err
 }
 
+type SyncedProject struct {
+	ProjectID string
+	RootPath  string
+}
+
+func (s *Store) ListSyncedProjects() ([]SyncedProject, error) {
+	rows, err := s.db.Query(
+		`SELECT project_id, root_path FROM sync_state WHERE root_path != ''`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]SyncedProject, 0)
+	for rows.Next() {
+		var sp SyncedProject
+		if err := rows.Scan(&sp.ProjectID, &sp.RootPath); err != nil {
+			return nil, err
+		}
+		out = append(out, sp)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) LoadSyncState(projectID string) (generation, batchSeq int, merkleRoot string, hashes map[string]string, err error) {
 	hashes = map[string]string{}
 	row := s.db.QueryRow(`SELECT generation, batch_seq, merkle_root FROM sync_state WHERE project_id = ?`, projectID)

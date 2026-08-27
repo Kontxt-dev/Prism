@@ -30,7 +30,7 @@ async def test_phase_e_eval_suite_meets_floors(tmp_path: Path):
     assert suite.cases
     assert suite.root_src is not None
 
-    project_id, repo = EvalRunner.index_suite_src(suite=suite, db_path=tmp_path / "e.db")
+    project_id, repo = await EvalRunner.index_suite_src(suite=suite, db_path=tmp_path / "e.db")
     report = await EvalRunner(repo, project_id).evaluate_suite(suite, mode="lexical")
 
     assert report.case_count == len(suite.cases)
@@ -48,7 +48,7 @@ async def test_phase_e_eval_suite_meets_floors(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_phase_e_baseline_non_regression(tmp_path: Path):
     suite = load_eval_suite(FIXTURES)
-    project_id, repo = EvalRunner.index_suite_src(suite=suite, db_path=tmp_path / "e.db")
+    project_id, repo = await EvalRunner.index_suite_src(suite=suite, db_path=tmp_path / "e.db")
     report = await EvalRunner(repo, project_id).evaluate_suite(suite, mode="lexical")
 
     if not BASELINE_PATH.is_file():

@@ -20,8 +20,10 @@ from app.core.logging import configure_logging, get_logger
 from app.db.session import close_db, init_db
 from app.infrastructure.qdrant_client import (
     close_chat_memory_vector_store,
+    close_connector_vector_store,
     close_vector_store,
     init_chat_memory_vector_store,
+    init_connector_vector_store,
     init_vector_store,
 )
 from app.infrastructure.redis_client import close_redis, init_redis
@@ -69,6 +71,7 @@ async def lifespan(app: FastAPI):
     init_intelligence_store(Path(settings.intelligence_db_path))
     init_vector_store()
     init_chat_memory_vector_store()
+    init_connector_vector_store()
     from app.work.queue_worker import start_work_sync_worker
     from app.work.reconcile import start_reconcile_worker
 
@@ -87,6 +90,7 @@ async def lifespan(app: FastAPI):
         await stop_enrichment_worker()
     close_vector_store()
     close_chat_memory_vector_store()
+    close_connector_vector_store()
     await close_db()
     await close_redis()
     logger.info("app.stopped")
@@ -123,6 +127,12 @@ def create_app(*, testing: bool = False, rate_limit_enabled: bool | None = None)
     app.add_exception_handler(RequestValidationError, validation_error_handler)
 
     app.include_router(api_router)
+
+    # Root probes for orchestrators / docker healthchecks (also under /api/v1).
+    from app.api.routes.health import health_check, readiness_check
+
+    app.add_api_route("/health", health_check, methods=["GET"])
+    app.add_api_route("/ready", readiness_check, methods=["GET"])
     return app
 
 

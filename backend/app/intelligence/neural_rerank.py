@@ -16,13 +16,23 @@ from app.intelligence.cross_encoder_rerank import cross_encode_rerank
 logger = get_logger(__name__)
 
 
-def _build_doc_text(hit: dict[str, Any]) -> str:
+def _build_doc_text(
+    hit: dict[str, Any],
+    *,
+    summary_chars: int = 400,
+    code_chars: int = 800,
+) -> str:
+    """Render a hit as reranker input.
+
+    Defaults are sized for the local 512-token cross-encoder; hosted rerankers
+    with larger context should pass bigger budgets.
+    """
     parts = [
         hit.get("qualified_name") or hit.get("name") or "",
         hit.get("file_path") or "",
         hit.get("signature") or "",
-        (hit.get("summary") or "")[:400],
-        (hit.get("chunk_text") or hit.get("body_snippet") or "")[:800],
+        (hit.get("summary") or "")[:summary_chars],
+        (hit.get("chunk_text") or hit.get("body_snippet") or "")[:code_chars],
     ]
     return "\n".join(p for p in parts if p)
 
