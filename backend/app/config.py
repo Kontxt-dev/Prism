@@ -164,6 +164,7 @@ class Settings(BaseSettings):
     github_client_secret: str | None = None
     github_oauth_scopes: str = "repo read:user"
     github_clone_root: str = "/data/github-clones"
+    agent_mirror_root: str = "/data/agent-mirrors"
     github_webhook_secret: str | None = None
 
     jira_client_id: str | None = None
