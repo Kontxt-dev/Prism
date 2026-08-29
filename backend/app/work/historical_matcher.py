@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
 from app.db.models.work_entity import WorkEntity
-from app.intelligence.embedder import embed_connector_texts_async
+from app.intelligence.embedder import embed_connector_query_async
 from app.infrastructure.qdrant_client import get_connector_vector_store
 from app.repositories.work_repository import WorkEntityRepository
 
@@ -55,9 +55,10 @@ class HistoricalMatcher:
             return []
         
         # Embed query
-        vectors = await embed_connector_texts_async([query_text])
-        if not vectors or not vectors[0]:
+        query_vector = await embed_connector_query_async(query_text)
+        if not query_vector:
             return []
+        vectors = [query_vector]
 
         vector_store = get_connector_vector_store()
         if not vector_store:
