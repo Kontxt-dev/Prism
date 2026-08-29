@@ -2,7 +2,7 @@
 set -eu
 
 INDEX_DIR="${ZOEKT_INDEX_DIR:-/data/index}"
-REPO_ROOTS="${ZOEKT_REPO_ROOTS:-/data/github-clones:/workspace}"
+REPO_ROOTS="${ZOEKT_REPO_ROOTS:-/data/github-clones:/workspace:/data/agent-mirrors}"
 SLEEP_SECONDS="${ZOEKT_INDEX_INTERVAL_SEC:-600}"
 META_DIR="${ZOEKT_META_DIR:-/tmp/zoekt-meta}"
 
