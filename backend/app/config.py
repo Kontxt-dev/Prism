@@ -160,6 +160,18 @@ class Settings(BaseSettings):
     voyage_rerank_model: str = "rerank-2.5"
     voyage_rerank_timeout_sec: float = 6.0
 
+    # ── Connector / work-item embeddings (voyage-context-4) ─────
+    # Set connector_embed_model=voyage-context-4 to upgrade Jira/Notion/Linear
+    # and all future connectors (Sentry, Prometheus, etc.) to context-aware
+    # 1024-dim embeddings.  Falls back to Jina 768-dim when unset or when
+    # VOYAGE_API_KEY is absent.  Code embeddings (voyage-code-4) are unaffected.
+    connector_embed_model: str = "voyage-context-4"
+    connector_embed_dimension: int = 1024
+    # Chunking parameters forwarded to contextualized_embed() when
+    # enable_auto_chunking=False (we pre-chunk; Voyage adds context).
+    voyage_context_chunk_size: int = 512
+    voyage_context_chunk_overlap: int = 64
+
     github_client_id: str | None = None
     github_client_secret: str | None = None
     github_oauth_scopes: str = "repo read:user"

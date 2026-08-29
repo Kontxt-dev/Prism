@@ -15,6 +15,7 @@ logger = get_logger(__name__)
 DEFAULT_EMBED_MODEL = "jinaai/jina-embeddings-v2-base-code"
 LEGACY_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 VOYAGE_EMBED_URL = "https://api.voyageai.com/v1/embeddings"
+VOYAGE_CONTEXT_MODEL = "voyage-context-4"
 
 MODEL_DIMENSIONS: dict[str, int] = {
     LEGACY_EMBED_MODEL: 384,
@@ -23,6 +24,7 @@ MODEL_DIMENSIONS: dict[str, int] = {
     "BAAI/bge-small-en-v1.5": 384,
     "BAAI/bge-base-en-v1.5": 768,
     "voyage-code-4": 1024,
+    VOYAGE_CONTEXT_MODEL: 1024,
 }
 
 BODY_SNIPPET_MAX_LEN = 1800
@@ -121,6 +123,86 @@ class VoyageEmbedder:
         raise EmbeddingUnavailable(f"Voyage embedding request failed: {last_error}")
 
 
+class VoyageContextualEmbedder:
+    """Uses voyage-context-4 via contextualized_embed() for connector/work content.
+
+    Each chunk embedding encodes both local chunk content and global document
+    context — achieved by passing all chunks of a document in one API call with
+    enable_auto_chunking=False.  This gives better recall than standard per-chunk
+    embeddings without any manual metadata augmentation.
+
+    A single key covers code embeddings (voyage-code-4 via VoyageEmbedder) and
+    connector embeddings (voyage-context-4 here).
+    """
+
+    def __init__(self, *, api_key: str, output_dimension: int = 1024) -> None:
+        self._api_key = api_key
+        self._output_dimension = output_dimension
+
+    def embed_chunks(self, texts: list[str]) -> list[list[float]]:
+        """Embed pre-chunked document texts with full cross-chunk context.
+
+        All texts are sent in a single forward pass so each chunk vector
+        captures the global document context from every sibling chunk.
+        Returns one vector per input text.
+        """
+        if not texts:
+            return []
+        import voyageai  # optional dep; imported lazily so tests can mock
+
+        last_error: Exception | None = None
+        for attempt in range(settings.voyage_retry_max):
+            try:
+                vo = voyageai.Client(api_key=self._api_key)
+                result = vo.contextualized_embed(
+                    inputs=texts,
+                    model=VOYAGE_CONTEXT_MODEL,
+                    input_type="document",
+                    enable_auto_chunking=False,
+                    output_dimension=self._output_dimension,
+                )
+                # result.results[i] corresponds to texts[i];
+                # .embeddings is a list of vectors (one per chunk — always 1 here).
+                return [doc_result.embeddings[0] for doc_result in result.results]
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                delay = 1.5 * (attempt + 1)
+                if attempt + 1 < settings.voyage_retry_max:
+                    time.sleep(delay)
+        logger.error("voyage_contextual_embedder.failed", error=str(last_error))
+        raise EmbeddingUnavailable(f"voyage-context-4 embedding failed: {last_error}")
+
+    def embed_query(self, query: str) -> list[float]:
+        """Embed a single query string for connector/work vector search."""
+        if not query:
+            return []
+        import voyageai
+
+        last_error: Exception | None = None
+        for attempt in range(settings.voyage_retry_max):
+            try:
+                vo = voyageai.Client(api_key=self._api_key)
+                result = vo.contextualized_embed(
+                    inputs=[query],
+                    model=VOYAGE_CONTEXT_MODEL,
+                    input_type="query",
+                    enable_auto_chunking=False,
+                    output_dimension=self._output_dimension,
+                )
+                return result.results[0].embeddings[0]
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                delay = 1.5 * (attempt + 1)
+                if attempt + 1 < settings.voyage_retry_max:
+                    time.sleep(delay)
+        logger.error("voyage_contextual_embedder.query_failed", error=str(last_error))
+        raise EmbeddingUnavailable(f"voyage-context-4 query embedding failed: {last_error}")
+
+    # satisfy EmbedderProtocol so EmbedderState can hold this
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return self.embed_chunks(texts)
+
+
 class NullEmbedder:
     def __init__(self, dimension: int) -> None:
         self._dimension = dimension
@@ -170,6 +252,33 @@ def get_embedder_state(purpose: Literal["document", "query"] = "document") -> Em
 
 @lru_cache(maxsize=2)
 def get_connector_embedder_state(purpose: Literal["document", "query"] = "document") -> EmbedderState:
+    """Return the embedder for connector/work content.
+
+    When CONNECTOR_EMBED_MODEL=voyage-context-4 and a Voyage API key is
+    present, uses VoyageContextualEmbedder (context-aware, 1024-dim).
+    Falls back to Jina FastEmbed (768-dim) when the key is absent or the
+    flag is not set — identical behaviour to before this feature was added.
+    """
+    requested = (getattr(settings, "connector_embed_model", "") or "").strip()
+    if requested == VOYAGE_CONTEXT_MODEL and settings.voyage_api_key:
+        dimension = MODEL_DIMENSIONS[VOYAGE_CONTEXT_MODEL]
+        try:
+            embedder: EmbedderProtocol = VoyageContextualEmbedder(
+                api_key=settings.voyage_api_key,
+                output_dimension=dimension,
+            )
+            logger.info(
+                "connector_embedder.initialized",
+                model=VOYAGE_CONTEXT_MODEL,
+                dimension=dimension,
+                purpose=purpose,
+            )
+            return EmbedderState(embedder=embedder, model_name=VOYAGE_CONTEXT_MODEL, dimension=dimension)
+        except Exception as exc:
+            logger.error("connector_embedder.voyage_context_unavailable", error=str(exc))
+            raise EmbeddingUnavailable(f"voyage-context-4 unavailable: {exc}") from exc
+
+    # Legacy Jina FastEmbed path — unchanged behaviour
     model_name = DEFAULT_EMBED_MODEL
     dimension = get_embed_dimension(model_name)
     try:
@@ -182,6 +291,14 @@ def get_connector_embedder_state(purpose: Literal["document", "query"] = "docume
 
 
 def get_connector_embed_dimension() -> int:
+    """Return the vector dimension used for connector/work Qdrant collections.
+
+    When voyage-context-4 is active (model + API key), returns 1024.
+    Otherwise returns the actual legacy embedder dimension (768 for Jina).
+    """
+    requested = (getattr(settings, "connector_embed_model", "") or "").strip()
+    if requested == VOYAGE_CONTEXT_MODEL and settings.voyage_api_key:
+        return MODEL_DIMENSIONS[VOYAGE_CONTEXT_MODEL]
     return get_connector_embedder_state().dimension
 
 
@@ -259,6 +376,46 @@ async def embed_connector_texts_async(
         if done < total:
             logger.info("connector_embedder.micro_batch", done=done, total=total)
     return out
+
+
+async def embed_connector_document_async(
+    chunk_texts: list[str],
+) -> list[list[float]]:
+    """Embed pre-chunked connector/work document texts with voyage-context-4.
+
+    All chunks for ONE document are sent in a single API call so each chunk
+    vector captures global document context.  When voyage-context-4 is not
+    configured, falls back to embed_connector_texts_async() (Jina path).
+
+    Args:
+        chunk_texts: Pre-split chunk texts for a single document (e.g.
+            Notion sections, or a Jira ticket split by paragraph).
+
+    Returns:
+        One 1024-dim (or 768-dim fallback) vector per chunk text, in order.
+    """
+    if not chunk_texts:
+        return []
+    state = get_connector_embedder_state("document")
+    if isinstance(state.embedder, VoyageContextualEmbedder):
+        return await asyncio.to_thread(state.embedder.embed_chunks, chunk_texts)
+    # Fallback: standard per-text embedding (legacy Jina path)
+    return await embed_connector_texts_async(chunk_texts)
+
+
+async def embed_connector_query_async(query: str) -> list[float]:
+    """Embed a query for connector/work vector search.
+
+    Uses voyage-context-4 query mode (input_type=query) when configured,
+    falls back to embed_connector_texts_async for the Jina path.
+    """
+    if not query:
+        return []
+    state = get_connector_embedder_state("query")
+    if isinstance(state.embedder, VoyageContextualEmbedder):
+        return await asyncio.to_thread(state.embedder.embed_query, query)
+    vectors = await embed_connector_texts_async([query], purpose="query")
+    return vectors[0] if vectors else []
 
 
 @lru_cache(maxsize=1)
