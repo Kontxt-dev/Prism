@@ -295,6 +295,7 @@ class ProjectService:
         edges = list(upserts.get("edges") or [])
         deleted_paths = list(deletes.get("paths") or [])
         payload: dict = {}
+        used_server_root_scan = False
 
         extra_deleted_symbol_ids: list[str] = []
 
@@ -315,6 +316,7 @@ class ProjectService:
 
             root = Path(project.root_path)
             if root.is_dir():
+                used_server_root_scan = True
                 payload = await asyncio.to_thread(
                     ScanService().build_index_payload,
                     project_id=project.id,
@@ -402,6 +404,23 @@ class ProjectService:
             deleted_symbol_ids=deleted_symbol_ids,
         )
 
+        from app.intelligence.agent_mirror import (
+            should_mirror_agent_batch,
+            sync_agent_mirror_batch,
+        )
+
+        if should_mirror_agent_batch(project, used_server_root_scan=used_server_root_scan):
+            mirror_sources = dict(payload.get("file_sources") or {})
+            if mirror_sources or deleted_paths:
+                await asyncio.to_thread(
+                    sync_agent_mirror_batch,
+                    user_id=str(project.user_id),
+                    project_id=str(project_id),
+                    file_sources=mirror_sources,
+                    deleted_paths=deleted_paths,
+                    display_name=project.name,
+                )
+
         reconcile = IndexReconcileService(repo)
         local_ahead = reconcile.reconcile(project_id)
         if project.index_mode == ProjectMode.HYBRID.value or project.github_repo_full_name:
@@ -483,6 +502,11 @@ class ProjectService:
         vector_store = get_vector_store()
         if vector_store is not None:
             vector_store.delete_project(project.id)
+
+        import asyncio
+        from app.intelligence.agent_mirror import delete_agent_mirror
+
+        await asyncio.to_thread(delete_agent_mirror, str(user_id), pid)
 
         await self._projects.delete(project)
         logger.info("project.deleted", project_id=pid, user_id=str(user_id))

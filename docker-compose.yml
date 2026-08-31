@@ -63,8 +63,12 @@ services:
     volumes:
       - zoekt_index:/data/index
       - github_clones:/data/github-clones
+      # Mount intelligence volume at a non-/data path so /data/index stays writable.
+      - intelligence_data:/mirror-source:ro
       - .:/workspace:ro
       - ./zoekt/zoekt-indexer.sh:/scripts/zoekt-indexer.sh:ro
+    environment:
+      ZOEKT_REPO_ROOTS: /data/github-clones:/workspace:/mirror-source/agent-mirrors
     command:
       - sh
       - -c
@@ -92,6 +96,7 @@ services:
       INTELLIGENCE_DB_PATH: /data/intelligence.db
       WORKSPACE_MOUNT_PATH: /workspace
       GITHUB_CLONE_ROOT: /data/github-clones
+      AGENT_MIRROR_ROOT: /data/agent-mirrors
       AGENT_RELEASES_PATH: /data/agent-releases
       AGENT_VERSION: "1.0.0"
       RUN_ENRICHMENT_WORKER: "false"
@@ -171,6 +176,7 @@ services:
       INTELLIGENCE_DB_PATH: /data/intelligence.db
       WORKSPACE_MOUNT_PATH: /workspace
       GITHUB_CLONE_ROOT: /data/github-clones
+      AGENT_MIRROR_ROOT: /data/agent-mirrors
     volumes:
       - ./backend/app:/app/app
       - ./backend/alembic:/app/alembic
