@@ -107,7 +107,7 @@ class Settings(BaseSettings):
     retrieval_adaptive_rrf_low_idf: float = 2.0
 
     contextual_enrichment_enabled: bool = True
-    contextual_enrichment_model: str = "openai/gpt-4o-mini"
+    contextual_enrichment_model: str = "gemini-2.5-flash"
     contextual_enrichment_max_file_chars: int = 8000
     contextual_enrichment_batch_chunks: int = 12
     contextual_enrichment_file_batch: int = 4
@@ -116,9 +116,9 @@ class Settings(BaseSettings):
     force_contextual_reenrich: bool = False
     enrichment_legacy_sequential_enabled: bool = False
 
-    openrouter_api_key: str | None = None
-    openrouter_model: str = "meta-llama/llama-3.3-70b-instruct"
-    llm_api_base_url: str = "https://openrouter.ai/api/v1/chat/completions"
+    llm_api_key: str | None = None
+    llm_model: str = "gemini-2.5-flash"
+    llm_api_base_url: str = "https://aiplatform.googleapis.com/v1/publishers/google/models"
     llm_max_rpm: int = 60
     llm_max_concurrent: int = 6
     llm_retry_max: int = 3
@@ -128,8 +128,8 @@ class Settings(BaseSettings):
     llm_tool_max_tokens: int = 1024
     llm_answer_max_tokens: int = 8192
 
-    retrieval_openrouter_api_key: str | None = None
-    retrieval_openrouter_model: str | None = None
+    retrieval_llm_api_key: str | None = None
+    retrieval_llm_model: str | None = None
 
     # Indexing queue configuration
     structural_job_timeout_sec: int = 900

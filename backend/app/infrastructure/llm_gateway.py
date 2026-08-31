@@ -18,11 +18,130 @@ logger = get_logger(__name__)
 _SUMMARY_MAX_WORDS = 25
 
 
-def _openrouter_headers(api_key: str) -> dict[str, str]:
+def _llm_headers(api_key: str) -> dict[str, str]:
     return {
-        "Authorization": f"Bearer {api_key}",
+        "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
+
+
+def _vertex_url(model: str, *, stream: bool = False) -> str:
+    base = settings.llm_api_base_url.rstrip("/")
+    method = "streamGenerateContent?alt=sse" if stream else "generateContent"
+    return f"{base}/{model}:{method}"
+
+
+def _generation_config(
+    max_tokens: int, temperature: float, response_format: dict[str, Any] | None
+) -> dict[str, Any]:
+    config: dict[str, Any] = {
+        "maxOutputTokens": max_tokens,
+        "temperature": temperature,
+        "thinkingConfig": {"thinkingBudget": 0},
+    }
+    if response_format and response_format.get("type") == "json_object":
+        config["responseMimeType"] = "application/json"
+    return config
+
+
+_FINISH_REASON_MAP = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "OTHER": "stop",
+}
+
+
+def _map_finish_reason(reason: str | None) -> str | None:
+    if not reason:
+        return None
+    return _FINISH_REASON_MAP.get(reason, reason.lower())
+
+
+def _messages_to_vertex(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    contents: list[dict[str, Any]] = []
+    system_parts: list[dict[str, Any]] = []
+    call_names: dict[str, str] = {}
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            text = m.get("content") or ""
+            if text:
+                system_parts.append({"text": text})
+            continue
+        if role == "assistant":
+            tool_calls = m.get("tool_calls") or []
+            parts: list[dict[str, Any]] = []
+            text = m.get("content")
+            if text:
+                parts.append({"text": text})
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = fn.get("name") or ""
+                call_names[tc.get("id")] = name
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                parts.append({"functionCall": {"name": name, "args": args}})
+            if not parts:
+                parts = [{"text": ""}]
+            contents.append({"role": "model", "parts": parts})
+            continue
+        if role == "tool":
+            name = call_names.get(m.get("tool_call_id"), "")
+            content = m.get("content")
+            response_payload = (
+                content if isinstance(content, dict) else {"content": str(content or "")}
+            )
+            contents.append(
+                {
+                    "role": "function",
+                    "parts": [{"functionResponse": {"name": name, "response": response_payload}}],
+                }
+            )
+            continue
+        contents.append({"role": "user", "parts": [{"text": m.get("content") or ""}]})
+    return contents, system_parts
+
+
+def _tools_to_vertex(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    declarations = []
+    for t in tools:
+        fn = t.get("function") or t
+        declarations.append(
+            {
+                "name": fn.get("name"),
+                "description": fn.get("description") or "",
+                "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+            }
+        )
+    return [{"functionDeclarations": declarations}]
+
+
+def _tool_choice_to_vertex(tool_choice: str | dict[str, Any]) -> dict[str, Any]:
+    if tool_choice == "none":
+        return {"functionCallingConfig": {"mode": "NONE"}}
+    if isinstance(tool_choice, dict):
+        name = (tool_choice.get("function") or {}).get("name")
+        if name:
+            return {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [name]}}
+    return {"functionCallingConfig": {"mode": "AUTO"}}
+
+
+def _vertex_candidate_text(data: dict[str, Any]) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return None, None, []
+    cand0 = candidates[0] or {}
+    finish_reason = _map_finish_reason(cand0.get("finishReason"))
+    parts = ((cand0.get("content") or {}).get("parts")) or []
+    text_chunks = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+    content = "".join(text_chunks) if text_chunks else None
+    return content, finish_reason, parts
 
 
 @dataclass
@@ -116,7 +235,7 @@ def _parse_summary_payload(raw: str, expected_ids: set[str]) -> dict[str, str]:
 
 
 class LlmQuotaExhaustedError(Exception):
-    """OpenRouter/provider quota exhausted (e.g. free-tier daily cap)."""
+    """LLM provider quota exhausted (e.g. free-tier daily cap)."""
 
 
 class LLMGateway:
@@ -146,8 +265,8 @@ class LLMGateway:
             return True
 
     def _primary_config(self) -> tuple[str | None, str | None]:
-        model = (settings.openrouter_model or "").strip() or None
-        api_key = (settings.openrouter_api_key or "").strip() or None
+        model = (settings.llm_model or "").strip() or None
+        api_key = (settings.llm_api_key or "").strip() or None
         if model and api_key:
             return model, api_key
         return None, None
@@ -160,8 +279,8 @@ class LLMGateway:
         return self._primary_config()
 
     def _retrieval_config(self) -> tuple[str | None, str | None]:
-        model = (settings.retrieval_openrouter_model or "").strip() or None
-        api_key = (settings.retrieval_openrouter_api_key or "").strip() or None
+        model = (settings.retrieval_llm_model or "").strip() or None
+        api_key = (settings.retrieval_llm_api_key or "").strip() or None
         if model and api_key:
             return model, api_key
         if model and not api_key:
@@ -180,18 +299,14 @@ class LLMGateway:
         response_format: dict[str, Any] | None = None,
     ) -> str | None:
         payload: dict[str, Any] = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "temperature": 0.1,
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": _generation_config(max_tokens, 0.1, response_format),
         }
-        if response_format is not None:
-            payload["response_format"] = response_format
 
         try:
             async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
                 resp = await client.post(
-                    settings.llm_api_base_url, headers=_openrouter_headers(api_key), json=payload
+                    _vertex_url(model), headers=_llm_headers(api_key), json=payload
                 )
         except Exception as exc:
             logger.warning("llm.request_failed", model=model, error=str(exc))
@@ -202,16 +317,17 @@ class LLMGateway:
             logger.warning(
                 "llm.request_failed", model=model, status=resp.status_code, error=error_text[:500]
             )
-            if resp.status_code == 429 or "rate limit" in error_text.lower():
+            lowered = error_text.lower()
+            if resp.status_code == 429 or "quota" in lowered or "resource_exhausted" in lowered:
                 self._provider_quota_exhausted = True
                 logger.error(
                     "llm.provider_quota_exhausted",
                     model=model,
-                    hint="OpenRouter quota hit; summaries will be skipped until reset or credits added",
+                    hint="LLM provider quota hit; summaries will be skipped until reset or credits added",
                 )
                 raise LlmQuotaExhaustedError(error_text[:300])
-            # Retry without response_format if the provider rejects it.
-            if response_format is not None and "response_format" in error_text.lower():
+            # Retry without JSON-mode if the provider rejects responseMimeType.
+            if response_format is not None and "responsemimetype" in lowered:
                 return await self._call_llm(
                     model=model,
                     api_key=api_key,
@@ -221,8 +337,7 @@ class LLMGateway:
                 )
             return None
 
-        data = resp.json()
-        content = data["choices"][0]["message"]["content"]
+        content, _finish_reason, _parts = _vertex_candidate_text(resp.json())
         return content.strip() if content else None
 
     async def _complete_with_retry(
@@ -456,7 +571,7 @@ class LLMGateway:
 
     def _contextual_enrichment_config(self) -> tuple[str | None, str | None]:
         model = (getattr(settings, "contextual_enrichment_model", None) or "").strip() or None
-        api_key = (settings.openrouter_api_key or "").strip() or None
+        api_key = (settings.llm_api_key or "").strip() or None
         if model and api_key:
             return model, api_key
         return self._retrieval_config()
@@ -550,13 +665,13 @@ class LLMGateway:
                 logger.warning("llm.rate_limited", model=model)
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
+            contents, system_parts = _messages_to_vertex(messages)
             payload: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "stream": True,
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature},
             }
+            if system_parts:
+                payload["systemInstruction"] = {"parts": system_parts}
             yielded_any = False
             finish_reason: str | None = None
             chars = 0
@@ -566,35 +681,30 @@ class LLMGateway:
                         httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client,
                         client.stream(
                             "POST",
-                            settings.llm_api_base_url,
-                            headers=_openrouter_headers(api_key),
+                            _vertex_url(model, stream=True),
+                            headers=_llm_headers(api_key),
                             json=payload,
                         ) as response,
                     ):
                         if response.status_code >= 400:
                             body = await response.aread()
                             raise RuntimeError(
-                                f"OpenRouter error {response.status_code}: "
+                                f"LLM error {response.status_code}: "
                                 f"{body.decode(errors='replace')[:500]}"
                             )
                         async for line in response.aiter_lines():
                             if not line or not line.startswith("data:"):
                                 continue
                             data_str = line[len("data:") :].strip()
-                            if data_str == "[DONE]":
-                                break
+                            if not data_str or data_str == "[DONE]":
+                                continue
                             try:
                                 chunk = json.loads(data_str)
                             except json.JSONDecodeError:
                                 continue
-                            choices = chunk.get("choices") or []
-                            if not choices:
-                                continue
-                            choice0 = choices[0] or {}
-                            fr = choice0.get("finish_reason")
+                            delta, fr, _parts = _vertex_candidate_text(chunk)
                             if fr:
-                                finish_reason = str(fr)
-                            delta = (choice0.get("delta") or {}).get("content")
+                                finish_reason = fr
                             if delta:
                                 yielded_any = True
                                 chars += len(delta)
@@ -657,21 +767,22 @@ class LLMGateway:
                 logger.warning("llm.rate_limited", model=model)
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
+            contents, system_parts = _messages_to_vertex(messages)
             payload: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "tools": tools,
-                "tool_choice": tool_choice,
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature},
+                "tools": _tools_to_vertex(tools),
+                "toolConfig": _tool_choice_to_vertex(tool_choice),
             }
+            if system_parts:
+                payload["systemInstruction"] = {"parts": system_parts}
             resp = None
             for attempt in range(settings.llm_retry_max):
                 try:
                     async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
                         resp = await client.post(
-                            settings.llm_api_base_url,
-                            headers=_openrouter_headers(api_key),
+                            _vertex_url(model),
+                            headers=_llm_headers(api_key),
                             json=payload,
                         )
                     break
@@ -683,20 +794,21 @@ class LLMGateway:
                         raise
                     await asyncio.sleep(1.5 * (attempt + 1))
             if resp.status_code >= 400:
-                raise RuntimeError(f"OpenRouter error {resp.status_code}: {resp.text[:500]}")
+                raise RuntimeError(f"LLM error {resp.status_code}: {resp.text[:500]}")
 
-            choice0 = (resp.json().get("choices") or [{}])[0] or {}
-            message = choice0.get("message") or {}
-            finish_reason = choice0.get("finish_reason")
-            content = message.get("content")
-            calls = [
-                {
-                    "id": tc["id"],
-                    "name": tc["function"]["name"],
-                    "arguments": tc["function"]["arguments"],
-                }
-                for tc in (message.get("tool_calls") or [])
-            ]
+            content, finish_reason, parts = _vertex_candidate_text(resp.json())
+            calls = []
+            for i, p in enumerate(parts):
+                fc = p.get("functionCall") if isinstance(p, dict) else None
+                if not fc:
+                    continue
+                calls.append(
+                    {
+                        "id": f"call_{i}_{fc.get('name', '')}",
+                        "name": fc.get("name"),
+                        "arguments": json.dumps(fc.get("args") or {}),
+                    }
+                )
             logger.info(
                 "llm.chat_tools_done",
                 model=model,

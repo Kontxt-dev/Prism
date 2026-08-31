@@ -1213,7 +1213,7 @@ class IngestService:
             summary_hashes = {}
             for sym in batch:
                 summary_hashes[sym["symbol_id"]] = sha256_text(
-                    f"summary-v2|{settings.openrouter_model}|"
+                    f"summary-v2|{settings.llm_model}|"
                     f"{sym['qualified_name']}|{sym.get('signature') or ''}"
                 )
 
