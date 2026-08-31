@@ -110,6 +110,7 @@ class Settings(BaseSettings):
     contextual_enrichment_model: str = "gemini-2.5-flash"
     contextual_enrichment_max_file_chars: int = 8000
     contextual_enrichment_batch_chunks: int = 12
+    contextual_enrichment_tokens_per_chunk: int = 200
     contextual_enrichment_file_batch: int = 4
     contextual_enrichment_parallel_files: int = 1
     # When true, next enrichment scheduling resets chunk contexts and re-embeds.
