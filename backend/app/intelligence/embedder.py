@@ -155,15 +155,13 @@ class VoyageContextualEmbedder:
             try:
                 vo = voyageai.Client(api_key=self._api_key)
                 result = vo.contextualized_embed(
-                    inputs=texts,
+                    inputs=[texts],
                     model=VOYAGE_CONTEXT_MODEL,
                     input_type="document",
                     enable_auto_chunking=False,
                     output_dimension=self._output_dimension,
                 )
-                # result.results[i] corresponds to texts[i];
-                # .embeddings is a list of vectors (one per chunk — always 1 here).
-                return [doc_result.embeddings[0] for doc_result in result.results]
+                return list(result.results[0].embeddings)
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
                 delay = 1.5 * (attempt + 1)
