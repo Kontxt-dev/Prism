@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -21,21 +21,34 @@ from app.intelligence.analytics import (
 )
 from app.intelligence.chunks import build_chunks_for_symbols
 from app.intelligence.cluster import community_labels, detect_communities
+from app.intelligence.document_chunks import build_document_chunks, is_document_language
 from app.intelligence.embedder import (
     EmbeddingUnavailable,
     build_embed_text,
     embed_texts_async,
     get_effective_embed_model,
 )
-from app.intelligence.hashing import sha256_text
-from app.intelligence.document_chunks import build_document_chunks, is_document_language
 from app.intelligence.file_class import classify_file
 from app.intelligence.graph_build import (
     _drop_superseded_ambiguous_calls,
     build_cross_file_edges,
     build_file_payload,
 )
+from app.intelligence.hashing import (
+    build_merkle_root,
+    normalize_newlines,
+    sha256_hex,
+    sha256_text,
+)
+from app.intelligence.parse_cache import file_content_hash, load_cached, save_cached
+from app.intelligence.parser import (
+    parse_file,
+    parsed_from_cache_dict,
+    parsed_to_cache_dict,
+)
 from app.intelligence.repo_map import build_repo_map, seed_symbol_ids_from_hits
+from app.intelligence.repository import IntelligenceRepository, qdrant_point_id
+from app.intelligence.scanner import scan_directory, should_skip_parse_path
 from app.intelligence.scip import load_precise_index_for_root
 from app.intelligence.zoekt_scope import (
     load_zoekt_legacy_basenames,
@@ -43,13 +56,25 @@ from app.intelligence.zoekt_scope import (
     write_zoekt_project_name,
     zoekt_repo_filter_candidates,
 )
-from app.intelligence.hashing import build_merkle_root, normalize_newlines, sha256_hex
-from app.intelligence.parse_cache import file_content_hash, load_cached, save_cached
-from app.intelligence.parser import parse_file, parsed_from_cache_dict, parsed_to_cache_dict
-from app.intelligence.repository import IntelligenceRepository, qdrant_point_id
-from app.intelligence.scanner import scan_directory, should_skip_parse_path
 
 logger = get_logger(__name__)
+
+_CONTEXT_SKIP_FILENAMES = frozenset(
+    {
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "poetry.lock",
+        "Cargo.lock",
+        "composer.lock",
+        "Gemfile.lock",
+        "go.sum",
+    }
+)
+
+
+def _is_context_enrichment_skippable(file_path: str) -> bool:
+    return Path(file_path).name in _CONTEXT_SKIP_FILENAMES
 
 _PARSE_CACHE_ROOT = Path("/data/parse-cache")
 _PARSER_WARNINGS: set[str] = set()
@@ -657,6 +682,11 @@ class IngestService:
             ]
             if not pending:
                 return 0
+            if _is_context_enrichment_skippable(file_path):
+                self._repo.mark_chunk_context_skipped(
+                    pid, [str(c["chunk_id"]) for c in pending]
+                )
+                return 0
             content_hash = pending[0].get("content_hash") or ""
             file_content = cache.get(
                 project_id=pid,
@@ -688,9 +718,20 @@ class IngestService:
                 if updates:
                     self._repo.update_chunk_context_batch(pid, updates)
                     updated += len(updates)
-                else:
-                    self._repo.mark_chunk_context_skipped(
-                        pid, [str(c["chunk_id"]) for c in batch]
+                missed = [
+                    str(c["chunk_id"])
+                    for c in batch
+                    if not contexts.get(str(c["chunk_id"]))
+                ]
+                if missed:
+                    self._repo.mark_chunk_context_failed(pid, missed)
+                    logger.info(
+                        "index.enrich.context_batch_partial",
+                        project_id=pid,
+                        file_path=file_path,
+                        batch=len(batch),
+                        stored=len(updates),
+                        failed=len(missed),
                     )
             return updated
 
