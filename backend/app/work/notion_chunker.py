@@ -5,6 +5,47 @@ from __future__ import annotations
 from typing import Any
 
 
+def chunk_by_sections_flat(blocks: list[dict[str, Any]]) -> str:
+    """Flatten all Notion blocks to a single string, preserving heading structure.
+
+    Used to build the full-document text passed to voyage-context-4
+    contextualized_embed().  The model receives the complete page in one
+    call; heading markers are kept so the model understands document structure.
+
+    Returns:
+        Single string with heading markers (## / ### …) followed by block text.
+    """
+    if not blocks:
+        return ""
+
+    parts: list[str] = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type") or ""
+        if block_type == "heading_1":
+            payload = block.get("heading_1", {})
+            heading_text = _extract_rich_text(payload.get("rich_text", []))
+            if heading_text:
+                parts.append(f"# {heading_text}")
+        elif block_type == "heading_2":
+            payload = block.get("heading_2", {})
+            heading_text = _extract_rich_text(payload.get("rich_text", []))
+            if heading_text:
+                parts.append(f"## {heading_text}")
+        elif block_type == "heading_3":
+            payload = block.get("heading_3", {})
+            heading_text = _extract_rich_text(payload.get("rich_text", []))
+            if heading_text:
+                parts.append(f"### {heading_text}")
+        else:
+            text = _extract_block_text(block)
+            if text:
+                parts.append(text)
+
+    return "\n".join(parts)
+
+
 def chunk_by_sections(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Chunk Notion blocks by section (headings).
     

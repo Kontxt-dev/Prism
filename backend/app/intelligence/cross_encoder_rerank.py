@@ -1,7 +1,7 @@
 """Cheap cross-encoder-style feature rerank boost for top candidates.
 
 Deterministic lexical interaction over query↔passage pairs (no GPU model).
-Applied after feature_rerank on the shortlist; OpenRouter listwise may refine further.
+Applied after feature_rerank on the shortlist; LLM listwise may refine further.
 """
 
 from __future__ import annotations

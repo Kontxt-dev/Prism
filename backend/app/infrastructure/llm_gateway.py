@@ -17,12 +17,217 @@ logger = get_logger(__name__)
 
 _SUMMARY_MAX_WORDS = 25
 
+_CONTEXT_MAX_OUTPUT_TOKENS = 8192
+_CONTEXT_MIN_OUTPUT_TOKENS = 512
+_CONTEXT_MAX_SPLIT_DEPTH = 3
 
-def _openrouter_headers(api_key: str) -> dict[str, str]:
+_CHUNK_CONTEXT_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "contexts": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "i": {"type": "INTEGER"},
+                    "context": {"type": "STRING"},
+                },
+                "required": ["i", "context"],
+            },
+        }
+    },
+    "required": ["contexts"],
+}
+
+_CONTEXT_ROW_RE = re.compile(
+    r'\{\s*"i"\s*:\s*(\d+)\s*,\s*"context"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}'
+)
+
+
+def _context_batch_max_tokens(chunk_count: int) -> int:
+    per_chunk = int(getattr(settings, "contextual_enrichment_tokens_per_chunk", 200) or 200)
+    return min(
+        _CONTEXT_MAX_OUTPUT_TOKENS,
+        max(_CONTEXT_MIN_OUTPUT_TOKENS, per_chunk * max(1, chunk_count)),
+    )
+
+
+def _parse_context_payload(raw: str, chunk_count: int) -> tuple[dict[int, str], str | None]:
+    if not raw:
+        return {}, "empty"
+
+    cleaned = _strip_json_fence(raw)
+    out: dict[int, str] = {}
+
+    def _keep(idx: Any, ctx: Any) -> None:
+        try:
+            i = int(idx)
+        except (TypeError, ValueError):
+            return
+        text = str(ctx or "").strip()
+        if text and 1 <= i <= chunk_count:
+            out[i] = text[:400]
+
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        for match in _CONTEXT_ROW_RE.finditer(cleaned):
+            try:
+                _keep(match.group(1), json.loads(f'"{match.group(2)}"'))
+            except json.JSONDecodeError:
+                continue
+        return out, f"truncated_json: {str(exc)[:80]}"
+
+    rows = data.get("contexts") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return out, "missing_contexts_array"
+    for row in rows:
+        if isinstance(row, dict):
+            _keep(row.get("i"), row.get("context"))
+    return out, None
+
+
+
+def _llm_headers(api_key: str) -> dict[str, str]:
     return {
-        "Authorization": f"Bearer {api_key}",
+        "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
+
+
+def _vertex_url(model: str, *, stream: bool = False) -> str:
+    base = settings.llm_api_base_url.rstrip("/")
+    method = "streamGenerateContent?alt=sse" if stream else "generateContent"
+    return f"{base}/{model}:{method}"
+
+
+def _generation_config(
+    max_tokens: int, temperature: float, response_format: dict[str, Any] | None
+) -> dict[str, Any]:
+    config: dict[str, Any] = {
+        "maxOutputTokens": max_tokens,
+        "temperature": temperature,
+        "thinkingConfig": {"thinkingBudget": 0},
+    }
+    if response_format:
+        kind = response_format.get("type")
+        if kind == "json_object":
+            config["responseMimeType"] = "application/json"
+        elif kind == "json_schema" and response_format.get("schema"):
+            config["responseMimeType"] = "application/json"
+            config["responseSchema"] = response_format["schema"]
+    return config
+
+
+@dataclass(frozen=True)
+class LlmResult:
+    text: str
+    finish_reason: str | None = None
+    output_tokens: int = 0
+
+    @property
+    def truncated(self) -> bool:
+        return (self.finish_reason or "").lower() in {"length", "max_tokens"}
+
+
+_FINISH_REASON_MAP = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "OTHER": "stop",
+}
+
+
+def _map_finish_reason(reason: str | None) -> str | None:
+    if not reason:
+        return None
+    return _FINISH_REASON_MAP.get(reason, reason.lower())
+
+
+def _messages_to_vertex(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    contents: list[dict[str, Any]] = []
+    system_parts: list[dict[str, Any]] = []
+    call_names: dict[str, str] = {}
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            text = m.get("content") or ""
+            if text:
+                system_parts.append({"text": text})
+            continue
+        if role == "assistant":
+            tool_calls = m.get("tool_calls") or []
+            parts: list[dict[str, Any]] = []
+            text = m.get("content")
+            if text:
+                parts.append({"text": text})
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = fn.get("name") or ""
+                call_names[tc.get("id")] = name
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                parts.append({"functionCall": {"name": name, "args": args}})
+            if not parts:
+                parts = [{"text": ""}]
+            contents.append({"role": "model", "parts": parts})
+            continue
+        if role == "tool":
+            name = call_names.get(m.get("tool_call_id"), "")
+            content = m.get("content")
+            response_payload = (
+                content if isinstance(content, dict) else {"content": str(content or "")}
+            )
+            contents.append(
+                {
+                    "role": "function",
+                    "parts": [{"functionResponse": {"name": name, "response": response_payload}}],
+                }
+            )
+            continue
+        contents.append({"role": "user", "parts": [{"text": m.get("content") or ""}]})
+    return contents, system_parts
+
+
+def _tools_to_vertex(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    declarations = []
+    for t in tools:
+        fn = t.get("function") or t
+        declarations.append(
+            {
+                "name": fn.get("name"),
+                "description": fn.get("description") or "",
+                "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+            }
+        )
+    return [{"functionDeclarations": declarations}]
+
+
+def _tool_choice_to_vertex(tool_choice: str | dict[str, Any]) -> dict[str, Any]:
+    if tool_choice == "none":
+        return {"functionCallingConfig": {"mode": "NONE"}}
+    if isinstance(tool_choice, dict):
+        name = (tool_choice.get("function") or {}).get("name")
+        if name:
+            return {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [name]}}
+    return {"functionCallingConfig": {"mode": "AUTO"}}
+
+
+def _vertex_candidate_text(data: dict[str, Any]) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return None, None, []
+    cand0 = candidates[0] or {}
+    finish_reason = _map_finish_reason(cand0.get("finishReason"))
+    parts = ((cand0.get("content") or {}).get("parts")) or []
+    text_chunks = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+    content = "".join(text_chunks) if text_chunks else None
+    return content, finish_reason, parts
 
 
 @dataclass
@@ -116,7 +321,7 @@ def _parse_summary_payload(raw: str, expected_ids: set[str]) -> dict[str, str]:
 
 
 class LlmQuotaExhaustedError(Exception):
-    """OpenRouter/provider quota exhausted (e.g. free-tier daily cap)."""
+    """LLM provider quota exhausted (e.g. free-tier daily cap)."""
 
 
 class LLMGateway:
@@ -146,8 +351,8 @@ class LLMGateway:
             return True
 
     def _primary_config(self) -> tuple[str | None, str | None]:
-        model = (settings.openrouter_model or "").strip() or None
-        api_key = (settings.openrouter_api_key or "").strip() or None
+        model = (settings.llm_model or "").strip() or None
+        api_key = (settings.llm_api_key or "").strip() or None
         if model and api_key:
             return model, api_key
         return None, None
@@ -160,8 +365,8 @@ class LLMGateway:
         return self._primary_config()
 
     def _retrieval_config(self) -> tuple[str | None, str | None]:
-        model = (settings.retrieval_openrouter_model or "").strip() or None
-        api_key = (settings.retrieval_openrouter_api_key or "").strip() or None
+        model = (settings.retrieval_llm_model or "").strip() or None
+        api_key = (settings.retrieval_llm_api_key or "").strip() or None
         if model and api_key:
             return model, api_key
         if model and not api_key:
@@ -178,20 +383,16 @@ class LLMGateway:
         prompt: str,
         max_tokens: int = 120,
         response_format: dict[str, Any] | None = None,
-    ) -> str | None:
+    ) -> LlmResult | None:
         payload: dict[str, Any] = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "temperature": 0.1,
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": _generation_config(max_tokens, 0.1, response_format),
         }
-        if response_format is not None:
-            payload["response_format"] = response_format
 
         try:
             async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
                 resp = await client.post(
-                    settings.llm_api_base_url, headers=_openrouter_headers(api_key), json=payload
+                    _vertex_url(model), headers=_llm_headers(api_key), json=payload
                 )
         except Exception as exc:
             logger.warning("llm.request_failed", model=model, error=str(exc))
@@ -202,16 +403,17 @@ class LLMGateway:
             logger.warning(
                 "llm.request_failed", model=model, status=resp.status_code, error=error_text[:500]
             )
-            if resp.status_code == 429 or "rate limit" in error_text.lower():
+            lowered = error_text.lower()
+            if resp.status_code == 429 or "quota" in lowered or "resource_exhausted" in lowered:
                 self._provider_quota_exhausted = True
                 logger.error(
                     "llm.provider_quota_exhausted",
                     model=model,
-                    hint="OpenRouter quota hit; summaries will be skipped until reset or credits added",
+                    hint="LLM provider quota hit; summaries will be skipped until reset or credits added",
                 )
                 raise LlmQuotaExhaustedError(error_text[:300])
-            # Retry without response_format if the provider rejects it.
-            if response_format is not None and "response_format" in error_text.lower():
+            # Retry without JSON-mode if the provider rejects responseMimeType.
+            if response_format is not None and "responsemimetype" in lowered:
                 return await self._call_llm(
                     model=model,
                     api_key=api_key,
@@ -222,8 +424,13 @@ class LLMGateway:
             return None
 
         data = resp.json()
-        content = data["choices"][0]["message"]["content"]
-        return content.strip() if content else None
+        content, finish_reason, _parts = _vertex_candidate_text(data)
+        usage = data.get("usageMetadata") or {}
+        return LlmResult(
+            text=(content or "").strip(),
+            finish_reason=_map_finish_reason(finish_reason),
+            output_tokens=int(usage.get("candidatesTokenCount") or 0),
+        )
 
     async def _complete_with_retry(
         self,
@@ -234,6 +441,24 @@ class LLMGateway:
         max_tokens: int = 120,
         response_format: dict[str, Any] | None = None,
     ) -> str | None:
+        result = await self._complete_detailed(
+            model=model,
+            api_key=api_key,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        )
+        return result.text if result and result.text else None
+
+    async def _complete_detailed(
+        self,
+        *,
+        model: str,
+        api_key: str,
+        prompt: str,
+        max_tokens: int = 120,
+        response_format: dict[str, Any] | None = None,
+    ) -> LlmResult | None:
         async with self._semaphore:
             if not await self._acquire():
                 logger.warning("llm.rate_limited", model=model)
@@ -251,7 +476,7 @@ class LLMGateway:
                     )
                 except LlmQuotaExhaustedError:
                     return None
-                if result is not None:
+                if result is not None and (result.text or result.truncated):
                     return result
                 if self._provider_quota_exhausted:
                     return None
@@ -456,7 +681,7 @@ class LLMGateway:
 
     def _contextual_enrichment_config(self) -> tuple[str | None, str | None]:
         model = (getattr(settings, "contextual_enrichment_model", None) or "").strip() or None
-        api_key = (settings.openrouter_api_key or "").strip() or None
+        api_key = (settings.llm_api_key or "").strip() or None
         if model and api_key:
             return model, api_key
         return self._retrieval_config()
@@ -467,6 +692,7 @@ class LLMGateway:
         file_path: str,
         file_content: str,
         chunks: list[dict[str, Any]],
+        _depth: int = 0,
     ) -> dict[str, str]:
         """Return chunk_id -> short retrieval context (one LLM call per batch)."""
         if not chunks:
@@ -481,43 +707,105 @@ class LLMGateway:
         lines = []
         for idx, chunk in enumerate(chunks, start=1):
             lines.append(
-                f'{idx}. chunk_id={chunk.get("chunk_id")} lines={chunk.get("start_line")}-'
-                f'{chunk.get("end_line")}\n```\n{(chunk.get("text") or "")[:1200]}\n```'
+                f'{idx}. lines={chunk.get("start_line")}-{chunk.get("end_line")}\n'
+                f'```\n{(chunk.get("text") or "")[:1200]}\n```'
             )
         prompt = (
-            "For each code chunk below, write 1-2 sentences explaining what the chunk "
-            "does in the context of the whole file. Focus on behavior, callers/callees, "
-            "and pipeline role. Do not invent APIs not visible in the file.\n"
-            "Return ONLY JSON:\n"
-            '{"contexts":[{"chunk_id":"<id>","context":"<text>"}]}\n'
+            "For each numbered code chunk below, write 1-2 sentences explaining what "
+            "the chunk does in the context of the whole file. Focus on behavior, "
+            "callers/callees, and pipeline role. Do not invent APIs not visible in "
+            "the file.\n"
+            'Return one entry per chunk, where "i" is the chunk number shown below.\n'
             f"File: {file_path}\n\n"
             f"File excerpt:\n{file_content[:max_file_chars]}\n\n"
             "Chunks:\n" + "\n\n".join(lines)
         )
-        raw = await self._complete_with_retry(
+
+        budget = _context_batch_max_tokens(len(chunks))
+        result = await self._complete_detailed(
             model=model,
             api_key=api_key,
             prompt=prompt,
-            max_tokens=min(4096, 120 * max(1, len(chunks))),
-            response_format={"type": "json_object"},
+            max_tokens=budget,
+            response_format={"type": "json_schema", "schema": _CHUNK_CONTEXT_SCHEMA},
         )
-        if not raw:
-            return {}
-        try:
-            data = json.loads(_strip_json_fence(raw))
-        except json.JSONDecodeError:
-            return {}
-        rows = data.get("contexts") if isinstance(data, dict) else None
-        if not isinstance(rows, list):
-            return {}
+        by_index, parse_error = _parse_context_payload(
+            result.text if result else "", len(chunks)
+        )
+        truncated = bool(result and result.truncated)
+
+        if (truncated or parse_error) and len(by_index) < len(chunks):
+            retry_budget = min(_CONTEXT_MAX_OUTPUT_TOKENS, budget * 2)
+            if retry_budget > budget:
+                logger.info(
+                    "llm.context_batch_retry",
+                    file_path=file_path,
+                    batch_size=len(chunks),
+                    budget=budget,
+                    retry_budget=retry_budget,
+                    finish_reason=result.finish_reason if result else None,
+                    parse_error=parse_error,
+                    salvaged=len(by_index),
+                )
+                retried = await self._complete_detailed(
+                    model=model,
+                    api_key=api_key,
+                    prompt=prompt,
+                    max_tokens=retry_budget,
+                    response_format={
+                        "type": "json_schema",
+                        "schema": _CHUNK_CONTEXT_SCHEMA,
+                    },
+                )
+                retry_map, retry_error = _parse_context_payload(
+                    retried.text if retried else "", len(chunks)
+                )
+                if len(retry_map) > len(by_index):
+                    by_index, parse_error = retry_map, retry_error
+                    result, truncated = retried, bool(retried and retried.truncated)
+
         out: dict[str, str] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            cid = str(row.get("chunk_id") or "").strip()
-            ctx = str(row.get("context") or "").strip()
-            if cid and ctx:
-                out[cid] = ctx[:400]
+        for idx, ctx in by_index.items():
+            if 1 <= idx <= len(chunks):
+                out[str(chunks[idx - 1]["chunk_id"])] = ctx
+
+        if len(out) < len(chunks) and len(chunks) > 1 and _depth < _CONTEXT_MAX_SPLIT_DEPTH:
+            missing = [c for c in chunks if str(c["chunk_id"]) not in out]
+            mid = len(missing) // 2 or 1
+            halves = [missing[:mid], missing[mid:]]
+            logger.info(
+                "llm.context_batch_split",
+                file_path=file_path,
+                batch_size=len(chunks),
+                recovered=len(out),
+                missing=len(missing),
+                depth=_depth,
+            )
+            for half in halves:
+                if not half:
+                    continue
+                out.update(
+                    await self.generate_chunk_contexts_batch(
+                        file_path=file_path,
+                        file_content=file_content,
+                        chunks=half,
+                        _depth=_depth + 1,
+                    )
+                )
+
+        if _depth == 0:
+            logger.info(
+                "llm.context_batch_done",
+                file_path=file_path,
+                model=model,
+                requested=len(chunks),
+                matched=len(out),
+                budget=budget,
+                finish_reason=result.finish_reason if result else None,
+                truncated=truncated,
+                output_tokens=result.output_tokens if result else 0,
+                parse_error=parse_error,
+            )
         return out
 
     async def stream_chat(
@@ -550,13 +838,13 @@ class LLMGateway:
                 logger.warning("llm.rate_limited", model=model)
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
+            contents, system_parts = _messages_to_vertex(messages)
             payload: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "stream": True,
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature},
             }
+            if system_parts:
+                payload["systemInstruction"] = {"parts": system_parts}
             yielded_any = False
             finish_reason: str | None = None
             chars = 0
@@ -566,35 +854,30 @@ class LLMGateway:
                         httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client,
                         client.stream(
                             "POST",
-                            settings.llm_api_base_url,
-                            headers=_openrouter_headers(api_key),
+                            _vertex_url(model, stream=True),
+                            headers=_llm_headers(api_key),
                             json=payload,
                         ) as response,
                     ):
                         if response.status_code >= 400:
                             body = await response.aread()
                             raise RuntimeError(
-                                f"OpenRouter error {response.status_code}: "
+                                f"LLM error {response.status_code}: "
                                 f"{body.decode(errors='replace')[:500]}"
                             )
                         async for line in response.aiter_lines():
                             if not line or not line.startswith("data:"):
                                 continue
                             data_str = line[len("data:") :].strip()
-                            if data_str == "[DONE]":
-                                break
+                            if not data_str or data_str == "[DONE]":
+                                continue
                             try:
                                 chunk = json.loads(data_str)
                             except json.JSONDecodeError:
                                 continue
-                            choices = chunk.get("choices") or []
-                            if not choices:
-                                continue
-                            choice0 = choices[0] or {}
-                            fr = choice0.get("finish_reason")
+                            delta, fr, _parts = _vertex_candidate_text(chunk)
                             if fr:
-                                finish_reason = str(fr)
-                            delta = (choice0.get("delta") or {}).get("content")
+                                finish_reason = fr
                             if delta:
                                 yielded_any = True
                                 chars += len(delta)
@@ -657,21 +940,22 @@ class LLMGateway:
                 logger.warning("llm.rate_limited", model=model)
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
+            contents, system_parts = _messages_to_vertex(messages)
             payload: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "tools": tools,
-                "tool_choice": tool_choice,
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature},
+                "tools": _tools_to_vertex(tools),
+                "toolConfig": _tool_choice_to_vertex(tool_choice),
             }
+            if system_parts:
+                payload["systemInstruction"] = {"parts": system_parts}
             resp = None
             for attempt in range(settings.llm_retry_max):
                 try:
                     async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
                         resp = await client.post(
-                            settings.llm_api_base_url,
-                            headers=_openrouter_headers(api_key),
+                            _vertex_url(model),
+                            headers=_llm_headers(api_key),
                             json=payload,
                         )
                     break
@@ -683,20 +967,21 @@ class LLMGateway:
                         raise
                     await asyncio.sleep(1.5 * (attempt + 1))
             if resp.status_code >= 400:
-                raise RuntimeError(f"OpenRouter error {resp.status_code}: {resp.text[:500]}")
+                raise RuntimeError(f"LLM error {resp.status_code}: {resp.text[:500]}")
 
-            choice0 = (resp.json().get("choices") or [{}])[0] or {}
-            message = choice0.get("message") or {}
-            finish_reason = choice0.get("finish_reason")
-            content = message.get("content")
-            calls = [
-                {
-                    "id": tc["id"],
-                    "name": tc["function"]["name"],
-                    "arguments": tc["function"]["arguments"],
-                }
-                for tc in (message.get("tool_calls") or [])
-            ]
+            content, finish_reason, parts = _vertex_candidate_text(resp.json())
+            calls = []
+            for i, p in enumerate(parts):
+                fc = p.get("functionCall") if isinstance(p, dict) else None
+                if not fc:
+                    continue
+                calls.append(
+                    {
+                        "id": f"call_{i}_{fc.get('name', '')}",
+                        "name": fc.get("name"),
+                        "arguments": json.dumps(fc.get("args") or {}),
+                    }
+                )
             logger.info(
                 "llm.chat_tools_done",
                 model=model,

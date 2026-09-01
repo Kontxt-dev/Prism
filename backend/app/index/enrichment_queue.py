@@ -1304,6 +1304,8 @@ async def _process_chunk_context_file_job(payload: dict) -> None:
             project_id=str(project_id),
             file_path=file_path,
             chunks_updated=updated,
+            chunks_failed=sum(1 for c in chunks if c.get("context_status") == "failed"),
+            chunks_skipped=sum(1 for c in chunks if c.get("context_status") == "skipped"),
             embed_queued=len(embed_ids),
             elapsed_ms=elapsed_ms,
             llm_model=getattr(settings, "contextual_enrichment_model", ""),

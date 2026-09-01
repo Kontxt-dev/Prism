@@ -11,7 +11,8 @@ from app.core.logging import get_logger
 from app.db.models.project_binding import ProjectBinding
 from app.db.models.work_entity import WorkEntity
 from app.intelligence.dependencies import get_intelligence_store
-from app.intelligence.embedder import embed_connector_texts_async
+from app.config import settings
+from app.intelligence.embedder import embed_connector_document_async, embed_connector_texts_async
 from app.infrastructure.qdrant_client import get_connector_vector_store
 from app.repositories.work_repository import (
     EntityTimelineRepository,
@@ -395,6 +396,45 @@ class SyncOrchestrator:
             body=entity.body_raw,
             derived=derived,
         )
+
+        meta = entity.metadata_json or {}
+
+        # ── voyage-context-4 path ─────────────────────────────────────────────
+        # When configured, build a rich full-document text, pre-chunk it into
+        # coherent sections, then embed ALL sections in one contextualized_embed()
+        # call so every chunk vector encodes global document context.
+        use_context4 = (
+            getattr(settings, "connector_embed_model", "") == "voyage-context-4"
+            and bool(settings.voyage_api_key)
+        )
+        if use_context4:
+            chunk_texts = _build_work_document_chunks(entity, meta, derived)
+            chunks = self._work_index.store_chunks_from_texts(
+                project_id=pid,
+                entity_id=eid,
+                entity_external_id=entity.external_id,
+                chunk_texts=chunk_texts,
+            )
+            vector_store = get_connector_vector_store()
+            if vector_store is not None and chunks:
+                vectors = await embed_connector_document_async(chunk_texts[:len(chunks)])
+                points = [
+                    (
+                        chunk["chunk_id"],
+                        vector,
+                        {
+                            "doc_type": "work_chunk",
+                            "entity_id": eid,
+                            "external_id": entity.external_id,
+                            "chunk_index": chunk["chunk_index"],
+                        },
+                    )
+                    for chunk, vector in zip(chunks, vectors, strict=False)
+                ]
+                vector_store.upsert_vectors(project_id=binding.project_id, points=points)
+            return
+
+        # ── legacy Jina path (unchanged behaviour) ────────────────────────────
         full_text = "\n".join(
             [
                 entity.title or "",
@@ -404,13 +444,11 @@ class SyncOrchestrator:
                 " ".join(derived.get("constraints") or []),
                 " ".join(
                     doc.get("body_text") or doc.get("title") or ""
-                    for doc in (entity.metadata_json or {}).get("external_docs") or []
+                    for doc in meta.get("external_docs") or []
                     if isinstance(doc, dict)
                 ),
             ]
         )
-        # Include structured metadata in embedding text for better work→code recall.
-        meta = entity.metadata_json or {}
         meta_bits: list[str] = []
         if meta.get("priority"):
             meta_bits.append(f"Priority: {meta['priority']}")
@@ -430,7 +468,9 @@ class SyncOrchestrator:
         if meta_bits:
             full_text = full_text + "\n" + "\n".join(meta_bits)
 
-        # Notion section-aware chunking when blocks_json is present.
+        # Notion section-aware chunking for legacy path.
+        # Fix: DELETE all existing chunks once before the loop (not per-section)
+        # so earlier sections are not wiped when we process later ones.
         section_texts: list[str] = []
         if entity.provider == "notion" and isinstance(meta.get("blocks_json"), list):
             try:
@@ -445,20 +485,28 @@ class SyncOrchestrator:
                 section_texts = []
 
         if section_texts:
-            # Store each section as its own chunk via repeated chunk_and_store calls
-            # by concatenating with separators for the primary FTS body, then
-            # indexing section texts individually.
+            # Delete once upfront, then insert each section without re-deleting.
+            self._work_index.delete_chunks_for_entity(pid, eid)
             chunks = []
-            for idx, section_text in enumerate(section_texts):
-                part = self._work_index.chunk_and_store(
-                    project_id=pid,
-                    entity_id=eid,
-                    entity_external_id=entity.external_id,
-                    text=section_text,
-                )
-                for c in part:
-                    c["chunk_index"] = idx
-                chunks.extend(part)
+            global_idx = 0
+            for section_text in section_texts:
+                words = section_text.split()
+                from app.work.work_intelligence_repository import CHUNK_SIZE
+                start = 0
+                while start < len(words):
+                    slice_words = words[start : start + CHUNK_SIZE]
+                    text_slice = " ".join(slice_words)
+                    if text_slice.strip():
+                        chunk = self._work_index.insert_chunk_no_delete(
+                            project_id=pid,
+                            entity_id=eid,
+                            entity_external_id=entity.external_id,
+                            text=text_slice,
+                            chunk_index=global_idx,
+                        )
+                        chunks.append(chunk)
+                        global_idx += 1
+                    start += CHUNK_SIZE
         else:
             chunks = self._work_index.chunk_and_store(
                 project_id=pid,
@@ -486,3 +534,110 @@ class SyncOrchestrator:
                     )
                 )
             vector_store.upsert_vectors(project_id=binding.project_id, points=points)
+
+
+def _build_work_document_chunks(
+    entity: WorkEntity,
+    meta: dict[str, Any],
+    derived: dict[str, Any],
+) -> list[str]:
+    """Build a list of coherent chunk texts for voyage-context-4 embedding.
+
+    For Notion pages the chunks follow the existing section boundaries so
+    headings are preserved.  For all other providers (Jira, Linear, Sentry,
+    Prometheus, etc.) we build a rich header chunk + body, then keep derived
+    signal (requirements, decisions, constraints) as a final chunk so the
+    model can see both the raw ticket text and the extracted semantics.
+
+    Returns a list of non-empty strings; each becomes one Qdrant point.
+    """
+    provider = (entity.provider or "").lower()
+    title = entity.title or ""
+    status = entity.status or ""
+    body = entity.body_raw or ""
+
+    # ── Notion: section-aware pre-chunking ──────────────────────────────────
+    if provider == "notion" and isinstance(meta.get("blocks_json"), list):
+        try:
+            from app.work.notion_chunker import chunk_by_sections, chunk_by_sections_flat  # noqa: F401
+
+            sections = chunk_by_sections(meta["blocks_json"])
+            if sections:
+                header = f"{title}\nProvider: Notion"
+                if status:
+                    header = f"{header}\nStatus: {status}"
+                chunks_list = [header]
+                for section in sections:
+                    section_title = section.get("section_title") or ""
+                    text = section.get("text") or ""
+                    if text:
+                        chunks_list.append(f"{section_title}\n{text}".strip())
+                return [c for c in chunks_list if c.strip()]
+            # Fallback: flatten the whole page into one chunk
+            flat = chunk_by_sections_flat(meta["blocks_json"])
+            if flat.strip():
+                return [f"{title}\n{flat}"]
+        except Exception:
+            pass  # fall through to generic path
+
+    # ── Generic rich document assembly (Jira, Linear, Sentry, Prometheus…) ──
+    # Chunk 1: header with structured metadata
+    header_parts = [title]
+    if status:
+        header_parts.append(f"Status: {status}")
+    if meta.get("priority"):
+        header_parts.append(f"Priority: {meta['priority']}")
+    if meta.get("assignee"):
+        header_parts.append(f"Assigned to: {meta['assignee']}")
+    if meta.get("issue_type"):
+        header_parts.append(f"Type: {meta['issue_type']}")
+    if meta.get("labels"):
+        labels = meta.get("labels") or []
+        if isinstance(labels, list) and labels:
+            header_parts.append(f"Labels: {', '.join(str(x) for x in labels)}")
+    if meta.get("components"):
+        comps = meta.get("components") or []
+        if isinstance(comps, list) and comps:
+            names = [c.get("name") if isinstance(c, dict) else str(c) for c in comps]
+            header_parts.append(f"Components: {', '.join(str(n) for n in names if n)}")
+    # Provider-specific fields
+    if provider == "jira":
+        if meta.get("fix_versions"):
+            header_parts.append(f"Fix versions: {', '.join(str(v) for v in meta['fix_versions'])}")
+        if meta.get("issue_links"):
+            header_parts.append(f"Linked issues: {len(meta['issue_links'])}")
+    elif provider == "linear":
+        if meta.get("cycle"):
+            header_parts.append(f"Cycle: {meta['cycle']}")
+        if meta.get("project"):
+            header_parts.append(f"Project: {meta['project']}")
+        if meta.get("estimate") is not None:
+            header_parts.append(f"Estimate: {meta['estimate']}")
+    result_chunks = ["\n".join(header_parts)]
+
+    # Chunk 2: description / body
+    if body.strip():
+        result_chunks.append(body.strip())
+
+    # External docs (Jira linked pages, etc.)
+    for doc in meta.get("external_docs") or []:
+        if isinstance(doc, dict):
+            doc_text = (doc.get("body_text") or doc.get("title") or "").strip()
+            if doc_text:
+                result_chunks.append(doc_text)
+
+    # Chunk 3: derived semantic signal (requirements, decisions, constraints)
+    derived_parts: list[str] = []
+    for key in ("requirements", "decisions", "constraints"):
+        values = derived.get(key) or []
+        if isinstance(values, list) and values:
+            label = key.capitalize()
+            derived_parts.append(f"{label}:\n" + "\n".join(f"- {v}" for v in values))
+    if meta.get("open_questions"):
+        questions = meta["open_questions"]
+        if isinstance(questions, list) and questions:
+            derived_parts.append("Open questions:\n" + "\n".join(f"- {q}" for q in questions))
+    if derived_parts:
+        result_chunks.append("\n\n".join(derived_parts))
+
+    return [c for c in result_chunks if c.strip()]
