@@ -2058,6 +2058,19 @@ class IntelligenceRepository:
             (project_id, *chunk_ids),
         )
 
+    def mark_chunk_context_failed(self, project_id: str, chunk_ids: list[str]) -> None:
+        if not chunk_ids:
+            return
+        placeholders = ",".join("?" for _ in chunk_ids)
+        self._store.execute(
+            f"""
+            UPDATE code_chunks
+            SET context_status = 'failed'
+            WHERE project_id = ? AND chunk_id IN ({placeholders})
+            """,
+            (project_id, *chunk_ids),
+        )
+
     def reset_chunk_contexts_for_reenrich(self, project_id: str) -> int:
         """Mark all active chunks for contextual re-enrichment + vector re-embed."""
         with self._store.connection() as conn:

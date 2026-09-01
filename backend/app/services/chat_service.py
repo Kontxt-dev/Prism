@@ -901,7 +901,7 @@ class ChatService:
         if not gateway.is_configured():
             yield {"type": "start-step"}
             yield {"type": "text-start", "id": message_id}
-            fallback = "No LLM is configured on the server (openrouter_model / openrouter_api_key)."
+            fallback = "No LLM is configured on the server (llm_model / llm_api_key)."
             full_text_parts.append(fallback)
             yield {"type": "text-delta", "id": message_id, "delta": fallback}
             yield {"type": "text-end", "id": message_id}
@@ -1743,7 +1743,7 @@ class ChatService:
         if not gateway.is_configured():
             yield {"type": "start-step"}
             yield {"type": "text-start", "id": message_id}
-            fallback = "No LLM is configured on the server (openrouter_model / openrouter_api_key)."
+            fallback = "No LLM is configured on the server (llm_model / llm_api_key)."
             full_text_parts.append(fallback)
             yield {"type": "text-delta", "id": message_id, "delta": fallback}
             yield {"type": "text-end", "id": message_id}

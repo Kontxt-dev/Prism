@@ -20,7 +20,7 @@ See `backend/.env.example` — recommended starting point for large repos:
 
 Scale workers: `docker compose up -d --scale index-worker=2`
 
-Enrichment LLM uses `RETRIEVAL_OPENROUTER_API_KEY` (separate from chat `OPENROUTER_API_KEY`).
+Enrichment LLM uses `RETRIEVAL_LLM_API_KEY` (separate from chat `LLM_API_KEY`).
 
 ## Rollback
 

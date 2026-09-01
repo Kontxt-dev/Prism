@@ -107,18 +107,19 @@ class Settings(BaseSettings):
     retrieval_adaptive_rrf_low_idf: float = 2.0
 
     contextual_enrichment_enabled: bool = True
-    contextual_enrichment_model: str = "openai/gpt-4o-mini"
+    contextual_enrichment_model: str = "gemini-2.5-flash"
     contextual_enrichment_max_file_chars: int = 8000
     contextual_enrichment_batch_chunks: int = 12
+    contextual_enrichment_tokens_per_chunk: int = 200
     contextual_enrichment_file_batch: int = 4
     contextual_enrichment_parallel_files: int = 1
     # When true, next enrichment scheduling resets chunk contexts and re-embeds.
     force_contextual_reenrich: bool = False
     enrichment_legacy_sequential_enabled: bool = False
 
-    openrouter_api_key: str | None = None
-    openrouter_model: str = "meta-llama/llama-3.3-70b-instruct"
-    llm_api_base_url: str = "https://openrouter.ai/api/v1/chat/completions"
+    llm_api_key: str | None = None
+    llm_model: str = "gemini-2.5-flash"
+    llm_api_base_url: str = "https://aiplatform.googleapis.com/v1/publishers/google/models"
     llm_max_rpm: int = 60
     llm_max_concurrent: int = 6
     llm_retry_max: int = 3
@@ -128,8 +129,8 @@ class Settings(BaseSettings):
     llm_tool_max_tokens: int = 1024
     llm_answer_max_tokens: int = 8192
 
-    retrieval_openrouter_api_key: str | None = None
-    retrieval_openrouter_model: str | None = None
+    retrieval_llm_api_key: str | None = None
+    retrieval_llm_model: str | None = None
 
     # Indexing queue configuration
     structural_job_timeout_sec: int = 900
@@ -159,6 +160,18 @@ class Settings(BaseSettings):
     voyage_retry_max: int = 3
     voyage_rerank_model: str = "rerank-2.5"
     voyage_rerank_timeout_sec: float = 6.0
+
+    # ── Connector / work-item embeddings (voyage-context-4) ─────
+    # Set connector_embed_model=voyage-context-4 to upgrade Jira/Notion/Linear
+    # and all future connectors (Sentry, Prometheus, etc.) to context-aware
+    # 1024-dim embeddings.  Falls back to Jina 768-dim when unset or when
+    # VOYAGE_API_KEY is absent.  Code embeddings (voyage-code-4) are unaffected.
+    connector_embed_model: str = "voyage-context-4"
+    connector_embed_dimension: int = 1024
+    # Chunking parameters forwarded to contextualized_embed() when
+    # enable_auto_chunking=False (we pre-chunk; Voyage adds context).
+    voyage_context_chunk_size: int = 512
+    voyage_context_chunk_overlap: int = 64
 
     github_client_id: str | None = None
     github_client_secret: str | None = None
