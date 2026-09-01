@@ -261,7 +261,7 @@ async def enqueue_chunk_embeddings(project_id: UUID, chunk_ids: list[str]) -> No
 async def enqueue_chunk_context_files(
     project_id: UUID, *, file_paths: list[str] | None = None
 ) -> int:
-    """Enqueue one contextual-enrichment job per file (parallel, per-file lock)."""
+    """Enqueue contextual-enrichment jobs batched by file (parallel, per-file lock)."""
     intel_repo = get_intelligence_repository()
     paths = file_paths or intel_repo.list_chunk_context_file_paths(str(project_id))
     if not paths:
@@ -275,18 +275,24 @@ async def enqueue_chunk_context_files(
     if not added:
         return 0
     await redis.expire(pending_key, 86400)
-    for file_path in added:
+    batch_size = max(1, int(getattr(settings, "contextual_enrichment_file_batch", 4) or 4))
+    job_count = 0
+    for start in range(0, len(added), batch_size):
+        batch = added[start : start + batch_size]
         payload = {
             "project_id": str(project_id),
-            "file_path": file_path,
+            "file_paths": batch,
             "retry_count": 0,
         }
         await _ensure_group(ENRICH_CHUNK_CONTEXT_QUEUE)
         await redis.xadd(ENRICH_CHUNK_CONTEXT_QUEUE, {"payload": json.dumps(payload)})
+        job_count += 1
     logger.info(
         "index.enrich.context_files_enqueued",
         project_id=str(project_id),
         file_count=len(added),
+        job_count=job_count,
+        batch_size=batch_size,
     )
     return len(added)
 
@@ -350,8 +356,12 @@ async def _release_pending_payload(queue: str, payload: dict) -> None:
     elif queue == ENRICH_GRAPH_QUEUE:
         ids = ["graph"]
     elif queue == ENRICH_CHUNK_CONTEXT_QUEUE:
-        file_path = payload.get("file_path")
-        ids = [file_path] if file_path else []
+        paths = list(payload.get("file_paths") or [])
+        if not paths:
+            file_path = payload.get("file_path")
+            ids = [file_path] if file_path else []
+        else:
+            ids = paths
     else:
         ids = []
     if ids:
@@ -1261,61 +1271,87 @@ async def process_enrichment_queue_once() -> bool:
     return True
 
 
-async def _process_chunk_context_file_job(payload: dict) -> None:
+def _context_paths_from_payload(payload: dict) -> list[str]:
+    paths = list(payload.get("file_paths") or [])
+    if not paths:
+        file_path = payload.get("file_path")
+        if file_path:
+            paths = [str(file_path)]
+    return [p for p in paths if p]
+
+
+async def _process_chunk_context_batch_job(payload: dict) -> None:
     project_id = UUID(payload["project_id"])
-    file_path = str(payload.get("file_path") or "")
-    if not file_path:
+    file_paths = _context_paths_from_payload(payload)
+    if not file_paths:
         return
 
-    lock_token = await _acquire_file_lock(project_id, file_path)
-    if lock_token is None:
-        await asyncio.sleep(1)
-        redis = get_redis()
-        await _ensure_group(ENRICH_CHUNK_CONTEXT_QUEUE)
-        await redis.xadd(
-            ENRICH_CHUNK_CONTEXT_QUEUE,
-            {"payload": json.dumps({**payload, "retry_count": payload.get("retry_count", 0)})},
-        )
-        return
+    lock_tokens: list[tuple[str, str]] = []
+    for file_path in file_paths:
+        lock_token = await _acquire_file_lock(project_id, file_path)
+        if lock_token is None:
+            for path, token in lock_tokens:
+                await _release_file_lock(project_id, path, token)
+            await asyncio.sleep(1)
+            redis = get_redis()
+            await _ensure_group(ENRICH_CHUNK_CONTEXT_QUEUE)
+            await redis.xadd(
+                ENRICH_CHUNK_CONTEXT_QUEUE,
+                {"payload": json.dumps({**payload, "retry_count": payload.get("retry_count", 0)})},
+            )
+            return
+        lock_tokens.append((file_path, lock_token))
 
     started = datetime.now(UTC)
+    failed_paths: list[str] = []
     try:
         root_path = await _project_root_path(project_id)
         ingest = IngestService(get_intelligence_repository())
-        updated = await ingest.apply_chunk_contexts_batch(
+        await ingest.apply_chunk_contexts_batch(
             project_id=project_id,
-            file_paths=[file_path],
+            file_paths=file_paths,
             root_path=root_path,
             file_cache=_get_file_content_cache(),
         )
         intel_repo = get_intelligence_repository()
-        chunks = intel_repo.list_chunks_for_file_path(str(project_id), file_path)
-        embed_ids = [
-            c["chunk_id"]
-            for c in chunks
-            if c.get("context_status") in ("ready", "skipped")
-            and c.get("vector_status") != "ready"
-        ]
-        if embed_ids:
-            await enqueue_chunk_embeddings(project_id, embed_ids)
+        redis = get_redis()
+        pending_key = _pending_set_key(ENRICH_CHUNK_CONTEXT_QUEUE, project_id)
+        for file_path in file_paths:
+            chunks = intel_repo.list_chunks_for_file_path(str(project_id), file_path)
+            failed_count = sum(1 for c in chunks if c.get("context_status") == "failed")
+            if failed_count:
+                failed_paths.append(file_path)
+            embed_ids = [
+                c["chunk_id"]
+                for c in chunks
+                if c.get("context_status") in ("ready", "skipped")
+                and c.get("vector_status") != "ready"
+            ]
+            if embed_ids:
+                await enqueue_chunk_embeddings(project_id, embed_ids)
+            await redis.srem(pending_key, file_path)
         elapsed_ms = int((datetime.now(UTC) - started).total_seconds() * 1000)
         logger.info(
-            "index.enrich.context_file_done",
+            "index.enrich.context_batch_done",
             project_id=str(project_id),
-            file_path=file_path,
-            chunks_updated=updated,
-            chunks_failed=sum(1 for c in chunks if c.get("context_status") == "failed"),
-            chunks_skipped=sum(1 for c in chunks if c.get("context_status") == "skipped"),
-            embed_queued=len(embed_ids),
+            file_count=len(file_paths),
+            failed_files=len(failed_paths),
             elapsed_ms=elapsed_ms,
             llm_model=getattr(settings, "contextual_enrichment_model", ""),
         )
-        await update_enrichment_progress(project_id, stage="chunk_contexts", delta=1)
-        await get_redis().srem(
-            _pending_set_key(ENRICH_CHUNK_CONTEXT_QUEUE, project_id), file_path
+        await update_enrichment_progress(
+            project_id, stage="chunk_contexts", delta=len(file_paths)
         )
+        if failed_paths:
+            await enqueue_chunk_context_files(project_id, file_paths=failed_paths)
     finally:
-        await _release_file_lock(project_id, file_path, lock_token)
+        for file_path, lock_token in lock_tokens:
+            await _release_file_lock(project_id, file_path, lock_token)
+
+
+async def _process_chunk_context_file_job(payload: dict) -> None:
+    """Backward-compatible alias for single- or multi-file context jobs."""
+    await _process_chunk_context_batch_job(payload)
 
 
 async def _process_symbol_embed_job(payload: dict) -> None:

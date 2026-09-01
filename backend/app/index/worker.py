@@ -24,38 +24,46 @@ from app.intelligence.dependencies import init_intelligence_store
 logger = get_logger(__name__)
 
 
+def _context_worker_slots(concurrency: int) -> int:
+    explicit = getattr(settings, "enrich_context_worker_slots", None)
+    if explicit is not None and int(explicit) > 0:
+        return max(1, min(concurrency, int(explicit)))
+    ratio = float(getattr(settings, "enrich_context_worker_ratio", 0.67) or 0.67)
+    return max(1, round(concurrency * ratio))
+
+
+def _tail_queue_groups(tail_workers: int) -> list[list[str]]:
+    all_q = [
+        ENRICH_CHUNK_QUEUE,
+        ENRICH_SYMBOL_QUEUE,
+        ENRICH_SUMMARY_QUEUE,
+        ENRICH_GRAPH_QUEUE,
+    ]
+    if tail_workers <= 1:
+        return [all_q]
+    if tail_workers >= len(all_q):
+        return [[q] for q in all_q]
+    if tail_workers == 2:
+        return [[all_q[0], all_q[1]], [all_q[2], all_q[3]]]
+    if tail_workers == 3:
+        return [[all_q[0]], [all_q[1], all_q[2]], [all_q[3]]]
+    return [all_q]
+
+
 def _queues_for_worker(worker_index: int, concurrency: int) -> list[str]:
     legacy = settings.enrichment_legacy_sequential_enabled
     drain_queue = [ENRICH_QUEUE] if legacy else []
-    if concurrency <= 1:
-        return [
-            ENRICH_CHUNK_CONTEXT_QUEUE,
-            ENRICH_SYMBOL_QUEUE,
-            ENRICH_CHUNK_QUEUE,
-            ENRICH_SUMMARY_QUEUE,
-            ENRICH_GRAPH_QUEUE,
-            *drain_queue,
-        ]
-    if concurrency == 2:
-        return (
-            [ENRICH_CHUNK_CONTEXT_QUEUE, ENRICH_SUMMARY_QUEUE, *drain_queue]
-            if worker_index == 0
-            else [ENRICH_CHUNK_QUEUE, ENRICH_SYMBOL_QUEUE, ENRICH_GRAPH_QUEUE]
-        )
-    if concurrency == 3:
-        groups = [
-            [ENRICH_CHUNK_CONTEXT_QUEUE, *drain_queue],
-            [ENRICH_CHUNK_QUEUE],
-            [ENRICH_SUMMARY_QUEUE, ENRICH_SYMBOL_QUEUE, ENRICH_GRAPH_QUEUE],
-        ]
-        return groups[worker_index]
-    groups = [
-        [ENRICH_CHUNK_CONTEXT_QUEUE, ENRICH_SUMMARY_QUEUE, *drain_queue],
-        [ENRICH_CHUNK_QUEUE],
-        [ENRICH_SYMBOL_QUEUE],
-        [ENRICH_GRAPH_QUEUE],
-    ]
-    return groups[worker_index % len(groups)]
+    context_slots = _context_worker_slots(concurrency)
+    if worker_index < context_slots:
+        queues = [ENRICH_CHUNK_CONTEXT_QUEUE]
+        if worker_index == 0 and drain_queue:
+            queues = [*drain_queue, *queues]
+        return queues
+
+    tail_index = worker_index - context_slots
+    tail_workers = max(1, concurrency - context_slots)
+    groups = _tail_queue_groups(tail_workers)
+    return groups[tail_index % len(groups)]
 
 
 async def _run() -> None:
@@ -65,7 +73,11 @@ async def _run() -> None:
     init_intelligence_store(Path(settings.intelligence_db_path))
     init_vector_store()
     concurrency = max(1, settings.enrich_worker_concurrency)
-    logger.info("index.worker.started", concurrency=concurrency)
+    logger.info(
+        "index.worker.started",
+        concurrency=concurrency,
+        context_slots=_context_worker_slots(concurrency),
+    )
     try:
         async with asyncio.TaskGroup() as group:
             for worker_index in range(concurrency):

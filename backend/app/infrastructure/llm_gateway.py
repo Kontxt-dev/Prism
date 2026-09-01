@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import time
 from collections.abc import AsyncIterator
@@ -324,16 +325,48 @@ class LlmQuotaExhaustedError(Exception):
     """LLM provider quota exhausted (e.g. free-tier daily cap)."""
 
 
+class LlmRateLimitError(Exception):
+    """Transient Vertex/client rate limit (429 or RPM bucket empty)."""
+
+
 class LLMGateway:
-    def __init__(self) -> None:
+    def __init__(self, *, pool: str = "default") -> None:
+        self._pool = pool
         self._lock = asyncio.Lock()
-        self._semaphore = asyncio.Semaphore(settings.llm_max_concurrent)
-        self._rpm_tokens = float(settings.llm_max_rpm)
+        if pool == "enrich":
+            max_conc = int(
+                getattr(settings, "enrich_llm_max_concurrent", None)
+                or settings.llm_max_concurrent
+            )
+            max_rpm = int(
+                getattr(settings, "enrich_llm_max_rpm", None) or settings.llm_max_rpm
+            )
+            self._adaptive_rate_limit = True
+        else:
+            max_conc = settings.llm_max_concurrent
+            max_rpm = settings.llm_max_rpm
+            self._adaptive_rate_limit = False
+        self._semaphore = asyncio.Semaphore(max(1, max_conc))
+        self._rpm_tokens = float(max(1, max_rpm))
         self._state = LlmRateState(tokens=self._rpm_tokens, last_refill=time.monotonic())
         self._provider_quota_exhausted = False
+        self._quota_exhausted_at: float | None = None
 
     def provider_quota_exhausted(self) -> bool:
         return self._provider_quota_exhausted
+
+    def _maybe_clear_quota_cooldown(self) -> None:
+        if not self._provider_quota_exhausted or self._quota_exhausted_at is None:
+            return
+        cooldown = float(getattr(settings, "enrich_llm_quota_cooldown_sec", 90) or 90)
+        if time.monotonic() - self._quota_exhausted_at >= cooldown:
+            self._provider_quota_exhausted = False
+            self._quota_exhausted_at = None
+            logger.info("llm.quota_cooldown_cleared", pool=self._pool)
+
+    def _mark_quota_exhausted(self) -> None:
+        self._provider_quota_exhausted = True
+        self._quota_exhausted_at = time.monotonic()
 
     def _refill(self) -> None:
         now = time.monotonic()
@@ -350,6 +383,20 @@ class LLMGateway:
             self._state.tokens -= 1
             return True
 
+    async def _acquire_with_wait(self) -> bool:
+        if not self._adaptive_rate_limit:
+            return await self._acquire()
+        deadline = time.monotonic() + float(
+            getattr(settings, "enrich_llm_rpm_wait_max_sec", 30.0) or 30.0
+        )
+        while time.monotonic() < deadline:
+            self._maybe_clear_quota_cooldown()
+            if await self._acquire():
+                return True
+            await asyncio.sleep(0.1 + random.random() * 0.4)
+        logger.warning("llm.rate_limited", pool=self._pool)
+        return False
+
     def _primary_config(self) -> tuple[str | None, str | None]:
         model = (settings.llm_model or "").strip() or None
         api_key = (settings.llm_api_key or "").strip() or None
@@ -358,6 +405,9 @@ class LLMGateway:
         return None, None
 
     def is_configured(self) -> bool:
+        if self._pool == "enrich":
+            model, api_key = self._enrich_config()
+            return bool(model and api_key)
         model, api_key = self._primary_config()
         return bool(model and api_key)
 
@@ -405,7 +455,9 @@ class LLMGateway:
             )
             lowered = error_text.lower()
             if resp.status_code == 429 or "quota" in lowered or "resource_exhausted" in lowered:
-                self._provider_quota_exhausted = True
+                if self._adaptive_rate_limit:
+                    raise LlmRateLimitError(error_text[:300])
+                self._mark_quota_exhausted()
                 logger.error(
                     "llm.provider_quota_exhausted",
                     model=model,
@@ -460,8 +512,16 @@ class LLMGateway:
         response_format: dict[str, Any] | None = None,
     ) -> LlmResult | None:
         async with self._semaphore:
+            if self._adaptive_rate_limit:
+                return await self._complete_detailed_adaptive(
+                    model=model,
+                    api_key=api_key,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                )
             if not await self._acquire():
-                logger.warning("llm.rate_limited", model=model)
+                logger.warning("llm.rate_limited", model=model, pool=self._pool)
                 return None
             for attempt in range(settings.llm_retry_max):
                 if self._provider_quota_exhausted:
@@ -482,6 +542,57 @@ class LLMGateway:
                     return None
                 if attempt + 1 < settings.llm_retry_max:
                     await asyncio.sleep(1.5 * (attempt + 1))
+        return None
+
+    async def _complete_detailed_adaptive(
+        self,
+        *,
+        model: str,
+        api_key: str,
+        prompt: str,
+        max_tokens: int = 120,
+        response_format: dict[str, Any] | None = None,
+    ) -> LlmResult | None:
+        if not await self._acquire_with_wait():
+            return None
+        max_retries = max(1, int(getattr(settings, "enrich_llm_429_max_retries", 6) or 6))
+        base = float(getattr(settings, "enrich_llm_429_backoff_base_sec", 2.0) or 2.0)
+        cap = float(getattr(settings, "enrich_llm_429_backoff_max_sec", 60.0) or 60.0)
+        for attempt in range(max_retries):
+            self._maybe_clear_quota_cooldown()
+            if self._provider_quota_exhausted:
+                delay = min(cap, base * (2**attempt)) * (0.8 + random.random() * 0.4)
+                await asyncio.sleep(delay)
+                self._maybe_clear_quota_cooldown()
+                if self._provider_quota_exhausted:
+                    continue
+            try:
+                result = await self._call_llm(
+                    model=model,
+                    api_key=api_key,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                )
+            except LlmRateLimitError:
+                delay = min(cap, base * (2**attempt)) * (0.8 + random.random() * 0.4)
+                logger.info(
+                    "llm.rate_limit_backoff",
+                    pool=self._pool,
+                    attempt=attempt + 1,
+                    delay_sec=round(delay, 2),
+                )
+                await asyncio.sleep(delay)
+                continue
+            except LlmQuotaExhaustedError:
+                self._mark_quota_exhausted()
+                delay = min(cap, base * (2**attempt)) * (0.8 + random.random() * 0.4)
+                await asyncio.sleep(delay)
+                continue
+            if result is not None and (result.text or result.truncated):
+                return result
+            if attempt + 1 < max_retries:
+                await asyncio.sleep(1.5 * (attempt + 1))
         return None
 
     async def summarize_symbol(
@@ -679,7 +790,22 @@ class LLMGateway:
                 out.append(row)
         return out
 
+    def _enrich_config(self) -> tuple[str | None, str | None]:
+        model = (
+            (getattr(settings, "enrich_llm_model", None) or "").strip()
+            or (getattr(settings, "contextual_enrichment_model", None) or "").strip()
+            or None
+        )
+        api_key = (getattr(settings, "enrich_llm_api_key", None) or "").strip() or None
+        if not api_key:
+            api_key = (settings.llm_api_key or "").strip() or None
+        if model and api_key:
+            return model, api_key
+        return self._retrieval_config()
+
     def _contextual_enrichment_config(self) -> tuple[str | None, str | None]:
+        if self._pool == "enrich":
+            return self._enrich_config()
         model = (getattr(settings, "contextual_enrichment_model", None) or "").strip() or None
         api_key = (settings.llm_api_key or "").strip() or None
         if model and api_key:
@@ -1245,10 +1371,18 @@ def _answerability_timeout_fallback(
 
 
 _gateway: LLMGateway | None = None
+_enrich_gateway: LLMGateway | None = None
 
 
 def get_llm_gateway() -> LLMGateway:
     global _gateway
     if _gateway is None:
-        _gateway = LLMGateway()
+        _gateway = LLMGateway(pool="default")
     return _gateway
+
+
+def get_enrich_llm_gateway() -> LLMGateway:
+    global _enrich_gateway
+    if _enrich_gateway is None:
+        _enrich_gateway = LLMGateway(pool="enrich")
+    return _enrich_gateway

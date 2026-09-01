@@ -132,6 +132,17 @@ class Settings(BaseSettings):
     retrieval_llm_api_key: str | None = None
     retrieval_llm_model: str | None = None
 
+    # Index-time enrichment LLM pool (isolated semaphore/RPM from chat).
+    enrich_llm_api_key: str | None = None
+    enrich_llm_model: str | None = None
+    enrich_llm_max_concurrent: int = 24
+    enrich_llm_max_rpm: int = 200
+    enrich_llm_rpm_wait_max_sec: float = 30.0
+    enrich_llm_429_backoff_base_sec: float = 2.0
+    enrich_llm_429_backoff_max_sec: float = 60.0
+    enrich_llm_429_max_retries: int = 6
+    enrich_llm_quota_cooldown_sec: int = 90
+
     # Indexing queue configuration
     structural_job_timeout_sec: int = 900
     # Must exceed job timeout so XAUTOCLAIM never steals in-flight work.
@@ -147,6 +158,9 @@ class Settings(BaseSettings):
     enrich_embed_micro_batch: int = 16
     # Concurrent queue consumers in the dedicated index-worker process.
     enrich_worker_concurrency: int = 4
+    # Fraction of worker tasks dedicated to chunk-context LLM (rest: embed/summary/graph).
+    enrich_context_worker_ratio: float = 0.67
+    enrich_context_worker_slots: int | None = None
     embedding_cache_max_entries: int = 250_000
     summary_cache_max_entries: int = 100_000
 

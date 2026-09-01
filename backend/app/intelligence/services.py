@@ -9,7 +9,7 @@ from uuid import UUID
 
 from app.core.enums import IndexStatus
 from app.core.logging import get_logger
-from app.infrastructure.llm_gateway import get_llm_gateway
+from app.infrastructure.llm_gateway import get_enrich_llm_gateway, get_llm_gateway
 from app.infrastructure.qdrant_client import get_vector_store
 from app.infrastructure.zoekt_client import get_zoekt_client
 from app.intelligence.analytics import (
@@ -662,7 +662,7 @@ class IngestService:
         if not file_paths:
             return 0
 
-        gateway = get_llm_gateway()
+        gateway = get_enrich_llm_gateway()
         if gateway is None or not gateway.is_configured():
             return 0
 
@@ -1232,7 +1232,7 @@ class IngestService:
     ) -> int:
         from app.config import settings
 
-        gateway = get_llm_gateway()
+        gateway = get_enrich_llm_gateway()
         pid = str(project_id)
         if not pending:
             return offset
