@@ -129,6 +129,16 @@ class Settings(BaseSettings):
     llm_tool_max_tokens: int = 1024
     llm_answer_max_tokens: int = 8192
 
+    # Dual-loop Feature Compass (enhance / plan_feature). Loop caps are stall
+    # safeties, not CHANGE SET file caps.
+    planning_enabled: bool = True
+    planning_inner_max_rounds: int = 8
+    planning_outer_max_question_rounds: int = 8
+    planning_question_batch: int = 3
+    planning_composer_max_tokens: int = 16384
+    planning_canvas_max_chars: int = 200000
+    planning_critic_auto_fact_confidence: float = 0.85
+
     retrieval_llm_api_key: str | None = None
     retrieval_llm_model: str | None = None
 
