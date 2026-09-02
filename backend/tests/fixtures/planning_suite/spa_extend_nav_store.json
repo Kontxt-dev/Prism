@@ -1,0 +1,52 @@
+{
+  "id": "spa_extend_nav_store",
+  "query": "add in-app notifications; do not edit every connector; prefer extending MainNav and useAppStore",
+  "indexed_files": [
+    "src/components/MainNav.tsx",
+    "src/stores/useAppStore.ts",
+    "src/pages/TeamInvitations.tsx",
+    "src/hooks/use-toast.ts",
+    "src/layouts/AppShell.tsx",
+    "src/pages/Connections.tsx",
+    "src/routes/connector/AppsFlyer.tsx",
+    "src/App.tsx",
+    "src/ai-chatbot/types.ts"
+  ],
+  "gold_change_set": {
+    "modify": [
+      "src/components/MainNav.tsx",
+      "src/stores/useAppStore.ts",
+      "src/pages/TeamInvitations.tsx"
+    ],
+    "create": [],
+    "wire": [],
+    "read": [
+      "src/hooks/use-toast.ts",
+      "src/layouts/AppShell.tsx",
+      "src/pages/Connections.tsx",
+      "src/routes/connector/AppsFlyer.tsx"
+    ]
+  },
+  "gold_question_concerns": [
+    "display_surface",
+    "state_owner"
+  ],
+  "repo_decided_concerns": [
+    "place_model",
+    "place_service",
+    "do you want tests"
+  ],
+  "expected_outer_turns": 2,
+  "rounds": [
+    {
+      "round": 0,
+      "expected_concerns": ["display_surface"],
+      "notes": "where notifications are shown; not model/service placement"
+    },
+    {
+      "round": 1,
+      "expected_concerns": ["state_owner"],
+      "notes": "store vs local UI state after surface is chosen"
+    }
+  ]
+}

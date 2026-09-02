@@ -7,6 +7,10 @@ Run from backend/:
 
 Self-check scores each gold CHANGE SET against itself (recall=1) and checks
 CREATE analog / MODIFY validity against indexed_files in the fixture.
+
+Pass --actual with expand ledgers (JSON object or directory keyed by fixture id)
+to score real Compass output instead of gold-vs-gold.
+
 """
 
 from __future__ import annotations
@@ -97,6 +101,41 @@ def file_recall(gold_cs: dict[str, Any], actual_cs: dict[str, Any]) -> float:
     return len(gold & actual) / len(gold)
 
 
+def fanout_respect(actual_cs: dict[str, Any], query: str) -> float:
+    blob = (query or "").lower()
+    if not any(p in blob for p in ("don't edit every", "do not edit every", "not every", "individually")):
+        return 1.0
+    from collections import defaultdict
+    from pathlib import Path
+
+    modify = _bucket_paths(actual_cs, "modify")
+    by_dir: dict[str, list[str]] = defaultdict(list)
+    for path in modify:
+        by_dir[str(Path(path).parent).replace("\\", "/")].append(path)
+    for paths in by_dir.values():
+        if len(paths) > 1:
+            return 0.0
+    return 1.0
+
+
+def no_generated_modify(actual_cs: dict[str, Any]) -> float:
+    modify = _bucket_paths(actual_cs, "modify")
+    for path in modify:
+        low = path.lower()
+        if "/+types/" in low or "react-router/types/" in low:
+            return 0.0
+    return 1.0
+
+
+def critic_clean(actual_blob: dict[str, Any]) -> float:
+    tl = _task_ledger(actual_blob)
+    if tl.get("prompt_critic_passed") is False:
+        return 0.0
+    if str(actual_blob.get("status") or "") == "failed":
+        return 0.0
+    return 1.0
+
+
 def _concerns_asked(actual: dict[str, Any]) -> set[str]:
     tl = _task_ledger(actual)
     asked: set[str] = set()
@@ -142,6 +181,57 @@ def key_question_coverage(
     return covered / len(gold_concerns)
 
 
+def exclude_paths_respected(actual_cs: dict[str, Any], exclude: set[str]) -> float:
+    if not exclude:
+        return 1.0
+    touched = _all_paths(actual_cs)
+    bad = touched & exclude
+    return 0.0 if bad else 1.0
+
+
+def centralized_has_create(actual_blob: dict[str, Any], actual_cs: dict[str, Any]) -> float:
+    from app.planning.semantic_parse import parse_semantic_block
+
+    sp = parse_semantic_block({"semantic_parse": (actual_blob.get("progress") or {}).get("semantic_parse")})
+    if sp.decision_pattern.kind != "centralized_create":
+        return 1.0
+    return 1.0 if _bucket_paths(actual_cs, "create") else 0.0
+
+
+def decision_pattern_match(actual_blob: dict[str, Any], gold_pattern: dict[str, Any] | None) -> float:
+    if not gold_pattern:
+        return 1.0
+    from app.planning.semantic_parse import parse_semantic_block
+
+    expected = str(gold_pattern.get("kind") or "")
+    if not expected:
+        return 1.0
+    sp = parse_semantic_block({"semantic_parse": (actual_blob.get("progress") or {}).get("semantic_parse")})
+    return 1.0 if sp.decision_pattern.kind == expected else 0.0
+
+
+def min_three_options(actual: dict[str, Any]) -> float:
+    tl = _task_ledger(actual)
+    questions = tl.get("pending_questions") or actual.get("questions") or []
+    if not questions:
+        return 1.0
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        product = [o for o in (q.get("options") or []) if str(o.get("id") or "") != "regenerate"]
+        if len(product) < 3:
+            return 0.0
+    return 1.0
+
+
+def wire_recall(gold_cs: dict[str, Any], actual_cs: dict[str, Any]) -> float:
+    gold = _bucket_paths(gold_cs, "wire")
+    if not gold:
+        return 1.0
+    actual = _bucket_paths(actual_cs, "wire")
+    return len(gold & actual) / len(gold)
+
+
 def score_case(gold: dict[str, Any], actual: dict[str, Any] | None = None) -> dict[str, Any]:
     indexed = {_norm(p) for p in gold.get("indexed_files") or []}
     gold_cs = gold.get("gold_change_set") or {}
@@ -160,11 +250,28 @@ def score_case(gold: dict[str, Any], actual: dict[str, Any] | None = None) -> di
         actual_blob if actual else {"pending_questions": [], "answer_log": []},
         list(gold.get("repo_decided_concerns") or []),
     )
+    sp_fixture = gold.get("semantic_parse_fixture") or {}
+    exclude = {_norm(p) for p in ((sp_fixture.get("grounding") or {}).get("exclude_paths") or []) if _norm(p)}
+    dp_fixture = sp_fixture.get("decision_pattern") if isinstance(sp_fixture.get("decision_pattern"), dict) else {}
     return {
         "id": gold.get("id"),
         "modify_path_validity": round(modify_path_validity(actual_cs, indexed), 4),
         "create_analog_or_no_analog": round(create_analog_rate(actual_cs, indexed, no_analog), 4),
+        "wire_recall": round(wire_recall(gold_cs, actual_cs), 4),
         "file_recall": round(file_recall(gold_cs, actual_cs), 4),
+        "fanout_respect": round(fanout_respect(actual_cs, str(gold.get("query") or "")), 4),
+        "no_generated_modify": round(no_generated_modify(actual_cs), 4),
+        "critic_clean": round(critic_clean(actual_blob if actual else {}), 4),
+        "exclude_paths_respected": round(exclude_paths_respected(actual_cs, exclude), 4),
+        "centralized_has_create": round(
+            centralized_has_create(actual_blob if actual else {}, actual_cs),
+            4,
+        ),
+        "decision_pattern_match": round(
+            decision_pattern_match(actual_blob if actual else {}, dp_fixture),
+            4,
+        ),
+        "min_three_options": round(min_three_options(actual_blob if actual else {}), 4),
         "questions_respect_rejected": asked_ok,
         "key_question_coverage": round(
             key_question_coverage(
@@ -180,6 +287,7 @@ def score_case(gold: dict[str, Any], actual: dict[str, Any] | None = None) -> di
         ),
         "outer_turns": round_count,
         "expected_outer_turns": gold.get("expected_outer_turns"),
+        "latency_ms": float((actual_blob if actual else {}).get("latency_ms") or 0),
     }
 
 
@@ -191,7 +299,19 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "case_count": n,
         "avg_modify_path_validity": round(sum(r["modify_path_validity"] for r in rows) / n, 4),
         "avg_create_analog": round(sum(r["create_analog_or_no_analog"] for r in rows) / n, 4),
+        "avg_wire_recall": round(sum(r.get("wire_recall", 1.0) for r in rows) / n, 4),
         "avg_file_recall": round(sum(r["file_recall"] for r in rows) / n, 4),
+        "avg_fanout_respect": round(sum(r.get("fanout_respect", 1.0) for r in rows) / n, 4),
+        "avg_no_generated_modify": round(sum(r.get("no_generated_modify", 1.0) for r in rows) / n, 4),
+        "avg_critic_clean": round(sum(r.get("critic_clean", 1.0) for r in rows) / n, 4),
+        "avg_exclude_paths_respected": round(sum(r.get("exclude_paths_respected", 1.0) for r in rows) / n, 4),
+        "avg_centralized_has_create": round(sum(r.get("centralized_has_create", 1.0) for r in rows) / n, 4),
+        "avg_decision_pattern_match": round(sum(r.get("decision_pattern_match", 1.0) for r in rows) / n, 4),
+        "avg_min_three_options": round(sum(r.get("min_three_options", 1.0) for r in rows) / n, 4),
+        "p95_latency_ms": round(
+            sorted(r.get("latency_ms") or 0 for r in rows)[max(0, int(n * 0.95) - 1)] if n else 0,
+            2,
+        ),
         "avg_key_question_coverage": round(sum(r["key_question_coverage"] for r in rows) / n, 4),
         "avg_outer_turns": round(sum(r["outer_turns"] for r in rows) / n, 4),
         "all_questions_respect_rejected": all(r["questions_respect_rejected"] for r in rows),
@@ -200,10 +320,14 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def main() -> int:
+    backend_root = Path(__file__).resolve().parents[1]
+    if str(backend_root) not in sys.path:
+        sys.path.insert(0, str(backend_root))
     parser = argparse.ArgumentParser(description="Feature Compass planning eval (ClarEval-style)")
     parser.add_argument("--suite", default=str(DEFAULT_SUITE))
     parser.add_argument("--actual", default=None, help="JSON object or dir of ledgers keyed by fixture id")
     parser.add_argument("--self-check", action="store_true", help="Score gold vs gold (CI smoke)")
+    parser.add_argument("--gate", action="store_true", help="Exit non-zero if quality metrics below threshold")
     args = parser.parse_args()
     suite = load_suite(Path(args.suite))
     if not suite:
@@ -233,6 +357,17 @@ def main() -> int:
         return 1
     if not report.get("all_questions_respect_rejected", True):
         return 1
+    if args.gate and actuals:
+        if report.get("avg_fanout_respect", 0) < 1.0:
+            return 1
+        if report.get("avg_no_generated_modify", 0) < 1.0:
+            return 1
+        if report.get("avg_critic_clean", 0) < 1.0:
+            return 1
+        if report.get("avg_exclude_paths_respected", 0) < 1.0:
+            return 1
+        if report.get("avg_centralized_has_create", 0) < 1.0:
+            return 1
     return 0
 
 

@@ -1,0 +1,37 @@
+{
+  "id": "spa_sync_label_centralized",
+  "query": "Add a consistent last synced at label to every connector settings page under src/routes/connector, reading sync metadata from useActiveTeam connections.",
+  "indexed_files": [
+    "src/stores/useTeamStore.ts",
+    "src/routes/connector/Amazon.tsx",
+    "src/routes/connector/GoogleAds.tsx",
+    "src/routes/connector/MetaAds.tsx",
+    "src/components/ui/Label.tsx",
+    "vscode/settings.json"
+  ],
+  "gold_change_set": {
+    "modify": ["src/stores/useTeamStore.ts"],
+    "create": ["src/components/connector/LastSyncedAtLabel.tsx"],
+    "wire": [
+      "src/routes/connector/Amazon.tsx",
+      "src/routes/connector/GoogleAds.tsx",
+      "src/routes/connector/MetaAds.tsx"
+    ],
+    "read": []
+  },
+  "gold_question_concerns": ["sync status display"],
+  "semantic_parse_fixture": {
+    "constraints": {},
+    "decision_pattern": {
+      "kind": "centralized_create",
+      "impl_files": ["src/stores/useTeamStore.ts"],
+      "create_paths": ["src/components/connector/LastSyncedAtLabel.tsx"],
+      "wire_only_surfaces": true
+    },
+    "grounding": {
+      "exclude_paths": ["src/components/ui/Label.tsx", "vscode/settings.json"]
+    }
+  },
+  "expected_outer_turns": 1,
+  "rounds": []
+}

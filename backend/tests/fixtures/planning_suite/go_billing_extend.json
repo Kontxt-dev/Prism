@@ -1,0 +1,29 @@
+{
+  "id": "go_billing_extend",
+  "query": "Extend Worker and Service in billing. Do not edit every handler.",
+  "indexed_files": [
+    "cmd/server/main.go",
+    "internal/billing/worker.go",
+    "internal/billing/service.go",
+    "pkg/http/router.go",
+    "internal/billing/handler.go",
+    "internal/billing/handler_invoice.go",
+    "internal/billing/handler_refund.go"
+  ],
+  "gold_change_set": {
+    "modify": [
+      "internal/billing/worker.go",
+      "internal/billing/service.go"
+    ],
+    "create": [],
+    "wire": [],
+    "read": []
+  },
+  "gold_question_concerns": [],
+  "repo_decided_concerns": [
+    "place_model",
+    "do you want tests"
+  ],
+  "expected_outer_turns": 0,
+  "rounds": []
+}
