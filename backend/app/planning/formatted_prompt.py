@@ -55,48 +55,37 @@ def _lines_for_entries(title: str, entries: list[dict[str, Any]], *, kind: str) 
     return out
 
 
-def _task_ladder(cs: dict[str, list[dict[str, Any]]]) -> list[str]:
-    order_key = {
-        "model": 0,
-        "migration": 1,
-        "persistence": 2,
-        "service": 3,
-        "worker": 4,
-        "api": 5,
-        "ui": 6,
-        "tests": 7,
-        "wiring": 8,
-        "other": 9,
-    }
+def _task_ladder(
+    cs: dict[str, list[dict[str, Any]]],
+    *,
+    winner: set[str] | None = None,
+    distances: dict[str, int] | None = None,
+) -> list[str]:
+    from app.planning.constraints import is_generated_path
 
-    def rank(path: str) -> int:
+    winner = winner or set()
+    dist_map = distances or {}
+
+    def rank(path: str, verb: str) -> tuple:
         p = (path or "").lower()
-        if "alembic" in p or "migration" in p:
-            return 1
-        if "/models/" in p or "/db/models" in p:
-            return 0
-        if "/repositories/" in p:
-            return 2
-        if "/services/" in p:
-            return 3
-        if "worker" in p or "queue" in p:
-            return 4
-        if "/routes/" in p or "/api/" in p:
-            return 5
-        if "/frontend/" in p or "/components/" in p:
-            return 6
-        if "test" in p:
-            return 7
-        if p.endswith("main.py") or p.endswith("__init__.py"):
-            return 8
-        return 9
+        if is_generated_path(path):
+            return (9, 99, path)
+        if verb == "MODIFY" and path in winner:
+            return (0, dist_map.get(path, 0), path)
+        if verb == "MODIFY":
+            return (1, dist_map.get(path, 0), path)
+        if verb == "WIRE":
+            return (2, dist_map.get(path, 0), path)
+        if verb == "CREATE":
+            return (3, dist_map.get(path, 0), path)
+        return (4, dist_map.get(path, 0), path)
 
-    items: list[tuple[int, str, str]] = []
-    for bucket, verb in (("create", "CREATE"), ("modify", "MODIFY"), ("wire", "WIRE")):
+    items: list[tuple[tuple, str, str]] = []
+    for bucket, verb in (("modify", "MODIFY"), ("wire", "WIRE"), ("create", "CREATE")):
         for e in cs.get(bucket) or []:
             path = str(e.get("path") or "")
-            items.append((rank(path), verb, path))
-    items.sort()
+            items.append((rank(path, verb), verb, path))
+    items.sort(key=lambda x: x[0])
     lines = []
     for i, (_, verb, path) in enumerate(items, start=1):
         lines.append(f"{i}. {verb} `{path}`")
@@ -113,16 +102,27 @@ def render_formatted_prompt(ledger: PlanningLedger, *, allow_abstain: bool = Fal
     a, b = designs.get("A") or {}, designs.get("B") or {}
 
     decisions: list[str] = []
-    for fact in tl.get("facts") or []:
-        src = str(fact.get("source") or "index")
-        evidence = ", ".join(fact.get("evidence_paths") or []) or "(no path)"
-        decisions.append(f"- ({src}) {fact.get('claim')} — {evidence}")
+    seen_q: set[str] = set()
     for log in tl.get("answer_log") or []:
+        if str(log.get("option_id") or "") == "regenerate":
+            continue
+        qid = str(log.get("question_id") or "")
+        if qid and qid in seen_q:
+            continue
+        if qid:
+            seen_q.add(qid)
         decisions.append(
-            f"- (user) {log.get('question_id')} = {log.get('option_id')} — {log.get('implies') or ''}"
+            f"- (user) {qid} = {log.get('option_id')} — {log.get('implies') or ''}"
         )
     if not decisions:
         decisions.append("- (none recorded)")
+    index_facts: list[str] = []
+    for fact in tl.get("facts") or []:
+        if str(fact.get("source") or "") == "user":
+            continue
+        src = str(fact.get("source") or "index")
+        evidence = ", ".join(fact.get("evidence_paths") or []) or "(no path)"
+        index_facts.append(f"- ({src}) {fact.get('claim')} — {evidence}")
 
     layers = []
     for key in LAYER_KEYS:
@@ -154,14 +154,28 @@ def render_formatted_prompt(ledger: PlanningLedger, *, allow_abstain: bool = Fal
     ]
     acc = list(intent.get("acceptance") or [])
     parts.extend([f"  - {x}" for x in acc] if acc else ["  - (derive from CHANGE SET and decisions)"])
+    if ledger.has_winning_design():
+        wd = tl.get("winning_design") if isinstance(tl.get("winning_design"), dict) else {}
+        win_name = (wd or {}).get("name") or a.get("name") or "Selected approach"
+        win_summary = (wd or {}).get("summary") or a.get("summary") or ""
+        arch_design = [
+            f"- Winning design: {win_name} — {win_summary}",
+            "- Design B: (rejected)",
+        ]
+    else:
+        arch_design = [
+            f"- Design A: {a.get('name') or '(unset)'} — {a.get('summary') or ''}",
+            f"- Design B: {b.get('name') or '(unset)'} — {b.get('summary') or ''}",
+        ]
     parts += [
         "",
         "## Decisions",
         *decisions,
         "",
         "## Architecture",
-        f"- Design A: {a.get('name') or '(unset)'} — {a.get('summary') or ''}",
-        f"- Design B: {b.get('name') or '(unset)'} — {b.get('summary') or ''}",
+        *arch_design,
+        "- Index facts:",
+        *(index_facts or ["- (none)"]),
         "- Layer coverage:",
         *layers,
         "- Reuse existing utilities/types; match neighboring file conventions. Do not invent new frameworks.",
@@ -192,7 +206,17 @@ def render_formatted_prompt(ledger: PlanningLedger, *, allow_abstain: bool = Fal
         parts.append("")
     parts += [
         "## Task ladder",
-        *_task_ladder(cs),
+        *_task_ladder(
+            cs,
+            winner={
+                str(p).replace("\\", "/")
+                for p in ((tl.get("winning_design") or {}).get("files") or [])
+                if p
+            }
+            if isinstance(tl.get("winning_design"), dict)
+            else set(),
+            distances=ledger.progress.get("graph_distance") or {},
+        ),
         "",
         "## Invariants / constraints",
         "- Use the project's existing logger, settings, and error patterns from analog files.",
@@ -232,6 +256,17 @@ def composer_context(ledger: PlanningLedger) -> str:
         lines.append(f"- `{path}` {sig} {sk.get('lines') or ''}".rstrip())
         if excerpt:
             lines.append(f"  excerpt: {excerpt}")
+    lines += ["", "## Symbol summaries (indexed)"]
+    seen_sum: set[str] = set()
+    for sk in skeletons[:30]:
+        path = sk.get("path") or ""
+        summary = str(sk.get("summary") or "").strip()
+        if not path or not summary or path in seen_sum:
+            continue
+        seen_sum.add(path)
+        lines.append(f"- `{path}`: {summary[:200]}")
+    if len(seen_sum) == 0:
+        lines.append("- (none)")
     lines += ["", "## CHANGE SET paths (complete list; quote only contract-relevant spans)"]
     any_path = False
     for bucket in ("modify", "create", "wire", "read"):
@@ -255,7 +290,9 @@ def composer_context(ledger: PlanningLedger) -> str:
         "layer_coverage": tl.get("layer_coverage"),
         "design_diff": tl.get("design_diff"),
         "competing_designs": tl.get("competing_designs"),
-        "allow_abstain_ship": tl.get("allow_abstain_ship"),
+        "winning_design": tl.get("winning_design"),
     }
+    profile = ledger.progress.get("repo_profile") or {}
+    lines += ["", "## repo_profile", json.dumps(profile, ensure_ascii=False)[:4000]]
     lines += ["", "## task_ledger", json.dumps(compact, ensure_ascii=False)[:40000]]
     return "\n".join(lines)

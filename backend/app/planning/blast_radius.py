@@ -1,48 +1,49 @@
 """Unbounded CHANGE SET closure: graph walk + silent dependents + layer auditor.
 
-No hop cap and no pack_budget. Hub symbols (logger/settings) are not expanded
+No hop cap and no pack_budget. High-degree hub symbols are not expanded
 so a shared utility does not pull in the whole repository.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from app.intelligence.artifact_cache import get_graph_adjacency, set_graph_adjacency
 from app.intelligence.dependency_aware import _DEP_EDGE_TYPES
 from app.intelligence.test_paths import guess_mirror_test_paths, is_test_file
-from app.planning.analog_paths import indexed_path_set, no_analog_concern, propose_creates, propose_layer_modifies, propose_wires
+from app.planning.analog_paths import indexed_path_set, propose_creates, propose_wires
 from app.planning.completeness import coerce_existing_creates
+from app.planning.constraints import parse_constraints, select_promotions
+from app.planning.file_cards import enrich_file_cards
+from app.planning.grounding import package_envelope
 from app.planning.ledger import (
     LAYER_KEYS,
     PlanningLedger,
     change_entry,
     read_entry,
 )
+from app.planning.repo_profile import attach_repo_profile, profile_from_ledger
 
-_OUT_OF_SCOPE_MARKERS = (
-    "/demo/",
-    "/demos/",
-    "/landing/",
-    "/marketing/",
-    "/website/",
-    "/howitworks",
-    "/apps/admin",
-    "/samples/",
-    "/example/",
-    "/examples/",
-)
+_HUB_DEGREE_FLOOR = 8
 
-_HUB_NAMES = {
-    "get_logger",
-    "logger",
-    "get_settings",
-    "settings",
-    "logging",
-    "cn",
-    "clsx",
+_SUFFIX_LANG = {
+    ".py": "python",
+    ".go": "go",
+    ".java": "java",
+    ".rb": "ruby",
+    ".php": "php",
+    ".cs": "csharp",
+    ".rs": "rust",
+    ".kt": "kotlin",
+    ".swift": "swift",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".vue": "javascript",
+    ".scala": "scala",
 }
 
 
@@ -50,20 +51,69 @@ def _norm(path: str) -> str:
     return (path or "").replace("\\", "/").strip()
 
 
-def classify_scope(path: str) -> tuple[str, str]:
-    """Return (in_scope|out_of_scope, reason)."""
-    p = "/" + _norm(path).lower()
-    if not p.endswith("/"):
-        p = p + "/"
-    for marker in _OUT_OF_SCOPE_MARKERS:
-        if marker.strip("/") in _norm(path).lower() or marker in p:
-            return "out_of_scope", f"demo/unrelated package ({marker.strip('/')})"
+def language_from_suffix(path: str) -> str:
+    return _SUFFIX_LANG.get(Path(_norm(path)).suffix.lower(), "")
+
+
+def infer_file_domain(path: str) -> str | None:
+    n = _norm(path)
+    suffix = Path(n).suffix.lower()
+    if is_test_file(n):
+        return "test"
+    parts = [x for x in str(Path(n).parent).replace("\\", "/").split("/") if x]
+    low_parts = [x.lower() for x in parts]
+    if "api" in low_parts or ("routes" in low_parts and suffix not in {".tsx", ".jsx", ".vue"}):
+        return "api"
+    if "frontend" in low_parts or "components" in low_parts or suffix in {".tsx", ".jsx", ".vue"}:
+        return "frontend"
+    if "db" in low_parts or "models" in low_parts or "entities" in low_parts:
+        return "database"
+    stem = Path(n).stem.lower()
+    name = Path(n).name.lower()
+    if stem in {"config", "settings"} or name.endswith(".env.example"):
+        return "config"
+    return None
+
+
+def classify_scope(
+    path: str,
+    *,
+    envelope: set[str] | None = None,
+    extra_in: set[str] | None = None,
+) -> tuple[str, str]:
+    """Return (in_scope|out_of_scope, reason). Envelope comes from seed/grounded prefixes."""
+    n = _norm(path)
+    if extra_in and n in extra_in:
+        return "in_scope", ""
+    if envelope:
+        top = n.split("/")[0] if "/" in n else ""
+        if top and top not in envelope:
+            return "out_of_scope", f"outside package envelope ({','.join(sorted(envelope))})"
     return "in_scope", ""
 
 
-def is_hub_symbol(name: str) -> bool:
-    n = (name or "").split(".")[-1].strip()
-    return n in _HUB_NAMES or n.endswith("Logger")
+def hub_ids_from_adjacency(
+    fwd: dict[str, list[str]],
+    rev: dict[str, list[str]],
+    *,
+    seed_ids: set[str],
+    floor: int = _HUB_DEGREE_FLOOR,
+) -> set[str]:
+    ids = set(fwd) | set(rev)
+    degrees: dict[str, int] = {}
+    for sid in ids:
+        degrees[sid] = len(set(fwd.get(sid) or [])) + len(set(rev.get(sid) or []))
+    if not degrees:
+        return set()
+    max_d = max(degrees.values())
+    thresh = max(floor, int(0.75 * max_d)) if max_d >= floor else floor
+    return {sid for sid, d in degrees.items() if d >= thresh and sid not in seed_ids}
+
+
+def is_hub_symbol(name: str, *, hub_ids: set[str] | None = None, symbol_id: str = "") -> bool:
+    if hub_ids is not None and symbol_id:
+        return symbol_id in hub_ids
+    return False
 
 
 def build_adjacency(edges: list[dict[str, Any]]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
@@ -121,13 +171,24 @@ def walk_unbounded(
     seed_symbol_ids: list[str],
     edges: list[dict[str, Any]] | None = None,
     repo: Any,
-    classify: Callable[[str], tuple[str, str]] = classify_scope,
+    classify: Callable[[str], tuple[str, str]] | None = None,
     fwd: dict[str, list[str]] | None = None,
     rev: dict[str, list[str]] | None = None,
 ) -> tuple[set[str], dict[str, str], dict[str, list[str]]]:
     """BFS with no hop cap. Returns (in_scope_paths, out_of_scope{path:reason}, path->symbols)."""
     if fwd is None or rev is None:
         fwd, rev = build_adjacency(edges or [])
+    seed_ids = {s for s in seed_symbol_ids if s}
+    seed_paths: list[str] = []
+    for sid in seed_ids:
+        path, _name = _symbol_path(repo, project_id, sid)
+        if path:
+            seed_paths.append(path)
+    envelope = package_envelope(seed_paths)
+    extra_in = set(seed_paths)
+    if classify is None:
+        classify = lambda p, _e=envelope, _x=extra_in: classify_scope(p, envelope=_e, extra_in=_x)
+    hubs = hub_ids_from_adjacency(fwd, rev, seed_ids=seed_ids)
     visited: set[str] = set()
     in_scope: set[str] = set()
     out_of_scope: dict[str, str] = {}
@@ -155,7 +216,7 @@ def walk_unbounded(
             path_symbols.setdefault(path, [])
             if name not in path_symbols[path]:
                 path_symbols[path].append(name)
-            if is_hub_symbol(name):
+            if sid in hubs and sid not in seed_ids:
                 continue
             for nb in fwd.get(sid, []) + rev.get(sid, []):
                 if nb in visited:
@@ -173,6 +234,7 @@ def silent_dependents(
     indexed: set[str],
     repo: Any,
     request: str = "",
+    file_domains: dict[str, str] | None = None,
 ) -> set[str]:
     extra: set[str] = set()
     for path in list(modify_paths):
@@ -191,24 +253,7 @@ def silent_dependents(
             if g in indexed:
                 extra.add(g)
     blob = (request or "").lower()
-    wants_config = any(
-        k in blob for k in ("config", "setting", "env", "retry", "timeout", "flag", "notification")
-    )
-    if wants_config and modify_paths:
-        for cfg in (
-            "backend/app/config.py",
-            "backend/.env.example",
-            ".env.example",
-            "app/config.py",
-        ):
-            if cfg in indexed:
-                extra.add(cfg)
-        for path in indexed:
-            n = _norm(path).lower()
-            if n.endswith("conftest.py") or n.endswith("factories.py"):
-                extra.add(path)
-            if wants_config and ("openapi" in n or n.endswith("swagger.json") or "feature_flag" in n):
-                extra.add(path)
+    _ = blob  # config sweep removed — reasoner uses tools
     extra |= _silent_index_hits(
         project_id=project_id,
         request=request,
@@ -225,75 +270,77 @@ def _silent_index_hits(
     indexed: set[str],
     repo: Any,
 ) -> set[str]:
-    """Lexical/exact hits for config, flags, hooks, factories. Not a second assemble()."""
+    """Exact-identifier hits whose stem is a request token. No filename catalogs."""
     extra: set[str] = set()
     blob = (request or "").strip()
     if not blob or repo is None:
         return extra
-    tokens = [t for t in re.findall(r"[A-Za-z][A-Za-z0-9_]+", blob) if len(t) > 2][:8]
-    if not tokens:
+    from app.planning.grounding import compact, distinctive_tokens, is_high_df_token
+
+    tokens = [t for t in distinctive_tokens(blob) if not is_high_df_token(t)]
+    want = {compact(t) for t in tokens if t}
+    if not want:
         return extra
     rows: list[dict[str, Any]] = []
     if hasattr(repo, "search_exact_identifiers"):
         try:
-            rows.extend(repo.search_exact_identifiers(project_id, tokens, limit=12) or [])
+            rows.extend(repo.search_exact_identifiers(project_id, tokens[:8], limit=12) or [])
         except Exception:
             pass
-    if hasattr(repo, "search_fts"):
-        try:
-            rows.extend(repo.search_fts(project_id, " ".join(tokens[:4]), limit=12) or [])
-        except Exception:
-            pass
-    hints = (
-        "config",
-        ".env",
-        "openapi",
-        "swagger",
-        "feature_flag",
-        "settings",
-        "factory",
-        "conftest",
-        "/hooks/",
-        "alembic",
-        "migration",
-    )
     for row in rows:
         path = _norm(str(row.get("file_path") or row.get("path") or ""))
-        if path in indexed and any(h in path.lower() for h in hints):
+        if path in indexed and compact(Path(path).stem) in want:
             extra.add(path)
     return extra
 
 
-def _layer_for_path(path: str) -> str | None:
-    p = _norm(path).lower()
+def _dir_parts(path: str) -> list[str]:
+    parent = str(Path(_norm(path)).parent).replace("\\", "/")
+    if parent in {".", ""}:
+        return []
+    return [x.lower() for x in parent.split("/") if x]
+
+
+def _layer_for_path(path: str, profile: dict[str, Any] | None = None) -> str | None:
+    orig = _norm(path)
+    p = orig.lower()
+    suffix = Path(orig).suffix.lower().lstrip(".")
+    stem = Path(orig).stem.lower()
+    dirs = _dir_parts(orig)
     if is_test_file(p):
         return "tests"
-    if "/db/models" in p or "/models/" in p or p.endswith("/models.py"):
-        return "model"
-    if "/repositories/" in p or "/repository" in p:
-        return "persistence"
-    if "/services/" in p:
-        return "service"
-    if "/api/routes" in p or "/routes/" in p or "/routers/" in p:
-        return "api"
-    if "worker" in p or "queue" in p or "/celery" in p:
-        return "worker"
-    if p.endswith("config.py") or p.endswith(".env.example") or p.endswith("settings.py"):
-        return "config"
-    if "/schemas/" in p or "/types/" in p or p.endswith("types.ts"):
-        return "types"
-    if "/frontend/" in p or "/components/" in p:
+    if suffix in {"tsx", "jsx", "vue"} and any(d in dirs for d in ("routes", "pages", "views", "components")):
         return "ui"
-    if p.endswith("main.py") or p.endswith("__init__.py"):
+    if "models" in dirs or "entities" in dirs or stem in {"models", "model"}:
+        return "model"
+    if "repositories" in dirs or "repository" in dirs or "dao" in dirs:
+        return "persistence"
+    if "services" in dirs or stem == "service" or stem.endswith("_service"):
+        return "service"
+    if "api" in dirs or "routers" in dirs or (suffix == "py" and "routes" in dirs):
+        return "api"
+    if "worker" in stem or "queue" in stem or "workers" in dirs or "queues" in dirs:
+        return "worker"
+    if stem in {"config", "settings"} or Path(orig).name.lower().endswith(".env.example"):
+        return "config"
+    if "schemas" in dirs or "types" in dirs:
+        return "types"
+    if "stores" in dirs:
+        return "ui"
+    if "frontend" in dirs or "components" in dirs or suffix in {"tsx", "jsx", "vue"}:
+        return "ui"
+    if stem in {"__init__", "index", "router", "mod"}:
         return "wiring"
-    if p.endswith("readme.md") or p.endswith("agents.md") or p.endswith("claude.md"):
+    if suffix == "py" and stem in {"main", "app"}:
+        return "wiring"
+    if suffix == "md":
         return "docs"
+    _ = profile
     return None
 
 
-def _path_is_hub_only(path: str, path_symbols: dict[str, list[str]]) -> bool:
-    names = path_symbols.get(path) or []
-    return bool(names) and all(is_hub_symbol(n) for n in names)
+def _index_has_layer(indexed: set[str], key: str, profile: dict[str, Any] | None) -> bool:
+    return any(_layer_for_path(p, profile) == key for p in indexed)
 
 
 def audit_layers(
@@ -301,48 +348,92 @@ def audit_layers(
     *,
     indexed: set[str],
     seed_paths: list[str],
+    profile: dict[str, Any] | None = None,
 ) -> None:
-    """Mark every layer covered / missing / not_applicable with a reason."""
+    """Informational coverage. Absent clusters are N/A, never a compose blocker."""
     cs = ledger.task_ledger.get("change_set") or {}
     all_paths = set()
     for bucket in ("modify", "create", "wire", "read"):
         for e in cs.get(bucket) or []:
             all_paths.add(_norm(str(e.get("path") or "")))
     all_paths |= {_norm(p) for p in seed_paths}
+    creates = [_norm(str(e.get("path") or "")) for e in (cs.get("create") or []) if e.get("path")]
 
+    profile = profile or profile_from_ledger(ledger, indexed)
     present: dict[str, list[str]] = {k: [] for k in LAYER_KEYS}
     for path in all_paths:
-        layer = _layer_for_path(path)
+        layer = _layer_for_path(path, profile)
         if layer:
             present[layer].append(path)
-
-    request = (ledger.original_request or "").lower()
-    seed_blob = " ".join(seed_paths).lower()
-    wants_ui = any(k in request or k in seed_blob for k in ("ui", "frontend", "in-app", "notification", "page"))
-    wants_worker = any(k in request or k in seed_blob for k in ("queue", "worker", "enrich", "job", "retry"))
-    wants_docs = "readme" in request or "document" in request
 
     coverage: dict[str, dict[str, str]] = {}
     for key in LAYER_KEYS:
         paths = present.get(key) or []
         if paths:
-            coverage[key] = {"state": "covered", "reason": f"paths: {', '.join(sorted(paths)[:4])}"}
+            reason = f"paths: {', '.join(sorted(paths)[:4])}"
+            coverage[key] = {"state": "covered", "reason": reason}
             continue
-        applicable = True
-        if key == "ui" and not wants_ui and not any("/frontend/" in p for p in indexed):
-            applicable = False
-        if key == "worker" and not wants_worker:
-            applicable = False
-        if key == "docs" and not wants_docs:
-            applicable = False
-        if key == "types" and not any("/schemas/" in p or "/types/" in p for p in indexed):
-            # types still applicable if frontend+backend both exist
-            applicable = any("/frontend/" in p for p in indexed) and any(p.endswith(".py") for p in all_paths)
-        if not applicable:
-            coverage[key] = {"state": "not_applicable", "reason": f"{key} not required for this change"}
-        else:
-            coverage[key] = {"state": "missing", "reason": f"no {key} file in CHANGE SET"}
+        analog = _index_has_layer(indexed, key, profile)
+        if key == "wiring" and not creates:
+            coverage[key] = {"state": "not_applicable", "reason": "no new module to register"}
+            continue
+        if key == "tests" and not any(is_test_file(p) for p in indexed):
+            coverage[key] = {"state": "not_applicable", "reason": "no test analog in index"}
+            continue
+        if key == "docs":
+            coverage[key] = {"state": "not_applicable", "reason": "docs not required for this change"}
+            continue
+        if not analog:
+            coverage[key] = {"state": "not_applicable", "reason": f"no {key} analog in index"}
+            continue
+        coverage[key] = {"state": "not_applicable", "reason": f"{key} not required for this change"}
     ledger.task_ledger["layer_coverage"] = coverage
+
+
+def path_graph_distances(
+    *,
+    seed_paths: list[str],
+    fwd: dict[str, list[str]],
+    rev: dict[str, list[str]],
+    repo: Any,
+    project_id: str,
+) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """Compact path-level neighbors + hops from seeds. Cached on ledger.progress."""
+    from collections import defaultdict, deque
+
+    path_of: dict[str, str] = {}
+
+    def p_of(sid: str) -> str:
+        if sid not in path_of:
+            path, _name = _symbol_path(repo, project_id, sid)
+            path_of[sid] = _norm(path)
+        return path_of[sid]
+
+    neighbors: dict[str, set[str]] = defaultdict(set)
+    for src, nbs in list(fwd.items()) + list(rev.items()):
+        p1 = p_of(src)
+        if not p1:
+            continue
+        for nb in nbs:
+            p2 = p_of(nb)
+            if p2 and p2 != p1:
+                neighbors[p1].add(p2)
+                neighbors[p2].add(p1)
+    dist: dict[str, int] = {}
+    q: deque[str] = deque()
+    for p in seed_paths:
+        n = _norm(p)
+        if n and n not in dist:
+            dist[n] = 0
+            q.append(n)
+    while q:
+        cur = q.popleft()
+        for nb in neighbors.get(cur, ()):
+            if nb not in dist:
+                dist[nb] = dist[cur] + 1
+                q.append(nb)
+    compact = {k: sorted(v)[:16] for k, v in neighbors.items()}
+    return dist, compact
 
 
 def expand(
@@ -354,86 +445,172 @@ def expand(
     indexed_files: set[str] | None = None,
 ) -> bool:
     """Fixed-point expansion. Returns True if CHANGE SET grew."""
+    from app.planning.constraints import winner_paths
+
     indexed = indexed_files or indexed_path_set(repo.list_files(project_id) if hasattr(repo, "list_files") else [])
     grew = False
+    ledger.progress["indexed_paths"] = sorted(indexed)
+    # Seeds come from the reasoner tool loop — do not re-run tier-1 grounding here.
+    merged: list[dict[str, Any]] = list(seed_hits or [])
+    seen_paths: set[str] = set()
+    for h in merged:
+        p = _norm(str(h.get("file_path") or h.get("path") or ""))
+        if p:
+            seen_paths.add(p)
+    for path in winner_paths(ledger):
+        n = _norm(str(path))
+        if n and n not in seen_paths:
+            merged.append({"file_path": n, "path": n})
+            seen_paths.add(n)
+    seed_hits = merged
     seed_ids = [str(h.get("symbol_id") or "") for h in seed_hits if h.get("symbol_id")]
     seed_paths = [_norm(str(h.get("file_path") or h.get("path") or "")) for h in seed_hits]
     seed_paths = [p for p in seed_paths if p]
+    langs: dict[str, str] = dict(ledger.progress.get("file_languages") or {})
+    domains: dict[str, str] = dict(ledger.progress.get("file_domains") or {})
+    if repo is not None and hasattr(repo, "list_files"):
+        try:
+            for row in repo.list_files(project_id) or []:
+                if not isinstance(row, dict):
+                    continue
+                p = _norm(str(row.get("path") or row.get("file_path") or ""))
+                if not p:
+                    continue
+                lang = str(row.get("language") or "") or language_from_suffix(p)
+                if lang:
+                    langs[p] = lang
+                domain = str(row.get("domain") or "") or (infer_file_domain(p) or "")
+                if domain:
+                    domains[p] = domain
+        except Exception:
+            pass
+    if not langs:
+        langs = {p: language_from_suffix(p) for p in indexed if language_from_suffix(p)}
+    if not domains:
+        domains = {p: d for p in indexed if (d := infer_file_domain(p))}
+    if langs:
+        ledger.progress["file_languages"] = langs
+    if domains:
+        ledger.progress["file_domains"] = domains
+    extra_in = set(seed_paths) | {_norm(p) for p in (ledger.progress.get("grounded_paths") or []) if p}
+    envelope = package_envelope(list(extra_in))
     fwd, rev = load_adjacency(repo, project_id)
 
     in_scope, out_of_scope, path_symbols = walk_unbounded(
         project_id=project_id,
         seed_symbol_ids=seed_ids,
         repo=repo,
+        classify=lambda p: classify_scope(p, envelope=envelope, extra_in=extra_in),
         fwd=fwd,
         rev=rev,
     )
     ledger.progress["graph_frontier"] = sorted(in_scope)
     ledger.progress["out_of_scope"] = dict(out_of_scope)
+    generation = 0
+    if repo is not None and hasattr(repo, "get_last_index_generation"):
+        try:
+            generation = int(repo.get_last_index_generation(project_id) or 0)
+        except Exception:
+            generation = 0
+    if ledger.progress.get("index_generation") != generation or not ledger.progress.get("graph_distance"):
+        dist, neighbors = path_graph_distances(
+            seed_paths=seed_paths,
+            fwd=fwd,
+            rev=rev,
+            repo=repo,
+            project_id=project_id,
+        )
+        ledger.progress["index_generation"] = generation
+        ledger.progress["graph_distance"] = dist
+        ledger.progress["path_neighbors"] = neighbors
+    profile = attach_repo_profile(ledger, project_id=project_id, indexed=indexed, repo=repo)
+    constraints = parse_constraints(ledger)
+    promotions = select_promotions(
+        seed_paths=seed_paths,
+        in_scope=in_scope,
+        ledger=ledger,
+        constraints=constraints,
+        indexed=indexed,
+    )
     seed_set = set(seed_paths)
     seed_evidence: dict[str, str] = {}
     for h in seed_hits:
         p = _norm(str(h.get("file_path") or h.get("path") or ""))
         if not p:
             continue
-        start = h.get("start_line") or 1
+        start = h.get("start_line")
         end = h.get("end_line") or start
-        seed_evidence[p] = f"{p}:{start}-{end}"
+        if start:
+            seed_evidence[p] = f"{p}:{start}-{end}"
+        else:
+            seed_evidence[p] = p
 
-    for path in seed_paths:
-        scope, reason = classify_scope(path)
-        if scope == "out_of_scope":
-            continue
+    def _upsert_promoted(path: str, *, seed: bool) -> None:
+        nonlocal grew
+        if path not in extra_in:
+            scope, _reason = classify_scope(path, envelope=envelope, extra_in=extra_in)
+            if scope == "out_of_scope":
+                return
+        bucket = promotions.get(path)
+        if not bucket:
+            return
+        if bucket == "read":
+            if ledger.upsert_change(
+                "read",
+                read_entry(path=path, why="retrieval analog" if seed else "graph analog"),
+            ):
+                grew = True
+            return
+        why = (
+            "Grounded implementation location"
+            if seed
+            else "Graph dependent of a seed symbol (unbounded closure)"
+        )
+        change = (
+            "Adapt this file to the requested feature"
+            if seed
+            else "Update for signature/behavior changes from the seed"
+        )
         if ledger.upsert_change(
             "modify",
             change_entry(
                 path=path,
                 symbols=path_symbols.get(path) or [],
-                why="Seed implementation location from retrieval",
-                change="Adapt this file to the requested feature",
+                why=why,
+                change=change,
                 evidence=seed_evidence.get(path) or path,
             ),
         ):
             grew = True
 
+    for path in seed_paths:
+        _upsert_promoted(path, seed=True)
+
     for path in sorted(in_scope):
         if path in seed_set:
             continue
-        if _path_is_hub_only(path, path_symbols):
+        _upsert_promoted(path, seed=False)
+
+    from app.planning.constraints import is_generated_path, promotion_tier0_paths
+
+    for path in sorted(promotion_tier0_paths(ledger)):
+        n = _norm(path)
+        if not n or n not in indexed or is_generated_path(n):
             continue
-        scope, reason = classify_scope(path)
-        if scope == "out_of_scope":
-            continue
-        bucket = "modify"
-        why = "Graph dependent of a seed symbol (unbounded closure)"
-        if ledger.upsert_change(
-            bucket,
-            change_entry(
-                path=path,
-                symbols=path_symbols.get(path) or [],
-                why=why,
-                change="Update for signature/behavior changes from the seed",
-                evidence=path,
-            ),
-        ):
-            grew = True
+        promotions[n] = "modify"
+        extra_in.add(n)
+        _upsert_promoted(n, seed=True)
 
     for sid in seed_ids:
         for nb in rev.get(sid, []):
             path, _name = _symbol_path(repo, project_id, nb)
             if not path or path in seed_set:
                 continue
-            scope, _ = classify_scope(path)
-            if scope == "out_of_scope":
-                continue
-            low = path.lower()
-            if not (low.endswith("main.py") or low.endswith("router.py") or low.endswith("__init__.py")):
-                continue
             if ledger.upsert_change(
                 "wire",
                 change_entry(
                     path=path,
-                    why="Imports a seed module (registration / DI / router include)",
+                    why="Imports a seed module (registration / include)",
                     change="Keep the import/registration in sync with the seed change",
                 ),
             ):
@@ -449,10 +626,14 @@ def expand(
         indexed=indexed,
         repo=repo,
         request=ledger.original_request,
+        file_domains=domains,
     )
     for path in extra:
         if path in modify_paths:
             continue
+        domain = str(domains.get(path) or infer_file_domain(path) or "").lower()
+        stem = Path(path).stem.lower()
+        name = Path(path).name.lower()
         if is_test_file(path):
             if ledger.upsert_change(
                 "modify",
@@ -463,7 +644,7 @@ def expand(
                 ),
             ):
                 grew = True
-        elif path.lower().endswith(("config.py", ".env.example", "settings.py")):
+        elif domain == "config" or stem in {"config", "settings"} or name.endswith(".env.example"):
             if ledger.upsert_change(
                 "modify",
                 change_entry(
@@ -474,40 +655,52 @@ def expand(
             ):
                 grew = True
         else:
-            if ledger.upsert_change("read", read_entry(path=path, why="Silent dependent (config/wiring)")):
+            why = "Indexed dependent of a modified file"
+            if ledger.upsert_change("read", read_entry(path=path, why=why)):
                 grew = True
 
-    audit_layers(ledger, indexed=indexed, seed_paths=seed_paths)
+    audit_layers(ledger, indexed=indexed, seed_paths=seed_paths, profile=profile)
     for entry in propose_creates(ledger, indexed):
         if ledger.upsert_change("create", entry):
             grew = True
     if coerce_existing_creates(ledger, indexed):
         grew = True
-    for entry in propose_wires(ledger, indexed):
+    for entry in propose_wires(ledger, indexed, repo=repo, project_id=project_id):
         if ledger.upsert_change("wire", entry):
             grew = True
-    for entry in propose_layer_modifies(ledger, indexed):
-        if ledger.upsert_change("modify", entry):
-            grew = True
-    audit_layers(ledger, indexed=indexed, seed_paths=seed_paths)
+    audit_layers(ledger, indexed=indexed, seed_paths=seed_paths, profile=profile)
+    enrich_file_cards(ledger, repo=repo, project_id=project_id)
 
-    # Placement questions when analog missing for a missing applicable layer
-    for layer in ("service", "persistence", "api", "model"):
-        state = str((ledger.task_ledger.get("layer_coverage") or {}).get(layer, {}).get("state") or "")
-        if state != "missing":
-            continue
-        concern = no_analog_concern(layer, indexed)
-        if not concern:
-            continue
-        decisions = ledger.task_ledger.setdefault("open_decisions", [])
-        if not any(str(d.get("id")) == concern["id"] for d in decisions):
-            decisions.append(concern)
+    from app.planning.normalize_change_set import normalize_change_set
+
+    if normalize_change_set(ledger, indexed, repo=repo, project_id=project_id):
+        grew = True
 
     if not grew:
         ledger.task_ledger["change_set_fixed_point"] = True
     else:
         ledger.task_ledger["change_set_fixed_point"] = False
     return grew
+
+
+def expand_once(
+    ledger: PlanningLedger,
+    *,
+    project_id: str,
+    repo: Any,
+    seed_hits: list[dict[str, Any]],
+    indexed_files: set[str] | None = None,
+) -> None:
+    """Single bounded graph closure pass from reasoner seeds."""
+    indexed = indexed_files or indexed_path_set(repo.list_files(project_id) if hasattr(repo, "list_files") else [])
+    expand(
+        ledger,
+        project_id=project_id,
+        repo=repo,
+        seed_hits=seed_hits,
+        indexed_files=indexed,
+    )
+    ledger.task_ledger["change_set_fixed_point"] = True
 
 
 def expand_until_fixed_point(

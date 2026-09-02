@@ -33,6 +33,9 @@ def skeleton_from_hit(hit: dict[str, Any], *, body_chars: int = 400) -> dict[str
         "signature": hit.get("signature") or "",
         "lines": f"{start}-{end}",
         "symbol_id": hit.get("symbol_id"),
+        "summary": str(hit.get("summary") or ""),
+        "file_role": str(hit.get("file_role") or ""),
+        "community_id": hit.get("community_id"),
         "text": str(hit.get("chunk_text") or hit.get("body_snippet") or "")[: max(0, body_chars)],
     }
 
@@ -73,6 +76,17 @@ def locate_from_assembled(
     ledger.progress["locate_step"] = "skeletons"
     skeletons = [skeleton_from_hit(h) for h in seeds]
     ledger.progress["skeletons"] = skeletons[:80]
+    from app.planning.file_cards import request_matches_existing_impl
+
+    existing: list[str] = []
+    request = ledger.original_request or ""
+    for sk in skeletons:
+        text = str(sk.get("text") or "")
+        if request_matches_existing_impl(request, text):
+            path = str(sk.get("path") or "").replace("\\", "/")
+            if path:
+                existing.append(path)
+    ledger.progress["existing_impl_paths"] = existing
 
     if deepen:
         ledger.progress["locate_step"] = "bodies"

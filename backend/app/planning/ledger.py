@@ -74,6 +74,7 @@ def empty_task_ledger() -> dict[str, Any]:
         "change_set_fixed_point": False,
         "prompt_critic_passed": False,
         "allow_abstain_ship": False,
+        "winning_design": None,
         "intent": {
             "goal": "",
             "change_type": "new_feature",
@@ -171,6 +172,8 @@ class PlanningLedger:
             tl["rejected_option_labels"] = []
         if not isinstance(tl.get("facts"), list):
             tl["facts"] = []
+        if "winning_design" not in tl:
+            tl["winning_design"] = None
         prog = empty_progress()
         incoming_p = data.get("progress") or {}
         prog.update(incoming_p)
@@ -280,6 +283,13 @@ class PlanningLedger:
     def change_set_counts(self) -> dict[str, int]:
         cs = self.task_ledger.get("change_set") or empty_change_set()
         return {k: len(cs.get(k) or []) for k in ("modify", "create", "wire", "read")}
+
+    def has_winning_design(self) -> bool:
+        wd = self.task_ledger.get("winning_design")
+        if isinstance(wd, dict) and (wd.get("name") or wd.get("implies") or wd.get("files")):
+            return True
+        b = ((self.task_ledger.get("competing_designs") or {}).get("B") or {})
+        return str(b.get("name") or "").strip().lower() == "(rejected)"
 
     def no_analog_facts(self) -> set[str]:
         out: set[str] = set()
