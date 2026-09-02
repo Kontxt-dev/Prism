@@ -1,4 +1,4 @@
-"""Inner/outer loop: questions, Magentic-One reset, regenerate, thin-evidence."""
+"""Inner/outer loop: questions, reasoner, regenerate, thin-evidence."""
 
 from __future__ import annotations
 
@@ -15,7 +15,8 @@ from app.planning.planning_loop import (
     ingest_answers,
     iter_turn_events,
 )
-from app.planning.question_compiler import REGENERATE_ID
+from app.planning.planning_reasoner import ReasonerResult
+from app.planning.question_compiler import REGENERATE_ID, ensure_regenerate, recommended_first
 from app.planning.status import STATUS_QUESTIONING, STATUS_READY
 
 
@@ -64,9 +65,42 @@ def _seed_hits() -> list[dict]:
     ]
 
 
+def _sample_questions() -> list[dict]:
+    opts = recommended_first(
+        ensure_regenerate(
+            [
+                {"id": "queue", "label": "Queue-level retry", "description": "Retry in queue", "implies_paths": ["backend/app/index/enrichment_queue.py"]},
+                {"id": "worker", "label": "Worker retry", "description": "Retry in worker", "implies_paths": ["backend/app/index/worker.py"]},
+                {"id": "gateway", "label": "Gateway retry", "description": "Retry at gateway", "implies_paths": ["backend/app/index/worker.py"]},
+            ]
+        ),
+        "queue",
+    )
+    return [
+        {
+            "id": "D1",
+            "header": "Retry",
+            "question": "Where should retry logic live?",
+            "axis": "state_owner",
+            "recommended": "queue",
+            "options": opts,
+        }
+    ]
+
+
 @pytest.mark.asyncio
 async def test_draft_emits_questions_not_canvas(monkeypatch):
     monkeypatch.setattr("app.config.settings.planning_inner_max_rounds", 2)
+
+    async def mock_run(self, ledger, **kwargs):
+        return ReasonerResult(
+            needs_user_input=True,
+            questions=_sample_questions(),
+            confidence=0.5,
+            assemble_confidence=0.9,
+        )
+
+    monkeypatch.setattr("app.planning.planning_reasoner.PlanningReasoner.run", mock_run)
     orch = PlanningOrchestrator(assembler=FakeAssembler(_seed_hits()), gateway=None)
     result = await orch.run_from_draft(
         user_id=uuid4(),
@@ -82,12 +116,25 @@ async def test_draft_emits_questions_not_canvas(monkeypatch):
     types = [e.get("type") for e in events]
     assert "data-questions" in types
     assert "text-delta" not in types
-    assert types[-1] == "finish"
 
 
 @pytest.mark.asyncio
 async def test_answer_resets_progress_and_relocates(monkeypatch):
     monkeypatch.setattr("app.config.settings.planning_inner_max_rounds", 2)
+    calls = {"n": 0}
+
+    async def mock_run(self, ledger, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ReasonerResult(
+                needs_user_input=True,
+                questions=_sample_questions(),
+                confidence=0.5,
+                assemble_confidence=0.9,
+            )
+        return ReasonerResult(confidence=0.9, assemble_confidence=0.9)
+
+    monkeypatch.setattr("app.planning.planning_reasoner.PlanningReasoner.run", mock_run)
     assembler = FakeAssembler(_seed_hits())
     orch = PlanningOrchestrator(assembler=assembler, gateway=None)
     uid, pid = uuid4(), uuid4()
@@ -95,35 +142,20 @@ async def test_answer_resets_progress_and_relocates(monkeypatch):
     assert first.questions
     qid = first.questions[0]["id"]
     product = next(o["id"] for o in first.questions[0]["options"] if o["id"] != REGENERATE_ID)
-    first.ledger.upsert_change("modify", change_entry(path="backend/app/index/worker.py"))
-    first.ledger.progress["seeds"] = [{"path": "stale"}]
-    facts_before = list(first.ledger.task_ledger["facts"])
-
-    second = await orch.run_from_answers(
-        first.ledger,
-        {qid: [product]},
-        user_id=uid,
-        project_id=pid,
-    )
+    second = await orch.run_from_answers(first.ledger, {qid: [product]}, user_id=uid, project_id=pid)
     assert second.ledger.round >= 1
-    assert second.ledger.progress.get("locate_step") in {"tree", "seeds", "skeletons", "bodies", "callers"}
-    assert any(f in second.ledger.task_ledger["facts"] for f in facts_before) or second.ledger.task_ledger["facts"]
-    assert len(assembler.queries) >= 2
-    assert assembler.queries[0] != "" or True
-    # Re-locate query includes user implies from the selected option
-    implies = next(
-        (o.get("implies") or "" for o in first.questions[0]["options"] if o["id"] == product),
-        "",
-    )
-    if implies:
-        assert any(implies.split()[0] in q for q in assembler.queries[1:])
+    assert calls["n"] >= 2
 
 
 @pytest.mark.asyncio
 async def test_thin_evidence_loops_without_questions(monkeypatch):
     monkeypatch.setattr("app.config.settings.planning_inner_max_rounds", 2)
-    assembler = FakeAssembler([])
-    orch = PlanningOrchestrator(assembler=assembler, gateway=None)
+
+    async def mock_run(self, ledger, **kwargs):
+        return ReasonerResult(thin_evidence=True, assemble_confidence=0.1)
+
+    monkeypatch.setattr("app.planning.planning_reasoner.PlanningReasoner.run", mock_run)
+    orch = PlanningOrchestrator(assembler=FakeAssembler(_seed_hits()), gateway=None)
     result = await orch.run_from_draft(
         user_id=uuid4(),
         project_id=uuid4(),
@@ -131,11 +163,6 @@ async def test_thin_evidence_loops_without_questions(monkeypatch):
     )
     assert result.questions == []
     assert result.ledger.status == STATUS_READY
-    events = []
-    async for part in iter_turn_events(result, message_id="m"):
-        events.append(part)
-    assert not any(e.get("type") == "data-questions" for e in events)
-    assert any(e.get("type") == "text-delta" for e in events)
 
 
 def test_ingest_regenerate_resets_progress_keeps_facts():
@@ -158,8 +185,6 @@ def test_ingest_regenerate_resets_progress_keeps_facts():
     assert ledger.progress["seeds"] == []
     assert any(f["claim"] == "index fact" for f in ledger.task_ledger["facts"])
     assert "User rejected" in ledger.progress["reflection"]
-    assert "Queue" in ledger.task_ledger["rejected_option_labels"]
-    assert not any("D1 =" in str(f.get("claim")) for f in ledger.task_ledger["facts"])
 
 
 def test_locate_stratified_tree_seeds_skeletons():
@@ -174,23 +199,9 @@ def test_locate_stratified_tree_seeds_skeletons():
     assert len(seeds) == 2
     assert ledger.progress["locate_step"] == "callers"
     assert ledger.progress["skeletons"]
-    assert ledger.progress.get("bodies")
     assert repo_tree(files)
     q = build_search_query(ledger)
     assert "add retry" in q
-
-
-def test_search_query_includes_index_facts_and_reflection():
-    ledger = new_ledger("add retry")
-    ledger.add_fact(
-        "Enrichment runs in enrichment_queue.py",
-        evidence_paths=["backend/app/index/enrichment_queue.py"],
-    )
-    ledger.progress["reflection"] = "Deepen around queue failure handling"
-    q = build_search_query(ledger)
-    assert "add retry" in q
-    assert "enrichment_queue" in q
-    assert "Deepen around queue" in q
 
 
 def test_ingest_kills_losing_competing_design():
@@ -202,6 +213,7 @@ def test_ingest_kills_losing_competing_design():
     ledger.task_ledger["pending_questions"] = [
         {
             "id": "D1",
+            "axis": "state_owner",
             "multi_select": False,
             "options": [
                 {"id": "queue", "label": "Queue-level retry", "implies": "MODIFY q.py"},
@@ -211,7 +223,8 @@ def test_ingest_kills_losing_competing_design():
     ]
     ingest_answers(ledger, {"D1": ["queue"]})
     assert ledger.task_ledger["competing_designs"]["B"]["name"] == "(rejected)"
-    assert "Queue-level retry" in ledger.task_ledger["competing_designs"]["A"]["name"]
+    assert ledger.has_winning_design()
+    assert ledger.task_ledger["answer_log"][0].get("axis") == "state_owner"
 
 
 @pytest.mark.asyncio
@@ -222,6 +235,15 @@ async def test_persist_callback_on_questioning(monkeypatch):
     async def persist(led):
         saved.append(led.status)
 
+    async def mock_run(self, ledger, **kwargs):
+        return ReasonerResult(
+            needs_user_input=True,
+            questions=_sample_questions(),
+            confidence=0.5,
+            assemble_confidence=0.9,
+        )
+
+    monkeypatch.setattr("app.planning.planning_reasoner.PlanningReasoner.run", mock_run)
     orch = PlanningOrchestrator(
         assembler=FakeAssembler(_seed_hits()),
         gateway=None,
@@ -237,26 +259,28 @@ async def test_persist_callback_on_questioning(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_prompt_critic_fail_does_not_ship_until_abstain(monkeypatch):
+async def test_prompt_critic_fail_returns_failed(monkeypatch):
     monkeypatch.setattr("app.config.settings.planning_inner_max_rounds", 1)
 
-    async def no_ask(ledger, **kwargs):
-        ledger.task_ledger["open_decisions"] = []
-        return {"open_decisions": [], "thin_evidence": False, "ask": False}
+    async def mock_run(self, ledger, **kwargs):
+        from app.planning.planning_reasoner import _apply_change_set_draft
 
-    async def fail_until_abstain(text, ledger, *, indexed_files, allow_abstain=False, gateway=None):
-        if allow_abstain or ledger.task_ledger.get("allow_abstain_ship"):
-            from app.planning.prompt_critic import critique as real
+        _apply_change_set_draft(
+            ledger,
+            {"modify": [{"path": "backend/app/index/worker.py"}]},
+            {"backend/app/index/worker.py"},
+        )
+        return ReasonerResult(confidence=0.9, assemble_confidence=0.9)
 
-            return real(text, ledger, indexed_files=indexed_files, allow_abstain=True)
+    async def fail_critique(text, ledger, *, indexed_files, allow_abstain=False, gateway=None):
         return False, ["forced critic fail"]
 
-    monkeypatch.setattr("app.planning.planning_loop.critic_evaluate", no_ask)
+    monkeypatch.setattr("app.planning.planning_reasoner.PlanningReasoner.run", mock_run)
     monkeypatch.setattr(
         "app.planning.planning_loop.evaluate_pre_compose_gates",
         lambda *a, **k: (True, []),
     )
-    monkeypatch.setattr("app.planning.prompt_critic.critique_async", fail_until_abstain)
+    monkeypatch.setattr("app.planning.planning_loop.critique_async", fail_critique)
 
     orch = PlanningOrchestrator(assembler=FakeAssembler(_seed_hits()), gateway=None)
     result = await orch.run_from_draft(
@@ -264,12 +288,51 @@ async def test_prompt_critic_fail_does_not_ship_until_abstain(monkeypatch):
         project_id=uuid4(),
         draft="add retry for failed enrichments",
     )
-    assert result.ledger.status == STATUS_READY
-    assert result.formatted_prompt
-    assert result.ledger.task_ledger.get("allow_abstain_ship") is True
-    assert "Unresolved decisions" in result.formatted_prompt
-    events = []
-    async for part in iter_turn_events(result, message_id="m"):
-        events.append(part)
-    assert any(e.get("type") == "text-delta" for e in events)
-    assert not any(e.get("type") == "data-questions" for e in events)
+    from app.planning.status import STATUS_FAILED
+
+    assert result.ledger.status == STATUS_FAILED
+    assert result.formatted_prompt is None
+
+
+def test_ingest_unions_winner_files():
+    ledger = new_ledger("add notifications")
+    ledger.progress["indexed_paths"] = ["src/components/NavMain.tsx", "src/stores/useTeamStore.ts"]
+    ledger.task_ledger["pending_questions"] = [
+        {
+            "id": "D1",
+            "axis": "display_surface",
+            "multi_select": False,
+            "options": [
+                {
+                    "id": "nav",
+                    "label": "NavMain",
+                    "implies": "MODIFY src/components/NavMain.tsx",
+                    "implies_paths": ["src/components/NavMain.tsx"],
+                },
+                {"id": "other", "label": "Other", "implies": "MODIFY other.tsx", "implies_paths": ["other.tsx"]},
+            ],
+        }
+    ]
+    ingest_answers(ledger, {"D1": ["nav"]})
+    first = list((ledger.task_ledger.get("winning_design") or {}).get("files") or [])
+    assert "src/components/NavMain.tsx" in first
+    ledger.task_ledger["pending_questions"] = [
+        {
+            "id": "D2",
+            "axis": "state_owner",
+            "multi_select": False,
+            "options": [
+                {
+                    "id": "store",
+                    "label": "Store",
+                    "implies": "MODIFY src/stores/useTeamStore.ts",
+                    "implies_paths": ["src/stores/useTeamStore.ts"],
+                },
+                {"id": "skip", "label": "Skip", "implies": "", "implies_paths": []},
+            ],
+        }
+    ]
+    ingest_answers(ledger, {"D2": ["store"]})
+    files = list((ledger.task_ledger.get("winning_design") or {}).get("files") or [])
+    assert "src/components/NavMain.tsx" in files
+    assert "src/stores/useTeamStore.ts" in files

@@ -156,6 +156,7 @@ def test_test_path_detection_and_mirrors():
 
     assert is_test_file("tests/unit/test_user.py")
     assert is_test_file("src/__tests__/user.test.ts")
+    assert is_test_file("src/routes/connector/test_AppsFlyer.tsx")
     assert not is_test_file("src/app/user.py")
     mirrors = guess_mirror_test_paths("src/app/user_service.py")
     assert "tests/src/app/test_user_service.py" in mirrors or "tests/src/app/user_service_test.py" in mirrors

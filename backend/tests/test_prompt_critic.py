@@ -121,13 +121,13 @@ def test_abstain_empty_passes_nonempty_fails_unless_allowed():
     assert ok is True
 
 
-def test_missing_layer_fails_prompt_critic():
+def test_missing_layer_does_not_fail_prompt_critic():
     ledger, indexed = _valid_pair()
     ledger.task_ledger["layer_coverage"]["tests"] = {"state": "missing", "reason": "no tests"}
     text = render_formatted_prompt(ledger)
     ok, errors = critique(text, ledger, indexed_files=indexed)
-    assert ok is False
-    assert any("layer:tests" in e for e in errors)
+    assert ok is True, errors
+    assert not any("layer:tests" in e for e in errors)
 
 
 def test_abstain_banner_when_allowed():
@@ -143,3 +143,40 @@ def test_abstain_banner_when_allowed():
     ctx = composer_context(ledger)
     assert "task_ledger" in ctx
     assert "CHANGE SET" in ctx
+
+
+def test_boilerplate_change_fails_prompt_critic():
+    ledger, indexed = _valid_pair()
+    ledger.task_ledger["change_set"]["modify"][0]["change"] = "Adapt this file to the requested feature"
+    text = render_formatted_prompt(ledger)
+    ok, errors = critique(text, ledger, indexed_files=indexed)
+    assert ok is False
+    assert any("boilerplate" in e for e in errors)
+
+
+def test_decisions_section_is_answer_log_only():
+    ledger, _indexed = _valid_pair()
+    ledger.task_ledger["answer_log"] = [
+        {"round": 0, "question_id": "D1", "option_id": "opt_a", "implies": "MODIFY backend/app/index/enrichment_queue.py"}
+    ]
+    text = render_formatted_prompt(ledger)
+    decisions = text.split("## Decisions", 1)[1].split("## Architecture", 1)[0]
+    assert "(user) D1 = opt_a" in decisions
+    assert "retries belong in the queue" not in decisions
+    architecture = text.split("## Architecture", 1)[1].split("## Complete CHANGE SET", 1)[0]
+    assert "retries belong in the queue" in architecture
+
+
+def test_centralized_create_requires_create_path():
+    from app.planning.prompt_critic import contract_policy_errors
+
+    ledger = new_ledger("sync label")
+    ledger.progress["semantic_parse"] = {
+        "decision_pattern": {"kind": "centralized_create", "create_paths": ["src/components/connector/LastSyncedAtLabel.tsx"]},
+    }
+    ledger.upsert_change(
+        "modify",
+        change_entry(path="src/stores/useTeamStore.ts", why="state", change="Expose sync metadata"),
+    )
+    errors = contract_policy_errors(ledger)
+    assert any("centralized_create" in e for e in errors)

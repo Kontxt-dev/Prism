@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from app.planning.analog_paths import (
-    no_analog_concern,
     propose_creates,
     propose_wires,
     sibling_named,
@@ -35,21 +36,19 @@ def test_propose_creates_from_service_analog():
     for key in LAYER_KEYS:
         ledger.task_ledger["layer_coverage"][key] = {"state": "missing", "reason": f"no {key}"}
     created = propose_creates(ledger, indexed)
-    paths = {e["path"] for e in created}
-    assert any(p.endswith("notification_service.py") or "notifications" in p for p in paths)
-    service = next(e for e in created if e["path"].endswith("_service.py") or "service.py" in e["path"])
-    assert service["pattern_from"] == "backend/app/services/chat_service.py"
-    assert service["pattern_from"] in indexed
-    assert service["path"] not in indexed
+    assert created
+    for entry in created:
+        analog = entry["pattern_from"]
+        assert analog in indexed
+        assert entry["path"] not in indexed
+        assert str(Path(entry["path"]).parent).replace("\\", "/") == str(Path(analog).parent).replace("\\", "/")
+    tests = [e for e in created if "test" in e["path"].lower()]
+    assert tests, "index with tests must still CREATE a sibling test"
+    assert tests[0]["pattern_from"] in indexed
 
 
-def test_no_analog_is_blocking_concern_not_invented_path():
+def test_no_service_analog_does_not_invent_top_level_service_path():
     indexed = {"backend/app/index/worker.py", "backend/app/index/enrichment_queue.py"}
-    concern = no_analog_concern("service", indexed)
-    assert concern is not None
-    assert concern["id"] == "place_service"
-    assert "analog" in concern["why_blocking"].lower()
-
     ledger = new_ledger("add notifications")
     ledger.task_ledger["layer_coverage"]["service"] = {"state": "missing", "reason": "no service"}
     invented = propose_creates(ledger, indexed)
@@ -77,18 +76,15 @@ def test_model_create_includes_alembic_migration_and_router_wire():
     assert any(e["path"] == "backend/app/api/router.py" for e in wires)
 
 
-def test_missing_ui_modifies_existing_frontend_analog():
-    from app.planning.analog_paths import propose_layer_modifies
-
+def test_propose_creates_skips_tests_when_index_has_none():
     indexed = {
-        "frontend/components/chat/chat-panel.tsx",
-        "frontend/lib/api.ts",
-        "backend/app/services/chat_service.py",
+        "src/components/NavMain.tsx",
+        "src/stores/useTeamStore.ts",
+        "src/App.tsx",
     }
-    ledger = new_ledger("add notifications")
+    ledger = new_ledger("add in-app notifications")
     for key in LAYER_KEYS:
         ledger.task_ledger["layer_coverage"][key] = {"state": "missing", "reason": f"no {key}"}
-    mods = propose_layer_modifies(ledger, indexed)
-    paths = {e["path"] for e in mods}
-    assert "frontend/components/chat/chat-panel.tsx" in paths
-    assert "frontend/lib/api.ts" in paths
+    ledger.progress["repo_profile"] = {"kind": "spa", "test_convention": "none"}
+    created = propose_creates(ledger, indexed)
+    assert not any("test" in e["path"].lower() for e in created)
