@@ -54,6 +54,16 @@ class ChatConversationRepository(UserScopedRepository[ChatConversation]):
         await self._session.flush()
         return conversation
 
+    async def update_planning_state(
+        self, conversation: ChatConversation, state: dict | None
+    ) -> ChatConversation:
+        from datetime import UTC, datetime
+
+        conversation.planning_state = state
+        conversation.updated_at = datetime.now(UTC)
+        await self._session.flush()
+        return conversation
+
 
 class ChatMessageRepository:
     def __init__(self, session: AsyncSession) -> None:
