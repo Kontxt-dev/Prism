@@ -132,12 +132,23 @@ class Settings(BaseSettings):
     # Dual-loop Feature Compass (enhance / plan_feature). Loop caps are stall
     # safeties, not CHANGE SET file caps.
     planning_enabled: bool = True
-    planning_inner_max_rounds: int = 8
+    planning_inner_max_rounds: int = 2
     planning_outer_max_question_rounds: int = 8
     planning_question_batch: int = 3
+    planning_tool_max_rounds: int = 3
+    planning_reasoner_max_tokens: int = 4096
+    planning_compose_only_on_confident: bool = True
     planning_composer_max_tokens: int = 16384
     planning_canvas_max_chars: int = 200000
     planning_critic_auto_fact_confidence: float = 0.85
+    planning_self_correct: bool = True
+    planning_retrieval_wall_ms: int = 25000
+    planning_decompose_enabled: bool = True
+    planning_decompose_timeout_sec: float = 4.0
+    planning_expand_concepts: bool = False
+    planning_use_orchestrator: bool = True
+    planning_fail_closed: bool = True
+    planning_verify_citations: bool = True
 
     retrieval_llm_api_key: str | None = None
     retrieval_llm_model: str | None = None
