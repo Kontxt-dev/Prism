@@ -9,6 +9,7 @@ export interface PlanningQuestion {
   id: string;
   header: string;
   question: string;
+  why_blocking?: string;
   multi_select: boolean;
   recommended?: string;
   options: PlanningOption[];

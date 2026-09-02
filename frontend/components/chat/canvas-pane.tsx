@@ -218,7 +218,19 @@ export const CanvasPane = forwardRef<
           {mode === "streaming" ? (
             <span className="flex items-center gap-1.5 px-1 text-[11px] text-ink-muted">
               <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-brand" />
-              {statusState === "searching" ? "Searching evidence…" : "Composing…"}
+              {statusState === "searching codebase" || statusState === "searching"
+                ? "Searching codebase…"
+                : statusState === "indexing file summaries"
+                  ? "Reading file summaries…"
+                  : statusState === "reasoning about architecture"
+                  ? "Reasoning about architecture…"
+                  : statusState === "locating related files" || statusState === "locating files"
+                    ? "Locating related files…"
+                    : statusState === "composing prompt"
+                      ? "Composing prompt…"
+                      : statusState === "understanding codebase"
+                        ? "Understanding codebase…"
+                        : "Working…"}
             </span>
           ) : (
             !previewMode && (

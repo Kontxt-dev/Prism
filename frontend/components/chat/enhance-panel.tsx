@@ -21,9 +21,34 @@ import {
   type PlanningQuestion,
 } from "@/lib/ai-sdk-stream";
 
-type Phase = "idle" | "generating" | "questioning" | "ready";
+type Phase = "idle" | "generating" | "questioning" | "ready" | "failed";
 
 const AUTO_APPLY_STORAGE_KEY = "prism_enhance_auto_apply";
+const REGENERATE = "regenerate";
+
+const PROGRESS_STEPS = [
+  { key: "understanding request", label: "Understanding" },
+  { key: "searching codebase", label: "Searching" },
+  { key: "reasoning about architecture", label: "Reasoning" },
+  { key: "verifying change set", label: "Verifying" },
+  { key: "composing prompt", label: "Composing" },
+] as const;
+
+function progressStepIndex(status: string | null): number {
+  if (!status) return -1;
+  const lower = status.toLowerCase();
+  for (let i = 0; i < PROGRESS_STEPS.length; i += 1) {
+    if (lower.includes(PROGRESS_STEPS[i].key.split(" ")[0]!)) return i;
+    if (lower === PROGRESS_STEPS[i].key) return i;
+  }
+  if (lower.includes("understand")) return 0;
+  if (lower.includes("search")) return 1;
+  if (lower.includes("reason")) return 2;
+  if (lower.includes("verif")) return 3;
+  if (lower.includes("compos")) return 4;
+  if (lower.includes("locat")) return 2;
+  return -1;
+}
 
 function initialPhase(conv?: ChatConversationDetail | null): Phase {
   if (conv?.planning_status === "questioning") return "questioning";
@@ -66,6 +91,8 @@ export function EnhancePanel({
   const [inferences, setInferences] = useState<PlanningInference[]>(
     (initialConversation?.shown_inferences as PlanningInference[]) ?? [],
   );
+  const [submitting, setSubmitting] = useState(false);
+  const [changeSetPreview, setChangeSetPreview] = useState<Record<string, unknown> | null>(null);
   const canvasRef = useRef<CanvasPaneHandle>(null);
   const draftInputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -102,6 +129,11 @@ export function EnhancePanel({
           setCanvasText(accumulated);
         },
         onStatus: (state) => setStatusState(state),
+        onPlanning: (data) => {
+          if (data.change_set_counts && typeof data.change_set_counts === "object") {
+            setChangeSetPreview(data.change_set_counts as Record<string, unknown>);
+          }
+        },
         onTitle: (title) => onTitleUpdate?.(convId, title),
         onQuestions: ({ round, questions: qs }) => {
           sawQuestions = true;
@@ -114,7 +146,11 @@ export function EnhancePanel({
           streamError = message;
         },
       });
-      if (streamError) throw new Error(streamError);
+      if (streamError) {
+        setPhase("failed");
+        setError(streamError);
+        return;
+      }
       if (!sawQuestions) {
         setPhase("ready");
         onEnhanced?.();
@@ -132,6 +168,8 @@ export function EnhancePanel({
       setOriginalRequest(draftText);
       setShowOriginalRequest(false);
       setQuestions([]);
+      setInferences([]);
+      setChangeSetPreview(null);
 
       try {
         let convId = conversationId;
@@ -172,7 +210,8 @@ export function EnhancePanel({
       if (!conversationId) return;
       setError(null);
       setPhase("generating");
-      setStatusState("understanding codebase");
+      setStatusState("searching codebase");
+      setSubmitting(true);
       try {
         const res = await answerPlanning(accessToken, conversationId, {
           round: questionRound,
@@ -183,6 +222,7 @@ export function EnhancePanel({
         setError(formatApiError(err, "Failed to continue planning"));
         setPhase("questioning");
       } finally {
+        setSubmitting(false);
         setStatusState(null);
       }
     },
@@ -197,6 +237,8 @@ export function EnhancePanel({
     },
     [accessToken, conversationId],
   );
+
+  const activeStep = progressStepIndex(statusState);
 
   if (phase === "idle") {
     return (
@@ -215,6 +257,48 @@ export function EnhancePanel({
       {error && (
         <div className="mx-4 mt-3 shrink-0 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
           {error}
+          {phase === "failed" && (
+            <button
+              type="button"
+              className="ml-2 underline"
+              onClick={() => {
+                setPhase("idle");
+                setError(null);
+              }}
+            >
+              Try again
+            </button>
+          )}
+        </div>
+      )}
+
+      {phase === "generating" && statusState && (
+        <div className="mx-4 mt-3 shrink-0 rounded-lg border border-line bg-elevated/40 px-3 py-2">
+          <div className="mb-2 flex items-center gap-2 text-[11px] text-ink-muted">
+            {PROGRESS_STEPS.map((step, idx) => (
+              <span
+                key={step.key}
+                className={
+                  idx <= activeStep
+                    ? "font-medium text-brand"
+                    : idx === activeStep + 1
+                      ? "text-ink-soft"
+                      : "text-ink-muted/60"
+                }
+              >
+                {step.label}
+                {idx < PROGRESS_STEPS.length - 1 ? " →" : ""}
+              </span>
+            ))}
+          </div>
+          {changeSetPreview && (
+            <p className="text-[11px] text-ink-soft">
+              Change set:{" "}
+              {Object.entries(changeSetPreview)
+                .map(([k, v]) => `${k}=${String(v)}`)
+                .join(" · ")}
+            </p>
+          )}
         </div>
       )}
 
@@ -223,7 +307,7 @@ export function EnhancePanel({
           <div className="h-full overflow-hidden rounded-xl border border-line bg-elevated/30 shadow-card">
             {phase === "questioning" ? (
               <div className="flex h-full items-center justify-center p-6 text-center text-[13px] text-ink-muted">
-                Deciding architecture… answer the questions on the right.
+                Waiting for your decision — choose an option on the right.
               </div>
             ) : (
               <CanvasPane
@@ -267,7 +351,8 @@ export function EnhancePanel({
               <PlanningQuestions
                 questions={questions}
                 inferences={inferences}
-                submitting={false}
+                submitting={submitting}
+                questionRound={questionRound}
                 onSubmit={(answers) => void submitAnswers(answers)}
               />
             ) : (
