@@ -1670,42 +1670,59 @@ class ChatService:
     ) -> AsyncIterator[dict[str, Any]]:
         from app.planning.ledger import PlanningLedger, new_ledger
         from app.planning.planning_loop import PlanningOrchestrator, iter_turn_events
-        from app.planning.status import STATUS_QUESTIONING, STATUS_READY
+        from app.planning.status import STATUS_QUESTIONING, STATUS_READY, STATUS_FAILED
 
         async def persist(led: PlanningLedger) -> None:
             await self._conversations.update_planning_state(conversation, led.to_dict())
+
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def on_status(copy: str) -> None:
+            await queue.put(_status(copy))
 
         orch = PlanningOrchestrator(
             assembler=self._assembler,
             query_service=getattr(self._assembler, "_query", None),
             gateway=gateway,
             on_persist=persist,
+            on_status=on_status,
         )
-        try:
-            yield _status("understanding codebase")
-            await asyncio.sleep(0)
-            if answers is not None:
-                ledger = PlanningLedger.from_dict(conversation.planning_state)
-                if expected_round is not None and int(ledger.round) != int(expected_round):
-                    raise ConflictError(
-                        f"Stale planning round {expected_round}; current is {ledger.round}"
+
+        async def _run() -> Any:
+            try:
+                if answers is not None:
+                    ledger = PlanningLedger.from_dict(conversation.planning_state)
+                    if expected_round is not None and int(ledger.round) != int(expected_round):
+                        raise ConflictError(
+                            f"Stale planning round {expected_round}; current is {ledger.round}"
+                        )
+                    return await orch.run_from_answers(
+                        ledger,
+                        answers,
+                        user_id=user_id,
+                        project_id=project.id,
+                        db_session=self._db,
                     )
-                result = await orch.run_from_answers(
-                    ledger,
-                    answers,
-                    user_id=user_id,
-                    project_id=project.id,
-                    db_session=self._db,
-                )
-            else:
                 ledger = new_ledger(draft_text)
-                result = await orch.run_from_draft(
+                return await orch.run_from_draft(
                     user_id=user_id,
                     project_id=project.id,
                     draft=draft_text,
                     db_session=self._db,
                     ledger=ledger,
                 )
+            finally:
+                await queue.put(None)
+
+        task = asyncio.create_task(_run())
+        try:
+            while True:
+                part = await queue.get()
+                if part is None:
+                    break
+                yield part
+                await asyncio.sleep(0)
+            result = await task
             await self._conversations.update_planning_state(conversation, result.ledger.to_dict())
             title_part = titles.poll()
             if title_part:
@@ -1736,6 +1753,18 @@ class ChatService:
                         role="assistant",
                         content="Need a decision before the implementation prompt can be written.",
                         retrieved_context={"planning_status": STATUS_QUESTIONING},
+                    )
+                )
+            elif result.ledger.status == STATUS_FAILED:
+                await self._messages.add(
+                    ChatMessage(
+                        conversation_id=conversation.id,
+                        role="assistant",
+                        content="Planning failed quality checks. Adjust your request or retry.",
+                        retrieved_context={
+                            "planning_status": STATUS_FAILED,
+                            "gate_failures": result.gate_failures[:8],
+                        },
                     )
                 )
         except ConflictError:

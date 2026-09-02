@@ -15,6 +15,9 @@ def is_test_file(path: str) -> bool:
     normalized = path.replace("\\", "/")
     if _TEST_PATH_RE.search(normalized):
         return True
+    name = Path(normalized).name.lower()
+    if name.startswith("test_") or "_test." in name:
+        return True
     lowered = normalized.lower()
     return (
         lowered.startswith("test")
