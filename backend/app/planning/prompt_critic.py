@@ -54,6 +54,8 @@ def ledger_path_errors(ledger: PlanningLedger, indexed_files: set[str]) -> list[
             if path and path not in indexed:
                 errors.append(f"invented {bucket} path: {path}")
     no_analog = ledger.no_analog_facts()
+    from app.intelligence.test_paths import is_test_file
+
     for e in cs.get("create") or []:
         path = str(e.get("path") or "").replace("\\", "/")
         analog = str(e.get("pattern_from") or "").replace("\\", "/")
@@ -63,6 +65,76 @@ def ledger_path_errors(ledger: PlanningLedger, indexed_files: set[str]) -> list[
             errors.append(f"CREATE missing pattern_from: {path}")
         elif analog and analog not in indexed and path not in no_analog:
             errors.append(f"CREATE analog not in index: {analog}")
+        if analog and (is_test_file(path) or str(e.get("purpose") or "").lower().startswith("test")):
+            if analog not in indexed or not is_test_file(analog):
+                errors.append(f"CREATE test analog is not an indexed test file: {analog or path}")
+    return errors
+
+
+def contract_policy_errors(ledger: PlanningLedger, *, allow_abstain: bool = False) -> list[str]:
+    """Winner freeze, axis uniqueness, fanout, boilerplate change text."""
+    from app.planning.constraints import is_generated_path
+
+    errors: list[str] = []
+    allow = allow_abstain
+    cs = ledger.task_ledger.get("change_set") or {}
+    from app.planning.critic import canonicalize_axis
+    from app.planning.file_cards import BOILERPLATE_CHANGE
+    from collections import defaultdict
+    from pathlib import Path
+
+    product_answers = [
+        log
+        for log in (ledger.task_ledger.get("answer_log") or [])
+        if str(log.get("option_id") or "") != "regenerate"
+    ]
+    if product_answers:
+        b_name = str(((ledger.task_ledger.get("competing_designs") or {}).get("B") or {}).get("name") or "")
+        if b_name.strip().lower() != "(rejected)" and not ledger.has_winning_design():
+            errors.append("winner not frozen")
+
+    axes: list[str] = []
+    for d in ledger.task_ledger.get("open_decisions") or []:
+        axes.append(
+            canonicalize_axis(
+                str(d.get("concern") or d.get("id") or ""),
+                explicit=str(d.get("axis") or "") or None,
+            )
+        )
+    if len(axes) != len(set(axes)):
+        errors.append("repeated open axis")
+
+    cons = ledger.progress.get("constraints") or {}
+    if cons.get("no_per_file_fanout"):
+        by_dir: dict[str, list[str]] = defaultdict(list)
+        for e in cs.get("modify") or []:
+            path = str(e.get("path") or "").replace("\\", "/")
+            if path:
+                by_dir[str(Path(path).parent).replace("\\", "/")].append(path)
+        for directory, paths in by_dir.items():
+            limit = int(cons.get("max_sibling_modifies") or 1)
+            if len(paths) > limit:
+                errors.append(f"fanout constraint: {directory}")
+
+    for e in cs.get("modify") or []:
+        path = str(e.get("path") or "").replace("\\", "/")
+        if path and is_generated_path(path):
+            errors.append(f"MODIFY targets generated path: {path}")
+
+    if not allow:
+        for e in cs.get("modify") or []:
+            change = str(e.get("change") or "").strip()
+            path = str(e.get("path") or "")
+            if not change or change == BOILERPLATE_CHANGE:
+                errors.append(f"boilerplate change: {path}")
+
+    from app.planning.semantic_parse import get_semantic_parse
+
+    pattern = get_semantic_parse(ledger).decision_pattern
+    if pattern.kind == "centralized_create":
+        creates = [str(e.get("path") or "").replace("\\", "/") for e in (cs.get("create") or []) if e.get("path")]
+        if not creates:
+            errors.append("centralized_create pattern requires at least one CREATE path")
     return errors
 
 
@@ -75,16 +147,17 @@ def critique(
 ) -> tuple[bool, list[str]]:
     errors = structural_errors(text)
     errors.extend(ledger_path_errors(ledger, indexed_files))
-    from app.planning.completeness import layer_auditor_complete
+    errors.extend(contract_policy_errors(ledger, allow_abstain=allow_abstain))
+    from app.planning.completeness import grounding_complete
 
-    ok_layers, layer_fail = layer_auditor_complete(ledger)
-    if not ok_layers:
-        errors.extend(layer_fail)
+    ok_g, ground_fail = grounding_complete(ledger, indexed_files)
+    if not ok_g:
+        errors.extend(ground_fail)
     if "## ABSTAIN" in (text or ""):
         idx = text.find("## ABSTAIN")
         body = text[idx + len("## ABSTAIN") :].strip()
         empty = (not body) or body.lower() in {"(empty)", "- (none)", "none", "(none)"}
-        if not empty and not allow_abstain and not ledger.task_ledger.get("allow_abstain_ship"):
+        if not empty and not allow_abstain:
             errors.append("ABSTAIN is non-empty")
     ok = not errors
     ledger.task_ledger["prompt_critic_passed"] = ok

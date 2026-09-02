@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.intelligence.test_paths import is_test_file
 from app.planning.ledger import LAYER_KEYS, PlanningLedger
 
 
@@ -12,17 +13,44 @@ def _norm(path: str) -> str:
 
 
 def layer_auditor_complete(ledger: PlanningLedger) -> tuple[bool, list[str]]:
+    """Informational: coverage rows should have a state and reason. Never blocks compose."""
     missing: list[str] = []
     coverage = ledger.task_ledger.get("layer_coverage") or {}
     for key in LAYER_KEYS:
         row = coverage.get(key) or {}
         state = str(row.get("state") or "")
         reason = str(row.get("reason") or "").strip()
-        if state not in {"covered", "not_applicable"}:
-            missing.append(f"layer:{key} state={state or 'unset'}")
-        elif not reason:
+        if state and state not in {"covered", "not_applicable", "missing"}:
+            missing.append(f"layer:{key} state={state}")
+        elif state in {"covered", "not_applicable"} and not reason:
             missing.append(f"layer:{key} missing reason")
     return (not missing, missing)
+
+
+def grounding_complete(ledger: PlanningLedger, indexed_files: set[str]) -> tuple[bool, list[str]]:
+    """Compose gate: grounded names in CHANGE SET, paths valid, no invented files."""
+    errors: list[str] = []
+    indexed = {_norm(p) for p in indexed_files if p}
+    cs_paths = ledger.change_set_paths()
+    pending_paths: set[str] = set()
+    from app.planning.question_compiler import option_implies_paths
+
+    for q in ledger.pending_questions():
+        for opt in q.get("options") or []:
+            pending_paths |= set(option_implies_paths(opt, indexed=indexed))
+    for path in ledger.progress.get("request_tier0") or ledger.progress.get("grounded_tier0") or []:
+        n = _norm(str(path))
+        if not n or n not in indexed:
+            continue
+        if n not in cs_paths and n not in pending_paths:
+            errors.append(f"grounded path not in CHANGE SET: {n}")
+    ok_paths, path_fail = change_set_paths_valid(ledger, indexed_files)
+    if not ok_paths:
+        if coerce_existing_creates(ledger, indexed_files):
+            ok_paths, path_fail = change_set_paths_valid(ledger, indexed_files)
+        if not ok_paths:
+            errors.extend(path_fail)
+    return (not errors, errors)
 
 
 def coerce_existing_creates(ledger: PlanningLedger, indexed_files: set[str]) -> bool:
@@ -76,6 +104,9 @@ def change_set_paths_valid(
             errors.append(f"create missing pattern_from: {path}")
         elif analog and analog not in indexed and not no_analog:
             errors.append(f"create analog not in index: {analog}")
+        if analog and (is_test_file(path) or "test" in str(entry.get("purpose") or "").lower()):
+            if analog not in indexed or not is_test_file(analog):
+                errors.append(f"create test analog is not an indexed test file: {analog or path}")
     return (not errors, errors)
 
 
@@ -103,6 +134,81 @@ def auto_promoted_inferences_grounded(
     return (not errors, errors)
 
 
+def no_generated_paths(ledger: PlanningLedger) -> tuple[bool, list[str]]:
+    """Gate: MODIFY/WIRE must not target generated artifacts."""
+    from app.planning.constraints import is_generated_path
+
+    errors: list[str] = []
+    cs = ledger.task_ledger.get("change_set") or {}
+    for bucket in ("modify", "wire"):
+        for entry in cs.get(bucket) or []:
+            path = _norm(str(entry.get("path") or ""))
+            if path and is_generated_path(path):
+                errors.append(f"generated path in {bucket}: {path}")
+    return (not errors, errors)
+
+
+def integration_wire_required(ledger: PlanningLedger, indexed_files: set[str]) -> tuple[bool, list[str]]:
+    """Gate: centralized create / wire-only surfaces need WIRE entries."""
+    from app.planning.semantic_parse import get_semantic_parse
+
+    indexed = {_norm(p) for p in indexed_files if p}
+    cs = ledger.task_ledger.get("change_set") or {}
+    creates = list(cs.get("create") or [])
+    wire_paths = {_norm(str(e.get("path") or "")) for e in (cs.get("wire") or []) if e.get("path")}
+    modify_paths = {_norm(str(e.get("path") or "")) for e in (cs.get("modify") or []) if e.get("path")}
+    sp = get_semantic_parse(ledger)
+    pattern = sp.decision_pattern
+    if not creates and not pattern.wire_only_surfaces:
+        return True, []
+
+    surfaces: set[str] = set()
+    for raw in list(pattern.surface_files) + list(sp.surface_targets):
+        n = _norm(str(raw))
+        if n and n in indexed:
+            surfaces.add(n)
+    brief = ledger.progress.get("planning_brief") or {}
+    if isinstance(brief, dict):
+        for p in ledger.progress.get("indexed_paths") or []:
+            n = _norm(str(p))
+            if not n:
+                continue
+            for surf in brief.get("surfaces") or []:
+                if str(surf).lower() in n.lower():
+                    surfaces.add(n)
+
+    errors: list[str] = []
+    if pattern.wire_only_surfaces or creates:
+        for path in surfaces:
+            if path not in wire_paths and path not in modify_paths:
+                errors.append(f"integration wire missing for surface: {path}")
+    return (not errors, errors)
+
+
+def constraint_read_required(ledger: PlanningLedger, indexed_files: set[str]) -> tuple[bool, list[str]]:
+    """Gate: reuse/style constraints from brief must have READ analogs."""
+    from pathlib import Path
+
+    from app.planning.planning_verify import _brief_stems
+
+    stems = _brief_stems(ledger)
+    if not stems:
+        return True, []
+    indexed = {_norm(p) for p in indexed_files if p}
+    read_paths = {_norm(str(e.get("path") or "")) for e in (ledger.task_ledger.get("change_set") or {}).get("read") or []}
+    errors: list[str] = []
+    for stem in stems:
+        matched = any(
+            stem in Path(p).stem.lower() or stem in p.lower()
+            for p in read_paths
+        )
+        if not matched:
+            has_index = any(stem in Path(p).stem.lower() or stem in p.lower() for p in indexed)
+            if has_index:
+                errors.append(f"constraint read missing for stem: {stem}")
+    return (not errors, errors)
+
+
 def evaluate_pre_compose_gates(
     ledger: PlanningLedger,
     *,
@@ -117,7 +223,7 @@ def evaluate_pre_compose_gates(
         failures.append("open_decisions: " + ", ".join(ids))
     if not change_set_fixed_point(ledger):
         failures.append("change_set not at fixed-point")
-    ok_layers, layer_fail = layer_auditor_complete(ledger)
+    ok_layers, layer_fail = grounding_complete(ledger, indexed_files)
     if not ok_layers:
         failures.extend(layer_fail)
     ok_paths, path_fail = change_set_paths_valid(ledger, indexed_files)
@@ -130,6 +236,15 @@ def evaluate_pre_compose_gates(
     ok_inf, inf_fail = auto_promoted_inferences_grounded(ledger, min_confidence=min_confidence)
     if not ok_inf:
         failures.extend(inf_fail)
+    ok_gen, gen_fail = no_generated_paths(ledger)
+    if not ok_gen:
+        failures.extend(gen_fail)
+    ok_wire, wire_fail = integration_wire_required(ledger, indexed_files)
+    if not ok_wire:
+        failures.extend(wire_fail)
+    ok_read, read_fail = constraint_read_required(ledger, indexed_files)
+    if not ok_read:
+        failures.extend(read_fail)
     if require_prompt_critic and not ledger.task_ledger.get("prompt_critic_passed"):
         failures.append("prompt_critic not passed")
     return (not failures, failures)
