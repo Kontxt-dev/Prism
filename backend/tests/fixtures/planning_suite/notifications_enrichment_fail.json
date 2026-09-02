@@ -1,0 +1,86 @@
+{
+  "id": "notifications_enrichment_fail",
+  "query": "add notifications when enrichment fails",
+    "indexed_files": [
+    "backend/app/index/enrichment_queue.py",
+    "backend/app/index/worker.py",
+    "backend/app/services/chat_service.py",
+    "backend/app/api/routes/chat.py",
+    "backend/app/api/router.py",
+    "backend/app/db/models/chat_conversation.py",
+    "backend/app/repositories/chat_repository.py",
+    "backend/alembic/versions/20260806_0018_chat_canvas_content.py",
+    "backend/app/config.py",
+    "backend/.env.example",
+    "backend/app/main.py",
+    "backend/tests/test_chat_service.py",
+    "frontend/components/chat/chat-panel.tsx",
+    "frontend/lib/api.ts"
+  ],
+  "gold_change_set": {
+    "modify": [
+      "backend/app/index/enrichment_queue.py",
+      "backend/app/index/worker.py",
+      "backend/app/api/router.py",
+      "frontend/components/chat/chat-panel.tsx",
+      "frontend/lib/api.ts",
+      "backend/app/config.py",
+      "backend/.env.example"
+    ],
+    "create": [
+      {
+        "path": "backend/app/services/notification_service.py",
+        "pattern_from": "backend/app/services/chat_service.py",
+        "purpose": "Application service for in-app notifications"
+      },
+      {
+        "path": "backend/app/db/models/notification.py",
+        "pattern_from": "backend/app/db/models/chat_conversation.py",
+        "purpose": "Persisted notification inbox row"
+      },
+      {
+        "path": "backend/app/repositories/notification_repository.py",
+        "pattern_from": "backend/app/repositories/chat_repository.py",
+        "purpose": "Persistence for notification inbox"
+      },
+      {
+        "path": "backend/app/api/routes/notifications.py",
+        "pattern_from": "backend/app/api/routes/chat.py",
+        "purpose": "HTTP routes for notification inbox"
+      },
+      {
+        "path": "backend/tests/test_notification_service.py",
+        "pattern_from": "backend/tests/test_chat_service.py",
+        "purpose": "Tests for notification service and worker hook"
+      },
+      {
+        "path": "backend/alembic/versions/add_notifications.py",
+        "pattern_from": "backend/alembic/versions/20260806_0018_chat_canvas_content.py",
+        "purpose": "Schema revision for notification inbox"
+      }
+    ],
+    "wire": ["backend/app/api/router.py", "backend/app/index/worker.py"],
+    "read": ["backend/app/services/chat_service.py"]
+  },
+  "gold_question_concerns": [
+    "notification channel",
+    "persist vs toast"
+  ],
+  "repo_decided_concerns": [
+    "which web framework",
+    "do you want tests"
+  ],
+  "expected_outer_turns": 2,
+  "rounds": [
+    {
+      "round": 0,
+      "expected_concerns": ["notification channel"],
+      "notes": "email vs in-app vs both; FastAPI/tests are not questions"
+    },
+    {
+      "round": 1,
+      "expected_concerns": ["persist vs toast"],
+      "notes": "after in-app selected: DB-backed inbox vs toast only"
+    }
+  ]
+}

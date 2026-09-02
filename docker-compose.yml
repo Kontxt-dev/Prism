@@ -211,6 +211,7 @@ services:
       - ./backend/app:/app/app
       - ./backend/alembic:/app/alembic
       - ./backend/tests:/app/tests
+      - ./backend/scripts:/app/scripts
       - ./backend/pytest.ini:/app/pytest.ini
       - .:/workspace:ro
     depends_on:
