@@ -1092,6 +1092,11 @@ export interface ChatConversation {
   pinned_work_keys: { pins: WorkPin[] } | null;
   created_at: string | null;
   updated_at: string | null;
+  planning_status?: string | null;
+  pending_questions?: unknown[];
+  shown_inferences?: { claim: string; confidence?: number }[];
+  round?: number;
+  planning_state?: Record<string, unknown> | null;
 }
 
 export interface ChatMessageRecord {
@@ -1184,4 +1189,16 @@ export async function updateCanvasContent(
     body: JSON.stringify({ content }),
   });
   return parseResponse<ChatConversation>(res);
+}
+
+export async function answerPlanning(
+  accessToken: string,
+  conversationId: string,
+  body: { round: number; answers: Record<string, string[]> },
+): Promise<Response> {
+  return fetch(chatApiUrl(`/conversations/${conversationId}/canvas/answer`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(body),
+  });
 }

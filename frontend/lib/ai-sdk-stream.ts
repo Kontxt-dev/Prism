@@ -1,8 +1,32 @@
+export interface PlanningOption {
+  id: string;
+  label: string;
+  description: string;
+  implies?: string;
+}
+
+export interface PlanningQuestion {
+  id: string;
+  header: string;
+  question: string;
+  multi_select: boolean;
+  recommended?: string;
+  options: PlanningOption[];
+}
+
+export interface PlanningInference {
+  claim: string;
+  confidence?: number;
+}
+
 export interface AiSdkStreamHandlers {
   onTextDelta?: (delta: string) => void;
   onDataContext?: (data: Record<string, unknown>) => void;
   onStatus?: (state: string) => void;
   onTitle?: (title: string) => void;
+  onQuestions?: (data: { round: number; questions: PlanningQuestion[] }) => void;
+  onInferences?: (inferences: PlanningInference[]) => void;
+  onPlanning?: (data: Record<string, unknown>) => void;
   onFinish?: () => void;
   onError?: (message: string) => void;
 }
@@ -52,6 +76,22 @@ export async function parseAiSdkStream(
             if (state) handlers.onStatus?.(state);
             break;
           }
+          case "data-questions": {
+            const data = (part.data ?? {}) as { round?: number; questions?: PlanningQuestion[] };
+            handlers.onQuestions?.({
+              round: Number(data.round ?? 0),
+              questions: Array.isArray(data.questions) ? data.questions : [],
+            });
+            break;
+          }
+          case "data-inferences": {
+            const inf = (part.data as { inferences?: PlanningInference[] } | undefined)?.inferences;
+            if (Array.isArray(inf)) handlers.onInferences?.(inf);
+            break;
+          }
+          case "data-planning":
+            handlers.onPlanning?.((part.data ?? {}) as Record<string, unknown>);
+            break;
           case "error":
             handlers.onError?.(String(part.errorText ?? "The model failed to respond."));
             break;

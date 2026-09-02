@@ -5,7 +5,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatPanel } from "@/components/chat/chat-panel";
 import { CanvasPane, type CanvasPaneHandle } from "@/components/chat/canvas-pane";
 import { NewChatComposer } from "@/components/chat/new-chat-composer";
+import { PlanningQuestions } from "@/components/chat/planning-questions";
 import {
+  answerPlanning,
   chatApiUrl,
   createChatConversation,
   formatApiError,
@@ -13,11 +15,21 @@ import {
   updateCanvasContent,
   type ChatConversationDetail,
 } from "@/lib/api";
-import { parseAiSdkStream } from "@/lib/ai-sdk-stream";
+import {
+  parseAiSdkStream,
+  type PlanningInference,
+  type PlanningQuestion,
+} from "@/lib/ai-sdk-stream";
 
-type Phase = "idle" | "generating" | "ready";
+type Phase = "idle" | "generating" | "questioning" | "ready";
 
 const AUTO_APPLY_STORAGE_KEY = "prism_enhance_auto_apply";
+
+function initialPhase(conv?: ChatConversationDetail | null): Phase {
+  if (conv?.planning_status === "questioning") return "questioning";
+  if (conv?.canvas_content) return "ready";
+  return "idle";
+}
 
 export function EnhancePanel({
   accessToken,
@@ -38,7 +50,7 @@ export function EnhancePanel({
     initialConversation?.id ?? null,
   );
   const [canvasText, setCanvasText] = useState(initialConversation?.canvas_content ?? "");
-  const [phase, setPhase] = useState<Phase>(initialConversation?.canvas_content ? "ready" : "idle");
+  const [phase, setPhase] = useState<Phase>(initialPhase(initialConversation));
   const [error, setError] = useState<string | null>(null);
   const [quoted, setQuoted] = useState<string | null>(null);
   const [statusState, setStatusState] = useState<string | null>(null);
@@ -47,6 +59,13 @@ export function EnhancePanel({
     initialConversation?.messages?.[0]?.content ?? null,
   );
   const [showOriginalRequest, setShowOriginalRequest] = useState(false);
+  const [questions, setQuestions] = useState<PlanningQuestion[]>(
+    (initialConversation?.pending_questions as PlanningQuestion[]) ?? [],
+  );
+  const [questionRound, setQuestionRound] = useState(initialConversation?.round ?? 0);
+  const [inferences, setInferences] = useState<PlanningInference[]>(
+    (initialConversation?.shown_inferences as PlanningInference[]) ?? [],
+  );
   const canvasRef = useRef<CanvasPaneHandle>(null);
   const draftInputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -72,14 +91,47 @@ export function EnhancePanel({
     [],
   );
 
+  const consumeStream = useCallback(
+    async (res: Response, convId: string) => {
+      let accumulated = "";
+      let streamError: string | null = null;
+      let sawQuestions = false;
+      await parseAiSdkStream(res, {
+        onTextDelta: (delta) => {
+          accumulated += delta;
+          setCanvasText(accumulated);
+        },
+        onStatus: (state) => setStatusState(state),
+        onTitle: (title) => onTitleUpdate?.(convId, title),
+        onQuestions: ({ round, questions: qs }) => {
+          sawQuestions = true;
+          setQuestionRound(round);
+          setQuestions(qs);
+          setPhase("questioning");
+        },
+        onInferences: (inf) => setInferences(inf),
+        onError: (message) => {
+          streamError = message;
+        },
+      });
+      if (streamError) throw new Error(streamError);
+      if (!sawQuestions) {
+        setPhase("ready");
+        onEnhanced?.();
+      }
+    },
+    [onEnhanced, onTitleUpdate],
+  );
+
   const generate = useCallback(
     async (draftText: string) => {
       setError(null);
-      setStatusState("searching");
+      setStatusState("understanding codebase");
       setPhase("generating");
       setCanvasText("");
       setOriginalRequest(draftText);
       setShowOriginalRequest(false);
+      setQuestions([]);
 
       try {
         let convId = conversationId;
@@ -104,23 +156,7 @@ export function EnhancePanel({
           body: JSON.stringify({ draft_text: draftText }),
         });
 
-        let accumulated = "";
-        let streamError: string | null = null;
-        await parseAiSdkStream(res, {
-          onTextDelta: (delta) => {
-            accumulated += delta;
-            setCanvasText(accumulated);
-          },
-          onStatus: (state) => setStatusState(state),
-          onTitle: (title) => onTitleUpdate?.(convId, title),
-          onError: (message) => {
-            streamError = message;
-          },
-        });
-
-        if (streamError) throw new Error(streamError);
-        setPhase("ready");
-        onEnhanced?.();
+        await consumeStream(res, convId);
       } catch (err) {
         setError(formatApiError(err, "Failed to generate the prompt"));
         setPhase("idle");
@@ -128,7 +164,29 @@ export function EnhancePanel({
         setStatusState(null);
       }
     },
-    [accessToken, projectId, conversationId, onEnhanced, onTitleUpdate],
+    [accessToken, projectId, conversationId, consumeStream],
+  );
+
+  const submitAnswers = useCallback(
+    async (answers: Record<string, string[]>) => {
+      if (!conversationId) return;
+      setError(null);
+      setPhase("generating");
+      setStatusState("understanding codebase");
+      try {
+        const res = await answerPlanning(accessToken, conversationId, {
+          round: questionRound,
+          answers,
+        });
+        await consumeStream(res, conversationId);
+      } catch (err) {
+        setError(formatApiError(err, "Failed to continue planning"));
+        setPhase("questioning");
+      } finally {
+        setStatusState(null);
+      }
+    },
+    [accessToken, conversationId, questionRound, consumeStream],
   );
 
   const handleSaveCanvas = useCallback(
@@ -163,16 +221,22 @@ export function EnhancePanel({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div className="min-h-0 min-w-0 flex-[65] p-4">
           <div className="h-full overflow-hidden rounded-xl border border-line bg-elevated/30 shadow-card">
-            <CanvasPane
-              ref={canvasRef}
-              content={canvasText}
-              mode={phase === "generating" ? "streaming" : "editable"}
-              onSave={phase === "ready" ? handleSaveCanvas : undefined}
-              onQuote={setQuoted}
-              autoApply={autoApply}
-              onToggleAutoApply={toggleAutoApply}
-              statusState={statusState}
-            />
+            {phase === "questioning" ? (
+              <div className="flex h-full items-center justify-center p-6 text-center text-[13px] text-ink-muted">
+                Deciding architecture… answer the questions on the right.
+              </div>
+            ) : (
+              <CanvasPane
+                ref={canvasRef}
+                content={canvasText}
+                mode={phase === "generating" ? "streaming" : "editable"}
+                onSave={phase === "ready" ? handleSaveCanvas : undefined}
+                onQuote={setQuoted}
+                autoApply={autoApply}
+                onToggleAutoApply={toggleAutoApply}
+                statusState={statusState}
+              />
+            )}
           </div>
         </div>
         <div className="flex min-h-0 max-w-md flex-[35] flex-col overflow-hidden border-l border-line bg-surface">
@@ -199,19 +263,28 @@ export function EnhancePanel({
             </div>
           )}
           <div className="min-h-0 flex-1">
-            {conversationId && (
-              <ChatPanel
-                key={conversationId}
-                conversationId={conversationId}
-                accessToken={accessToken}
-                initialMessages={initialMessages}
-                prefillText={quoted}
-                onPrefillConsumed={() => setQuoted(null)}
-                emptyStateTitle="Ask about this prompt"
-                emptyStateDescription="Ask questions or refine details — highlight text in the canvas to quote it here."
-                onApplyCanvasEdit={handleApplyCanvasEdit}
-                autoApplyCanvasEdits={autoApply}
+            {phase === "questioning" ? (
+              <PlanningQuestions
+                questions={questions}
+                inferences={inferences}
+                submitting={false}
+                onSubmit={(answers) => void submitAnswers(answers)}
               />
+            ) : (
+              conversationId && (
+                <ChatPanel
+                  key={conversationId}
+                  conversationId={conversationId}
+                  accessToken={accessToken}
+                  initialMessages={initialMessages}
+                  prefillText={quoted}
+                  onPrefillConsumed={() => setQuoted(null)}
+                  emptyStateTitle="Ask about this prompt"
+                  emptyStateDescription="Ask questions or refine details — highlight text in the canvas to quote it here."
+                  onApplyCanvasEdit={handleApplyCanvasEdit}
+                  autoApplyCanvasEdits={autoApply}
+                />
+              )
             )}
           </div>
         </div>
