@@ -200,8 +200,10 @@ class ContextAssembler:
         include_work: bool = True,
         db_session: Any | None = None,
         self_correct: bool = True,
+        expand_concepts: bool = True,
         repo_meta_hint: str | None = None,
         repo_meta_override: bool | None = None,
+        use_orchestrator: bool | None = None,
     ) -> AssembledContext:
         started = time.perf_counter()
 
@@ -229,8 +231,11 @@ class ContextAssembler:
 
         plan = plan_retrieval(query)
         query_class = plan.classification.query_class.value
-        expanded = expand_query_concepts(query)
-        search_query = expanded if expanded != query.strip() else query
+        if expand_concepts:
+            expanded = expand_query_concepts(query)
+            search_query = expanded if expanded != query.strip() else query
+        else:
+            search_query = (query or "").strip()
         ticket_context_text = _ticket_context_text(resolved_work_snapshot)
         if ticket_context_text:
             search_query = f"{search_query} {ticket_context_text}".strip()
@@ -272,7 +277,11 @@ class ContextAssembler:
         reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
         obligation_hits: list[dict[str, Any]] = []
 
-        if getattr(settings, "retrieval_orchestrator_enabled", True):
+        if (
+            use_orchestrator
+            if use_orchestrator is not None
+            else getattr(settings, "retrieval_orchestrator_enabled", True)
+        ):
             from app.intelligence.retrieval_orchestrator import (
                 RetrievalBudget,
                 RetrievalOrchestrator,
