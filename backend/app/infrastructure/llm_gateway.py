@@ -725,6 +725,34 @@ class LLMGateway:
             response_format=response_format,
         )
 
+    async def complete_planning_json(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = 800,
+    ) -> dict[str, Any] | None:
+        """JSON object via the retrieval model (cheap planning steps)."""
+        raw = await self.complete(
+            prompt,
+            max_tokens=max_tokens,
+            response_format={"type": "json_object"},
+        )
+        if not raw:
+            return None
+        try:
+            data = json.loads(_strip_json_fence(raw))
+        except json.JSONDecodeError:
+            try:
+                raw2 = await self.complete(
+                    f"Fix into valid JSON object.\nRaw:\n{raw[:2000]}",
+                    max_tokens=max_tokens,
+                    response_format={"type": "json_object"},
+                )
+                data = json.loads(_strip_json_fence(raw2 or "")) if raw2 else None
+            except Exception:
+                return None
+        return data if isinstance(data, dict) else None
+
     async def plan_obligations(self, query: str) -> list[dict[str, Any]]:
         """Decompose a code question into 2–4 generic retrieval obligations.
 

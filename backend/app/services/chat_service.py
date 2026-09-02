@@ -13,7 +13,7 @@ from app.context.assembler import ContextAssembler
 from app.context.pin_parser import extract_pins
 from app.context.prompt_block import format_context_block
 from app.config import settings
-from app.core.exceptions import NotFoundError, ValidationError, AnchorAmbiguousError
+from app.core.exceptions import NotFoundError, ValidationError, AnchorAmbiguousError, ConflictError
 from app.core.logging import get_logger
 from app.db.models.chat_conversation import ChatConversation
 from app.db.models.chat_message import ChatMessage
@@ -1533,6 +1533,20 @@ class ChatService:
         await asyncio.sleep(0)
 
         gateway = get_llm_gateway()
+        planning_on = bool(getattr(settings, "planning_enabled", True))
+        if planning_on:
+            async for part in self._stream_planning(
+                conversation,
+                project,
+                user_id=user_id,
+                draft_text=draft_text,
+                message_id=message_id,
+                titles=titles,
+                gateway=gateway,
+            ):
+                yield part
+            return
+
         full_text_parts: list[str] = []
         context_data: dict[str, Any] = {}
 
@@ -1640,6 +1654,239 @@ class ChatService:
             "messageMetadata": {"createdAt": datetime.now(UTC).isoformat()},
         }
         yield {"type": "finish"}
+
+    async def _stream_planning(
+        self,
+        conversation: ChatConversation,
+        project: Any,
+        *,
+        user_id: UUID,
+        draft_text: str,
+        message_id: str,
+        titles: _TitleEmitter,
+        gateway: Any,
+        answers: dict[str, list[str]] | None = None,
+        expected_round: int | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        from app.planning.ledger import PlanningLedger, new_ledger
+        from app.planning.planning_loop import PlanningOrchestrator, iter_turn_events
+        from app.planning.status import STATUS_QUESTIONING, STATUS_READY
+
+        async def persist(led: PlanningLedger) -> None:
+            await self._conversations.update_planning_state(conversation, led.to_dict())
+
+        orch = PlanningOrchestrator(
+            assembler=self._assembler,
+            query_service=getattr(self._assembler, "_query", None),
+            gateway=gateway,
+            on_persist=persist,
+        )
+        try:
+            yield _status("understanding codebase")
+            await asyncio.sleep(0)
+            if answers is not None:
+                ledger = PlanningLedger.from_dict(conversation.planning_state)
+                if expected_round is not None and int(ledger.round) != int(expected_round):
+                    raise ConflictError(
+                        f"Stale planning round {expected_round}; current is {ledger.round}"
+                    )
+                result = await orch.run_from_answers(
+                    ledger,
+                    answers,
+                    user_id=user_id,
+                    project_id=project.id,
+                    db_session=self._db,
+                )
+            else:
+                ledger = new_ledger(draft_text)
+                result = await orch.run_from_draft(
+                    user_id=user_id,
+                    project_id=project.id,
+                    draft=draft_text,
+                    db_session=self._db,
+                    ledger=ledger,
+                )
+            await self._conversations.update_planning_state(conversation, result.ledger.to_dict())
+            title_part = titles.poll()
+            if title_part:
+                yield title_part
+                await asyncio.sleep(0)
+            async for part in iter_turn_events(result, message_id=message_id):
+                yield part
+                await asyncio.sleep(0)
+            title_part = await titles.resolve()
+            if title_part:
+                yield title_part
+                await asyncio.sleep(0)
+            if result.ledger.status == STATUS_READY and result.formatted_prompt:
+                canvas_text = result.formatted_prompt
+                await self._conversations.update_canvas_content(conversation, canvas_text)
+                await self._messages.add(
+                    ChatMessage(
+                        conversation_id=conversation.id,
+                        role="assistant",
+                        content=canvas_text[:20000],
+                        retrieved_context={"planning": result.ledger.change_set_counts()},
+                    )
+                )
+            elif result.ledger.status == STATUS_QUESTIONING:
+                await self._messages.add(
+                    ChatMessage(
+                        conversation_id=conversation.id,
+                        role="assistant",
+                        content="Need a decision before the implementation prompt can be written.",
+                        retrieved_context={"planning_status": STATUS_QUESTIONING},
+                    )
+                )
+        except ConflictError:
+            raise
+        except Exception as exc:
+            logger.warning("chat.planning_failed", error=str(exc), exc_info=True)
+            yield {"type": "error", "errorText": "Planning failed. Please retry."}
+            yield {"type": "finish"}
+
+    async def answer_canvas(
+        self,
+        user_id: UUID,
+        conversation_id: UUID,
+        *,
+        round: int,
+        answers: dict[str, list[str]],
+    ) -> AsyncIterator[dict[str, Any]]:
+        conversation = await self._require_conversation(user_id, conversation_id)
+        if conversation.mode != "enhance":
+            raise ValidationError("Canvas answers are only for 'enhance' conversations")
+        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
+        if project is None:
+            raise NotFoundError("Project", str(conversation.project_id))
+        if not conversation.planning_state:
+            raise ValidationError("No planning session in progress")
+        from app.planning.ledger import PlanningLedger
+
+        ledger = PlanningLedger.from_dict(conversation.planning_state)
+        if int(ledger.round) != int(round):
+            raise ConflictError(f"Stale planning round {round}; current is {ledger.round}")
+        message_id = f"msg_{uuid.uuid4().hex}"
+        yield {"type": "start", "messageId": message_id}
+        await asyncio.sleep(0)
+        gateway = get_llm_gateway()
+        titles = _TitleEmitter(conversation, None)
+        async for part in self._stream_planning(
+            conversation,
+            project,
+            user_id=user_id,
+            draft_text=conversation.planning_state.get("original_request") or "",
+            message_id=message_id,
+            titles=titles,
+            gateway=gateway,
+            answers=answers,
+            expected_round=round,
+        ):
+            yield part
+
+    async def cancel_planning(
+        self, user_id: UUID, conversation_id: UUID
+    ) -> ChatConversation:
+        from app.planning.ledger import PlanningLedger
+
+        conversation = await self._require_conversation(user_id, conversation_id)
+        if conversation.planning_state:
+            ledger = PlanningLedger.from_dict(conversation.planning_state)
+            ledger.status = "failed"
+            await self._conversations.update_planning_state(conversation, ledger.to_dict())
+        return conversation
+
+    async def plan_feature_sync(
+        self,
+        user_id: UUID,
+        *,
+        project_id: UUID,
+        query: str,
+        conversation_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        from app.infrastructure.llm_gateway import get_llm_gateway
+        from app.planning.ledger import new_ledger
+        from app.planning.planning_loop import PlanningOrchestrator
+        from app.planning.status import STATUS_READY
+
+        if conversation_id is not None:
+            conversation = await self._require_conversation(user_id, conversation_id)
+        else:
+            conversation = await self.create_conversation(user_id, project_id=project_id, mode="enhance")
+        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
+        if project is None:
+            raise NotFoundError("Project", str(conversation.project_id))
+        orch = PlanningOrchestrator(
+            assembler=self._assembler,
+            query_service=getattr(self._assembler, "_query", None),
+            gateway=get_llm_gateway(),
+            on_persist=lambda led: self._conversations.update_planning_state(conversation, led.to_dict()),
+        )
+        result = await orch.run_from_draft(
+            user_id=user_id,
+            project_id=project.id,
+            draft=query,
+            db_session=self._db,
+            ledger=new_ledger(query),
+        )
+        await self._conversations.update_planning_state(conversation, result.ledger.to_dict())
+        if result.ledger.status == STATUS_READY and result.formatted_prompt:
+            await self._conversations.update_canvas_content(conversation, result.formatted_prompt)
+        return self._planning_mcp_payload(conversation, result)
+
+    async def plan_feature_answer_sync(
+        self,
+        user_id: UUID,
+        conversation_id: UUID,
+        *,
+        round: int,
+        answers: dict[str, list[str]],
+    ) -> dict[str, Any]:
+        from app.core.exceptions import ConflictError
+        from app.infrastructure.llm_gateway import get_llm_gateway
+        from app.planning.ledger import PlanningLedger
+        from app.planning.planning_loop import PlanningOrchestrator
+        from app.planning.status import STATUS_READY
+
+        conversation = await self._require_conversation(user_id, conversation_id)
+        if not conversation.planning_state:
+            raise ValidationError("No planning session in progress")
+        ledger = PlanningLedger.from_dict(conversation.planning_state)
+        if int(ledger.round) != int(round):
+            raise ConflictError(f"Stale planning round {round}; current is {ledger.round}")
+        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
+        if project is None:
+            raise NotFoundError("Project", str(conversation.project_id))
+        orch = PlanningOrchestrator(
+            assembler=self._assembler,
+            query_service=getattr(self._assembler, "_query", None),
+            gateway=get_llm_gateway(),
+            on_persist=lambda led: self._conversations.update_planning_state(conversation, led.to_dict()),
+        )
+        result = await orch.run_from_answers(
+            ledger,
+            answers,
+            user_id=user_id,
+            project_id=project.id,
+            db_session=self._db,
+        )
+        await self._conversations.update_planning_state(conversation, result.ledger.to_dict())
+        if result.ledger.status == STATUS_READY and result.formatted_prompt:
+            await self._conversations.update_canvas_content(conversation, result.formatted_prompt)
+        return self._planning_mcp_payload(conversation, result)
+
+    @staticmethod
+    def _planning_mcp_payload(conversation: ChatConversation, result: Any) -> dict[str, Any]:
+        ledger = result.ledger
+        return {
+            "conversation_id": str(conversation.id),
+            "status": ledger.status,
+            "round": ledger.round,
+            "questions": result.questions or None,
+            "inferences": result.inferences,
+            "formatted_prompt": result.formatted_prompt,
+            "change_set": ledger.task_ledger.get("change_set"),
+        }
 
     async def update_canvas(
         self, user_id: UUID, conversation_id: UUID, content: str

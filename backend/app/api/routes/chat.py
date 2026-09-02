@@ -17,10 +17,12 @@ from pydantic import BaseModel, Field
 
 from app.api.dependencies import enforce_auth_write_rate_limit, enforce_gpt_rate_limit, get_current_user
 from app.api.intelligence_dependencies import get_chat_service
-from app.core.exceptions import ValidationError
+from app.config import settings
+from app.core.exceptions import ConflictError, ValidationError
 from app.db.models.chat_conversation import ChatConversation
 from app.db.models.chat_message import ChatMessage
 from app.db.models.user import User
+from app.planning.ledger import PlanningLedger, planning_payload_summary
 from app.services.chat_service import ChatService
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -39,12 +41,17 @@ class GenerateCanvasRequest(BaseModel):
     draft_text: str = Field(min_length=1, max_length=8000)
 
 
+class AnswerPlanningRequest(BaseModel):
+    round: int = Field(ge=0)
+    answers: dict[str, list[str]] = Field(default_factory=dict)
+
+
 class UpdateCanvasRequest(BaseModel):
-    content: str = Field(max_length=40000)
+    content: str = Field(max_length=settings.planning_canvas_max_chars)
 
 
-def _conversation_payload(conversation: ChatConversation) -> dict[str, Any]:
-    return {
+def _conversation_payload(conversation: ChatConversation, *, detail: bool = False) -> dict[str, Any]:
+    payload = {
         "id": str(conversation.id),
         "project_id": str(conversation.project_id),
         "mode": conversation.mode,
@@ -54,6 +61,11 @@ def _conversation_payload(conversation: ChatConversation) -> dict[str, Any]:
         "created_at": conversation.created_at.isoformat() if conversation.created_at else None,
         "updated_at": conversation.updated_at.isoformat() if conversation.updated_at else None,
     }
+    summary = planning_payload_summary(conversation.planning_state)
+    payload.update(summary)
+    if detail and conversation.planning_state:
+        payload["planning_state"] = conversation.planning_state
+    return payload
 
 
 def _message_payload(message: ChatMessage) -> dict[str, Any]:
@@ -120,7 +132,7 @@ async def get_conversation(
     chat_service: ChatService = Depends(get_chat_service),
 ) -> dict[str, Any]:
     conversation, messages = await chat_service.get_conversation(current_user.id, conversation_id)
-    payload = _conversation_payload(conversation)
+    payload = _conversation_payload(conversation, detail=True)
     payload["messages"] = [_message_payload(m) for m in messages]
     return payload
 
@@ -195,6 +207,41 @@ async def generate_canvas(
     return _ai_sdk_stream(
         chat_service.generate_canvas(current_user.id, conversation_id, body.draft_text)
     )
+
+
+@router.post("/conversations/{conversation_id}/canvas/answer")
+async def answer_canvas(
+    conversation_id: UUID,
+    body: AnswerPlanningRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    current_user: User = Depends(get_current_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> StreamingResponse:
+    conversation, _ = await chat_service.get_conversation(current_user.id, conversation_id)
+    if not conversation.planning_state:
+        raise ValidationError("No planning session in progress")
+    ledger = PlanningLedger.from_dict(conversation.planning_state)
+    if int(ledger.round) != int(body.round):
+        raise ConflictError(f"Stale planning round {body.round}; current is {ledger.round}")
+    return _ai_sdk_stream(
+        chat_service.answer_canvas(
+            current_user.id,
+            conversation_id,
+            round=body.round,
+            answers=body.answers,
+        )
+    )
+
+
+@router.post("/conversations/{conversation_id}/canvas/cancel")
+async def cancel_canvas(
+    conversation_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> dict[str, Any]:
+    conversation = await chat_service.cancel_planning(current_user.id, conversation_id)
+    return _conversation_payload(conversation)
 
 
 @router.patch("/conversations/{conversation_id}/canvas")
