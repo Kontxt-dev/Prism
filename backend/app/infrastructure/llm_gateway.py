@@ -753,6 +753,24 @@ class LLMGateway:
                 return None
         return data if isinstance(data, dict) else None
 
+    async def plan_planning_brief(
+        self,
+        query: str,
+        *,
+        answer_log: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Decompose a planning request into intent, axes, and search seeds (no path invention)."""
+        from app.planning.gateway_prompts import PLANNING_BRIEF_PROMPT
+
+        q = (query or "").strip()
+        if not q:
+            return None
+        prompt = PLANNING_BRIEF_PROMPT.format(
+            query=q[:2000],
+            answers=json.dumps(answer_log or [], ensure_ascii=False)[:2000],
+        )
+        return await self.complete_planning_json(prompt, max_tokens=600)
+
     async def plan_obligations(self, query: str) -> list[dict[str, Any]]:
         """Decompose a code question into 2–4 generic retrieval obligations.
 
