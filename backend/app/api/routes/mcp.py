@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from app.api.dependencies import enforce_gpt_rate_limit, get_current_user
 from app.api.intelligence_dependencies import (
+    get_chat_service,
     get_gpt_integration_service,
     get_project_repository,
     get_query_service,
@@ -21,6 +22,7 @@ from app.api.intelligence_dependencies import (
 from app.db.models.user import User
 from app.repositories.project_repository import ProjectRepository
 from app.schemas.gpt import GPTContextSymbol
+from app.services.chat_service import ChatService
 from app.services.gpt_integration_service import GPTIntegrationService
 from app.intelligence.services import QueryService
 
@@ -111,6 +113,45 @@ async def list_tools(
                 },
             },
         ),
+        McpToolDescriptor(
+            name="plan_feature",
+            description=(
+                "Turn a vague feature request into a complete implementation contract: "
+                "CHANGE SET (modify/create/wire/read), option questions if blocking "
+                "decisions remain, then a Spec+Plan+Tasks prompt. Does not write code."
+            ),
+            input_schema={
+                "type": "object",
+                "required": ["project_id", "query"],
+                "properties": {
+                    "project_id": {"type": "string", "format": "uuid"},
+                    "query": {"type": "string"},
+                    "conversation_id": {"type": "string", "format": "uuid"},
+                },
+            },
+        ),
+        McpToolDescriptor(
+            name="plan_feature_answer",
+            description=(
+                "Answer plan_feature select-only questions (option ids only) and "
+                "resume the dual-loop planner."
+            ),
+            input_schema={
+                "type": "object",
+                "required": ["conversation_id", "round", "answers"],
+                "properties": {
+                    "conversation_id": {"type": "string", "format": "uuid"},
+                    "round": {"type": "integer"},
+                    "answers": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        ),
     ]
 
 
@@ -122,6 +163,7 @@ async def call_tool(
     gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
     project_repository: ProjectRepository = Depends(get_project_repository),
     query_service: QueryService = Depends(get_query_service),
+    chat_service: ChatService = Depends(get_chat_service),
 ) -> dict[str, Any]:
     name = body.name.strip().lower()
     args = body.arguments or {}
@@ -213,6 +255,33 @@ async def call_tool(
             file_path=req.file_path,
         )
         return {"ok": True, "result": stored}
+
+    if name == "plan_feature":
+        conv_id = args.get("conversation_id")
+        result = await chat_service.plan_feature_sync(
+            current_user.id,
+            project_id=UUID(str(args["project_id"])),
+            query=str(args["query"]),
+            conversation_id=UUID(str(conv_id)) if conv_id else None,
+        )
+        return {"ok": True, "result": result}
+
+    if name == "plan_feature_answer":
+        raw_answers = args.get("answers") or {}
+        answers: dict[str, list[str]] = {}
+        if isinstance(raw_answers, dict):
+            for key, val in raw_answers.items():
+                if isinstance(val, list):
+                    answers[str(key)] = [str(x) for x in val]
+                else:
+                    answers[str(key)] = [str(val)]
+        result = await chat_service.plan_feature_answer_sync(
+            current_user.id,
+            UUID(str(args["conversation_id"])),
+            round=int(args.get("round") or 0),
+            answers=answers,
+        )
+        return {"ok": True, "result": result}
 
     return {"ok": False, "error": f"unknown tool: {body.name}"}
 
