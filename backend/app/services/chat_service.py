@@ -177,7 +177,13 @@ _TOOL_SYSTEM_PROMPT = (
     "list_files and search_codebase in the same round.\n"
     "- User names a specific file, or you need the whole of one → read_file. Prefer it over "
     "repeated searches against the same file: one read of the right range beats three "
-    "searches that each return a different fragment.\n\n"
+    "searches that each return a different fragment.\n"
+    "- User asks to enumerate actual routes/endpoints/URLs (not just files) → a folder listing "
+    "gives you filenames, not the URL paths the app actually serves. Frameworks routinely nest, "
+    "rewrite, or wrap routes (React Router/Next.js/Express/FastAPI routers), so a file per route "
+    "is not guaranteed. Find and read_file (or search_codebase) the router/entrypoint that wires "
+    "these files up — App.tsx, main.py, routes/index.ts, urls.py — and read the actual path "
+    "strings there before answering.\n\n"
     "**When to skip tools entirely**\n"
     "Answer directly, with no tool call, for greetings and small talk, general programming "
     "knowledge that is not about this repo, reformatting or translating text already in the "
@@ -1890,7 +1896,7 @@ class ChatService:
                     )
 
                 try:
-                    if tool_rounds == 0:
+                    if tool_rounds == 0 or not context_data.get("symbols"):
                         raise _SkipVerification
                     from app.intelligence.answer_verifier import verify_answer
                     from app.intelligence.obligation_planner import (
