@@ -1,5 +1,33 @@
+export interface ToolInputStartEvent {
+  toolCallId: string;
+  toolName: string;
+}
+
+export interface ToolInputAvailableEvent {
+  toolCallId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+}
+
+export interface ToolOutputAvailableEvent {
+  toolCallId: string;
+  output: Record<string, unknown>;
+}
+
+export interface ToolOutputErrorEvent {
+  toolCallId: string;
+  errorText: string;
+}
+
 export interface AiSdkStreamHandlers {
   onTextDelta?: (delta: string) => void;
+  onReasoningStart?: () => void;
+  onReasoningDelta?: (delta: string) => void;
+  onReasoningEnd?: () => void;
+  onToolInputStart?: (event: ToolInputStartEvent) => void;
+  onToolInputAvailable?: (event: ToolInputAvailableEvent) => void;
+  onToolOutputAvailable?: (event: ToolOutputAvailableEvent) => void;
+  onToolOutputError?: (event: ToolOutputErrorEvent) => void;
   onDataContext?: (data: Record<string, unknown>) => void;
   onStatus?: (state: string, data?: Record<string, unknown>) => void;
   onTitle?: (title: string) => void;
@@ -38,6 +66,40 @@ export async function parseAiSdkStream(
         switch (part.type) {
           case "text-delta":
             handlers.onTextDelta?.(String(part.delta ?? ""));
+            break;
+          case "reasoning-start":
+            handlers.onReasoningStart?.();
+            break;
+          case "reasoning-delta":
+            handlers.onReasoningDelta?.(String(part.delta ?? ""));
+            break;
+          case "reasoning-end":
+            handlers.onReasoningEnd?.();
+            break;
+          case "tool-input-start":
+            handlers.onToolInputStart?.({
+              toolCallId: String(part.toolCallId ?? ""),
+              toolName: String(part.toolName ?? ""),
+            });
+            break;
+          case "tool-input-available":
+            handlers.onToolInputAvailable?.({
+              toolCallId: String(part.toolCallId ?? ""),
+              toolName: String(part.toolName ?? ""),
+              input: (part.input ?? {}) as Record<string, unknown>,
+            });
+            break;
+          case "tool-output-available":
+            handlers.onToolOutputAvailable?.({
+              toolCallId: String(part.toolCallId ?? ""),
+              output: (part.output ?? {}) as Record<string, unknown>,
+            });
+            break;
+          case "tool-output-error":
+            handlers.onToolOutputError?.({
+              toolCallId: String(part.toolCallId ?? ""),
+              errorText: String(part.errorText ?? "Tool call failed"),
+            });
             break;
           case "data-context":
             handlers.onDataContext?.((part.data ?? {}) as Record<string, unknown>);

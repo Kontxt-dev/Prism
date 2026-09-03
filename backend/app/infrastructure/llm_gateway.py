@@ -218,16 +218,24 @@ def _tool_choice_to_vertex(tool_choice: str | dict[str, Any]) -> dict[str, Any]:
     return {"functionCallingConfig": {"mode": "AUTO"}}
 
 
-def _vertex_candidate_text(data: dict[str, Any]) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+def _vertex_candidate_text(
+    data: dict[str, Any],
+) -> tuple[str | None, str | None, list[dict[str, Any]], str | None]:
     candidates = data.get("candidates") or []
     if not candidates:
-        return None, None, []
+        return None, None, [], None
     cand0 = candidates[0] or {}
     finish_reason = _map_finish_reason(cand0.get("finishReason"))
     parts = ((cand0.get("content") or {}).get("parts")) or []
-    text_chunks = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+    text_chunks: list[str] = []
+    thought_chunks: list[str] = []
+    for p in parts:
+        if not isinstance(p, dict) or not p.get("text"):
+            continue
+        (thought_chunks if p.get("thought") else text_chunks).append(p["text"])
     content = "".join(text_chunks) if text_chunks else None
-    return content, finish_reason, parts
+    thought = "".join(thought_chunks) if thought_chunks else None
+    return content, finish_reason, parts, thought
 
 
 @dataclass
@@ -424,7 +432,7 @@ class LLMGateway:
             return None
 
         data = resp.json()
-        content, finish_reason, _parts = _vertex_candidate_text(data)
+        content, finish_reason, _parts, _thought = _vertex_candidate_text(data)
         usage = data.get("usageMetadata") or {}
         return LlmResult(
             text=(content or "").strip(),
@@ -815,13 +823,19 @@ class LLMGateway:
         max_tokens: int | None = None,
         temperature: float = 0.2,
         meta: dict[str, Any] | None = None,
-    ) -> AsyncIterator[str]:
+        emit_reasoning: bool = False,
+    ) -> AsyncIterator[str | dict[str, str]]:
         """Yield text deltas for a multi-turn chat completion.
 
         Reuses the same rate-limit gate as one-shot completions so chat
         streaming can't bypass the existing RPM/concurrency budget.
 
-        When ``meta`` is provided it is filled with ``finish_reason`` and ``chars``.
+        When ``meta`` is provided it is filled with ``finish_reason``, ``chars``,
+        and ``reasoning`` (the concatenated thought-summary text, if any).
+
+        When ``emit_reasoning`` is True, Gemini's thought summaries are requested
+        and each yielded item becomes ``{"type": "text"|"reasoning", "delta": str}``
+        instead of a bare string — existing callers must not pass this.
         """
         model, api_key = self._resolve_model()
         if not model or not api_key:
@@ -839,15 +853,22 @@ class LLMGateway:
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
             contents, system_parts = _messages_to_vertex(messages)
+            generation_config: dict[str, Any] = {
+                "maxOutputTokens": max_tokens,
+                "temperature": temperature,
+            }
+            if emit_reasoning:
+                generation_config["thinkingConfig"] = {"includeThoughts": True}
             payload: dict[str, Any] = {
                 "contents": contents,
-                "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature},
+                "generationConfig": generation_config,
             }
             if system_parts:
                 payload["systemInstruction"] = {"parts": system_parts}
             yielded_any = False
             finish_reason: str | None = None
             chars = 0
+            reasoning_parts: list[str] = []
             for attempt in range(settings.llm_retry_max):
                 try:
                     async with (
@@ -875,17 +896,23 @@ class LLMGateway:
                                 chunk = json.loads(data_str)
                             except json.JSONDecodeError:
                                 continue
-                            delta, fr, _parts = _vertex_candidate_text(chunk)
+                            delta, fr, _parts, thought = _vertex_candidate_text(chunk)
                             if fr:
                                 finish_reason = fr
+                            if thought:
+                                reasoning_parts.append(thought)
+                                if emit_reasoning:
+                                    yield {"type": "reasoning", "delta": thought}
+                                    await asyncio.sleep(0)
                             if delta:
                                 yielded_any = True
                                 chars += len(delta)
-                                yield delta
+                                yield {"type": "text", "delta": delta} if emit_reasoning else delta
                                 await asyncio.sleep(0)
                     if meta is not None:
                         meta["finish_reason"] = finish_reason
                         meta["chars"] = chars
+                        meta["reasoning"] = "".join(reasoning_parts)
                     logger.info(
                         "llm.stream_done",
                         model=model,
@@ -921,12 +948,15 @@ class LLMGateway:
         max_tokens: int | None = None,
         temperature: float = 0.2,
         tool_choice: str = "auto",
+        include_reasoning: bool = False,
     ) -> dict[str, Any] | None:
         """One non-streaming turn with tool-calling enabled.
 
-        Returns {"content", "tool_calls", "finish_reason"} so the caller can
-        decide whether the model wants to invoke a tool before committing to a
-        (streamed) final answer.
+        Returns {"content", "tool_calls", "finish_reason", "reasoning"} so the
+        caller can decide whether the model wants to invoke a tool before
+        committing to a (streamed) final answer. ``reasoning`` is Gemini's
+        thought-summary text for this turn (only populated when
+        ``include_reasoning`` is True), or None.
         """
         model, api_key = self._resolve_model()
         if not model or not api_key:
@@ -941,9 +971,15 @@ class LLMGateway:
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
             contents, system_parts = _messages_to_vertex(messages)
+            generation_config: dict[str, Any] = {
+                "maxOutputTokens": max_tokens,
+                "temperature": temperature,
+            }
+            if include_reasoning:
+                generation_config["thinkingConfig"] = {"includeThoughts": True}
             payload: dict[str, Any] = {
                 "contents": contents,
-                "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature},
+                "generationConfig": generation_config,
                 "tools": _tools_to_vertex(tools),
                 "toolConfig": _tool_choice_to_vertex(tool_choice),
             }
@@ -969,7 +1005,7 @@ class LLMGateway:
             if resp.status_code >= 400:
                 raise RuntimeError(f"LLM error {resp.status_code}: {resp.text[:500]}")
 
-            content, finish_reason, parts = _vertex_candidate_text(resp.json())
+            content, finish_reason, parts, thought = _vertex_candidate_text(resp.json())
             calls = []
             for i, p in enumerate(parts):
                 fc = p.get("functionCall") if isinstance(p, dict) else None
@@ -993,6 +1029,7 @@ class LLMGateway:
                 "content": content,
                 "tool_calls": calls,
                 "finish_reason": finish_reason,
+                "reasoning": thought,
             }
 
     async def listwise_rerank(

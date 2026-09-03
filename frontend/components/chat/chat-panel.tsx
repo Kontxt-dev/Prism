@@ -2,7 +2,7 @@
 
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { ChevronDown, ChevronUp, FileText, FolderTree, Link2, MessageCircle, PenLine, Search, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Link2, MessageCircle, PenLine, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Conversation,
@@ -15,6 +15,12 @@ import { PromptInput, PromptInputSubmit, PromptInputTextarea } from "@/component
 import { chatApiUrl, getApiBaseUrl, type ChatMessageRecord, type WorkPin } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { CitationsPanel, type RetrievedContext } from "@/components/chat/citations-panel";
+import {
+  getReadFileParts,
+  getToolParts,
+  ReadFileCard,
+  ToolCallCard,
+} from "@/components/chat/tool-cards";
 
 function toUIMessages(records: ChatMessageRecord[]): UIMessage[] {
   return records.map((m) => {
@@ -74,172 +80,6 @@ function getTextFromParts(message: UIMessage): string {
     .filter((p): p is { type: "text"; text: string } => (p as { type: string }).type === "text")
     .map((p) => p.text)
     .join("");
-}
-
-interface SearchToolOutput {
-  query?: string;
-  confidence?: number;
-  result_count?: number;
-  files?: string[];
-  kind?: "tree" | "glob" | "not_found";
-  path?: string;
-  pattern?: string;
-  directory_count?: number;
-  file_count?: number;
-}
-
-interface SearchToolPart {
-  type: "dynamic-tool";
-  toolName: string;
-  toolCallId: string;
-  state: "input-streaming" | "input-available" | "output-available" | "output-error";
-  input?: { query?: string; path?: string | null; pattern?: string | null };
-  output?: SearchToolOutput;
-  errorText?: string;
-}
-
-function getToolParts(message: UIMessage): SearchToolPart[] {
-  return (message.parts ?? []).filter(
-    (p) =>
-      (p as { type?: string }).type === "dynamic-tool" &&
-      ((p as { toolName?: string }).toolName === "search_codebase" ||
-        (p as { toolName?: string }).toolName === "list_files"),
-  ) as unknown as SearchToolPart[];
-}
-
-interface ReadFileToolOutput {
-  kind?: "content" | "outline" | "not_found" | "no_content";
-  path?: string;
-  language?: string;
-  total_lines?: number;
-  start_line?: number;
-  end_line?: number;
-  lines_returned?: number;
-  symbol?: string;
-  symbol_count?: number;
-  truncated?: boolean;
-  cited_spans?: number;
-  cached?: boolean;
-}
-
-interface ReadFileToolPart {
-  type: "dynamic-tool";
-  toolName: "read_file";
-  toolCallId: string;
-  state: "input-streaming" | "input-available" | "output-available" | "output-error";
-  input?: { path?: string; symbol?: string | null; start_line?: number | null; end_line?: number | null };
-  output?: ReadFileToolOutput;
-  errorText?: string;
-}
-
-function getReadFileParts(message: UIMessage): ReadFileToolPart[] {
-  return (message.parts ?? []).filter(
-    (p) =>
-      (p as { type?: string }).type === "dynamic-tool" &&
-      (p as { toolName?: string }).toolName === "read_file",
-  ) as unknown as ReadFileToolPart[];
-}
-
-function readFileLabel(part: ReadFileToolPart, state: "running" | "done" | "failed") {
-  const path = part.input?.path ?? part.output?.path ?? "file";
-  const symbol = part.input?.symbol ?? part.output?.symbol;
-
-  if (state === "running") return symbol ? `Reading ${path} — ${symbol}` : `Reading ${path}`;
-  if (state === "failed") return `Could not read ${path}`;
-
-  const out = part.output;
-  if (!out) return `Read ${path}`;
-  if (out.kind === "not_found") return `File not found: ${path}`;
-  if (out.kind === "no_content") return `No readable content in ${path}`;
-  if (out.kind === "outline") {
-    const count = out.symbol_count ?? 0;
-    return `Outlined ${path} — ${count} symbol${count === 1 ? "" : "s"}`;
-  }
-  const range = out.start_line && out.end_line ? `:${out.start_line}-${out.end_line}` : "";
-  const suffix = out.symbol ? ` — ${out.symbol}` : "";
-  const cachedTag = out.cached ? " (cached)" : "";
-  return `Read ${path}${range}${suffix}${cachedTag}`;
-}
-
-function ReadFileCard({ part }: { part: ReadFileToolPart }) {
-  const running = part.state === "input-streaming" || part.state === "input-available";
-  const failed = part.state === "output-error";
-  const done = part.state === "output-available";
-  const notFound = done && part.output?.kind === "not_found";
-
-  return (
-    <div className="mb-2 w-full border-l-2 border-line pl-2.5 text-[11px] text-ink-muted">
-      <div className="flex items-center gap-2">
-        <FileText className={`h-3.5 w-3.5 shrink-0 ${running ? "animate-pulse" : ""}`} />
-        <span>
-          {running && readFileLabel(part, "running")}
-          {done && readFileLabel(part, "done")}
-          {failed && readFileLabel(part, "failed")}
-        </span>
-        {done && typeof part.output?.total_lines === "number" && !notFound && (
-          <span className="text-[10px] text-ink-faint">{part.output.total_lines} lines total</span>
-        )}
-      </div>
-      {failed && part.errorText && <p className="mt-1 text-red-600">{part.errorText}</p>}
-    </div>
-  );
-}
-
-function listingLabel(part: SearchToolPart, state: "running" | "done" | "failed") {
-  const pattern = part.input?.pattern ?? part.output?.pattern;
-  const path = part.input?.path ?? part.output?.path;
-  const target = pattern ? `"${pattern}"` : path ? `${path}/` : "the file tree";
-
-  if (state === "running") return `Browsing ${target}`;
-  if (state === "failed") return `Could not browse ${target}`;
-  if (part.output?.kind === "not_found") return `No match for ${target}`;
-
-  const count = part.output?.file_count ?? 0;
-  const plural = count === 1 ? "" : "s";
-  if (part.output?.kind === "glob") return `Found ${count} file${plural} matching ${target}`;
-  const dirs = part.output?.directory_count ?? 0;
-  return `Listed ${target} — ${dirs} folder${dirs === 1 ? "" : "s"}, ${count} file${plural}`;
-}
-
-function ToolCallCard({ part }: { part: SearchToolPart }) {
-  const query = part.input?.query ?? part.output?.query;
-  const running = part.state === "input-streaming" || part.state === "input-available";
-  const failed = part.state === "output-error";
-  const done = part.state === "output-available";
-  const files = part.output?.files ?? [];
-  const isListing = part.toolName === "list_files";
-  const Icon = isListing ? FolderTree : Search;
-
-  return (
-    <div className="mb-2 w-full border-l-2 border-line pl-2.5 text-[11px] text-ink-muted">
-      <div className="flex items-center gap-2">
-        <Icon className={`h-3.5 w-3.5 shrink-0 ${running ? "animate-pulse" : ""}`} />
-        <span>
-          {isListing
-            ? listingLabel(part, running ? "running" : failed ? "failed" : "done")
-            : (
-              <>
-                {running && `Searching codebase${query ? ` for "${query}"` : "…"}`}
-                {done &&
-                  `Searched codebase${query ? ` for "${query}"` : ""} — ${part.output?.result_count ?? 0} result${part.output?.result_count === 1 ? "" : "s"}`}
-                {failed && `Search failed${query ? ` for "${query}"` : ""}`}
-              </>
-            )}
-        </span>
-        {done && typeof part.output?.confidence === "number" && (
-          <span className="text-[10px] text-ink-faint">confidence {part.output.confidence.toFixed(2)}</span>
-        )}
-      </div>
-      {done && files.length > 0 && (
-        <ul className="mt-1 list-disc space-y-0.5 pl-5 text-[10.5px] text-ink-faint">
-          {files.map((f, i) => (
-            <li key={i}>{f}</li>
-          ))}
-        </ul>
-      )}
-      {failed && part.errorText && <p className="mt-1 text-red-600">{part.errorText}</p>}
-    </div>
-  );
 }
 
 interface CanvasEditHunk {

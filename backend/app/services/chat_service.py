@@ -6,7 +6,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from app.config import settings
@@ -88,6 +88,30 @@ _FORCE_ANSWER_PROMPT = (
 _CONTINUE_ANSWER_PROMPT = (
     "Continue from the last complete sentence. Do not restart. "
     "Finish the remaining steps with citations from the tool evidence."
+)
+
+_CANVAS_INVESTIGATE_PROMPT = (
+    "Before composing the prompt, investigate like an engineer reading an unfamiliar repo: "
+    "call list_files to orient, search_codebase to retrieve the relevant code, architecture, "
+    "or conventions, and read_file when a snippet is too thin to be sure. Keep investigating "
+    "across multiple rounds — vary your queries, follow threads a result surfaces — until you "
+    "can ground every Context and Files Likely Touched claim in real evidence. Only once you "
+    "have that evidence should you stop calling tools and write the final prompt.\n\n"
+    "If the request describes a bug: finding code that looks related is not the same as "
+    "proving it causes the symptom. Before concluding, try to actually trace the mechanism — "
+    "does this code run on the path that produces the symptom, and does its actual behavior "
+    "(not just its presence near other relevant-looking code) explain it? If two rounds of "
+    "investigation still leave that link unproven, stop trying to force a confident cause and "
+    "plan to surface it as an open question instead.\n\n"
+    "If the request could plausibly be satisfied by something already available rather than "
+    "new code: read_file the project's dependency manifest (package.json, requirements.txt, "
+    "go.mod, Cargo.toml, or equivalent) to check what's already installed before assuming "
+    "custom code is needed."
+)
+
+_CANVAS_WRITE_NOW_PROMPT = (
+    "Write the final composed prompt now, following the structure and output contract "
+    "given earlier. Output only the prompt itself — no preamble, no tool calls."
 )
 
 _MAX_STALLED_ROUNDS = 3
@@ -282,18 +306,43 @@ def _build_canvas_system_prompt(target_agent: str | None) -> str:
         "## Task — one or two sentences stating the goal.\n"
         "## Context — the relevant evidence from this codebase, cited `path:start-end`, with a "
         "short verbatim quote per citation. This is what makes the prompt evidence-grounded — "
-        "thin or absent evidence goes in Open Questions instead, not invented here.\n"
-        "## Requirements — the concrete behavior/changes needed, as a list.\n"
-        "## Acceptance Criteria — how to verify the work is done (tests, behaviors, edge cases).\n"
+        "thin or absent evidence goes in Open Questions instead, not invented here. If the "
+        "request describes a bug, state Current Behavior and Expected Behavior as explicit, "
+        "separate lines within this section — not blended into one paragraph.\n"
+        "## Root Cause — REQUIRED when the request describes a bug or unexpected behavior; "
+        "omit entirely for pure feature/additive requests. State the causal chain explicitly: "
+        "which cited code, executing how, produces the exact reported symptom. Every link in "
+        "that chain must be demonstrated by evidence you actually retrieved — not by the mere "
+        "presence of related-looking code. If you cannot show why the cited code causes the "
+        "specific symptom (e.g. you found plausible-looking code nearby but no evidence it is "
+        "actually the cause — such as two things merely appearing in the same file, list, or "
+        "config), do not state it as the cause here. Move it to Open Questions as a hypothesis "
+        "instead, and say what evidence would confirm or rule it out.\n"
+        "## Prebuilt Options Considered — include only when relevant, otherwise omit. Before "
+        "proposing custom code, check whether the project's own dependency manifest (open with "
+        "read_file — package.json, requirements.txt, go.mod, Cargo.toml, etc.) already includes "
+        "a library, or whether the framework already in use (found via evidence, e.g. React "
+        "Query, a validation library, an existing internal utility) has a built-in feature that "
+        "covers this, instead of writing it from scratch. Cite the manifest/file that proves the "
+        "dependency is actually present. A capability you merely recall existing for that "
+        "library from general knowledge, not confirmed against this repo's actual manifest or "
+        "usage, must be phrased as an unverified suggestion here, not a Requirement.\n"
+        "## Requirements — the concrete behavior/changes needed, as an ordered list; where one "
+        "step depends on another (e.g. a component must exist before it is registered/imported "
+        "elsewhere), order them accordingly rather than leaving the dependency implicit.\n"
+        "## Acceptance Criteria — how to verify the work is done (tests, behaviors, edge cases). "
+        "Prefer checks tied to the actual reported behavior over generic ones like 'compiles "
+        "without errors'; if the project has an existing test command or test file for the "
+        "touched area, name it.\n"
         "## Files Likely Touched — a bullet list of `path` (or `path:start-end`) the agent will "
         "probably need to change, drawn only from retrieved evidence.\n"
         "## Out of Scope — explicit exclusions, either stated by the user or implied by the "
         "evidence (e.g. adjacent code that looks related but isn't part of this change).\n"
-        "## Open Questions — include ONLY when the draft is ambiguous, underspecified, or the "
-        "retrieved evidence is thin/contradictory. List the specific assumptions you made or "
-        "questions the user should answer before an agent runs with this prompt. Do not guess "
-        "at specifics you're unsure of elsewhere in the prompt — surface the uncertainty here "
-        "instead.\n"
+        "## Open Questions — include ONLY when the draft is ambiguous, underspecified, the "
+        "retrieved evidence is thin/contradictory, or (per Root Cause above) a suspected cause "
+        "isn't actually proven by evidence. List the specific assumptions you made or questions "
+        "the user should answer before an agent runs with this prompt. Do not guess at specifics "
+        "you're unsure of elsewhere in the prompt — surface the uncertainty here instead.\n"
     )
 
 
@@ -1182,6 +1231,12 @@ class ChatService:
                             args = json.loads(call.get("arguments") or "{}")
                         except json.JSONDecodeError:
                             args = {}
+                        logger.info(
+                            "chat.tool_dispatch",
+                            tool=call_name,
+                            round=tool_rounds,
+                            args=args,
+                        )
 
                         yield {"type": "start-step"}
                         await asyncio.sleep(0)
@@ -2150,34 +2205,451 @@ class ChatService:
             await asyncio.sleep(0)
         else:
             try:
-                yield _status("searching")
-                await asyncio.sleep(0)
-                assembled = await self._assembler.assemble(
-                    user_id=user_id,
-                    project_id=project.id,
-                    query=draft_text,
-                    db_session=self._db,
+                tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL]
+                try:
+                    overview = self._assembler.project_overview(project.id)
+                except Exception as exc:
+                    logger.warning("chat.project_overview_failed", error=str(exc))
+                    overview = {"total_files": 0}
+                project_preamble = _build_project_preamble(
+                    project.name, overview, work_tools_available=False
                 )
-                context_data = assembled.to_retrieved_context()
-                context_data["project_name"] = project.name
-                yield _status("grounding", sources=len(context_data.get("symbols") or []))
-                await asyncio.sleep(0)
-                context_block = format_context_block(context_data)
-                if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
-                    context_block = (
-                        context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
-                        + "\n... (truncated)\n[/Prism context]"
-                    )
                 canvas_system_prompt = _build_canvas_system_prompt(target_agent)
                 system_prompt = (
-                    f"{canvas_system_prompt}\n{context_block}"
-                    if context_block
-                    else canvas_system_prompt
+                    f"{canvas_system_prompt}\n\n{project_preamble}\n\n{_CANVAS_INVESTIGATE_PROMPT}"
                 )
                 canvas_messages: list[dict[str, Any]] = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": draft_text},
                 ]
+
+                tool_rounds = 0
+                stalled_rounds = 0
+                checkpoint_msg: dict[str, Any] | None = None
+                seen_search_queries: dict[str, dict[str, Any]] = {}
+                seen_listings: dict[str, dict[str, Any]] = {}
+                seen_reads: dict[str, dict[str, Any]] = {}
+
+                yield _status("searching")
+                await asyncio.sleep(0)
+                decision = _coerce_tool_decision(
+                    await gateway.chat_with_tools(
+                        canvas_messages, tools=tools, tool_choice="auto", include_reasoning=True
+                    )
+                )
+
+                while (
+                    decision
+                    and (decision.get("tool_calls") or [])
+                    and tool_rounds < _MAX_TOOL_ROUNDS
+                ):
+                    tool_rounds += 1
+                    round_calls = 0
+                    round_cache_hits = 0
+                    round_assistant_calls: list[dict] = []
+                    round_tool_msgs: list[dict] = []
+                    round_reasoning = decision.get("reasoning")
+                    if round_reasoning:
+                        yield {"type": "reasoning-start", "id": message_id}
+                        yield {"type": "reasoning-delta", "id": message_id, "delta": round_reasoning}
+                        yield {"type": "reasoning-end", "id": message_id}
+                        await asyncio.sleep(0)
+                    for call in list(decision.get("tool_calls") or []):
+                        round_calls += 1
+                        call_id = call["id"]
+                        call_name = call["name"]
+                        try:
+                            args = json.loads(call.get("arguments") or "{}")
+                        except json.JSONDecodeError:
+                            args = {}
+                        logger.info(
+                            "chat.canvas_tool_dispatch",
+                            tool=call_name,
+                            round=tool_rounds,
+                            args=args,
+                        )
+
+                        yield {"type": "start-step"}
+                        await asyncio.sleep(0)
+                        yield {
+                            "type": "tool-input-start",
+                            "toolCallId": call_id,
+                            "toolName": call_name,
+                            "dynamic": True,
+                        }
+                        await asyncio.sleep(0)
+
+                        if call_name == "search_codebase":
+                            search_query = (args.get("query") or "").strip() or draft_text
+                            search_query = _merge_user_constraints_into_query(
+                                draft_text, search_query
+                            )
+                            yield {
+                                "type": "tool-input-available",
+                                "toolCallId": call_id,
+                                "toolName": call_name,
+                                "input": {"query": search_query},
+                                "dynamic": True,
+                            }
+                            await asyncio.sleep(0)
+                            normalized_query = search_query.strip().lower()
+                            cached = seen_search_queries.get(normalized_query)
+                            if cached is not None:
+                                round_cache_hits += 1
+                                tool_result = _cached_tool_result(
+                                    cached, "search_codebase", tool_rounds
+                                )
+                                yield {
+                                    "type": "tool-output-available",
+                                    "toolCallId": call_id,
+                                    "output": {**cached["output"], "cached": True},
+                                    "dynamic": True,
+                                }
+                                await asyncio.sleep(0)
+                            else:
+                                yield _status("searching")
+                                await asyncio.sleep(0)
+                                try:
+                                    assembled = await self._assembler.assemble(
+                                        user_id=user_id,
+                                        project_id=project.id,
+                                        query=search_query,
+                                        db_session=self._db,
+                                        limit=_TOOL_SEARCH_LIMIT,
+                                        self_correct=True,
+                                        repo_meta_hint=draft_text,
+                                    )
+                                    round_context = assembled.to_retrieved_context()
+                                    round_context["project_name"] = project.name
+                                    context_block = format_context_block(round_context)
+                                    if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
+                                        context_block = (
+                                            context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
+                                            + "\n... (truncated)\n[/Prism context]"
+                                        )
+                                    tool_result = (
+                                        context_block
+                                        or "No relevant evidence found in the codebase."
+                                    )
+                                    context_data = _merge_retrieved_context(
+                                        context_data, round_context
+                                    )
+                                    symbols = round_context.get("symbols") or []
+                                    files = list(
+                                        dict.fromkeys(
+                                            s.get("file_path") for s in symbols if s.get("file_path")
+                                        )
+                                    )[:5]
+                                    search_output = {
+                                        "query": search_query,
+                                        "confidence": round_context.get("confidence"),
+                                        "result_count": len(symbols),
+                                        "files": files,
+                                    }
+                                    seen_search_queries[normalized_query] = {
+                                        "result": tool_result,
+                                        "output": search_output,
+                                        "round": tool_rounds,
+                                    }
+                                    yield {
+                                        "type": "tool-output-available",
+                                        "toolCallId": call_id,
+                                        "output": search_output,
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                                    yield _status(
+                                        "grounding",
+                                        sources=len(context_data.get("symbols") or []),
+                                    )
+                                    await asyncio.sleep(0)
+                                except Exception as exc:
+                                    logger.warning(
+                                        "chat.canvas_context_retrieval_failed",
+                                        error=str(exc),
+                                        round=tool_rounds,
+                                    )
+                                    tool_result = (
+                                        "Search failed or is temporarily unavailable. "
+                                        "Do NOT invent file paths, APIs, or code behavior."
+                                    )
+                                    yield {
+                                        "type": "tool-output-error",
+                                        "toolCallId": call_id,
+                                        "errorText": str(exc) or "Search failed",
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                        elif call_name == "list_files":
+                            list_path = (args.get("path") or "").strip() or None
+                            list_pattern = (args.get("pattern") or "").strip() or None
+                            yield {
+                                "type": "tool-input-available",
+                                "toolCallId": call_id,
+                                "toolName": call_name,
+                                "input": {"path": list_path, "pattern": list_pattern},
+                                "dynamic": True,
+                            }
+                            await asyncio.sleep(0)
+                            listing_key = (
+                                f"{(list_path or '').lower()}|{(list_pattern or '').lower()}"
+                            )
+                            cached = seen_listings.get(listing_key)
+                            if cached is not None:
+                                round_cache_hits += 1
+                                tool_result = _cached_tool_result(
+                                    cached, "list_files", tool_rounds
+                                )
+                                yield {
+                                    "type": "tool-output-available",
+                                    "toolCallId": call_id,
+                                    "output": {**cached["output"], "cached": True},
+                                    "dynamic": True,
+                                }
+                                await asyncio.sleep(0)
+                            else:
+                                try:
+                                    listing = self._assembler.list_files(
+                                        project.id, path=list_path, pattern=list_pattern
+                                    )
+                                    tool_result = listing.render()
+                                    listing_output = listing_summary(listing)
+                                    seen_listings[listing_key] = {
+                                        "result": tool_result,
+                                        "output": listing_output,
+                                        "round": tool_rounds,
+                                    }
+                                    yield {
+                                        "type": "tool-output-available",
+                                        "toolCallId": call_id,
+                                        "output": listing_output,
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                                except Exception as exc:
+                                    logger.warning(
+                                        "chat.canvas_list_files_failed",
+                                        error=str(exc),
+                                        path=list_path,
+                                        pattern=list_pattern,
+                                    )
+                                    tool_result = (
+                                        "Listing the file index failed. Do NOT invent file "
+                                        "paths — use search_codebase, or say Prism could not "
+                                        "read the index."
+                                    )
+                                    yield {
+                                        "type": "tool-output-error",
+                                        "toolCallId": call_id,
+                                        "errorText": str(exc) or "Listing failed",
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                        elif call_name == "read_file":
+                            read_path = (args.get("path") or "").strip()
+                            read_symbol = (args.get("symbol") or "").strip() or None
+                            read_start = _as_line_number(args.get("start_line"))
+                            read_end = _as_line_number(args.get("end_line"))
+                            yield {
+                                "type": "tool-input-available",
+                                "toolCallId": call_id,
+                                "toolName": call_name,
+                                "input": {
+                                    "path": read_path,
+                                    "symbol": read_symbol,
+                                    "start_line": read_start,
+                                    "end_line": read_end,
+                                },
+                                "dynamic": True,
+                            }
+                            await asyncio.sleep(0)
+                            if not read_path:
+                                tool_result = (
+                                    "Error: path is required. Use list_files to find the "
+                                    "path first."
+                                )
+                                yield {
+                                    "type": "tool-output-error",
+                                    "toolCallId": call_id,
+                                    "errorText": tool_result,
+                                    "dynamic": True,
+                                }
+                                await asyncio.sleep(0)
+                            else:
+                                read_key = "|".join(
+                                    [
+                                        read_path.lower(),
+                                        (read_symbol or "").lower(),
+                                        str(read_start or ""),
+                                        str(read_end or ""),
+                                    ]
+                                )
+                                cached = seen_reads.get(read_key)
+                                if cached is not None:
+                                    round_cache_hits += 1
+                                    tool_result = _cached_tool_result(
+                                        cached, "read_file", tool_rounds
+                                    )
+                                    yield {
+                                        "type": "tool-output-available",
+                                        "toolCallId": call_id,
+                                        "output": {**cached["output"], "cached": True},
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                                else:
+                                    yield _status("searching")
+                                    await asyncio.sleep(0)
+                                    try:
+                                        read_result = self._assembler.read_file(
+                                            project.id,
+                                            path=read_path,
+                                            symbol=read_symbol,
+                                            start_line=read_start,
+                                            end_line=read_end,
+                                        )
+                                        tool_result = read_result.render()
+                                        cited = _absorb_read_evidence(
+                                            context_data,
+                                            read_evidence_symbols(read_result),
+                                            project.name,
+                                        )
+                                        read_output = read_summary(read_result)
+                                        read_output["cited_spans"] = cited
+                                        seen_reads[read_key] = {
+                                            "result": tool_result,
+                                            "output": read_output,
+                                            "round": tool_rounds,
+                                        }
+                                        yield {
+                                            "type": "tool-output-available",
+                                            "toolCallId": call_id,
+                                            "output": read_output,
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
+                                        if cited:
+                                            yield _status(
+                                                "grounding",
+                                                sources=len(context_data.get("symbols") or []),
+                                            )
+                                            await asyncio.sleep(0)
+                                    except Exception as exc:
+                                        logger.warning(
+                                            "chat.canvas_read_file_failed",
+                                            error=str(exc),
+                                            path=read_path,
+                                        )
+                                        tool_result = (
+                                            "Reading that file failed. Do NOT invent its "
+                                            "contents — use search_codebase, or say Prism "
+                                            "could not read the file."
+                                        )
+                                        yield {
+                                            "type": "tool-output-error",
+                                            "toolCallId": call_id,
+                                            "errorText": str(exc) or "Read failed",
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
+                        else:
+                            tool_result = (
+                                f"Unknown tool '{call_name}'. Answer with what you already "
+                                "have; do not emit tool_call XML."
+                            )
+                            yield {
+                                "type": "tool-output-error",
+                                "toolCallId": call_id,
+                                "errorText": tool_result,
+                                "dynamic": True,
+                            }
+                            await asyncio.sleep(0)
+
+                        yield {"type": "finish-step"}
+                        await asyncio.sleep(0)
+                        title_part = titles.poll()
+                        if title_part:
+                            yield title_part
+                            await asyncio.sleep(0)
+
+                        round_assistant_calls.append(
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": call_name,
+                                    "arguments": call.get("arguments") or "{}",
+                                },
+                            }
+                        )
+                        round_tool_msgs.append(
+                            {"role": "tool", "tool_call_id": call_id, "content": tool_result}
+                        )
+
+                    canvas_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": decision.get("content"),
+                            "tool_calls": round_assistant_calls,
+                        }
+                    )
+                    canvas_messages.extend(round_tool_msgs)
+
+                    if checkpoint_msg is not None:
+                        try:
+                            canvas_messages.remove(checkpoint_msg)
+                        except ValueError:
+                            pass
+                        checkpoint_msg = None
+
+                    if round_calls and round_cache_hits == round_calls:
+                        stalled_rounds += 1
+                    else:
+                        stalled_rounds = 0
+
+                    if stalled_rounds >= _MAX_STALLED_ROUNDS:
+                        logger.info(
+                            "chat.canvas_tool_loop_stalled",
+                            tool_rounds=tool_rounds,
+                            stalled_rounds=stalled_rounds,
+                        )
+                        canvas_messages.append(
+                            {
+                                "role": "user",
+                                "content": _NO_PROGRESS_PROMPT.format(rounds=stalled_rounds),
+                            }
+                        )
+                        decision = None
+                        break
+
+                    checkpoint_msg = {
+                        "role": "user",
+                        "content": _ROUND_CHECKPOINT_PROMPT.format(rounds=tool_rounds),
+                    }
+                    canvas_messages.append(checkpoint_msg)
+
+                    decision = _coerce_tool_decision(
+                        await gateway.chat_with_tools(
+                            canvas_messages, tools=tools, tool_choice="auto", include_reasoning=True
+                        )
+                    )
+
+                if checkpoint_msg is not None:
+                    try:
+                        canvas_messages.remove(checkpoint_msg)
+                    except ValueError:
+                        pass
+                    checkpoint_msg = None
+
+                if decision and decision.get("tool_calls"):
+                    canvas_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": _sanitize_assistant_output(decision.get("content") or "")
+                            or None,
+                        }
+                    )
+                canvas_messages.append({"role": "user", "content": _CANVAS_WRITE_NOW_PROMPT})
 
                 yield _status("streaming")
                 await asyncio.sleep(0)
@@ -2185,14 +2657,41 @@ class ChatService:
                 if title_part:
                     yield title_part
                     await asyncio.sleep(0)
+
+                conclusion_reasoning = (decision.get("reasoning") if decision else None) or ""
+                if conclusion_reasoning:
+                    yield {"type": "reasoning-start", "id": message_id}
+                    yield {"type": "reasoning-delta", "id": message_id, "delta": conclusion_reasoning}
+                    yield {"type": "reasoning-end", "id": message_id}
+                    await asyncio.sleep(0)
+
                 yield {"type": "start-step"}
                 await asyncio.sleep(0)
                 yield {"type": "text-start", "id": message_id}
                 await asyncio.sleep(0)
                 stream_meta: dict[str, Any] = {}
-                async for delta in gateway.stream_chat(canvas_messages, meta=stream_meta):
-                    full_text_parts.append(delta)
-                    yield {"type": "text-delta", "id": message_id, "delta": delta}
+                reasoning_open = False
+                async for raw_item in gateway.stream_chat(
+                    canvas_messages, meta=stream_meta, emit_reasoning=True
+                ):
+                    item = cast(dict[str, str], raw_item)
+                    if item["type"] == "reasoning":
+                        if not reasoning_open:
+                            yield {"type": "reasoning-start", "id": message_id}
+                            await asyncio.sleep(0)
+                            reasoning_open = True
+                        yield {"type": "reasoning-delta", "id": message_id, "delta": item["delta"]}
+                        await asyncio.sleep(0)
+                        continue
+                    if reasoning_open:
+                        yield {"type": "reasoning-end", "id": message_id}
+                        await asyncio.sleep(0)
+                        reasoning_open = False
+                    full_text_parts.append(item["delta"])
+                    yield {"type": "text-delta", "id": message_id, "delta": item["delta"]}
+                    await asyncio.sleep(0)
+                if reasoning_open:
+                    yield {"type": "reasoning-end", "id": message_id}
                     await asyncio.sleep(0)
 
                 # One continuation pass if the model was cut off mid-section — keeps
