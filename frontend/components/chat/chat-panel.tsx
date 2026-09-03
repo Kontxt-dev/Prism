@@ -2,7 +2,7 @@
 
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { ChevronDown, ChevronUp, FolderTree, Link2, MessageCircle, PenLine, Search, X } from "lucide-react";
+import { ChevronDown, ChevronUp, FileText, FolderTree, Link2, MessageCircle, PenLine, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Conversation,
@@ -42,6 +42,24 @@ function toUIMessages(records: ChatMessageRecord[]): UIMessage[] {
       ],
     };
   }) as UIMessage[];
+}
+
+const _STATUS_LABELS: Record<string, string> = {
+  searching: "Searching codebase…",
+  "reading file": "Reading file…",
+  "searching work items": "Searching work items…",
+  "inspecting context": "Inspecting work item…",
+  grounding: "Grounding answer…",
+  continuing: "Continuing answer…",
+  streaming: "Writing answer…",
+  thinking: "Thinking…",
+};
+
+function statusBusyLabel(state: string | null): string {
+  if (!state) return "Thinking…";
+  if (_STATUS_LABELS[state]) return _STATUS_LABELS[state];
+  if (state.startsWith("fetching work item")) return "Fetching work item…";
+  return `${state.charAt(0).toUpperCase()}${state.slice(1)}…`;
 }
 
 function getContextFromParts(message: UIMessage): RetrievedContext | null {
@@ -87,6 +105,84 @@ function getToolParts(message: UIMessage): SearchToolPart[] {
       ((p as { toolName?: string }).toolName === "search_codebase" ||
         (p as { toolName?: string }).toolName === "list_files"),
   ) as unknown as SearchToolPart[];
+}
+
+interface ReadFileToolOutput {
+  kind?: "content" | "outline" | "not_found" | "no_content";
+  path?: string;
+  language?: string;
+  total_lines?: number;
+  start_line?: number;
+  end_line?: number;
+  lines_returned?: number;
+  symbol?: string;
+  symbol_count?: number;
+  truncated?: boolean;
+  cited_spans?: number;
+  cached?: boolean;
+}
+
+interface ReadFileToolPart {
+  type: "dynamic-tool";
+  toolName: "read_file";
+  toolCallId: string;
+  state: "input-streaming" | "input-available" | "output-available" | "output-error";
+  input?: { path?: string; symbol?: string | null; start_line?: number | null; end_line?: number | null };
+  output?: ReadFileToolOutput;
+  errorText?: string;
+}
+
+function getReadFileParts(message: UIMessage): ReadFileToolPart[] {
+  return (message.parts ?? []).filter(
+    (p) =>
+      (p as { type?: string }).type === "dynamic-tool" &&
+      (p as { toolName?: string }).toolName === "read_file",
+  ) as unknown as ReadFileToolPart[];
+}
+
+function readFileLabel(part: ReadFileToolPart, state: "running" | "done" | "failed") {
+  const path = part.input?.path ?? part.output?.path ?? "file";
+  const symbol = part.input?.symbol ?? part.output?.symbol;
+
+  if (state === "running") return symbol ? `Reading ${path} — ${symbol}` : `Reading ${path}`;
+  if (state === "failed") return `Could not read ${path}`;
+
+  const out = part.output;
+  if (!out) return `Read ${path}`;
+  if (out.kind === "not_found") return `File not found: ${path}`;
+  if (out.kind === "no_content") return `No readable content in ${path}`;
+  if (out.kind === "outline") {
+    const count = out.symbol_count ?? 0;
+    return `Outlined ${path} — ${count} symbol${count === 1 ? "" : "s"}`;
+  }
+  const range = out.start_line && out.end_line ? `:${out.start_line}-${out.end_line}` : "";
+  const suffix = out.symbol ? ` — ${out.symbol}` : "";
+  const cachedTag = out.cached ? " (cached)" : "";
+  return `Read ${path}${range}${suffix}${cachedTag}`;
+}
+
+function ReadFileCard({ part }: { part: ReadFileToolPart }) {
+  const running = part.state === "input-streaming" || part.state === "input-available";
+  const failed = part.state === "output-error";
+  const done = part.state === "output-available";
+  const notFound = done && part.output?.kind === "not_found";
+
+  return (
+    <div className="mb-2 w-full border-l-2 border-line pl-2.5 text-[11px] text-ink-muted">
+      <div className="flex items-center gap-2">
+        <FileText className={`h-3.5 w-3.5 shrink-0 ${running ? "animate-pulse" : ""}`} />
+        <span>
+          {running && readFileLabel(part, "running")}
+          {done && readFileLabel(part, "done")}
+          {failed && readFileLabel(part, "failed")}
+        </span>
+        {done && typeof part.output?.total_lines === "number" && !notFound && (
+          <span className="text-[10px] text-ink-faint">{part.output.total_lines} lines total</span>
+        )}
+      </div>
+      {failed && part.errorText && <p className="mt-1 text-red-600">{part.errorText}</p>}
+    </div>
+  );
 }
 
 function listingLabel(part: SearchToolPart, state: "running" | "done" | "failed") {
@@ -429,7 +525,7 @@ export function ChatPanel({
     [conversationId, accessToken],
   );
 
-  const [statusState, setStatusState] = useState<"thinking" | "searching" | null>(null);
+  const [statusState, setStatusState] = useState<string | null>(null);
 
   const onTitleUpdateRef = useRef(onTitleUpdate);
   useEffect(() => {
@@ -448,7 +544,7 @@ export function ChatPanel({
       }
       if (dataPart.type !== "data-status") return;
       const state = (dataPart.data as { state?: string })?.state;
-      setStatusState(state === "thinking" || state === "searching" ? state : null);
+      setStatusState(state && state.trim() ? state : null);
     },
   });
 
@@ -502,6 +598,7 @@ export function ChatPanel({
             const context = getContextFromParts(message);
             const text = getTextFromParts(message);
             const toolParts = getToolParts(message);
+            const readFileParts = getReadFileParts(message);
             const editParts = getEditProposalParts(message);
             const isLast = message.id === messages[messages.length - 1]?.id;
             return (
@@ -509,6 +606,9 @@ export function ChatPanel({
                 <MessageContent>
                   {toolParts.map((part) => (
                     <ToolCallCard key={part.toolCallId} part={part} />
+                  ))}
+                  {readFileParts.map((part) => (
+                    <ReadFileCard key={part.toolCallId} part={part} />
                   ))}
                   {editParts.map((part) => (
                     <EditProposalCard
@@ -521,7 +621,7 @@ export function ChatPanel({
                   {busy && isLast && !text ? (
                     <p className="flex items-center gap-1.5 text-[12.5px] text-ink-muted">
                       <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-brand" />
-                      {statusState === "searching" ? "Searching codebase…" : "Thinking…"}
+                      {statusBusyLabel(statusState)}
                     </p>
                   ) : (
                     <MessageResponse>{text}</MessageResponse>

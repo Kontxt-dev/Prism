@@ -21,12 +21,13 @@ from app.context.obligations import (
 )
 from app.core.logging import get_logger
 from app.infrastructure.llm_gateway import get_llm_gateway
+from app.intelligence.file_listing import ListingResult
+from app.intelligence.file_reader import FileReadResult
 from app.intelligence.iterative_retrieval import (
     build_expansion_queries,
     heuristic_answerability,
     merge_iterative_hits,
 )
-from app.intelligence.file_listing import ListingResult
 from app.intelligence.query_planner import plan_retrieval
 from app.intelligence.services import QueryService
 from app.services.chat_memory_service import ChatMemoryService
@@ -199,6 +200,28 @@ class ContextAssembler:
     ) -> ListingResult:
         """Structural lookup over the file index — no retrieval, no ranking."""
         return self._query.list_project_files(project_id, path=path, pattern=pattern)
+
+    def project_overview(self, project_id: UUID) -> dict[str, Any]:
+        """Cheap project shape summary for the chat system prompt."""
+        return self._query.project_overview(project_id)
+
+    def read_file(
+        self,
+        project_id: UUID,
+        *,
+        path: str,
+        symbol: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> FileReadResult:
+        """Direct file read from the index — no retrieval, no ranking."""
+        return self._query.read_project_file(
+            project_id,
+            path=path,
+            symbol=symbol,
+            start_line=start_line,
+            end_line=end_line,
+        )
 
     async def assemble(
         self,
