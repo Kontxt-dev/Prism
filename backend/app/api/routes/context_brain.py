@@ -13,7 +13,7 @@ from app.api.intelligence_dependencies import (
     get_gpt_integration_service,
     get_project_repository,
 )
-from app.core.exceptions import NotFoundError
+from app.core.access import load_project_for_user
 from app.db.models.user import User
 from app.repositories.project_repository import ProjectRepository
 from app.services.chat_memory_service import ChatMemoryService
@@ -35,9 +35,7 @@ async def consolidate_memory(
     projects: ProjectRepository = Depends(get_project_repository),
     memory: ChatMemoryService = Depends(get_chat_memory_service),
 ) -> dict:
-    project = await projects.get_by_id_for_user(body.project_id, current_user.id)
-    if project is None:
-        raise NotFoundError("Project", str(body.project_id))
+    await load_project_for_user(projects.session, current_user.id, body.project_id)
     return await memory.consolidate_facts(
         user_id=current_user.id,
         project_id=body.project_id,
@@ -54,9 +52,7 @@ async def list_active_facts(
     projects: ProjectRepository = Depends(get_project_repository),
     memory: ChatMemoryService = Depends(get_chat_memory_service),
 ) -> list[dict]:
-    project = await projects.get_by_id_for_user(project_id, current_user.id)
-    if project is None:
-        raise NotFoundError("Project", str(project_id))
+    await load_project_for_user(projects.session, current_user.id, project_id)
     return await memory.search_facts(
         user_id=current_user.id,
         project_id=project_id,

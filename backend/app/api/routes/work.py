@@ -7,6 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Respons
 from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
 from app.api.intelligence_dependencies import get_project_repository
 from app.config import settings
+from app.core.access import load_project_for_user
 from app.db.models.user import User
 from app.repositories.oauth_connection_repository import OAuthConnectionRepository
 from app.repositories.project_repository import ProjectRepository
@@ -138,11 +139,7 @@ async def list_work_items(
     project_repo: ProjectRepository = Depends(get_project_repository),
     session: AsyncSession = Depends(get_db),
 ) -> WorkItemListResponse:
-    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
-    if project is None:
-        from app.core.exceptions import NotFoundError
-
-        raise NotFoundError("Project", str(project_id))
+    await load_project_for_user(project_repo.session, current_user.id, project_id)
     entities = WorkEntityRepository(session)
     rows = await entities.list_for_project(
         project_id, entity_types=_TICKET_ENTITY_TYPES, limit=limit, offset=offset
@@ -177,11 +174,7 @@ async def get_context_snapshot(
     project_repo: ProjectRepository = Depends(get_project_repository),
     session: AsyncSession = Depends(get_db),
 ) -> ContextSnapshotResponse:
-    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
-    if project is None:
-        from app.core.exceptions import NotFoundError
-
-        raise NotFoundError("Project", str(project_id))
+    await load_project_for_user(project_repo.session, current_user.id, project_id)
     recall = JiraLiveSnapshotService(session)
     snapshot = await recall.build_snapshot(
         project_id,
@@ -205,11 +198,7 @@ async def confirm_context_relation(
     project_repo: ProjectRepository = Depends(get_project_repository),
     session: AsyncSession = Depends(get_db),
 ) -> Response:
-    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
-    if project is None:
-        from app.core.exceptions import NotFoundError
-
-        raise NotFoundError("Project", str(project_id))
+    await load_project_for_user(project_repo.session, current_user.id, project_id)
     relation_repo = ContextRelationRepository(session)
     relation = await relation_repo.get_by_id(body.relation_id)
     if relation is None or relation.project_id != project_id:
@@ -235,11 +224,7 @@ async def reject_context_relation(
     project_repo: ProjectRepository = Depends(get_project_repository),
     session: AsyncSession = Depends(get_db),
 ) -> Response:
-    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
-    if project is None:
-        from app.core.exceptions import NotFoundError
-
-        raise NotFoundError("Project", str(project_id))
+    await load_project_for_user(project_repo.session, current_user.id, project_id)
     relation_repo = ContextRelationRepository(session)
     relation = await relation_repo.get_by_id(body.relation_id)
     if relation is None or relation.project_id != project_id:
@@ -260,11 +245,7 @@ async def record_dev_artifact_feedback(
     project_repo: ProjectRepository = Depends(get_project_repository),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, int]:
-    project = await project_repo.get_by_id_for_user(project_id, current_user.id)
-    if project is None:
-        from app.core.exceptions import NotFoundError
-
-        raise NotFoundError("Project", str(project_id))
+    await load_project_for_user(project_repo.session, current_user.id, project_id)
     flywheel = FeedbackFlywheel(session)
     saved = await flywheel.record_dev_artifact(
         project_id=project_id,

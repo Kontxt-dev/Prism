@@ -50,9 +50,12 @@ class BindingService:
         external_resource_id: str,
         external_meta: dict[str, Any] | None = None,
     ) -> ProjectBinding:
-        project = await self._projects.get_by_id_for_user(project_id, user_id)
+        from app.core.access import require_project_access
+
+        project = await self._projects.get_by_id(project_id)
         if project is None:
             raise NotFoundError("Project", str(project_id))
+        await require_project_access(user_id, project, self._session, min_role="admin")
 
         existing = await self._bindings.get_active_binding(
             project_id, provider, external_resource_id
@@ -76,9 +79,12 @@ class BindingService:
         return saved
 
     async def list_bindings(self, project_id: UUID, user_id: UUID) -> list[ProjectBinding]:
-        project = await self._projects.get_by_id_for_user(project_id, user_id)
+        from app.core.access import require_project_access
+
+        project = await self._projects.get_by_id(project_id)
         if project is None:
             raise NotFoundError("Project", str(project_id))
+        await require_project_access(user_id, project, self._session, min_role="member")
         return await self._bindings.get_for_project(project_id)
 
     async def enqueue_sync(self, binding_id: UUID, *, cold: bool = False) -> UUID:
