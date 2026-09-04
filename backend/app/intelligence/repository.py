@@ -1180,6 +1180,86 @@ class IntelligenceRepository:
         )
         return dict(row) if row else None
 
+    def get_symbol_any(
+        self, project_ids: list[str], symbol_id_value: str
+    ) -> dict[str, Any] | None:
+        for pid in project_ids:
+            row = self.get_symbol(pid, symbol_id_value)
+            if row:
+                return row
+        return None
+
+    def list_neighbor_symbols_union(
+        self,
+        project_ids: list[str],
+        symbol_ids: list[str],
+        *,
+        limit_per: int = 4,
+    ) -> dict[str, list[dict[str, Any]]]:
+        if not symbol_ids or not project_ids:
+            return {}
+        result: dict[str, list[dict[str, Any]]] = {sid: [] for sid in symbol_ids}
+        placeholders = ",".join("?" for _ in project_ids)
+        for sid in symbol_ids:
+            edges = self._store.fetchall(
+                f"""
+                SELECT e.from_symbol_id, e.to_symbol_id, e.edge_type, e.confidence
+                FROM symbol_edges e
+                WHERE e.project_id IN ({placeholders}) AND e.status = 'active'
+                  AND (e.from_symbol_id = ? OR e.to_symbol_id = ?)
+                ORDER BY e.confidence DESC
+                LIMIT ?
+                """,
+                (*project_ids, sid, sid, limit_per * 2),
+            )
+            seen: set[str] = set()
+            for edge in edges:
+                other = (
+                    edge["to_symbol_id"]
+                    if edge["from_symbol_id"] == sid
+                    else edge["from_symbol_id"]
+                )
+                if not other or other in seen or other == sid:
+                    continue
+                symbol = self.get_symbol_any(project_ids, other)
+                if not symbol:
+                    continue
+                seen.add(other)
+                row = dict(symbol)
+                row["edge_type"] = edge["edge_type"]
+                result[sid].append(row)
+                if len(result[sid]) >= limit_per:
+                    break
+        return result
+
+    def tombstone_paths(self, project_id: str, paths: list[str]) -> list[str]:
+        if not paths:
+            return []
+        symbol_ids = self.list_symbol_ids_for_paths(project_id, paths)
+        placeholders = ",".join("?" for _ in paths)
+        with self._store.connection() as conn:
+            conn.execute(
+                f"""
+                UPDATE files SET status = 'tombstoned', last_seen_at = ?
+                WHERE project_id = ? AND path IN ({placeholders}) AND status = 'active'
+                """,
+                (_now_iso(), project_id, *paths),
+            )
+            conn.execute(
+                f"""
+                UPDATE symbols SET status = 'tombstoned', last_seen_at = ?
+                WHERE project_id = ? AND file_path IN ({placeholders}) AND status = 'active'
+                """,
+                (_now_iso(), project_id, *paths),
+            )
+            conn.execute(
+                "DELETE FROM symbols_fts WHERE symbol_id IN ("
+                "SELECT symbol_id FROM symbols WHERE project_id = ? AND status = 'tombstoned'"
+                " AND file_path IN (" + placeholders + "))",
+                (project_id, *paths),
+            )
+        return symbol_ids
+
     def search_fts(self, project_id: str, query: str, limit: int = 20) -> list[dict[str, Any]]:
         from app.intelligence.fts import normalize_fts_query
 

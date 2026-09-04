@@ -1442,6 +1442,42 @@ _PRIMARY_REQUIREMENTS_NAMES = frozenset({
 })
 
 
+def _overlay_wins_merge(
+    parent_hits: list[dict[str, Any]],
+    overlay_hits: list[dict[str, Any]],
+    extra_parent: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    overlay_paths = {
+        str(h.get("file_path") or "")
+        for h in overlay_hits
+        if h.get("file_path")
+    }
+    kept_parent = [
+        h for h in parent_hits if str(h.get("file_path") or "") not in overlay_paths
+    ]
+    seen = {
+        str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id") or "")
+        for h in overlay_hits + kept_parent
+    }
+    extras: list[dict[str, Any]] = []
+    for h in extra_parent or []:
+        path = str(h.get("file_path") or "")
+        if path in overlay_paths:
+            continue
+        key = str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id") or "")
+        if key and key in seen:
+            continue
+        seen.add(key)
+        extras.append(h)
+    return overlay_hits + extras + kept_parent
+
+
+def _overlay_wins_paths(parent_paths: list[str], overlay_paths: list[str]) -> list[str]:
+    overlay_kept = [p for p in overlay_paths if p]
+    overlay_set = set(overlay_kept)
+    return overlay_kept + [p for p in parent_paths if p and p not in overlay_set]
+
+
 class QueryService:
     def __init__(self, repository: IntelligenceRepository) -> None:
         self._repo = repository
@@ -1524,9 +1560,6 @@ class QueryService:
         insights = self.get_insights(project_id)
         return insights.get("graph_diff")
 
-    def resolve_symbol(self, project_id: UUID, path: str, line: int) -> dict[str, Any] | None:
-        return self._repo.resolve_symbol_at_line(str(project_id), path, line)
-
     def get_repo_map(
         self,
         project_id: UUID,
@@ -1556,10 +1589,126 @@ class QueryService:
             limit_symbols=limit_symbols,
         )
 
-    def get_context(self, project_id: UUID, symbol_id_value: str, hops: int = 2) -> dict[str, Any]:
+    def get_context(
+        self,
+        project_id: UUID,
+        symbol_id_value: str,
+        hops: int = 2,
+        *,
+        overlay_project_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        if overlay_project_id is not None:
+            ctx = self._repo.get_symbol_context(
+                str(overlay_project_id), symbol_id_value, hops=hops
+            )
+            if ctx.get("symbol"):
+                return ctx
         return self._repo.get_symbol_context(str(project_id), symbol_id_value, hops=hops)
 
+    def resolve_symbol(
+        self,
+        project_id: UUID,
+        path: str,
+        line: int,
+        *,
+        overlay_project_id: UUID | None = None,
+    ) -> dict[str, Any] | None:
+        if overlay_project_id is not None:
+            row = self._repo.resolve_symbol_at_line(str(overlay_project_id), path, line)
+            if row is not None:
+                return row
+        return self._repo.resolve_symbol_at_line(str(project_id), path, line)
+
     async def search(
+        self,
+        project_id: UUID,
+        query: str,
+        *,
+        overlay_project_id: UUID | None = None,
+        limit: int = 20,
+        mode: str = "hybrid",
+        disabled_channels: set[str] | None = None,
+        channel_weights: dict[str, float] | None = None,
+    ) -> list[dict[str, Any]]:
+        if overlay_project_id is not None:
+            return await self._search_with_overlay(
+                project_id,
+                overlay_project_id,
+                query,
+                limit=limit,
+                mode=mode,
+                disabled_channels=disabled_channels,
+                channel_weights=channel_weights,
+            )
+        return await self._search_single(
+            project_id,
+            query,
+            limit=limit,
+            mode=mode,
+            disabled_channels=disabled_channels,
+            channel_weights=channel_weights,
+        )
+
+    async def _search_with_overlay(
+        self,
+        project_id: UUID,
+        overlay_project_id: UUID,
+        query: str,
+        *,
+        limit: int,
+        mode: str,
+        disabled_channels: set[str] | None,
+        channel_weights: dict[str, float] | None,
+    ) -> list[dict[str, Any]]:
+        from app.intelligence.retrieval import expand_graph_neighbors
+
+        parent_hits = await self._search_single(
+            project_id,
+            query,
+            limit=limit,
+            mode=mode,
+            disabled_channels=disabled_channels,
+            channel_weights=channel_weights,
+        )
+        overlay_disabled = set(disabled_channels or set())
+        overlay_disabled.add("exact_code")
+        overlay_hits = await self._search_single(
+            overlay_project_id,
+            query,
+            limit=limit,
+            mode=mode,
+            disabled_channels=overlay_disabled,
+            channel_weights=channel_weights,
+        )
+        overlay_seeds = [h for h in overlay_hits if h.get("symbol_id")][:12]
+        extra: list[dict[str, Any]] = []
+        if overlay_seeds:
+            neighbor_map = self._repo.list_neighbor_symbols_union(
+                [str(project_id), str(overlay_project_id)],
+                [str(r["symbol_id"]) for r in overlay_seeds if r.get("symbol_id")],
+                limit_per=4,
+            )
+            extra = expand_graph_neighbors(overlay_seeds, neighbor_map=neighbor_map)
+        merged = _overlay_wins_merge(parent_hits, overlay_hits, extra)
+        from app.intelligence.query_planner import plan_retrieval
+        from app.intelligence.retrieval import diversify_hits, feature_rerank, hierarchical_boost
+
+        plan = plan_retrieval(
+            query,
+            mode=mode,
+            disabled_channels=disabled_channels,
+            channel_weights=channel_weights,
+        )
+        preferred_paths = {
+            str(h.get("file_path") or "")
+            for h in overlay_hits
+            if h.get("file_path")
+        }
+        fused = hierarchical_boost(merged, preferred_paths=preferred_paths)
+        fused = feature_rerank(fused, query=query, classification=plan.classification)
+        return diversify_hits(fused, limit=limit)[:limit]
+
+    async def _search_single(
         self,
         project_id: UUID,
         query: str,
@@ -2145,15 +2294,41 @@ class QueryService:
         *,
         path: str | None = None,
         pattern: str | None = None,
+        overlay_project_id: UUID | str | None = None,
     ) -> ListingResult:
         """List a directory level, or glob the tree, over the indexed inventory."""
-        paths = [
+        parent_paths = [
             str(f.get("path") or "") for f in self._repo.list_files(str(project_id))
         ]
-        return build_listing(paths, path=path, pattern=pattern)
+        if overlay_project_id is None:
+            return build_listing(parent_paths, path=path, pattern=pattern)
+        overlay_paths = [
+            str(f.get("path") or "") for f in self._repo.list_files(str(overlay_project_id))
+        ]
+        return build_listing(
+            _overlay_wins_paths(parent_paths, overlay_paths),
+            path=path,
+            pattern=pattern,
+        )
 
-    def project_overview(self, project_id: UUID | str) -> dict[str, Any]:
+    def project_overview(
+        self,
+        project_id: UUID | str,
+        *,
+        overlay_project_id: UUID | str | None = None,
+    ) -> dict[str, Any]:
         rows = self._repo.list_files(str(project_id))
+        if overlay_project_id is not None:
+            overlay_rows = self._repo.list_files(str(overlay_project_id))
+            overlay_by_path = {
+                str(row.get("path") or ""): row for row in overlay_rows if row.get("path")
+            }
+            merged: list[dict[str, Any]] = list(overlay_by_path.values())
+            for row in rows:
+                path = str(row.get("path") or "")
+                if path and path not in overlay_by_path:
+                    merged.append(row)
+            rows = merged
         total = len(rows)
         lang_counts: dict[str, int] = {}
         for row in rows:
@@ -2185,6 +2360,37 @@ class QueryService:
         start_line: int | None = None,
         end_line: int | None = None,
         max_lines: int = MAX_READ_LINES,
+        overlay_project_id: UUID | str | None = None,
+    ) -> FileReadResult:
+        if overlay_project_id is not None:
+            overlay_hit = self._read_project_file_one(
+                overlay_project_id,
+                path=path,
+                symbol=symbol,
+                start_line=start_line,
+                end_line=end_line,
+                max_lines=max_lines,
+            )
+            if overlay_hit.kind != "not_found":
+                return overlay_hit
+        return self._read_project_file_one(
+            project_id,
+            path=path,
+            symbol=symbol,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+        )
+
+    def _read_project_file_one(
+        self,
+        project_id: UUID | str,
+        *,
+        path: str,
+        symbol: str | None,
+        start_line: int | None,
+        end_line: int | None,
+        max_lines: int,
     ) -> FileReadResult:
         pid = str(project_id)
         rows = self._repo.list_files(pid)
@@ -2227,6 +2433,7 @@ class QueryService:
         names: tuple[str, ...] = MANIFEST_FILENAMES,
         limit: int = 6,
         max_chars_per_file: int = 6000,
+        overlay_project_id: UUID | str | None = None,
     ) -> list[dict[str, Any]]:
         """Return manifest/config files by exact filename, most-authoritative first.
 
@@ -2235,6 +2442,25 @@ class QueryService:
         similarity contest against application code. They are addressed by
         name here instead of hoped for from ranking.
         """
+        if overlay_project_id is not None:
+            overlay = self.fetch_manifests(
+                overlay_project_id,
+                query=query,
+                names=names,
+                limit=limit,
+                max_chars_per_file=max_chars_per_file,
+            )
+            parent = self.fetch_manifests(
+                project_id,
+                query=query,
+                names=names,
+                limit=limit,
+                max_chars_per_file=max_chars_per_file,
+            )
+            overlay_paths = {str(row.get("file_path") or "") for row in overlay}
+            return overlay + [
+                row for row in parent if str(row.get("file_path") or "") not in overlay_paths
+            ]
         pid = str(project_id)
         lowered = tuple(n.lower() for n in names)
         paths = [
