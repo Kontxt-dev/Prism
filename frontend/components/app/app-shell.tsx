@@ -330,6 +330,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     {user.full_name && (
                       <p className="truncate text-[11px] text-ink-muted">{user.email}</p>
                     )}
+                    {user.team && (
+                      <p className="truncate text-[11px] text-ink-muted">
+                        {user.team.name} · {user.team.role.charAt(0).toUpperCase() + user.team.role.slice(1)}
+                      </p>
+                    )}
                   </div>
                 </div>
               )}

@@ -6,14 +6,17 @@ import { Check, RefreshCw, Trash2, X } from "lucide-react";
 import { AgentDownload } from "@/components/app/agent-download";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
+import { useAuth } from "@/components/providers/auth-provider";
 import {
   createPairingCode,
   disconnectGitHub,
   disconnectJira,
+  disconnectLinear,
   disconnectNotion,
   formatApiError,
   getGitHubAuthorizeUrl,
   getJiraAuthorizeUrl,
+  getLinearAuthorizeUrl,
   getNotionAuthorizeUrl,
   listAgentDevices,
   listConnectors,
@@ -62,6 +65,11 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
     label: "Notion",
     blurb: "Index Notion pages so GPT can answer from your docs, not just code.",
     logo: "/connectors/notion.svg",
+  },
+  linear: {
+    label: "Linear",
+    blurb: "Connect Linear so chat can cite issues from your team workspace.",
+    logo: "/logo.png",
   },
   sentry: {
     label: "Sentry",
@@ -383,6 +391,8 @@ function ExtensionDetail({
 }
 
 export default function ConnectionsPage() {
+  const { user } = useAuth();
+  const isAdmin = user?.team?.role === "owner" || user?.team?.role === "admin" || !user?.team;
   const accessToken = getStoredSession()?.accessToken ?? null;
   const [connectors, setConnectors] = useState<ConnectorStatus[]>([]);
   const [devices, setDevices] = useState<AgentDeviceDetail[]>([]);
@@ -451,7 +461,9 @@ export default function ConnectionsPage() {
     const agentTile: TileMeta & { status: typeof agentStatus } = {
       id: "agent",
       label: "Desktop Agent",
-      blurb: "Install and pair Kontxt Agent for local indexing & WIP sync.",
+      blurb: user?.team && !isAdmin
+        ? "Pair your device to enable local overlay indexing for team projects."
+        : "Install and pair Kontxt Agent for local indexing & WIP sync.",
       logo: "/logo.png",
       status: agentStatus,
     };
@@ -472,7 +484,7 @@ export default function ConnectionsPage() {
     });
 
     return { agentTile, serviceTiles };
-  }, [agentStatus, connectors]);
+  }, [agentStatus, connectors, isAdmin, user?.team]);
 
   const activeConnector = connectors.find((c) => c.provider === active);
 
@@ -543,6 +555,31 @@ export default function ConnectionsPage() {
     setBusy(true);
     try {
       await disconnectNotion(accessToken);
+      await load();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const connectLinear = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      window.location.href = await getLinearAuthorizeUrl(accessToken);
+    } catch (err) {
+      setError(formatApiError(err, "Linear connect failed"));
+      setBusy(false);
+    }
+  };
+
+  const disconnectLinearAccount = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    try {
+      await disconnectLinear(accessToken);
       await load();
     } catch (err) {
       setError(formatApiError(err, "Disconnect failed"));
@@ -696,6 +733,12 @@ export default function ConnectionsPage() {
                     />
                   ) : active === "github" && activeConnector ? (
                     <div className="space-y-4">
+                      {activeConnector.connected && !isAdmin ? (
+                        <p className="rounded-lg border border-line bg-elevated px-4 py-3 text-[13px] text-ink-soft">
+                          Connected by your team admin · Ready to use
+                        </p>
+                      ) : (
+                        <>
                       {!activeConnector.configured && (
                         <p className="text-[13px] text-ink-muted">
                           Add GitHub OAuth credentials to the backend{" "}
@@ -733,9 +776,17 @@ export default function ConnectionsPage() {
                           </Button>
                         </div>
                       )}
+                        </>
+                      )}
                     </div>
                   ) : active === "jira" && activeConnector ? (
                     <div className="space-y-4">
+                      {activeConnector.connected && !isAdmin ? (
+                        <p className="rounded-lg border border-line bg-elevated px-4 py-3 text-[13px] text-ink-soft">
+                          Connected by your team admin · Ready to use
+                        </p>
+                      ) : (
+                        <>
                       {!activeConnector.connected && activeConnector.configured && (
                         <Button
                           variant="primary"
@@ -780,9 +831,17 @@ export default function ConnectionsPage() {
                       {!activeConnector.configured && (
                         <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
                       )}
+                        </>
+                      )}
                     </div>
                   ) : active === "notion" && activeConnector ? (
                     <div className="space-y-4">
+                      {activeConnector.connected && !isAdmin ? (
+                        <p className="rounded-lg border border-line bg-elevated px-4 py-3 text-[13px] text-ink-soft">
+                          Connected by your team admin · Ready to use
+                        </p>
+                      ) : (
+                        <>
                       {!activeConnector.connected && activeConnector.configured && (
                         <Button
                           variant="primary"
@@ -816,6 +875,47 @@ export default function ConnectionsPage() {
                       )}
                       {!activeConnector.configured && (
                         <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
+                      )}
+                        </>
+                      )}
+                    </div>
+                  ) : active === "linear" && activeConnector ? (
+                    <div className="space-y-4">
+                      {activeConnector.connected && !isAdmin ? (
+                        <p className="rounded-lg border border-line bg-elevated px-4 py-3 text-[13px] text-ink-soft">
+                          Connected by your team admin · Ready to use
+                        </p>
+                      ) : (
+                        <>
+                      {!activeConnector.connected && activeConnector.configured && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => void connectLinear()}
+                          disabled={busy}
+                        >
+                          Connect Linear
+                        </Button>
+                      )}
+                      {activeConnector.connected && (
+                        <div className="flex flex-wrap gap-2">
+                          {activeConnector.login && (
+                            <span className="badge-muted">{activeConnector.login}</span>
+                          )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => void disconnectLinearAccount()}
+                            disabled={busy}
+                          >
+                            Disconnect
+                          </Button>
+                        </div>
+                      )}
+                      {!activeConnector.configured && (
+                        <p className="text-[13px] text-ink-muted">Coming soon / not configured.</p>
+                      )}
+                        </>
                       )}
                     </div>
                   ) : (active === "chatgpt" || active === "claude") && accessToken ? (

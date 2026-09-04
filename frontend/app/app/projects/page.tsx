@@ -22,6 +22,7 @@ import {
 import { EmptyState, LoadingState } from "@/components/app/app-shell";
 import { NotionContextPanel } from "@/components/app/notion-context-panel";
 import { WorkContextPanel } from "@/components/app/work-context-panel";
+import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import { GithubIcon } from "@/components/ui/github-icon";
@@ -34,6 +35,7 @@ import {
   formatApiError,
   getProjectInsights,
   getProjectStatus,
+  getOverlayStatus,
   listAgentDevices,
   listConnectors,
   listGitHubRepos,
@@ -47,6 +49,7 @@ import {
   type DiscoveredRepo,
   type GitHubRepo,
   type Project,
+  type OverlayStatus,
   type SearchHit,
   type GraphInsights,
 } from "@/lib/api";
@@ -483,6 +486,8 @@ function ProjectCard({
   onCancel,
   onDelete,
   busy,
+  isAdmin,
+  overlayStatus,
 }: {
   project: Project;
   selected: boolean;
@@ -492,6 +497,8 @@ function ProjectCard({
   onCancel: () => void;
   onDelete: () => void;
   busy: boolean;
+  isAdmin: boolean;
+  overlayStatus?: OverlayStatus | null;
 }) {
   const mode = modeLabel(project);
   const statusLabel = STATUS_LABELS[project.index_status] ?? project.index_status;
@@ -534,8 +541,14 @@ function ProjectCard({
               {project.index_status === "ready_semantic" && (
                 <Check className="mr-1 h-2.5 w-2.5" />
               )}
-              {statusLabel}
+              Parent: {statusLabel}
             </span>
+            {overlayStatus && (
+              <span className="badge-muted">
+                Your overlay: {overlayStatus.file_count ?? overlayStatus.ahead_count} files ·{" "}
+                {overlayStatus.status}
+              </span>
+            )}
           </div>
         </div>
 
@@ -587,7 +600,7 @@ function ProjectCard({
         )}
       </button>
 
-      {selected && (
+      {selected && isAdmin && (
         <div className="flex items-center gap-2 border-t border-line px-4 py-3">
           {indexing && (
             <Button variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
@@ -615,6 +628,14 @@ function ProjectCard({
             <Trash2 className="h-3.5 w-3.5" />
             Remove
           </Button>
+        </div>
+      )}
+      {selected && !isAdmin && !overlayStatus && (
+        <div className="border-t border-line px-4 py-3 text-[12.5px] text-ink-muted">
+          Pair your agent to index local changes.{" "}
+          <Link href="/app/connections" className="font-medium text-brand hover:underline">
+            Open connections
+          </Link>
         </div>
       )}
     </div>
@@ -762,6 +783,8 @@ export default function ProjectsPage() {
 
 function ProjectsPageInner() {
   const searchParams = useSearchParams();
+  const { user } = useAuth();
+  const isAdmin = user?.team?.role === "owner" || user?.team?.role === "admin" || !user?.team;
   const accessToken = getStoredSession()?.accessToken ?? null;
   const [projects, setProjects] = useState<Project[]>([]);
   const [devices, setDevices] = useState<AgentDeviceDetail[]>([]);
@@ -786,6 +809,7 @@ function ProjectsPageInner() {
   const [showGitHubSuccess, setShowGitHubSuccess] = useState(false);
   const [repoFilter, setRepoFilter] = useState("");
   const [hideIndexed, setHideIndexed] = useState(true);
+  const [overlayByProject, setOverlayByProject] = useState<Record<string, OverlayStatus | null>>({});
 
   const loadAll = useCallback(async () => {
     if (!accessToken) return;
@@ -799,11 +823,18 @@ function ProjectsPageInner() {
       ]);
       setProjects(projectData);
       setDevices(deviceData);
+      const overlays = await Promise.all(
+        projectData.map(async (project) => {
+          const status = await getOverlayStatus(accessToken, project.id).catch(() => null);
+          return [project.id, status] as const;
+        }),
+      );
+      setOverlayByProject(Object.fromEntries(overlays));
       
       const ghConnected = connectorData.some(c => c.provider === "github" && c.connected);
       setGitHubConnected(ghConnected);
       
-      if (ghConnected) {
+      if (ghConnected && isAdmin) {
         setGithubLoading(true);
         setGithubError(null);
         setGithubPage(1);
@@ -841,7 +872,7 @@ function ProjectsPageInner() {
     } finally {
       setLoading(false);
     }
-  }, [accessToken, selectedDeviceId, selectedId]);
+  }, [accessToken, selectedDeviceId, selectedId, isAdmin]);
 
   useEffect(() => {
     void loadAll();
@@ -918,6 +949,11 @@ function ProjectsPageInner() {
             ),
           )
           .catch(() => undefined);
+        void getOverlayStatus(accessToken, selectedId)
+          .then((status) =>
+            setOverlayByProject((prev) => ({ ...prev, [selectedId]: status })),
+          )
+          .catch(() => undefined);
       }
     }, 5000);
     return () => clearInterval(interval);
@@ -932,8 +968,11 @@ function ProjectsPageInner() {
         device_id: selectedDeviceId,
         name: repo.name,
         host_root_path: repo.path,
+        ...(repo.remote_url ? { remote_url: repo.remote_url } : {}),
       });
-      setProjects((prev) => [project, ...prev]);
+      setProjects((prev) =>
+        prev.some((row) => row.id === project.id) ? prev : [project, ...prev],
+      );
       setSelectedId(project.id);
     } catch (err) {
       setError(formatApiError(err, "Failed to start indexing"));
@@ -954,7 +993,9 @@ function ProjectsPageInner() {
         // Link selected local agent at create time so index_mode becomes hybrid.
         ...(selectedDeviceId ? { device_id: selectedDeviceId } : {}),
       });
-      setProjects((prev) => [project, ...prev]);
+      setProjects((prev) =>
+        prev.some((row) => row.id === project.id) ? prev : [project, ...prev],
+      );
       setSelectedId(project.id);
     } catch (err) {
       setError(formatApiError(err, "Failed to start indexing"));
@@ -1374,17 +1415,34 @@ function ProjectsPageInner() {
                   <GithubIcon className="h-5 w-5 text-ink-muted" />
                 </div>
                 <h3 className="mt-4 font-display text-base font-semibold text-ink">
-                  GitHub not connected
+                  {isAdmin ? "GitHub not connected" : "Team GitHub is not connected"}
                 </h3>
                 <p className="mt-2 text-sm text-ink-muted">
-                  Connect your GitHub account to browse and index repositories.
+                  {isAdmin
+                    ? "Connect your GitHub account to browse and index repositories."
+                    : "Ask a team admin to connect GitHub and index the shared repository."}
                 </p>
-                <Link href="/app/connections">
-                  <Button variant="primary" size="sm" className="mt-4">
-                    <ArrowRight className="h-3.5 w-3.5" />
-                    Connect GitHub
-                  </Button>
-                </Link>
+                {isAdmin && (
+                  <Link href="/app/connections">
+                    <Button variant="primary" size="sm" className="mt-4">
+                      <ArrowRight className="h-3.5 w-3.5" />
+                      Connect GitHub
+                    </Button>
+                  </Link>
+                )}
+              </div>
+            ) : !isAdmin ? (
+              <div className="card-elevated p-6 text-center">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl border border-line bg-canvas">
+                  <GithubIcon className="h-5 w-5 text-ink-muted" />
+                </div>
+                <h3 className="mt-4 font-display text-base font-semibold text-ink">
+                  Team GitHub is connected
+                </h3>
+                <p className="mt-2 text-sm text-ink-muted">
+                  A team admin indexes shared repositories. Pair your agent under Local to overlay
+                  your working copy.
+                </p>
               </div>
             ) : (
               <div>
@@ -1494,6 +1552,8 @@ function ProjectsPageInner() {
                 onCancel={() => void handleCancel(project.id)}
                 onDelete={() => void handleDelete(project.id)}
                 busy={busy}
+                isAdmin={isAdmin}
+                overlayStatus={overlayByProject[project.id] ?? null}
               />
             ))}
           </div>

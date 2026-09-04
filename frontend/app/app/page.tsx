@@ -149,6 +149,8 @@ export default function DashboardPage() {
   }, [accessToken]);
 
   const firstName = user?.full_name?.split(" ")[0] ?? null;
+  const isAdminOrOwner = user?.team?.role === "owner" || user?.team?.role === "admin";
+  const teamHasReadyProject = projects.some((p) => p.index_status === "ready_semantic");
   const onlineDevices = devices.filter((d) => d.is_online);
   const agentOnline = onlineDevices.length > 0;
   const github = connectors.find((c) => c.provider === "github");
@@ -169,15 +171,24 @@ export default function DashboardPage() {
 
   const requiredSteps: SetupStep[] = useMemo(
     () => [
-      {
-        id: "source",
-        title: "Connect a code source",
-        blurb:
-          "Pair the Desktop Agent for local folders, connect GitHub for remotes, or both — Kontxt needs at least one way to reach your code.",
-        done: codeSourceReady,
-        href: "/app/connections",
-        cta: codeSourceReady ? "Manage sources" : "Connect source",
-      },
+      !isAdminOrOwner && teamHasReadyProject
+        ? {
+            id: "source",
+            title: "Team code index ready",
+            blurb: "Your team already indexed the shared repository. Pair the Desktop Agent if you want chat to include your local changes.",
+            done: true,
+            href: "/app/projects",
+            cta: "View projects",
+          }
+        : {
+            id: "source",
+            title: "Connect a code source",
+            blurb:
+              "Pair the Desktop Agent for local folders, connect GitHub for remotes, or both — Kontxt needs at least one way to reach your code.",
+            done: codeSourceReady,
+            href: "/app/connections",
+            cta: codeSourceReady ? "Manage sources" : "Connect source",
+          },
       {
         id: "index",
         title: "Index a project",
@@ -187,7 +198,7 @@ export default function DashboardPage() {
         cta: codeReady ? "View projects" : "Index a repo",
       },
     ],
-    [codeSourceReady, codeReady],
+    [codeSourceReady, codeReady, isAdminOrOwner, teamHasReadyProject],
   );
 
   const requiredDone = requiredSteps.filter((s) => s.done).length;
