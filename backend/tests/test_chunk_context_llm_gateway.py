@@ -6,7 +6,6 @@ import json
 from unittest.mock import patch
 
 import pytest
-
 from app.infrastructure.llm_gateway import (
     LLMGateway,
     LlmResult,
@@ -72,8 +71,9 @@ def test_flags_an_empty_reply():
 @pytest.fixture
 def gateway():
     gw = LLMGateway()
-    with patch.object(
-        LLMGateway, "_contextual_enrichment_config", return_value=("gemini-2.5-flash", "k")
+    with (
+        patch.object(LLMGateway, "_contextual_enrichment_model", return_value="gemini-2.5-flash"),
+        patch("app.infrastructure.llm_gateway._get_client", return_value=object()),
     ):
         yield gw
 

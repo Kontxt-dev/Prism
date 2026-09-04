@@ -590,13 +590,12 @@ _SEARCH_TOOL = {
                 "about_project_setup": {
                     "type": "boolean",
                     "description": (
-                        "true if the user's question is about the project's own identity or "
-                        "setup — its tech stack, dependencies, how to build/install/run/test it "
-                        "— rather than about how its code behaves. Judge the user's actual "
-                        "question, not just this search query (which you may have rephrased "
-                        "into keywords). Example true: 'what are the dependencies', 'how do I "
-                        "run the tests'. Example false: 'how does TestClient handle concurrency' "
-                        "— mentions 'tests' but asks about code behavior, not project setup."
+                        "true if the user is asking about the project itself as a whole — what "
+                        "it is, what it's for, its tech stack, its dependencies, or how to "
+                        "build/install/run/test it — rather than asking how a specific piece of "
+                        "its code behaves or is implemented. Judge the user's actual underlying "
+                        "question, not just this search query, since the query may have been "
+                        "rephrased into keywords that lose that distinction."
                     ),
                 },
             },
@@ -1191,7 +1190,10 @@ class ChatService:
         if not gateway.is_configured():
             yield {"type": "start-step"}
             yield {"type": "text-start", "id": message_id}
-            fallback = "No LLM is configured on the server (llm_model / llm_api_key)."
+            fallback = (
+                "No LLM is configured on the server "
+                "(llm_model / llm_service_account_file / llm_gcp_project)."
+            )
             full_text_parts.append(fallback)
             yield {"type": "text-delta", "id": message_id, "delta": fallback}
             yield {"type": "text-end", "id": message_id}
@@ -1585,8 +1587,7 @@ class ChatService:
                                         db_session=self._db,
                                         limit=_TOOL_SEARCH_LIMIT,
                                         self_correct=True,
-                                        repo_meta_hint=user_text,
-                                        repo_meta_override=about_project_setup,
+                                        about_project_setup=bool(about_project_setup),
                                     )
                                     round_context = assembled.to_retrieved_context()
                                     round_context["project_name"] = project.name
@@ -2197,7 +2198,10 @@ class ChatService:
         if not gateway.is_configured():
             yield {"type": "start-step"}
             yield {"type": "text-start", "id": message_id}
-            fallback = "No LLM is configured on the server (llm_model / llm_api_key)."
+            fallback = (
+                "No LLM is configured on the server "
+                "(llm_model / llm_service_account_file / llm_gcp_project)."
+            )
             full_text_parts.append(fallback)
             yield {"type": "text-delta", "id": message_id, "delta": fallback}
             yield {"type": "text-end", "id": message_id}
@@ -2284,6 +2288,9 @@ class ChatService:
                             search_query = _merge_user_constraints_into_query(
                                 draft_text, search_query
                             )
+                            about_project_setup = args.get("about_project_setup")
+                            if not isinstance(about_project_setup, bool):
+                                about_project_setup = False
                             yield {
                                 "type": "tool-input-available",
                                 "toolCallId": call_id,
@@ -2317,7 +2324,7 @@ class ChatService:
                                         db_session=self._db,
                                         limit=_TOOL_SEARCH_LIMIT,
                                         self_correct=True,
-                                        repo_meta_hint=draft_text,
+                                        about_project_setup=about_project_setup,
                                     )
                                     round_context = assembled.to_retrieved_context()
                                     round_context["project_name"] = project.name

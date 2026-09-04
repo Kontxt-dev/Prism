@@ -106,6 +106,7 @@ services:
       - intelligence_data:/data
       - github_clones:/data/github-clones
       - ./releases/agent:/data/agent-releases:ro
+      - ./credentials:/app/credentials:ro
       - .:/workspace:ro
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)\""]
@@ -150,6 +151,7 @@ services:
       - ./backend/alembic:/app/alembic
       - intelligence_data:/data
       - github_clones:/data/github-clones
+      - ./credentials:/app/credentials:ro
       - .:/workspace:ro
     depends_on:
       postgres:
@@ -182,6 +184,7 @@ services:
       - ./backend/alembic:/app/alembic
       - intelligence_data:/data
       - github_clones:/data/github-clones
+      - ./credentials:/app/credentials:ro
       - .:/workspace:ro
     depends_on:
       postgres:

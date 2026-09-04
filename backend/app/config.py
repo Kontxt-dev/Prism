@@ -117,9 +117,10 @@ class Settings(BaseSettings):
     force_contextual_reenrich: bool = False
     enrichment_legacy_sequential_enabled: bool = False
 
-    llm_api_key: str | None = None
+    llm_service_account_file: str | None = None
+    llm_gcp_project: str | None = None
+    llm_gcp_location: str = "us-central1"
     llm_model: str = "gemini-2.5-flash"
-    llm_api_base_url: str = "https://aiplatform.googleapis.com/v1/publishers/google/models"
     llm_max_rpm: int = 60
     llm_max_concurrent: int = 6
     llm_retry_max: int = 3
@@ -129,7 +130,6 @@ class Settings(BaseSettings):
     llm_tool_max_tokens: int = 1024
     llm_answer_max_tokens: int = 8192
 
-    retrieval_llm_api_key: str | None = None
     retrieval_llm_model: str | None = None
 
     # Indexing queue configuration
