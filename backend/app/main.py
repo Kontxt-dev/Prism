@@ -18,6 +18,7 @@ from app.config import settings
 from app.core.exceptions import DomainError
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_db, init_db
+from app.index.enrichment_queue import start_enrichment_worker, stop_enrichment_worker
 from app.infrastructure.qdrant_client import (
     close_chat_memory_vector_store,
     close_connector_vector_store,
@@ -27,9 +28,11 @@ from app.infrastructure.qdrant_client import (
     init_vector_store,
 )
 from app.infrastructure.redis_client import close_redis, init_redis
-from app.index.enrichment_queue import start_enrichment_worker, stop_enrichment_worker
 from app.intelligence.dependencies import init_intelligence_store
-from app.services.rate_limit_service import init_rate_limit_service, refresh_rate_limit_policies
+from app.services.rate_limit_service import (
+    init_rate_limit_service,
+    refresh_rate_limit_policies,
+)
 from app.services.session_service import init_session_service
 
 logger = get_logger(__name__)
