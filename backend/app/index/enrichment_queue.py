@@ -698,6 +698,11 @@ async def _project_root_path(project_id: UUID) -> str | None:
         project = await repo.get_by_id(project_id)
         if project is None:
             return None
+        if getattr(project, "is_overlay", False):
+            # Overlay content lives in SQLite from the agent batch. The overlay
+            # row's root_path may point at the parent GitHub clone, which would
+            # enrich committed files instead of local WIP.
+            return None
         return str(project.host_root_path or project.root_path or "") or None
 
 

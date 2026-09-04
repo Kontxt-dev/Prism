@@ -160,6 +160,8 @@ def should_mirror_agent_batch(project: Any, *, used_server_root_scan: bool) -> b
     """Mirror when content came from agent upload, not a server-side clone scan."""
     if used_server_root_scan:
         return False
+    if getattr(project, "is_overlay", False):
+        return False
     from app.core.enums import ProjectSource
 
     if getattr(project, "source", None) != ProjectSource.AGENT.value:

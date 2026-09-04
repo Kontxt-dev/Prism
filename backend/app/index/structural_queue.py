@@ -135,6 +135,8 @@ async def _finalize_agent_mirror_if_ready(project_id: UUID) -> None:
         project = await repo.get_by_id(project_id)
         if project is None or project.source != ProjectSource.AGENT.value:
             return
+        if getattr(project, "is_overlay", False):
+            return
         await asyncio.to_thread(
             finalize_agent_mirror,
             user_id=str(project.user_id),
