@@ -67,7 +67,7 @@ def get_user_service(
     return UserService(user_repository)
 
 
-async def get_current_user(
+async def get_current_user_allow_pw_change(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
     user_service: UserService = Depends(get_user_service),
@@ -104,3 +104,32 @@ async def get_current_user(
     bind_context(user_id=str(user.id))
 
     return user
+
+
+async def get_current_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    user_service: UserService = Depends(get_user_service),
+    session_service: SessionService = Depends(get_session_service),
+) -> User:
+    user = await get_current_user_allow_pw_change(
+        request, credentials, user_service, session_service
+    )
+    if user.must_change_password:
+        path = request.url.path.rstrip("/")
+        allowed = {
+            "/api/v1/auth/change-password",
+            "/api/v1/auth/logout",
+            "/api/v1/auth/session",
+            "/api/v1/users/me",
+        }
+        if path not in allowed:
+            raise ForbiddenError("Password change required")
+    return user
+
+
+async def require_org_admin(
+    current_user: User = Depends(get_current_user),
+    user_service: UserService = Depends(get_user_service),
+):
+    return await user_service.require_team_admin(current_user.id)
