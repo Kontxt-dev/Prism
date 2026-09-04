@@ -16,6 +16,8 @@ from app.db.models.organization import (
 )
 from app.db.models.project import Project
 from app.db.models.project_binding import ProjectBinding
+from app.db.models.project_device_link import ProjectDeviceLink
+from app.db.models.project_overlay import ProjectOverlay
 from app.db.models.sync_job import SyncJob
 from app.db.models.user import User
 from app.db.models.work_entity import WorkEntity
@@ -37,6 +39,8 @@ __all__ = [
     "OrganizationMembership",
     "Project",
     "ProjectBinding",
+    "ProjectDeviceLink",
+    "ProjectOverlay",
     "RepositoryGrant",
     "SyncJob",
     "User",

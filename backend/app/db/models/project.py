@@ -59,3 +59,10 @@ class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     remote_head_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     local_ahead_count: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    is_overlay: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
