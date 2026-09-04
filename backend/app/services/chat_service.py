@@ -1032,9 +1032,7 @@ class ChatService:
     ) -> ChatConversation:
         if mode not in ("chat", "enhance"):
             raise ValidationError("mode must be 'chat' or 'enhance'")
-        project = await self._projects.get_by_id_for_user(project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(project_id))
+        await self._require_project(user_id, project_id)
         return await self._conversations.add(
             ChatConversation(user_id=user_id, project_id=project_id, mode=mode)
         )
@@ -1069,6 +1067,27 @@ class ChatService:
             raise NotFoundError("ChatConversation", str(conversation_id))
         return conversation
 
+    async def _require_project(self, user_id: UUID, project_id: UUID):
+        from app.core.access import require_project_access
+
+        project = await self._projects.get_by_id(project_id)
+        if project is None:
+            raise NotFoundError("Project", str(project_id))
+        await require_project_access(user_id, project, self._projects.session)
+        return project
+
+    async def _active_overlay_id(self, user_id: UUID, parent_project_id: UUID):
+        if self._db is None:
+            return None
+        from app.repositories.project_overlays_repository import ProjectOverlaysRepository
+
+        ov = await ProjectOverlaysRepository(self._db).get_for_user(
+            user_id, parent_project_id
+        )
+        if ov is not None and ov.status not in ("idle", "failed"):
+            return ov.overlay_project_id
+        return None
+
     async def _persist_assistant_turn(
         self, conversation: ChatConversation, text: str, context_data: dict[str, Any]
     ) -> None:
@@ -1098,9 +1117,8 @@ class ChatService:
         self, user_id: UUID, conversation_id: UUID, user_text: str
     ) -> AsyncIterator[dict[str, Any]]:
         conversation = await self._require_conversation(user_id, conversation_id)
-        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(conversation.project_id))
+        project = await self._require_project(user_id, conversation.project_id)
+        overlay_pid = await self._active_overlay_id(user_id, project.id)
 
         prior = await self._messages.list_for_conversation(conversation_id)
 
@@ -1124,7 +1142,9 @@ class ChatService:
             tools.extend([_GET_WORK_TOOL, _SEARCH_WORK_TOOL, _INSPECT_CONTEXT_TOOL])
         
         try:
-            overview = self._assembler.project_overview(project.id)
+            overview = self._assembler.project_overview(
+                project.id, overlay_project_id=overlay_pid
+            )
         except Exception as exc:
             logger.warning("chat.project_overview_failed", error=str(exc))
             overview = {"total_files": 0}
@@ -1588,6 +1608,7 @@ class ChatService:
                                         limit=_TOOL_SEARCH_LIMIT,
                                         self_correct=True,
                                         about_project_setup=bool(about_project_setup),
+                                        overlay_project_id=overlay_pid,
                                     )
                                     round_context = assembled.to_retrieved_context()
                                     round_context["project_name"] = project.name
@@ -1687,7 +1708,10 @@ class ChatService:
                             else:
                                 try:
                                     listing = self._assembler.list_files(
-                                        project.id, path=list_path, pattern=list_pattern
+                                        project.id,
+                                        path=list_path,
+                                        pattern=list_pattern,
+                                        overlay_project_id=overlay_pid,
                                     )
                                     tool_result = listing.render()
                                     listing_output = listing_summary(listing)
@@ -1785,6 +1809,7 @@ class ChatService:
                                             symbol=read_symbol,
                                             start_line=read_start,
                                             end_line=read_end,
+                                            overlay_project_id=overlay_pid,
                                         )
                                         tool_result = read_result.render()
                                         read_output = read_summary(read_result)
@@ -2163,9 +2188,8 @@ class ChatService:
         conversation = await self._require_conversation(user_id, conversation_id)
         if conversation.mode != "enhance":
             raise ValidationError("Canvas generation is only available for 'enhance' conversations")
-        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(conversation.project_id))
+        project = await self._require_project(user_id, conversation.project_id)
+        overlay_pid = await self._active_overlay_id(user_id, project.id)
 
         pins, cleaned_draft = extract_pins(draft_text)
         if pins:
@@ -2211,7 +2235,9 @@ class ChatService:
             try:
                 tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL]
                 try:
-                    overview = self._assembler.project_overview(project.id)
+                    overview = self._assembler.project_overview(
+                project.id, overlay_project_id=overlay_pid
+            )
                 except Exception as exc:
                     logger.warning("chat.project_overview_failed", error=str(exc))
                     overview = {"total_files": 0}
@@ -2325,6 +2351,7 @@ class ChatService:
                                         limit=_TOOL_SEARCH_LIMIT,
                                         self_correct=True,
                                         about_project_setup=about_project_setup,
+                                        overlay_project_id=overlay_pid,
                                     )
                                     round_context = assembled.to_retrieved_context()
                                     round_context["project_name"] = project.name
@@ -2417,7 +2444,10 @@ class ChatService:
                             else:
                                 try:
                                     listing = self._assembler.list_files(
-                                        project.id, path=list_path, pattern=list_pattern
+                                        project.id,
+                                        path=list_path,
+                                        pattern=list_pattern,
+                                        overlay_project_id=overlay_pid,
                                     )
                                     tool_result = listing.render()
                                     listing_output = listing_summary(listing)
@@ -2514,6 +2544,7 @@ class ChatService:
                                             symbol=read_symbol,
                                             start_line=read_start,
                                             end_line=read_end,
+                                            overlay_project_id=overlay_pid,
                                         )
                                         tool_result = read_result.render()
                                         cited = _absorb_read_evidence(

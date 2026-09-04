@@ -170,13 +170,18 @@ class ContextAssembler:
         *,
         path: str | None = None,
         pattern: str | None = None,
+        overlay_project_id: UUID | None = None,
     ) -> ListingResult:
         """Structural lookup over the file index — no retrieval, no ranking."""
-        return self._query.list_project_files(project_id, path=path, pattern=pattern)
+        return self._query.list_project_files(
+            project_id, path=path, pattern=pattern, overlay_project_id=overlay_project_id
+        )
 
-    def project_overview(self, project_id: UUID) -> dict[str, Any]:
+    def project_overview(
+        self, project_id: UUID, *, overlay_project_id: UUID | None = None
+    ) -> dict[str, Any]:
         """Cheap project shape summary for the chat system prompt."""
-        return self._query.project_overview(project_id)
+        return self._query.project_overview(project_id, overlay_project_id=overlay_project_id)
 
     def read_file(
         self,
@@ -186,6 +191,7 @@ class ContextAssembler:
         symbol: str | None = None,
         start_line: int | None = None,
         end_line: int | None = None,
+        overlay_project_id: UUID | None = None,
     ) -> FileReadResult:
         """Direct file read from the index — no retrieval, no ranking."""
         return self._query.read_project_file(
@@ -194,6 +200,7 @@ class ContextAssembler:
             symbol=symbol,
             start_line=start_line,
             end_line=end_line,
+            overlay_project_id=overlay_project_id,
         )
 
     async def assemble(
@@ -208,8 +215,21 @@ class ContextAssembler:
         db_session: Any | None = None,
         self_correct: bool = True,
         about_project_setup: bool = False,
+        overlay_project_id: UUID | None = None,
     ) -> AssembledContext:
         started = time.perf_counter()
+        _overlay_pid = overlay_project_id
+        if _overlay_pid is None and user_id and db_session is not None:
+            try:
+                from app.repositories.project_overlays_repository import ProjectOverlaysRepository
+
+                ov = await ProjectOverlaysRepository(db_session).get_for_user(
+                    user_id, project_id
+                )
+                if ov is not None and ov.status not in ("idle", "failed"):
+                    _overlay_pid = ov.overlay_project_id
+            except Exception as exc:
+                logger.warning("assembler.overlay_lookup_failed", error=str(exc))
 
         # If the query references a work item (ticket key, or looks like a
         # work-related question), resolve it *before* building the search
@@ -278,6 +298,11 @@ class ContextAssembler:
         reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
         obligation_hits: list[dict[str, Any]] = []
 
+        async def _overlay_search(pid, q, **kw):
+            if _overlay_pid is not None:
+                kw.setdefault("overlay_project_id", _overlay_pid)
+            return await self._query.search(pid, q, **kw)
+
         if getattr(settings, "retrieval_orchestrator_enabled", True):
             from app.intelligence.retrieval_orchestrator import (
                 RetrievalBudget,
@@ -294,9 +319,14 @@ class ContextAssembler:
 
                 rows: list[dict] = []
                 try:
-                    neighbor_map = self._query._repo.list_neighbor_symbols(  # noqa: SLF001
-                        str(pid), seed_ids, limit_per=4
-                    )
+                    if _overlay_pid is not None:
+                        neighbor_map = self._query._repo.list_neighbor_symbols_union(  # noqa: SLF001
+                            [str(pid), str(_overlay_pid)], seed_ids, limit_per=4
+                        )
+                    else:
+                        neighbor_map = self._query._repo.list_neighbor_symbols(  # noqa: SLF001
+                            str(pid), seed_ids, limit_per=4
+                        )
                     seed_rows = [{"symbol_id": sid} for sid in seed_ids]
                     rows.extend(
                         expand_graph_neighbors(seed_rows, neighbor_map=neighbor_map or {})
@@ -324,7 +354,7 @@ class ContextAssembler:
             from app.infrastructure.llm_gateway import get_llm_gateway
 
             orch = RetrievalOrchestrator(
-                search_fn=self._query.search,
+                search_fn=_overlay_search if _overlay_pid is not None else self._query.search,
                 voyage_rerank=voyage_rerank_fn,
                 gateway=get_llm_gateway(),
                 neighbor_fn=_obligation_neighbors,
@@ -398,7 +428,11 @@ class ContextAssembler:
             trace["obligation_intent"] = getattr(orch_plan, "intent", "impl")
         else:
             raw_hits = await self._query.search(
-                project_id, search_query, limit=max(limit, 12), mode="hybrid"
+                project_id,
+                search_query,
+                limit=max(limit, 12),
+                mode="hybrid",
+                overlay_project_id=_overlay_pid,
             )
             # Per-obligation retrieval: coverage-first (1 term/obligation), then deepen.
             if settings.retrieval_obligation_loop_enabled and obl_plan.obligations:
@@ -412,7 +446,11 @@ class ContextAssembler:
                     if time.perf_counter() - started > (settings.retrieval_llm_budget_ms / 1000.0) * 0.55:
                         break
                     more = await self._query.search(
-                        project_id, oq, limit=max(8, limit // 2), mode="hybrid"
+                        project_id,
+                        oq,
+                        limit=max(8, limit // 2),
+                        mode="hybrid",
+                        overlay_project_id=_overlay_pid,
                     )
                     for hit in more:
                         channels = set(hit.get("match_channels") or [])
@@ -432,7 +470,9 @@ class ContextAssembler:
 
         if about_project_setup:
             try:
-                manifests = self._query.fetch_manifests(project_id, query=query, limit=6)
+                manifests = self._query.fetch_manifests(
+                    project_id, query=query, limit=6, overlay_project_id=_overlay_pid
+                )
             except Exception as exc:
                 logger.warning("assembler.manifest_fetch_failed", error=str(exc))
                 manifests = []
@@ -485,6 +525,7 @@ class ContextAssembler:
                 plan=plan,
                 limit=limit,
                 reserve=reserve,
+                overlay_project_id=_overlay_pid,
             )
 
         confidence, conf_warnings = score_pack_confidence(
@@ -532,7 +573,11 @@ class ContextAssembler:
                 if time.perf_counter() >= deadline:
                     break
                 more = await self._query.search(
-                    project_id, expansion, limit=max(limit, 12), mode="hybrid"
+                    project_id,
+                    expansion,
+                    limit=max(limit, 12),
+                    mode="hybrid",
+                    overlay_project_id=_overlay_pid,
                 )
                 secondary.extend(more)
 
@@ -626,7 +671,11 @@ class ContextAssembler:
             )
             if retry_q.lower() != search_query.lower():
                 retry_hits = await self._query.search(
-                    project_id, retry_q, limit=max(limit, 12), mode="hybrid"
+                    project_id,
+                    retry_q,
+                    limit=max(limit, 12),
+                    mode="hybrid",
+                    overlay_project_id=_overlay_pid,
                 )
                 if retry_hits:
                     merged = merge_iterative_hits(
@@ -945,6 +994,7 @@ class ContextAssembler:
         plan: Any,
         limit: int,
         reserve: int,
+        overlay_project_id: UUID | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
         """Supplement retrieval for "build something new" queries with
         project conventions/docs and shared utilities/types.
@@ -956,6 +1006,7 @@ class ContextAssembler:
                 f"CLAUDE.md README docs conventions {search_query}",
                 limit=6,
                 mode="lexical",
+                overlay_project_id=overlay_project_id,
             )
             for hit in docs_hits:
                 if not self._looks_like_doc(hit.get("file_path") or ""):
@@ -974,6 +1025,7 @@ class ContextAssembler:
                 f"{search_query} types schema base shared common utils",
                 limit=8,
                 mode="hybrid",
+                overlay_project_id=overlay_project_id,
             )
             for hit in shared_hits:
                 hit = dict(hit)
