@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.routes import agent_releases, auth, chat, connectors, context_brain, evaluation, extension, gpt, health, intelligence, mcp, ops, work
+from app.api.routes import agent_releases, auth, chat, connectors, context_brain, evaluation, extension, gpt, health, intelligence, mcp, ops, teams, work
 from app.config import settings
 
 api_router = APIRouter(prefix="/api/v1")
@@ -8,6 +8,7 @@ api_router.include_router(health.router)
 api_router.include_router(agent_releases.router)
 api_router.include_router(auth.router)
 api_router.include_router(auth.users_router)
+api_router.include_router(teams.router)
 api_router.include_router(connectors.router)
 api_router.include_router(intelligence.router)
 api_router.include_router(intelligence.agent_router)
