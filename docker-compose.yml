@@ -131,7 +131,7 @@ services:
       dockerfile: Dockerfile
       target: production
     restart: unless-stopped
-    # Scale for parallel context + embed: docker compose up -d --scale index-worker=2
+    # Scale for parallel context + embed: docker compose up -d --scale index-worker=3
     deploy:
       replicas: 1
     env_file:
@@ -145,7 +145,6 @@ services:
       WORKSPACE_MOUNT_PATH: /workspace
       GITHUB_CLONE_ROOT: /data/github-clones
       RUN_ENRICHMENT_WORKER: "true"
-      ENRICH_WORKER_CONCURRENCY: ${ENRICH_WORKER_CONCURRENCY:-4}
     volumes:
       - ./backend/app:/app/app
       - ./backend/alembic:/app/alembic

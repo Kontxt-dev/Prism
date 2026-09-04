@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
-
 from uuid import uuid4
 
 import pytest
@@ -242,3 +241,77 @@ async def test_incremental_reenrich_skips_ready_context(monkeypatch):
     intel.reset_chunk_contexts_for_reenrich.assert_not_called()
     mock_schedule.assert_awaited_once()
     assert result == 0
+
+
+@pytest.mark.asyncio
+async def test_enqueue_chunk_context_files_batches_by_file_batch(monkeypatch):
+    from app.index.enrichment_queue import enqueue_chunk_context_files
+
+    project_id = uuid4()
+    monkeypatch.setattr(settings, "contextual_enrichment_file_batch", 4)
+
+    intel = MagicMock()
+    paths = [f"src/f{i}.py" for i in range(5)]
+    intel.list_chunk_context_file_paths.return_value = paths
+
+    mock_redis = AsyncMock()
+    mock_redis.sadd = AsyncMock(return_value=1)
+    mock_redis.expire = AsyncMock()
+    xadd_payloads: list[dict] = []
+
+    async def capture_xadd(_queue, payload):
+        xadd_payloads.append(json.loads(payload["payload"]))
+
+    mock_redis.xadd = AsyncMock(side_effect=capture_xadd)
+
+    with (
+        patch("app.index.enrichment_queue.get_redis", return_value=mock_redis),
+        patch("app.index.enrichment_queue.get_intelligence_repository", return_value=intel),
+        patch("app.index.enrichment_queue._ensure_group", new=AsyncMock()),
+    ):
+        count = await enqueue_chunk_context_files(project_id)
+
+    assert count == 5
+    assert len(xadd_payloads) == 2
+    assert len(xadd_payloads[0]["file_paths"]) == 4
+    assert len(xadd_payloads[1]["file_paths"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_context_batch_job_accepts_legacy_single_file_path(monkeypatch):
+    from app.index.enrichment_queue import _process_chunk_context_batch_job
+
+    project_id = uuid4()
+    monkeypatch.setattr(settings, "contextual_enrichment_enabled", True)
+
+    intel = MagicMock()
+    intel.list_chunks_for_file_path.return_value = [
+        {
+            "chunk_id": "c1",
+            "context_status": "ready",
+            "vector_status": "pending",
+        }
+    ]
+
+    mock_redis = AsyncMock()
+    mock_redis.srem = AsyncMock()
+    mock_ingest = MagicMock()
+    mock_ingest.apply_chunk_contexts_batch = AsyncMock(return_value=1)
+
+    with (
+        patch("app.index.enrichment_queue.get_intelligence_repository", return_value=intel),
+        patch("app.index.enrichment_queue.get_redis", return_value=mock_redis),
+        patch("app.index.enrichment_queue.IngestService", return_value=mock_ingest),
+        patch("app.index.enrichment_queue._project_root_path", new=AsyncMock(return_value="/root")),
+        patch("app.index.enrichment_queue._acquire_file_lock", new=AsyncMock(return_value="tok")),
+        patch("app.index.enrichment_queue._release_file_lock", new=AsyncMock()),
+        patch("app.index.enrichment_queue.enqueue_chunk_embeddings", new=AsyncMock()),
+        patch("app.index.enrichment_queue.update_enrichment_progress", new=AsyncMock()),
+    ):
+        await _process_chunk_context_batch_job(
+            {"project_id": str(project_id), "file_path": "svc.py", "retry_count": 0}
+        )
+
+    mock_ingest.apply_chunk_contexts_batch.assert_awaited_once()
+    assert mock_ingest.apply_chunk_contexts_batch.await_args.kwargs["file_paths"] == ["svc.py"]
+
