@@ -1,7 +1,9 @@
 from uuid import UUID
 
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.models.organization import OrganizationMembership
 from app.db.models.project import Project
 from app.repositories.base import UserScopedRepository
 
@@ -36,6 +38,25 @@ class ProjectRepository(UserScopedRepository[Project]):
         stmt = select(Project).where(
             Project.user_id == user_id,
             func.lower(Project.github_repo_full_name) == needle,
+            Project.is_overlay.is_(False),
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def find_github_project_in_org(
+        self, org_id: UUID, repo_full_name: str
+    ) -> Project | None:
+        needle = repo_full_name.strip().lower()
+        if not needle:
+            return None
+        stmt = (
+            select(Project)
+            .where(
+                Project.organization_id == org_id,
+                func.lower(Project.github_repo_full_name) == needle,
+                Project.is_overlay.is_(False),
+            )
+            .limit(1)
         )
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
@@ -55,6 +76,7 @@ class ProjectRepository(UserScopedRepository[Project]):
         stmt = select(Project).where(
             Project.user_id == user_id,
             func.lower(Project.github_repo_full_name) == normalized,
+            Project.is_overlay.is_(False),
         )
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
@@ -122,15 +144,70 @@ class ProjectRepository(UserScopedRepository[Project]):
         return list(result.scalars().all())
 
     async def list_by_github_repo(self, repo_full_name: str) -> list[Project]:
-        from sqlalchemy import select
-
+        needle = repo_full_name.strip().lower()
+        if not needle:
+            return []
         stmt = (
             select(Project)
-            .where(Project.github_repo_full_name == repo_full_name)
+            .where(
+                func.lower(Project.github_repo_full_name) == needle,
+                Project.is_overlay.is_(False),
+            )
             .order_by(Project.created_at.desc())
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
+
+    async def list_for_user_or_member(self, user_id: UUID, *, limit: int = 100) -> list[Project]:
+        stmt = (
+            select(Project)
+            .outerjoin(
+                OrganizationMembership,
+                (OrganizationMembership.organization_id == Project.organization_id)
+                & (OrganizationMembership.user_id == user_id),
+            )
+            .where(
+                or_(Project.user_id == user_id, OrganizationMembership.id.is_not(None)),
+                Project.is_overlay.is_(False),
+            )
+            .distinct()
+            .order_by(Project.created_at.desc())
+            .limit(limit)
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def find_team_github_project_for_member(
+        self, user_id: UUID, remote_url: str
+    ) -> Project | None:
+        normalized = _normalize_github_remote(remote_url)
+        if not normalized:
+            return None
+        stmt = (
+            select(Project)
+            .join(
+                OrganizationMembership,
+                OrganizationMembership.organization_id == Project.organization_id,
+            )
+            .where(
+                OrganizationMembership.user_id == user_id,
+                func.lower(Project.github_repo_full_name) == normalized,
+                Project.is_overlay.is_(False),
+            )
+            .limit(1)
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def organization_id_for_user(self, user_id: UUID) -> UUID | None:
+        stmt = (
+            select(OrganizationMembership.organization_id)
+            .where(OrganizationMembership.user_id == user_id)
+            .order_by(OrganizationMembership.id.asc())
+            .limit(1)
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
 
 
 def _normalize_github_remote(remote_url: str) -> str | None:

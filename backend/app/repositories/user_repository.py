@@ -36,6 +36,12 @@ class UserRepository(BaseRepository[User]):
             email=email,
             password_hash=password_hash,
             full_name=full_name,
+            first_name=(full_name or "").strip().split(None, 1)[0] or None,
+            last_name=(
+                (full_name or "").strip().split(None, 1)[1]
+                if len((full_name or "").strip().split(None, 1)) > 1
+                else None
+            ),
             company=company,
             job_title=job_title,
             terms_accepted_at=datetime.now(UTC),
