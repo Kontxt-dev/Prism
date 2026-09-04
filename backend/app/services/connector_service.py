@@ -131,7 +131,12 @@ class ConnectorService:
     ) -> Project:
         # Prefer upgrading an existing agent-only project into hybrid instead of
         # creating a second index for the same codebase.
-        existing = await self._projects.get_by_github_repo(user_id, repo_full_name)
+        org_id = await self._projects.organization_id_for_user(user_id)
+        existing = (
+            await self._projects.find_github_project_in_org(org_id, repo_full_name)
+            if org_id is not None
+            else await self._projects.get_by_github_repo(user_id, repo_full_name)
+        )
         if existing is not None:
             if device_id and existing.device_id is None:
                 existing.device_id = device_id
@@ -163,6 +168,8 @@ class ConnectorService:
                 candidate.index_mode = ProjectMode.HYBRID.value
                 candidate.index_status = IndexStatus.INDEXING_STRUCTURAL.value
                 candidate.updated_at = datetime.now(UTC)
+                if org_id is not None and candidate.organization_id is None:
+                    candidate.organization_id = org_id
                 if not candidate.root_path or candidate.root_path == candidate.host_root_path:
                     candidate.root_path = str(self._github.clone_path(user_id, candidate.id))
                 await self._projects.session.flush()
@@ -185,6 +192,7 @@ class ConnectorService:
             github_default_branch=default_branch,
             github_remote_url=repo_meta.get("clone_url"),
             index_status=IndexStatus.INDEXING_STRUCTURAL.value,
+            organization_id=org_id,
         )
         project = await self._projects.add(project)
         project.root_path = str(self._github.clone_path(user_id, project.id))
@@ -212,11 +220,16 @@ class ConnectorService:
     ) -> Project:
         from app.core.paths import normalize_agent_host_path
 
-        project = await self._projects.get_by_id_for_user(project_id, user_id)
+        project = await self._projects.get_by_id(project_id)
         if project is None:
             from app.core.exceptions import NotFoundError
 
             raise NotFoundError("Project", str(project_id))
+        from app.core.access import require_project_access
+
+        await require_project_access(
+            user_id, project, self._projects.session, min_role="admin"
+        )
         if not project.github_repo_full_name:
             from app.core.exceptions import ValidationError
 

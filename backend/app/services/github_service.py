@@ -121,7 +121,13 @@ class GitHubService:
             external_login=profile.get("login"),
             external_user_id=str(profile.get("id")) if profile.get("id") else None,
             token_expires_at=expires_at,
+            connected_by_user_id=user_id,
         )
+        from app.repositories.project_repository import ProjectRepository
+
+        org_id = await ProjectRepository(self._oauth.session).organization_id_for_user(user_id)
+        if org_id is not None:
+            connection.organization_id = org_id
         saved = await self._oauth.upsert_connection(connection)
         logger.info("github.connected", user_id=str(user_id), login=profile.get("login"))
         return saved
@@ -130,13 +136,27 @@ class GitHubService:
         await self._oauth.deactivate(user_id, "github")
 
     async def get_connection(self, user_id: UUID) -> OAuthConnection | None:
-        return await self._oauth.get_by_provider(user_id, "github")
+        return await self._oauth.get_for_user_or_org(user_id, "github")
 
     async def _access_token(self, user_id: UUID) -> str:
         conn = await self.get_connection(user_id)
         if conn is None:
             raise NotFoundError("GitHubConnection", str(user_id))
         return decrypt_secret(conn.access_token_enc)
+
+    async def _access_token_for_project(self, project) -> str:
+        org_id = getattr(project, "organization_id", None)
+        if org_id is not None:
+            conn = await self._oauth.get_by_organization_and_provider(org_id, "github")
+            if conn is not None:
+                return decrypt_secret(conn.access_token_enc)
+        return await self._access_token(project.user_id)
+
+    def clone_path(self, user_id: UUID, project_id: UUID) -> Path:
+        legacy = Path(settings.github_clone_root) / str(user_id) / str(project_id)
+        if legacy.exists():
+            return legacy
+        return Path(settings.github_clone_root) / str(project_id)
 
     async def list_repos(self, user_id: UUID, *, page: int = 1, per_page: int = 50) -> list[dict]:
         token = await self._access_token(user_id)
@@ -172,9 +192,6 @@ class GitHubService:
             for row in rows
         ]
 
-    def clone_path(self, user_id: UUID, project_id: UUID) -> Path:
-        return Path(settings.github_clone_root) / str(user_id) / str(project_id)
-
     async def _run_git(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         return await asyncio.to_thread(
             subprocess.run,
@@ -191,9 +208,14 @@ class GitHubService:
         user_id: UUID,
         repo_full_name: str,
         branch: str,
+        project=None,
     ) -> str | None:
         """Resolve remote branch HEAD via GitHub API without cloning."""
-        token = await self._access_token(user_id)
+        token = (
+            await self._access_token_for_project(project)
+            if project is not None
+            else await self._access_token(user_id)
+        )
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
@@ -222,8 +244,13 @@ class GitHubService:
         project_id: UUID,
         repo_full_name: str,
         branch: str,
+        project=None,
     ) -> tuple[Path, str]:
-        token = await self._access_token(user_id)
+        token = (
+            await self._access_token_for_project(project)
+            if project is not None
+            else await self._access_token(user_id)
+        )
         dest = self.clone_path(user_id, project_id)
         dest.parent.mkdir(parents=True, exist_ok=True)
         clone_url = f"https://x-access-token:{token}@github.com/{repo_full_name}.git"
@@ -331,7 +358,12 @@ class GitHubService:
     async def ensure_unique_repo(self, user_id: UUID, repo_full_name: str) -> None:
         if self._projects is None:
             return
-        existing = await self._projects.get_by_github_repo(user_id, repo_full_name)
+        org_id = await self._projects.organization_id_for_user(user_id)
+        existing = (
+            await self._projects.find_github_project_in_org(org_id, repo_full_name)
+            if org_id is not None
+            else await self._projects.get_by_github_repo(user_id, repo_full_name)
+        )
         if existing is not None:
             raise ConflictError(f"Repository {repo_full_name} is already connected")
 

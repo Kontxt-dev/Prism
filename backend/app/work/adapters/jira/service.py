@@ -173,7 +173,9 @@ class JiraService:
             external_user_id=primary.get("id"),
             provider_account_id=provider_account_id,
             token_expires_at=expires_at,
+            connected_by_user_id=user_id,
         )
+        await self._oauth.attach_organization(connection, user_id)
         saved = await self._oauth.upsert_connection(connection)
         logger.info("jira.connected", user_id=str(user_id), site=primary.get("name"))
         return saved
@@ -182,7 +184,7 @@ class JiraService:
         await self._oauth.deactivate(user_id, "jira")
 
     async def get_connection(self, user_id: UUID) -> OAuthConnection | None:
-        return await self._oauth.get_by_provider(user_id, "jira")
+        return await self._oauth.get_for_user_or_org(user_id, "jira")
 
     async def _ensure_token(self, user_id: UUID) -> str:
         conn = await self.get_connection(user_id)
