@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect } from "react";
 import { Moon, Sun } from "lucide-react";
 import { useAuth } from "@/components/providers/auth-provider";
@@ -12,12 +12,13 @@ import { LogoMark } from "@/components/ui/logo";
 export function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
   const router = useRouter();
+  const pathname = usePathname();
 
   useEffect(() => {
     if (!loading && !user) {
       router.replace("/login");
     }
-  }, [loading, user, router]);
+  }, [loading, user, router, pathname]);
 
   if (loading) {
     return (
@@ -47,7 +48,13 @@ export function RedirectIfAuthed({
 
   useEffect(() => {
     if (!loading && user) {
-      router.replace(to);
+      if (user.must_change_password) {
+        router.replace("/set-password");
+      } else if (!user.team) {
+        router.replace("/app/setup-team");
+      } else {
+        router.replace(to);
+      }
     }
   }, [loading, user, router, to]);
 

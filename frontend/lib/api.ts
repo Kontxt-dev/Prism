@@ -32,12 +32,20 @@ export interface User {
   id: string;
   email: string;
   full_name?: string | null;
+  first_name?: string | null;
+  last_name?: string | null;
   company?: string | null;
   job_title?: string | null;
   is_active: boolean;
   created_at: string;
   terms_accepted_at?: string | null;
   terms_version?: string | null;
+  must_change_password?: boolean;
+  team?: {
+    id: string;
+    name: string;
+    role: "owner" | "admin" | "member" | "viewer";
+  } | null;
 }
 
 export interface RegisterPayload {
@@ -148,6 +156,129 @@ export async function getCurrentUser(accessToken: string): Promise<User> {
   });
   return parseResponse<User>(res);
 }
+
+export type TeamRole = "owner" | "admin" | "member" | "viewer";
+
+export interface TeamMember extends User {
+  role: TeamRole;
+}
+
+export interface Team {
+  id: string;
+  name: string;
+  role: TeamRole;
+  members: TeamMember[];
+}
+
+export async function createTeam(accessToken: string, name: string): Promise<Team> {
+  const res = await fetch(apiUrl("/api/v1/teams"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({ name }),
+  });
+  return parseResponse<Team>(res);
+}
+
+export async function getMyTeam(accessToken: string): Promise<Team> {
+  const res = await fetch(apiUrl("/api/v1/teams/me"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<Team>(res);
+}
+
+export async function addTeamMember(
+  accessToken: string,
+  teamId: string,
+  payload: {
+    first_name: string;
+    last_name: string;
+    email: string;
+    password: string;
+    role: Exclude<TeamRole, "owner">;
+  },
+): Promise<User> {
+  const res = await fetch(apiUrl(`/api/v1/teams/${teamId}/members`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<User>(res);
+}
+
+export async function updateMemberRole(
+  accessToken: string,
+  teamId: string,
+  userId: string,
+  role: TeamRole,
+): Promise<void> {
+  const res = await fetch(apiUrl(`/api/v1/teams/${teamId}/members/${userId}`), {
+    method: "PATCH",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({ role }),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function removeMember(
+  accessToken: string,
+  teamId: string,
+  userId: string,
+): Promise<void> {
+  const res = await fetch(apiUrl(`/api/v1/teams/${teamId}/members/${userId}`), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function changePassword(
+  accessToken: string,
+  currentPassword: string,
+  newPassword: string,
+): Promise<AuthResponse> {
+  const res = await fetch(apiUrl("/api/v1/auth/change-password"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  });
+  return parseResponse<AuthResponse>(res);
+}
+
+export interface OverlayStatus {
+  overlay_project_id?: string | null;
+  parent_project_id?: string | null;
+  status: string;
+  ahead_count: number;
+  last_synced_at?: string | null;
+  enrichment_total?: number | null;
+  enrichment_completed?: number | null;
+  file_count?: number | null;
+  index_status?: string | null;
+}
+
+export async function getOverlayStatus(
+  accessToken: string,
+  parentProjectId: string,
+): Promise<OverlayStatus | null> {
+  const res = await fetch(apiUrl(`/api/v1/registry/projects/${parentProjectId}/overlay/status`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (res.status === 404) return null;
+  const data = await parseResponse<OverlayStatus>(res);
+  if (data.status === "none") return null;
+  return data;
+}
+
+export const getMyOverlayStatus = getOverlayStatus;
 
 export interface Project {
   id: string;
@@ -261,7 +392,7 @@ export async function listAgentDevices(accessToken: string): Promise<AgentDevice
 
 export async function connectProjectFromDevice(
   accessToken: string,
-  payload: { device_id: string; name: string; host_root_path: string },
+  payload: { device_id: string; name: string; host_root_path: string; remote_url?: string | null },
 ): Promise<Project> {
   const res = await fetch(apiUrl("/api/v1/registry/projects/from-device"), {
     method: "POST",
@@ -709,6 +840,25 @@ export async function getNotionAuthorizeUrl(accessToken: string): Promise<string
 
 export async function disconnectNotion(accessToken: string): Promise<void> {
   const res = await fetch(apiUrl("/api/v1/connectors/notion"), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function getLinearAuthorizeUrl(accessToken: string): Promise<string> {
+  const res = await fetch(apiUrl("/api/v1/connectors/linear/authorize"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  const body = await parseResponse<{ authorize_url: string }>(res);
+  return body.authorize_url;
+}
+
+export async function disconnectLinear(accessToken: string): Promise<void> {
+  const res = await fetch(apiUrl("/api/v1/connectors/linear"), {
     method: "DELETE",
     headers: authHeaders(accessToken),
   });
