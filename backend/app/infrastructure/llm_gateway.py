@@ -557,6 +557,15 @@ class LLMGateway:
             or self._retrieval_model()
         )
 
+    def _index_model(self) -> str | None:
+        """Model for index-time work (summaries, chunk contexts).
+
+        Callers reach these through ``get_enrich_llm_gateway()``, so the enrich
+        model is the right answer; the default pool keeps the primary model for
+        any ad-hoc use.
+        """
+        return self._enrich_model() if self._pool == "enrich" else self._primary_model()
+
     def is_configured(self) -> bool:
         model = self._enrich_model() if self._pool == "enrich" else self._primary_model()
         return bool(model and _get_client())
@@ -824,7 +833,7 @@ class LLMGateway:
         signature: str,
         docstring: str | None,
     ) -> str | None:
-        model = self._primary_model()
+        model = self._index_model()
         if not model or not _get_client():
             return None
 
@@ -876,7 +885,7 @@ class LLMGateway:
     ) -> dict[str, str]:
         if not items:
             return {}
-        model = self._primary_model()
+        model = self._index_model()
         if not model or not _get_client():
             return {}
 

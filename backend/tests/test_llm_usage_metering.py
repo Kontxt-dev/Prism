@@ -9,7 +9,13 @@ from types import SimpleNamespace
 import pytest
 
 from app.infrastructure import llm_pricing
-from app.infrastructure.llm_gateway import LLMGateway, _thinking_config, _usage_metrics
+from app.config import settings
+from app.infrastructure.llm_gateway import (
+    LLMGateway,
+    _generation_config,
+    _thinking_config,
+    _usage_metrics,
+)
 from app.observability import usage_context as uctx
 
 
@@ -168,6 +174,50 @@ class TestPricing:
             thoughts_tokens=0,
         )
         assert long > short
+
+
+class TestIndexModelRouting:
+    """Index-time work must not silently bill at chat-model rates."""
+
+    def test_enrich_pool_uses_the_enrich_model_for_summaries(self, monkeypatch):
+        monkeypatch.setattr(settings, "llm_model", "gemini-2.5-flash", raising=False)
+        monkeypatch.setattr(
+            settings, "enrich_llm_model", "gemini-2.5-flash-lite", raising=False
+        )
+        enrich = LLMGateway(pool="enrich")
+        assert enrich._index_model() == "gemini-2.5-flash-lite"
+
+    def test_default_pool_still_uses_the_primary_model(self, monkeypatch):
+        monkeypatch.setattr(settings, "llm_model", "gemini-2.5-flash", raising=False)
+        monkeypatch.setattr(
+            settings, "enrich_llm_model", "gemini-2.5-flash-lite", raising=False
+        )
+        assert LLMGateway(pool="default")._index_model() == "gemini-2.5-flash"
+
+    def test_enrich_model_falls_back_to_the_contextual_setting(self, monkeypatch):
+        monkeypatch.setattr(settings, "enrich_llm_model", None, raising=False)
+        monkeypatch.setattr(
+            settings, "contextual_enrichment_model", "gemini-2.5-flash-lite", raising=False
+        )
+        assert LLMGateway(pool="enrich")._index_model() == "gemini-2.5-flash-lite"
+
+    def test_indexer_default_is_the_cheapest_priced_text_model(self):
+        # Guards against a config change that quietly raises indexing cost.
+        # Reads the declared default, not the resolved value, so a deliberate
+        # local ENRICH_LLM_MODEL override cannot fail the build.
+        declared = type(settings).model_fields["enrich_llm_model"].default
+        configured = llm_pricing.find_rate(declared)
+        cheapest = min(
+            llm_pricing._DEFAULT_RATES.values(), key=lambda r: (r.input, r.output)
+        )
+        assert configured is not None
+        assert (configured.input, configured.output) == (cheapest.input, cheapest.output)
+
+    def test_one_shot_calls_disable_thinking(self):
+        # Enrichment goes through _generation_config, which must never pay for
+        # thought tokens on a "describe this chunk" prompt.
+        config = _generation_config(256, 0.1, None)
+        assert config.thinking_config.thinking_budget == 0
 
 
 class TestUsageContext:

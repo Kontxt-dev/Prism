@@ -147,7 +147,10 @@ class Settings(BaseSettings):
     llm_tool_thinking_budget: int = -1
 
     # Index-time enrichment LLM pool (isolated semaphore/RPM from chat).
-    enrich_llm_model: str | None = None
+    # Enrichment writes one or two flat descriptive sentences per chunk/symbol
+    # with thinking disabled, so it runs on the cheapest text model rather than
+    # the chat model: Flash-Lite is 3x cheaper on input and 6.25x on output.
+    enrich_llm_model: str | None = "gemini-2.5-flash-lite"
 
     enrich_llm_max_concurrent: int = 24
     enrich_llm_max_rpm: int = 200
