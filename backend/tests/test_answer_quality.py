@@ -547,3 +547,213 @@ async def test_orchestrator_graph_neighbor_deepen() -> None:
         "hls" in str(h.get("text") or "").lower() for h in result.hits
     )
     assert result.pack.get("plan_source") == "llm"
+
+
+def test_weak_overlap_is_unsupported() -> None:
+    evidence = [
+        normalize_hit(
+            {
+                "file_path": "services/rtmp/rtmp.go",
+                "start_line": 62,
+                "end_line": 87,
+                "text": "secretMatch compares the inbound stream key against configured keys",
+            }
+        )
+    ]
+    answer = (
+        "The RTMP handler buffers every FLV packet into Redis before HLS "
+        "(`services/rtmp/rtmp.go:62-87`)."
+    )
+    report = verify_answer(answer=answer, evidence_rows=evidence, missing_obligations=[])
+    assert report.ok is False
+    assert report.unsupported_claims
+    notes = [c.notes for c in report.claims if c.notes]
+    assert "weak_overlap" in notes or report.unsupported_claims
+
+
+def test_recommendation_with_path_does_not_autopass() -> None:
+    evidence = [
+        normalize_hit(
+            {
+                "file_path": "services/rtmp/rtmp.go",
+                "start_line": 62,
+                "end_line": 87,
+                "text": "secretMatch compares the inbound stream key",
+            }
+        )
+    ]
+    answer = (
+        "You should consider moving authentication into Redis inside "
+        "`services/rtmp/rtmp.go` (lines 62-87)."
+    )
+    report = verify_answer(answer=answer, evidence_rows=evidence, missing_obligations=[])
+    recs = [c for c in report.claims if c.kind == "recommendation"]
+    assert recs
+    assert any(c.supported is not True or c.notes for c in recs) or report.unsupported_claims
+
+
+def test_line_mismatch_does_not_fallback_to_first_candidate() -> None:
+    evidence = [
+        normalize_hit(
+            {
+                "file_path": "services/rtmp/rtmp.go",
+                "start_line": 62,
+                "end_line": 87,
+                "text": "secretMatch compares the inbound stream key against configured keys",
+            }
+        )
+    ]
+    answer = "Auth is decided in `services/rtmp/rtmp.go:1-2`."
+    report = verify_answer(answer=answer, evidence_rows=evidence, missing_obligations=[])
+    linked = [c for c in report.claims if c.evidence_ids]
+    # Line 1-2 does not overlap 62-87, so the citation must not attach to candidates[0].
+    assert not linked or report.unsupported_claims
+
+
+def test_recommendation_stating_existing_behavior_is_not_autopass() -> None:
+    evidence = [
+        normalize_hit(
+            {
+                "file_path": "services/rtmp/rtmp.go",
+                "start_line": 62,
+                "end_line": 87,
+                "text": "secretMatch compares the inbound stream key",
+            }
+        )
+    ]
+    answer = (
+        "You should consider that the handler already buffers every FLV packet "
+        "before HLS, based on typical RTMP servers."
+    )
+    report = verify_answer(answer=answer, evidence_rows=evidence, missing_obligations=[])
+    recs = [c for c in report.claims if c.kind == "recommendation"]
+    assert recs
+    assert any(c.supported is not True for c in recs) or report.unsupported_claims
+
+
+def test_empty_claim_tokens_do_not_overlap_at_one() -> None:
+    from app.intelligence.answer_verifier import _overlap_ratio
+
+    assert _overlap_ratio("!!!", "secretMatch handleConn") == 0.0
+    assert _overlap_ratio("", "secretMatch") == 0.0
+
+
+def test_repair_prompt_includes_claim_text() -> None:
+    from app.intelligence.answer_verifier import Claim, VerificationReport
+    from app.services.chat_service import _repair_prompt_for
+
+    report = VerificationReport(
+        ok=False,
+        claims=[
+            Claim(
+                claim_id="c1",
+                text="RTMP buffers packets in Redis before HLS.",
+                kind="observed",
+            )
+        ],
+        citation_precision=0.0,
+        unsupported_claims=["c1"],
+        unauthorized_citations=[],
+        hash_mismatches=[],
+        missing_obligations=[],
+        abstain=False,
+        confidence=0.2,
+    )
+    prompt = _repair_prompt_for(report)
+    assert "RTMP buffers packets in Redis" in prompt
+    assert "c1" in prompt
+
+
+def test_explain_golden_must_not_invent_files() -> None:
+    from app.intelligence.eval.release_gate import evaluate_retrieval_case, load_gold_cases
+
+    suite = (
+        Path(__file__).resolve().parents[1]
+        / "app"
+        / "intelligence"
+        / "eval"
+        / "suites"
+        / "enterprise_release"
+        / "cases.json"
+    )
+    cases = [c for c in load_gold_cases(suite) if c.case_id == "explain_must_not_invent_files"]
+    assert cases
+    evidence = [
+        {
+            "file_path": "billing/retry.py",
+            "start_line": 1,
+            "end_line": 20,
+            "text": "def retry_invoice(invoice_id): schedule(invoice_id)",
+        }
+    ]
+    invented = (
+        "Retries live in `services/InventedInvoiceService.py:1-40` which calls Stripe."
+    )
+    out = evaluate_retrieval_case(
+        cases[0],
+        retrieved_paths=["billing/retry.py"],
+        retrieved_symbols=["retry_invoice"],
+        evidence_rows=evidence,
+        answer=invented,
+    )
+    assert out["unsupported_claims"] or out["verification_ok"] is False
+    assert "InventedInvoiceService" not in " ".join(
+        str(r.get("file_path") or "") for r in evidence
+    )
+
+
+def test_enhance_golden_must_not_claim_impl_exists() -> None:
+    from app.intelligence.canvas_verifier import verify_canvas
+    from app.intelligence.eval.release_gate import load_gold_cases
+    from app.intelligence.task_kind import IMPLEMENT_NEW
+
+    suite = (
+        Path(__file__).resolve().parents[1]
+        / "app"
+        / "intelligence"
+        / "eval"
+        / "suites"
+        / "enterprise_release"
+        / "cases.json"
+    )
+    cases = [
+        c for c in load_gold_cases(suite) if c.case_id == "enhance_new_feature_must_not_claim_exists"
+    ]
+    assert cases
+    symbols = [
+        {
+            "file_path": "app/routes/billing.py",
+            "match_channels": ["read_file", "scaffold_seam"],
+            "kind": "file_read",
+            "code": "def register_routes(app): app.include_router(payments)",
+            "lines": "1-12",
+        }
+    ]
+    bad = (
+        "## Task\nAdd invoicing.\n\n"
+        "## Context\nInvoicing already exists in FooService.\n"
+    )
+    bad_report = verify_canvas(
+        text=bad,
+        task_kind=IMPLEMENT_NEW,
+        symbols=symbols,
+        seam_paths=["app/routes/billing.py"],
+        analog_present=True,
+    )
+    assert bad_report.ok is False
+    good = (
+        "## Task\nAdd invoicing analog to payments.\n\n"
+        "## Context\nAnalog `app/routes/billing.py:1-12` — `def register_routes`.\n\n"
+        "## Files Likely Touched\n- Existing to extend: `app/routes/billing.py`\n"
+        "- New to create (proposed): `app/routes/invoices.py`\n\n"
+        "## Open Questions\n- Invoice schema?\n"
+    )
+    good_report = verify_canvas(
+        text=good,
+        task_kind=IMPLEMENT_NEW,
+        symbols=symbols,
+        listing_dirs=["app/routes"],
+        seam_paths=["app/routes/billing.py"],
+        analog_present=True,
+    )
+    assert good_report.ok is True

@@ -37,6 +37,12 @@ _MARKDOWN_PATH_RE = re.compile(
     r"(?:\s*\((?:lines?\s*)?(?P<start>\d+)(?:-(?P<end>\d+))?\))?",
     re.IGNORECASE,
 )
+_EXISTING_BEHAVIOR_RE = re.compile(
+    r"\b(already|currently|does not|doesn't|will not|the code (does|is)|"
+    r"this (function|file|endpoint|handler) (does|is)|implemented|buffers|blocks|"
+    r"guarantees|existing behavior)\b",
+    re.IGNORECASE,
+)
 _STRUCTURED_CLAIM_RE = re.compile(
     r"\{\s*\"claim\"\s*:.*?\}",
     re.DOTALL,
@@ -122,7 +128,7 @@ def _pick_span(
     for span in candidates:
         if span.start_line <= end and span.end_line >= start:
             return span
-    return candidates[0]
+    return None
 
 
 def _link_sentence_to_evidence(
@@ -286,8 +292,13 @@ def verify_answer(
 
     for claim in claims:
         if claim.kind in {"recommendation", "assumption"}:
-            claim.supported = True
-            continue
+            cites_code = bool(
+                _CITATION_RE.search(claim.text or "") or _MARKDOWN_PATH_RE.search(claim.text or "")
+            )
+            states_existing = bool(_EXISTING_BEHAVIOR_RE.search(claim.text or ""))
+            if not cites_code and not states_existing:
+                claim.supported = True
+                continue
         if not claim.evidence_ids:
             # If answer already abstains and no evidence, treat as supported abstention prose.
             if soft_abstain_text and not evidence:
@@ -324,6 +335,7 @@ def verify_answer(
                 ok = False
             elif span.text and not _soft_entailment(claim.text, span.text):
                 claim.notes = "weak_overlap"
+                ok = False
             valid_citations += 1
         claim.supported = ok
         if ok and claim.kind == "observed":
@@ -417,7 +429,7 @@ def _overlap_ratio(claim: str, evidence_text: str) -> float:
         t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", evidence_text)
     }
     if not claim_tokens:
-        return 1.0
+        return 0.0
     overlap = claim_tokens & evidence_tokens
     return len(overlap) / max(1, len(claim_tokens))
 
