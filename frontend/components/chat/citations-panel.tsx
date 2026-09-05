@@ -14,6 +14,9 @@ export interface RetrievedContext {
   anchor_alternatives?: Array<{ work_key: string; title: string; score: number }>;
   retrieval_strategy?: string;
   query_class?: string | null;
+  task_kind?: string;
+  mode?: string;
+  canvas_stripped?: boolean;
   warnings?: string[];
   answerability?: { answerable?: boolean; reason?: string; llm_reason?: string };
   contradictions?: string[];
@@ -22,6 +25,8 @@ export interface RetrievedContext {
     abstain?: boolean;
     status?: string;
     confidence?: number;
+    stripped?: boolean;
+    violations?: string[];
     missing_obligations?: string[];
     unsupported_claims?: string[];
     citation_precision?: number;
@@ -58,7 +63,10 @@ export function CitationsPanel({ context }: { context: RetrievedContext }) {
   const verifiedComplete = verification?.status === "verified_complete";
   const incompleteGeneration = verification?.status === "incomplete_generation";
 
-  if (!symbols.length && !definitions.length && !warnings.length && !workItems.length && !verification) return null;
+  const canvasStripped = context.canvas_stripped === true || verification?.stripped === true;
+  const scaffoldMode = context.mode === "scaffold";
+
+  if (!symbols.length && !definitions.length && !warnings.length && !workItems.length && !verification && !context.task_kind) return null;
 
   // Cap display confidence when evidence is thin or contradicted by warnings.
   let displayConfidence = typeof verification?.confidence === "number" ? verification.confidence : confidence;
@@ -102,6 +110,17 @@ export function CitationsPanel({ context }: { context: RetrievedContext }) {
           )}
           {timeoutDegraded && (
             <span className="badge-muted text-[10px]">judge degraded</span>
+          )}
+          {context.task_kind && (
+            <span className="badge-muted text-[10px]">{context.task_kind}</span>
+          )}
+          {scaffoldMode && (
+            <span className="badge-muted text-[10px]">scaffold</span>
+          )}
+          {canvasStripped && (
+            <span className="rounded-md border border-amber-200 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800">
+              stripped canvas
+            </span>
           )}
         </span>
         {open ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
