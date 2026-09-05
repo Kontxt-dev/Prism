@@ -1,16 +1,21 @@
 "use client";
 
-import { ChevronDown, ChevronUp, MessageSquareText } from "lucide-react";
+import { ChevronDown, ChevronUp, MessageSquareText, Telescope } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatPanel } from "@/components/chat/chat-panel";
 import { CanvasPane, type CanvasPaneHandle } from "@/components/chat/canvas-pane";
-import { NewChatComposer } from "@/components/chat/new-chat-composer";
+import { NewChatComposer, TARGET_AGENT_OPTIONS, type TargetAgent } from "@/components/chat/new-chat-composer";
+import { ResearchTrace, type ActivityItem } from "@/components/chat/research-trace";
+import type { ReadFileToolPart, SearchToolPart } from "@/components/chat/tool-cards";
 import {
   chatApiUrl,
   createChatConversation,
   formatApiError,
   getApiBaseUrl,
+  listCanvasRevisions,
+  restoreCanvasRevision,
   updateCanvasContent,
+  type CanvasRevision,
   type ChatConversationDetail,
 } from "@/lib/api";
 import { parseAiSdkStream } from "@/lib/ai-sdk-stream";
@@ -18,6 +23,7 @@ import { parseAiSdkStream } from "@/lib/ai-sdk-stream";
 type Phase = "idle" | "generating" | "ready";
 
 const AUTO_APPLY_STORAGE_KEY = "prism_enhance_auto_apply";
+const TARGET_AGENT_STORAGE_KEY = "prism_enhance_target_agent";
 
 export function EnhancePanel({
   accessToken,
@@ -42,18 +48,40 @@ export function EnhancePanel({
   const [error, setError] = useState<string | null>(null);
   const [quoted, setQuoted] = useState<string | null>(null);
   const [statusState, setStatusState] = useState<string | null>(null);
+  const [sourcesFound, setSourcesFound] = useState<number | null>(null);
+  const [activityOrder, setActivityOrder] = useState<ActivityItem[]>([]);
+  const [toolParts, setToolParts] = useState<Record<string, SearchToolPart | ReadFileToolPart>>(
+    {},
+  );
+  const [reasoningBursts, setReasoningBursts] = useState<Record<string, string>>({});
+  const [activeReasoningKey, setActiveReasoningKey] = useState<string | null>(null);
+  const [researchOpen, setResearchOpen] = useState(true);
   const [autoApply, setAutoApply] = useState(false);
   const [originalRequest, setOriginalRequest] = useState<string | null>(
     initialConversation?.messages?.[0]?.content ?? null,
   );
   const [showOriginalRequest, setShowOriginalRequest] = useState(false);
+  const [targetAgent, setTargetAgent] = useState<TargetAgent>("generic");
+  const [revisions, setRevisions] = useState<CanvasRevision[]>([]);
+  const [revisionsLoading, setRevisionsLoading] = useState(false);
   const canvasRef = useRef<CanvasPaneHandle>(null);
   const draftInputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     setAutoApply(window.localStorage.getItem(AUTO_APPLY_STORAGE_KEY) === "1");
+    const savedAgent = window.localStorage.getItem(TARGET_AGENT_STORAGE_KEY);
+    if (savedAgent && TARGET_AGENT_OPTIONS.some((o) => o.value === savedAgent)) {
+      setTargetAgent(savedAgent as TargetAgent);
+    }
   }, []);
+
+  const handleTargetAgentChange = (agent: TargetAgent) => {
+    setTargetAgent(agent);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(TARGET_AGENT_STORAGE_KEY, agent);
+    }
+  };
 
   const toggleAutoApply = () => {
     setAutoApply((prev) => {
@@ -66,6 +94,12 @@ export function EnhancePanel({
   };
 
   const initialMessages = (initialConversation?.messages ?? []).slice(2);
+
+  useEffect(() => {
+    if (phase !== "ready" || activityOrder.length === 0) return;
+    const timer = setTimeout(() => setResearchOpen(false), 1200);
+    return () => clearTimeout(timer);
+  }, [phase, activityOrder.length]);
 
   const handleApplyCanvasEdit = useCallback(
     (edits: { find: string; replace: string }[]) => canvasRef.current?.applyEdits(edits) ?? false,
@@ -80,6 +114,13 @@ export function EnhancePanel({
       setCanvasText("");
       setOriginalRequest(draftText);
       setShowOriginalRequest(false);
+      setRevisions([]);
+      setSourcesFound(null);
+      setActivityOrder([]);
+      setToolParts({});
+      setReasoningBursts({});
+      setActiveReasoningKey(null);
+      setResearchOpen(true);
 
       try {
         let convId = conversationId;
@@ -101,17 +142,79 @@ export function EnhancePanel({
         const res = await fetch(chatApiUrl(`/conversations/${convId}/canvas/generate`), {
           method: "POST",
           headers,
-          body: JSON.stringify({ draft_text: draftText }),
+          body: JSON.stringify({ draft_text: draftText, target_agent: targetAgent }),
         });
 
         let accumulated = "";
+        let order: ActivityItem[] = [];
+        const tools: Record<string, SearchToolPart | ReadFileToolPart> = {};
+        const bursts: Record<string, string> = {};
+        let burstCounter = 0;
+        let openBurstKey: string | null = null;
         let streamError: string | null = null;
         await parseAiSdkStream(res, {
           onTextDelta: (delta) => {
             accumulated += delta;
             setCanvasText(accumulated);
           },
-          onStatus: (state) => setStatusState(state),
+          onReasoningStart: () => {
+            burstCounter += 1;
+            openBurstKey = `reasoning-${burstCounter}`;
+            bursts[openBurstKey] = "";
+            order = [...order, { kind: "reasoning", key: openBurstKey }];
+            setActiveReasoningKey(openBurstKey);
+            setActivityOrder(order);
+          },
+          onReasoningDelta: (delta) => {
+            if (!openBurstKey) return;
+            bursts[openBurstKey] = (bursts[openBurstKey] ?? "") + delta;
+            setReasoningBursts({ ...bursts });
+          },
+          onReasoningEnd: () => {
+            openBurstKey = null;
+            setActiveReasoningKey(null);
+          },
+          onToolInputStart: ({ toolCallId, toolName }) => {
+            tools[toolCallId] = {
+              type: "dynamic-tool",
+              toolName,
+              toolCallId,
+              state: "input-streaming",
+            } as SearchToolPart;
+            order = [...order, { kind: "tool", key: toolCallId }];
+            setActivityOrder(order);
+            setToolParts({ ...tools });
+          },
+          onToolInputAvailable: ({ toolCallId, toolName, input }) => {
+            const prev = tools[toolCallId];
+            tools[toolCallId] = {
+              ...(prev ?? {}),
+              type: "dynamic-tool",
+              toolName,
+              toolCallId,
+              state: "input-available",
+              input,
+            } as SearchToolPart;
+            setToolParts({ ...tools });
+          },
+          onToolOutputAvailable: ({ toolCallId, output }) => {
+            const prev = tools[toolCallId];
+            if (!prev) return;
+            tools[toolCallId] = { ...prev, state: "output-available", output } as SearchToolPart;
+            setToolParts({ ...tools });
+          },
+          onToolOutputError: ({ toolCallId, errorText }) => {
+            const prev = tools[toolCallId];
+            if (!prev) return;
+            tools[toolCallId] = { ...prev, state: "output-error", errorText } as SearchToolPart;
+            setToolParts({ ...tools });
+          },
+          onStatus: (state, data) => {
+            setStatusState(state);
+            if (state === "grounding" && typeof data?.sources === "number") {
+              setSourcesFound(data.sources);
+            }
+          },
           onTitle: (title) => onTitleUpdate?.(convId, title),
           onError: (message) => {
             streamError = message;
@@ -128,14 +231,44 @@ export function EnhancePanel({
         setStatusState(null);
       }
     },
-    [accessToken, projectId, conversationId, onEnhanced, onTitleUpdate],
+    [accessToken, projectId, conversationId, onEnhanced, onTitleUpdate, targetAgent],
   );
 
   const handleSaveCanvas = useCallback(
-    (content: string) => {
+    (content: string, opts?: { checkpoint?: boolean; label?: string }) => {
       setCanvasText(content);
       if (!conversationId) return;
-      void updateCanvasContent(accessToken, conversationId, content).catch(() => {});
+      void updateCanvasContent(accessToken, conversationId, content, opts).catch(() => {});
+    },
+    [accessToken, conversationId],
+  );
+
+  const handleRequestRevisions = useCallback(async () => {
+    if (!conversationId) return;
+    setRevisionsLoading(true);
+    try {
+      const list = await listCanvasRevisions(accessToken, conversationId);
+      setRevisions(list);
+    } catch {
+      // Leave the previous list in place; the dropdown just shows what it has.
+    } finally {
+      setRevisionsLoading(false);
+    }
+  }, [accessToken, conversationId]);
+
+  const handleRestoreRevision = useCallback(
+    async (revisionId: string) => {
+      if (!conversationId) return;
+      try {
+        const conversation = await restoreCanvasRevision(accessToken, conversationId, revisionId);
+        const restored = conversation.canvas_content ?? "";
+        setCanvasText(restored);
+        canvasRef.current?.setContent(restored);
+        const list = await listCanvasRevisions(accessToken, conversationId);
+        setRevisions(list);
+      } catch (err) {
+        setError(formatApiError(err, "Failed to restore that version"));
+      }
     },
     [accessToken, conversationId],
   );
@@ -147,6 +280,8 @@ export function EnhancePanel({
         projectName={projectName}
         error={error}
         textareaRef={draftInputRef}
+        targetAgent={targetAgent}
+        onTargetAgentChange={handleTargetAgentChange}
         onStart={(text) => void generate(text)}
       />
     );
@@ -172,6 +307,11 @@ export function EnhancePanel({
               autoApply={autoApply}
               onToggleAutoApply={toggleAutoApply}
               statusState={statusState}
+              sourcesFound={sourcesFound}
+              revisions={revisions}
+              revisionsLoading={revisionsLoading}
+              onRequestRevisions={handleRequestRevisions}
+              onRestoreRevision={handleRestoreRevision}
             />
           </div>
         </div>
@@ -195,6 +335,36 @@ export function EnhancePanel({
                 <p className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words border-t border-line px-3 py-2.5 text-[12px] leading-relaxed text-ink-soft">
                   {originalRequest}
                 </p>
+              )}
+            </div>
+          )}
+          {activityOrder.length > 0 && (
+            <div className="shrink-0 border-b border-line">
+              <button
+                type="button"
+                onClick={() => setResearchOpen((v) => !v)}
+                className="flex w-full items-center gap-1.5 px-3 py-2.5 text-left text-[11px] font-medium text-ink-muted transition hover:text-ink"
+              >
+                <Telescope className="h-3.5 w-3.5 shrink-0" />
+                <span className="flex-1">
+                  Research
+                  {phase === "generating" ? "…" : ` · ${activityOrder.filter((i) => i.kind === "tool").length} step${activityOrder.filter((i) => i.kind === "tool").length === 1 ? "" : "s"}`}
+                </span>
+                {researchOpen ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+              {researchOpen && (
+                <div className="max-h-64 overflow-y-auto border-t border-line px-3 py-2.5">
+                  <ResearchTrace
+                    order={activityOrder}
+                    toolParts={toolParts}
+                    reasoningBursts={reasoningBursts}
+                    activeReasoningKey={activeReasoningKey}
+                  />
+                </div>
               )}
             </div>
           )}

@@ -1094,6 +1094,13 @@ export interface ChatConversation {
   updated_at: string | null;
 }
 
+export interface CanvasRevision {
+  id: string;
+  content: string;
+  created_at: string;
+  label: string | null;
+}
+
 export interface ChatMessageRecord {
   id: string;
   role: "user" | "assistant";
@@ -1177,11 +1184,42 @@ export async function updateCanvasContent(
   accessToken: string,
   conversationId: string,
   content: string,
+  opts: { checkpoint?: boolean; label?: string } = {},
 ): Promise<ChatConversation> {
   const res = await fetch(chatApiUrl(`/conversations/${conversationId}/canvas`), {
     method: "PATCH",
     headers: authHeaders(accessToken),
-    body: JSON.stringify({ content }),
+    body: JSON.stringify({
+      content,
+      checkpoint: opts.checkpoint ?? false,
+      label: opts.label ?? null,
+    }),
   });
+  return parseResponse<ChatConversation>(res);
+}
+
+export async function listCanvasRevisions(
+  accessToken: string,
+  conversationId: string,
+): Promise<CanvasRevision[]> {
+  const res = await fetch(chatApiUrl(`/conversations/${conversationId}/canvas/revisions`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<CanvasRevision[]>(res);
+}
+
+export async function restoreCanvasRevision(
+  accessToken: string,
+  conversationId: string,
+  revisionId: string,
+): Promise<ChatConversation> {
+  const res = await fetch(
+    chatApiUrl(`/conversations/${conversationId}/canvas/revisions/${revisionId}/restore`),
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+    },
+  );
   return parseResponse<ChatConversation>(res);
 }

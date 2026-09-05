@@ -7,6 +7,7 @@ asyncpg>=0.30.0
 alembic>=1.14.0
 redis>=5.2.0
 httpx>=0.28.0
+google-genai==2.22.0
 python-multipart>=0.0.12
 PyJWT>=2.9.0
 passlib[bcrypt]>=1.7.4

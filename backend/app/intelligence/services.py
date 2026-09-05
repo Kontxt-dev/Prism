@@ -29,6 +29,15 @@ from app.intelligence.embedder import (
     get_effective_embed_model,
 )
 from app.intelligence.file_class import classify_file
+from app.intelligence.file_listing import ListingResult, build_listing
+from app.intelligence.file_reader import (
+    MAX_READ_LINES,
+    OUTLINE_SYMBOL_LIMIT,
+    FileReadResult,
+    build_file_read,
+    file_candidates,
+    resolve_file,
+)
 from app.intelligence.graph_build import (
     _drop_superseded_ambiguous_calls,
     build_cross_file_edges,
@@ -1293,17 +1302,6 @@ class IngestService:
                         summary = summaries.get(sym["symbol_id"])
                         if summary:
                             _apply_summary(sym, summary)
-                elif gateway.provider_quota_exhausted():
-                    logger.warning(
-                        "llm.summary_skipped_quota",
-                        project_id=pid,
-                        batch_size=len(items),
-                    )
-                    for sym in batch:
-                        if not sym.get("summary"):
-                            self._repo.update_symbol_summary_status(
-                                pid, sym["symbol_id"], "skipped"
-                            )
                 else:
                     logger.warning(
                         "llm.summary_batch_empty",
@@ -1316,7 +1314,7 @@ class IngestService:
                 unresolved_syms = [
                     sym for sym in batch if not sym.get("summary")
                 ]
-                if unresolved_syms and not gateway.provider_quota_exhausted():
+                if unresolved_syms:
                     logger.info(
                         "llm.summary_single_fill",
                         project_id=pid,
@@ -1330,22 +1328,14 @@ class IngestService:
                         )
                         if summary:
                             _apply_summary(sym, summary)
-                elif unresolved_syms and gateway.provider_quota_exhausted():
-                    for sym in unresolved_syms:
-                        self._repo.update_symbol_summary_status(
-                            pid, sym["symbol_id"], "skipped"
-                        )
 
             if cached_entries:
                 self._repo.set_summary_cache(cached_entries)
             unresolved = [sym["symbol_id"] for sym in batch if not sym.get("summary")]
-            if unresolved and not gateway.provider_quota_exhausted():
+            if unresolved:
                 raise RuntimeError(
                     f"LLM summary incomplete after single-fill for {len(unresolved)} symbol(s)"
                 )
-            if unresolved and gateway.provider_quota_exhausted():
-                for sid in unresolved:
-                    self._repo.update_symbol_summary_status(pid, sid, "skipped")
 
             offset = cursor + len(batch)
             if progress:
@@ -2148,6 +2138,86 @@ class QueryService:
                     scoped.append(row)
             return scoped
         return out
+
+    def list_project_files(
+        self,
+        project_id: UUID | str,
+        *,
+        path: str | None = None,
+        pattern: str | None = None,
+    ) -> ListingResult:
+        """List a directory level, or glob the tree, over the indexed inventory."""
+        paths = [
+            str(f.get("path") or "") for f in self._repo.list_files(str(project_id))
+        ]
+        return build_listing(paths, path=path, pattern=pattern)
+
+    def project_overview(self, project_id: UUID | str) -> dict[str, Any]:
+        rows = self._repo.list_files(str(project_id))
+        total = len(rows)
+        lang_counts: dict[str, int] = {}
+        for row in rows:
+            lang = str(row.get("language") or "").strip()
+            if not lang:
+                continue
+            lang_counts[lang] = lang_counts.get(lang, 0) + 1
+        top_languages = sorted(lang_counts.items(), key=lambda kv: -kv[1])[:5]
+
+        paths = [str(f.get("path") or "") for f in rows if f.get("path")]
+        root = build_listing(paths)
+        top_dirs = [d.name for d in root.directories[:12]]
+        root_files = list(root.files[:8])
+
+        return {
+            "total_files": total,
+            "top_languages": top_languages,
+            "top_dirs": top_dirs,
+            "root_files": root_files,
+            "indexed": total > 0,
+        }
+
+    def read_project_file(
+        self,
+        project_id: UUID | str,
+        *,
+        path: str,
+        symbol: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        max_lines: int = MAX_READ_LINES,
+    ) -> FileReadResult:
+        pid = str(project_id)
+        rows = self._repo.list_files(pid)
+        paths = [str(f.get("path") or "") for f in rows if f.get("path")]
+        resolved = resolve_file(paths, path)
+        if resolved is None:
+            return FileReadResult(
+                kind="not_found",
+                path=path,
+                candidates=file_candidates(paths, path),
+            )
+        target, resolved_from = resolved
+        language = ""
+        for row in rows:
+            if str(row.get("path") or "") == target:
+                language = str(row.get("language") or "")
+                break
+        chunk_ids = self._repo.list_chunk_ids_for_paths(pid, [target])
+        chunks = self._repo.list_chunks_by_ids(pid, chunk_ids)
+        symbol_rows = self._repo.list_symbols_in_file(
+            pid, target, limit=OUTLINE_SYMBOL_LIMIT
+        )
+        return build_file_read(
+            path=target.replace("\\", "/"),
+            resolved_from=resolved_from,
+            language=language,
+            chunks=chunks,
+            symbol_rows=symbol_rows,
+            symbol=symbol,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+        )
 
     def fetch_manifests(
         self,

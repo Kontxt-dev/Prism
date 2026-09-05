@@ -73,8 +73,9 @@ def test_flags_an_empty_reply():
 @pytest.fixture
 def gateway():
     gw = LLMGateway(pool="default")
-    with patch.object(
-        LLMGateway, "_contextual_enrichment_config", return_value=("gemini-2.5-flash", "k")
+    with (
+        patch.object(LLMGateway, "_contextual_enrichment_model", return_value="gemini-2.5-flash"),
+        patch("app.infrastructure.llm_gateway._get_client", return_value=object()),
     ):
         yield gw
 
@@ -160,9 +161,7 @@ async def test_split_recursion_is_bounded(gateway):
 @pytest.fixture
 def enrich_gateway():
     gw = LLMGateway(pool="enrich")
-    with patch.object(
-        LLMGateway, "_enrich_config", return_value=("gemini-2.5-flash", "k")
-    ):
+    with patch.object(LLMGateway, "_enrich_model", return_value="gemini-2.5-flash"):
         yield gw
 
 
@@ -200,7 +199,6 @@ async def test_enrich_pool_429_retries_then_succeeds(monkeypatch, enrich_gateway
     ):
         result = await enrich_gateway._complete_detailed_adaptive(
             model="gemini-2.5-flash",
-            api_key="k",
             prompt="test",
             max_tokens=64,
         )
@@ -237,7 +235,6 @@ async def test_enrich_exhausted_retries_return_none_without_poisoning_chat_gatew
     ):
         result = await enrich._complete_detailed_adaptive(
             model="gemini-2.5-flash",
-            api_key="k",
             prompt="test",
             max_tokens=64,
         )

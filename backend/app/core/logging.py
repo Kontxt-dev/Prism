@@ -50,8 +50,12 @@ def configure_logging() -> None:
     root.addHandler(handler)
     root.setLevel(settings.log_level.upper())
 
-    for name in ("uvicorn", "uvicorn.access", "sqlalchemy.engine"):
+    for name in ("uvicorn", "uvicorn.access"):
         logging.getLogger(name).setLevel(settings.log_level.upper())
+
+    sql_level = logging.INFO if settings.db_echo else logging.WARNING
+    for name in ("sqlalchemy.engine", "sqlalchemy.pool", "sqlalchemy.dialects", "sqlalchemy.orm"):
+        logging.getLogger(name).setLevel(sql_level)
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

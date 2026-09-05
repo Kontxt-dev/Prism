@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/prism-app/prism-agent/internal/agent"
+	"github.com/prism-app/prism-agent/internal/autostart"
 	"github.com/prism-app/prism-agent/internal/repos"
 	"github.com/prism-app/prism-agent/internal/store"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -14,9 +16,12 @@ import (
 
 const agentVersion = "1.0.0"
 
+const minWindowHeight = 200
+
 type App struct {
-	ctx context.Context
-	rt  *agent.Runtime
+	ctx      context.Context
+	rt       *agent.Runtime
+	quitting atomic.Bool
 }
 
 func NewApp() *App {
@@ -25,9 +30,103 @@ func NewApp() *App {
 
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
+	_ = autostart.Sync()
 	if a.rt.IsConnected() {
 		a.rt.StartDaemon()
 	}
+}
+
+func (a *App) FitWindowToContent(contentHeight, viewportHeight int) {
+	if a.ctx == nil || contentHeight <= 0 || viewportHeight <= 0 {
+		return
+	}
+	width, height := runtime.WindowGetSize(a.ctx)
+	chrome := height - viewportHeight
+	if chrome < 0 {
+		chrome = 0
+	}
+	target := contentHeight + chrome
+	if maxHeight := a.maxWindowHeight(); maxHeight > 0 && target > maxHeight {
+		target = maxHeight
+	}
+	if target < minWindowHeight {
+		target = minWindowHeight
+	}
+	if target == height {
+		return
+	}
+	runtime.WindowSetSize(a.ctx, width, target)
+}
+
+func (a *App) maxWindowHeight() int {
+	screens, err := runtime.ScreenGetAll(a.ctx)
+	if err != nil {
+		return 0
+	}
+	height := 0
+	for _, screen := range screens {
+		size := screen.Size.Height
+		if size == 0 {
+			size = screen.Height
+		}
+		if screen.IsCurrent {
+			height = size
+			break
+		}
+		if screen.IsPrimary && height == 0 {
+			height = size
+		}
+	}
+	if height == 0 {
+		return 0
+	}
+	return height - 80
+}
+
+func (a *App) ShouldHideOnClose() bool {
+	return !a.quitting.Load() && a.rt.RunInBackground()
+}
+
+func (a *App) ShowWindow() {
+	if a.ctx == nil {
+		return
+	}
+	runtime.WindowUnminimise(a.ctx)
+	runtime.WindowShow(a.ctx)
+}
+
+func (a *App) GetRunInBackground() bool {
+	return a.rt.RunInBackground()
+}
+
+func (a *App) SetRunInBackground(enabled bool) error {
+	if err := a.rt.SetRunInBackground(enabled); err != nil {
+		return fmt.Errorf("could not save background setting: %w", err)
+	}
+	return nil
+}
+
+func (a *App) QuitApp() {
+	if a.ctx == nil {
+		return
+	}
+	a.quitting.Store(true)
+	runtime.Quit(a.ctx)
+}
+
+func (a *App) IsAutoLaunchSupported() bool {
+	return autostart.Supported()
+}
+
+func (a *App) IsAutoLaunchEnabled() (bool, error) {
+	return autostart.Enabled()
+}
+
+func (a *App) SetAutoLaunch(enabled bool) error {
+	if err := autostart.SetEnabled(enabled); err != nil {
+		return fmt.Errorf("could not update startup apps: %w", err)
+	}
+	return nil
 }
 
 func (a *App) Shutdown(ctx context.Context) {

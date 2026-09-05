@@ -1,44 +1,30 @@
 # LLM provider: Vertex AI (Gemini)
 
-Prism's backend calls Google Vertex AI directly for every LLM use case (chat, retrieval judge, contextual enrichment). There is no OpenAI-compatible layer in between — `llm_gateway.py` speaks Vertex's native `generateContent`/`streamGenerateContent` request and response shape.
+Prism's backend calls Google Vertex AI for every LLM use case (chat, retrieval judge, contextual enrichment) through Google's official `google-genai` SDK — `llm_gateway.py` no longer hand-rolls the REST request/response shapes.
 
-## Auth: service-account-bound API key
+## Auth: service-account credentials
 
-Requests authenticate with a static API key bound to a service account, sent as:
+`llm_gateway.py` builds one shared `genai.Client(vertexai=True, credentials=..., project=..., location=...)`, where `credentials` comes from a downloaded service-account JSON key file via `google.oauth2.service_account.Credentials.from_service_account_file(...)`.
 
-```
-x-goog-api-key: <key>
-```
+This project's key belongs to `sshogunn-1@product-507203.iam.gserviceaccount.com`. The key file is never committed — it's gitignored (`credentials/`) and mounted into the backend container at `/app/credentials/` via `docker-compose.yml`.
 
-not `Authorization: Bearer`. This key type is created from Google Cloud Console → Credentials → Create Credentials → API key, selecting the **Agent Platform API** restriction, which triggers a service-account picker (the key must be bound to one — plain unbound API keys are rejected by Vertex with `API_KEY_SERVICE_BLOCKED` / `ACCESS_TOKEN_TYPE_UNSUPPORTED`).
-
-This project's key is bound to `prism-vertex@product-507203.iam.gserviceaccount.com` (role `roles/aiplatform.user`).
-
-Two org policies had to be relaxed on `product-507203` to allow this:
-- `iam.managed.disableServiceAccountKeyCreation` — irrelevant in the end (we didn't end up using downloadable JSON keys)
-- `iam.managed.disableServiceAccountApiKeyCreation` — this is the one that actually gated service-account-bound API key creation; already `enforce: false` on this project
+We previously used a service-account-*bound API key* (`x-goog-api-key` header, no project/location needed — Vertex "Express mode"). That stopped being viable once we moved off the hand-rolled REST client: `google-genai` (as of 2.22.0) sends that key type in a way Vertex rejects (`401 ACCESS_TOKEN_TYPE_UNSUPPORTED`), confirmed live before switching. Full service-account credentials are the SDK's natively-supported auth path.
 
 ## Config (`backend/.env`)
 
 ```
-LLM_API_BASE_URL=https://aiplatform.googleapis.com/v1/publishers/google/models
-LLM_API_KEY=<service-account-bound key>
+LLM_SERVICE_ACCOUNT_FILE=/app/credentials/<your-key>.json
+LLM_GCP_PROJECT=product-507203
+LLM_GCP_LOCATION=us-central1
 LLM_MODEL=gemini-2.5-flash
 
-RETRIEVAL_LLM_API_KEY=<same key, or a separate one to isolate quota>
 RETRIEVAL_LLM_MODEL=gemini-2.5-flash
-
 CONTEXTUAL_ENRICHMENT_MODEL=gemini-2.5-flash
 ```
 
-`LLM_API_BASE_URL` is the **base** path only — no model or method suffix. The gateway builds the full URL per call:
+`RETRIEVAL_LLM_MODEL` and `CONTEXTUAL_ENRICHMENT_MODEL` can point at a different model string, but always authenticate through the same shared client/credentials — there's no more per-call API key to isolate quota with; the client-side semaphore/RPM limiter (`LLM_MAX_CONCURRENT`/`LLM_MAX_RPM`) is the only throttle now.
 
-```
-{LLM_API_BASE_URL}/{model}:generateContent          (one-shot / batch)
-{LLM_API_BASE_URL}/{model}:streamGenerateContent?alt=sse   (streaming chat)
-```
-
-Every model string in config (`LLM_MODEL`, `RETRIEVAL_LLM_MODEL`, `CONTEXTUAL_ENRICHMENT_MODEL`) must be a bare Vertex publisher model id (`gemini-2.5-flash`, not `openai/gpt-4o-mini` or `openrouter/...` — those were leftovers from the old OpenRouter setup and will 404 against this URL scheme).
+Every model string in config must be a bare Vertex publisher model id (`gemini-2.5-flash`), not an OpenRouter/OpenAI-style id.
 
 ## Model options on Vertex (`publishers/google/models/*`)
 
@@ -48,27 +34,14 @@ Every model string in config (`LLM_MODEL`, `RETRIEVAL_LLM_MODEL`, `CONTEXTUAL_EN
 | `gemini-2.5-flash-lite` | High-volume, latency-sensitive calls (e.g. per-chunk enrichment at scale) | Cheaper/faster than flash, lower quality ceiling |
 | `gemini-2.5-pro` | Final chat answers only, if flash's quality falls short | Slower and more expensive — don't use for the judge/rerank/obligations loop |
 
-All three support the same request shape (`contents`/`parts`, `generationConfig`, `tools`) used by this gateway, so switching any of the three config model vars is a one-line env change, no code change.
-
 ## Gemini 2.5's hidden "thinking" tokens
 
-Gemini 2.5 models spend part of `generationConfig.maxOutputTokens` on an invisible internal reasoning pass before producing visible output (`usageMetadata.thoughtsTokenCount` in the raw response) — enabled by default. With a small token budget (the judge, rerank, and summary calls all use budgets under ~600 tokens), this silently starved the visible output and produced truncated or hallucinated JSON.
+Gemini 2.5 models spend part of `maxOutputTokens` on an invisible internal reasoning pass before producing visible output — enabled by default. With a small token budget (the judge, rerank, and summary calls all use budgets under ~600 tokens), this silently starved the visible output and produced truncated or hallucinated JSON.
 
-Fixed by setting `generationConfig.thinkingConfig.thinkingBudget = 0` on every call that goes through `_call_llm` (i.e. `complete`, `summarize_symbol`, `summarize_symbols_batch`, `plan_obligations`, `listwise_rerank`, `judge_answerability`, `generate_chunk_contexts_batch`). `stream_chat` and `chat_with_tools` (the user-facing chat path) were left with thinking enabled — they use much larger budgets (8192 / 1024 tokens) where the reasoning pass doesn't starve the answer, and it may improve answer quality for tool-use decisions.
+Fixed by setting `thinking_config=ThinkingConfig(thinking_budget=0)` on every call that goes through `_call_llm` (i.e. `complete`, `summarize_symbol`, `summarize_symbols_batch`, `plan_obligations`, `listwise_rerank`, `judge_answerability`, `generate_chunk_contexts_batch`). `stream_chat` and `chat_with_tools` (the user-facing chat path) were left with thinking enabled — they use much larger budgets (8192 / 1024 tokens) where the reasoning pass doesn't starve the answer, and can instead be surfaced to the user as thought-summary text (`emit_reasoning`/`include_reasoning`).
 
-## Request/response shape differences from the old OpenRouter/OpenAI setup
+## What the SDK replaced
 
-| | OpenAI-style (old) | Vertex (current) |
-|---|---|---|
-| Auth header | `Authorization: Bearer <key>` | `x-goog-api-key: <key>` |
-| Messages | `messages: [{role, content}]` | `contents: [{role, parts: [{text}]}]` (system messages move to `systemInstruction`) |
-| Assistant role name | `assistant` | `model` |
-| Tool result role | `tool` (`tool_call_id`) | `function` (`functionResponse`, matched back to the call by name) |
-| Tool schema | `{"type":"function","function":{name,description,parameters}}` | `{"functionDeclarations":[{name,description,parameters}]}` |
-| Forcing a tool call | `tool_choice: {"type":"function","function":{"name":...}}` | `toolConfig: {"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":[...]}}` |
-| JSON mode | `response_format: {"type":"json_object"}` | `generationConfig.responseMimeType: "application/json"` |
-| Response text | `choices[0].message.content` | `candidates[0].content.parts[].text` (joined) |
-| Finish reason | `"stop"`, `"length"`, ... | `"STOP"`, `"MAX_TOKENS"`, ... — mapped back to the lowercase OpenAI-style strings in `_map_finish_reason` so existing callers (e.g. truncation retry logic checking `finish_reason == "length"`) didn't need to change |
-| Streaming | `data: {...}` SSE, ends with `data: [DONE]` | `data: {...}` SSE (via `?alt=sse`), no `[DONE]` sentinel — stream just closes |
+All of the translation that used to live in `llm_gateway.py` — building `contents`/`parts` dicts, `functionDeclarations`, SSE line parsing, three separately hand-rolled retry loops — is now handled by `google.genai.types` (`Content`, `Part`, `FunctionDeclaration`, `Tool`, `GenerateContentConfig`) and `client.aio.models.generate_content` / `generate_content_stream`. Every other caller (`chat_service.py`, `intelligence/services.py`, etc.) is unchanged — they still call `gateway.complete()`, `gateway.stream_chat()`, `gateway.chat_with_tools()` and get back the same shapes as before.
 
-All of this translation lives inside `backend/app/infrastructure/llm_gateway.py`; every other caller (`chat_service.py`, `intelligence/services.py`, etc.) is unchanged — they still call `gateway.complete()`, `gateway.stream_chat()`, `gateway.chat_with_tools()` and get back the same shapes as before.
+The free-tier daily-quota circuit breaker (`LlmQuotaExhaustedError` / `provider_quota_exhausted()`) was removed when we moved to paid billing — it only ever guarded against a free-tier daily cap, which doesn't apply anymore. The per-project requests-per-minute/concurrency throttle (`LLM_MAX_RPM`/`LLM_MAX_CONCURRENT`) stays — that's a real Vertex quota that exists on paid tier too, just at higher limits.

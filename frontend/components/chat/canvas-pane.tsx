@@ -6,17 +6,23 @@ import {
   Check,
   Code,
   Copy,
+  Download,
   Eye,
   Heading2,
+  History,
   Italic,
   List,
   MessageSquarePlus,
   Pencil,
+  RotateCcw,
   Zap,
 } from "lucide-react";
+import { AnimatePresence, motion } from "framer-motion";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { MessageResponse } from "@/components/ai-elements/message";
+import { CanvasStreamingHero } from "@/components/chat/streaming-status";
 import { cn } from "@/lib/utils";
+import type { CanvasRevision } from "@/lib/api";
 
 const SAVE_DEBOUNCE_MS = 600;
 
@@ -27,6 +33,8 @@ export interface CanvasPaneHandle {
    * nothing is applied and this returns false.
    */
   applyEdits: (edits: { find: string; replace: string }[]) => boolean;
+  /** Replaces the whole DOM content, e.g. after restoring a revision. Does not call onSave. */
+  setContent: (text: string) => void;
 }
 
 function ToolbarButton({
@@ -62,15 +70,35 @@ export const CanvasPane = forwardRef<
   {
     content: string;
     mode: "streaming" | "editable";
-    onSave?: (content: string) => void;
+    onSave?: (content: string, opts?: { checkpoint?: boolean; label?: string }) => void;
     onQuote?: (text: string) => void;
     autoApply?: boolean;
     onToggleAutoApply?: () => void;
     /** Shown in the toolbar in place of formatting controls while mode === "streaming". */
     statusState?: string | null;
+    /** Source count once retrieval finishes, shown as "Found N sources" during grounding. */
+    sourcesFound?: number | null;
+    /** Revision history for the "History" dropdown; fetched lazily via onRequestRevisions. */
+    revisions?: CanvasRevision[];
+    revisionsLoading?: boolean;
+    onRequestRevisions?: () => void;
+    onRestoreRevision?: (revisionId: string) => void;
   }
 >(function CanvasPane(
-  { content, mode, onSave, onQuote, autoApply, onToggleAutoApply, statusState },
+  {
+    content,
+    mode,
+    onSave,
+    onQuote,
+    autoApply,
+    onToggleAutoApply,
+    statusState,
+    sourcesFound,
+    revisions,
+    revisionsLoading,
+    onRequestRevisions,
+    onRestoreRevision,
+  },
   ref,
 ) {
   const editorRef = useRef<HTMLDivElement>(null);
@@ -82,6 +110,7 @@ export const CanvasPane = forwardRef<
   const [copied, setCopied] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const [previewText, setPreviewText] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   const { refs, floatingStyles } = useFloating({
     open: !!selectionRef,
@@ -186,6 +215,30 @@ export const CanvasPane = forwardRef<
     setTimeout(() => setCopied(false), 1500);
   };
 
+  const downloadCanvas = () => {
+    const text = editorRef.current?.textContent ?? content;
+    const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "prompt.md";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const toggleHistory = () => {
+    setHistoryOpen((prev) => {
+      const next = !prev;
+      if (next) onRequestRevisions?.();
+      return next;
+    });
+  };
+
+  const restoreRevision = (revisionId: string) => {
+    onRestoreRevision?.(revisionId);
+    setHistoryOpen(false);
+  };
+
   const togglePreview = () => {
     setPreviewMode((prev) => {
       const next = !prev;
@@ -205,9 +258,16 @@ export const CanvasPane = forwardRef<
       }
       el.textContent = text;
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      onSave?.(text);
+      onSave?.(text, { checkpoint: true, label: "AI edit applied" });
       setPreviewText(text);
       return true;
+    },
+    setContent(text: string) {
+      const el = editorRef.current;
+      if (!el) return;
+      el.textContent = text;
+      setPreviewText(text);
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     },
   }));
 
@@ -215,12 +275,7 @@ export const CanvasPane = forwardRef<
     <div className="relative flex h-full min-h-0 flex-col rounded-[12px] border border-line bg-surface shadow-card">
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-2">
         <div className="flex items-center gap-0.5">
-          {mode === "streaming" ? (
-            <span className="flex items-center gap-1.5 px-1 text-[11px] text-ink-muted">
-              <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-brand" />
-              {statusState === "searching" ? "Searching evidence…" : "Composing…"}
-            </span>
-          ) : (
+          {mode !== "streaming" &&
             !previewMode && (
               <>
                 <ToolbarButton label="Bold" onClick={() => wrapSelection("**")}>
@@ -239,8 +294,7 @@ export const CanvasPane = forwardRef<
                   <List className="h-3.5 w-3.5" />
                 </ToolbarButton>
               </>
-            )
-          )}
+            )}
         </div>
         <div className="flex items-center gap-1">
           {onToggleAutoApply && (
@@ -271,6 +325,73 @@ export const CanvasPane = forwardRef<
               {previewMode ? "Edit" : "Preview"}
             </button>
           )}
+          {mode === "editable" && (onRequestRevisions || onRestoreRevision) && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={toggleHistory}
+                title="Revision history"
+                className={cn(
+                  "flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition",
+                  historyOpen ? "bg-brand/10 text-brand" : "text-ink-muted hover:bg-elevated hover:text-ink",
+                )}
+              >
+                <History className="h-3.5 w-3.5" />
+                History
+              </button>
+              {historyOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setHistoryOpen(false)} />
+                  <div className="absolute right-0 top-full z-50 mt-1 w-72 rounded-lg border border-line bg-surface shadow-lg">
+                    {revisionsLoading ? (
+                      <p className="px-3 py-3 text-[11.5px] text-ink-muted">Loading…</p>
+                    ) : !revisions || revisions.length === 0 ? (
+                      <p className="px-3 py-3 text-[11.5px] text-ink-muted">
+                        No earlier versions yet — checkpoints are saved automatically when the
+                        assistant applies an edit.
+                      </p>
+                    ) : (
+                      <ul className="max-h-72 divide-y divide-line overflow-y-auto">
+                        {[...revisions].reverse().map((rev) => (
+                          <li key={rev.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                            <div className="min-w-0">
+                              <p className="truncate text-[11.5px] font-medium text-ink">
+                                {rev.label || "Saved version"}
+                              </p>
+                              <p className="text-[10.5px] text-ink-muted">
+                                {new Date(rev.created_at).toLocaleString()}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => restoreRevision(rev.id)}
+                              title="Restore this version"
+                              className="flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-medium text-brand hover:bg-brand/10"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Restore
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+          {mode === "editable" && (
+            <button
+              type="button"
+              onClick={downloadCanvas}
+              disabled={!content}
+              title="Download as Markdown"
+              className="flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium text-ink-muted transition hover:bg-elevated hover:text-ink disabled:pointer-events-none disabled:opacity-40"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Download
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void copyCanvas()}
@@ -284,7 +405,7 @@ export const CanvasPane = forwardRef<
       </div>
       <div
         className={cn(
-          "min-h-0 flex-1 overflow-auto",
+          "relative min-h-0 flex-1 overflow-auto",
           previewMode && "hidden",
         )}
       >
@@ -300,6 +421,20 @@ export const CanvasPane = forwardRef<
             mode === "editable" && "cursor-text",
           )}
         />
+        <AnimatePresence>
+          {mode === "streaming" && !content && (
+            <motion.div
+              key="canvas-streaming-hero"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              className="absolute inset-0 flex items-center justify-center bg-surface"
+            >
+              <CanvasStreamingHero state={statusState ?? null} sourcesFound={sourcesFound} />
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
       {previewMode && (
         <div className="min-h-0 flex-1 overflow-auto px-6 py-5">

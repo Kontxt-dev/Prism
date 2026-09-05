@@ -21,6 +21,8 @@ from app.context.obligations import (
 )
 from app.core.logging import get_logger
 from app.infrastructure.llm_gateway import get_llm_gateway
+from app.intelligence.file_listing import ListingResult
+from app.intelligence.file_reader import FileReadResult
 from app.intelligence.iterative_retrieval import (
     build_expansion_queries,
     heuristic_answerability,
@@ -72,33 +74,6 @@ _ANSWERABILITY_TIMEOUT_REASONS = frozenset(
         "llm_empty_heuristic_fallback",
     }
 )
-
-_REPO_META_RE = re.compile(
-    r"\b(stack|tech\s?stack|framework|frameworks|technolog\w*|dependenc\w*|"
-    r"librar\w*|packages?|tooling|toolchain|runtime|language\w*|"
-    r"how (?:do i|to) (?:run|start|build|install|set ?up|test)|"
-    r"what is this (?:project|repo|codebase))\b",
-    re.IGNORECASE,
-)
-
-_REPO_META_BARE_TEST_RE = re.compile(r"\b(tests?|testing|tested|test suite)\b", re.IGNORECASE)
-
-
-def looks_like_repo_meta(query: str, *, strict: bool = False) -> bool:
-    """True for questions about the project itself rather than its behaviour.
-
-    ``strict`` skips the bare "test" match: it fires on any standalone mention
-    of the word "test" anywhere in a sentence (e.g. "...pass in tests and fail
-    in production" is not a repo-meta question), so it's only safe to apply to
-    a short, deliberately-rewritten search query — never to a full original
-    question, where "test" can appear incidentally.
-    """
-    if _REPO_META_RE.search(query or ""):
-        return True
-    if not strict and _REPO_META_BARE_TEST_RE.search(query or ""):
-        return True
-    return False
-
 
 @dataclass
 class AssembledContext:
@@ -189,6 +164,38 @@ class ContextAssembler:
         self._memory = memory_service
         self._work_recall_factory = work_recall_factory
 
+    def list_files(
+        self,
+        project_id: UUID,
+        *,
+        path: str | None = None,
+        pattern: str | None = None,
+    ) -> ListingResult:
+        """Structural lookup over the file index — no retrieval, no ranking."""
+        return self._query.list_project_files(project_id, path=path, pattern=pattern)
+
+    def project_overview(self, project_id: UUID) -> dict[str, Any]:
+        """Cheap project shape summary for the chat system prompt."""
+        return self._query.project_overview(project_id)
+
+    def read_file(
+        self,
+        project_id: UUID,
+        *,
+        path: str,
+        symbol: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> FileReadResult:
+        """Direct file read from the index — no retrieval, no ranking."""
+        return self._query.read_project_file(
+            project_id,
+            path=path,
+            symbol=symbol,
+            start_line=start_line,
+            end_line=end_line,
+        )
+
     async def assemble(
         self,
         *,
@@ -200,8 +207,7 @@ class ContextAssembler:
         include_work: bool = True,
         db_session: Any | None = None,
         self_correct: bool = True,
-        repo_meta_hint: str | None = None,
-        repo_meta_override: bool | None = None,
+        about_project_setup: bool = False,
     ) -> AssembledContext:
         started = time.perf_counter()
 
@@ -424,13 +430,7 @@ class ContextAssembler:
             # can only ever be grounded here, never by code search results.
             raw_hits = [ticket_hit] + raw_hits
 
-        if repo_meta_override is not None:
-            repo_meta = repo_meta_override
-        else:
-            repo_meta = looks_like_repo_meta(query) or (
-                bool(repo_meta_hint) and looks_like_repo_meta(repo_meta_hint, strict=True)
-            )
-        if repo_meta:
+        if about_project_setup:
             try:
                 manifests = self._query.fetch_manifests(project_id, query=query, limit=6)
             except Exception as exc:

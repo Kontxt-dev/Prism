@@ -69,3 +69,9 @@ agent/frontend/wailsjs/
 # Local .env backups (contain real credentials)
 .env.bak.*
 **/.env.bak.*
+
+# GCP service-account keys (never commit — long-lived private key material)
+/*.serviceaccount.json
+/product-507203-*.json
+credentials/
+secrets/

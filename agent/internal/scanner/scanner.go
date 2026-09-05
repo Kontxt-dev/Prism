@@ -23,7 +23,9 @@ var defaultIgnoreDirs = map[string]struct{}{
 // Canonical language map shared with backend scanner.py.
 var languageExtensions = map[string]string{
 	".py": "python", ".js": "javascript", ".jsx": "javascript",
+	".mjs": "javascript", ".cjs": "javascript",
 	".ts": "typescript", ".tsx": "typescript", ".go": "go",
+	".mts": "typescript", ".cts": "typescript",
 	".rs": "rust", ".java": "java", ".rb": "ruby", ".php": "php",
 	".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".hpp": "cpp",
 	".cs": "csharp", ".kt": "kotlin", ".kts": "kotlin", ".scala": "scala",
@@ -31,6 +33,10 @@ var languageExtensions = map[string]string{
 	".yaml": "yaml", ".yml": "yaml", ".json": "json", ".toml": "toml",
 	".xml": "xml", ".sql": "sql", ".sh": "shell", ".bash": "shell", ".zsh": "shell",
 	".tf": "terraform", ".proto": "protobuf", ".graphql": "graphql", ".gql": "graphql",
+	".ini": "ini", ".cfg": "ini", ".properties": "ini", ".gradle": "gradle",
+	".html": "html", ".htm": "html",
+	".css": "css", ".scss": "css", ".sass": "css", ".less": "css",
+	".vue": "vue", ".svelte": "svelte", ".astro": "astro",
 	".env": "dotenv",
 }
 
@@ -41,6 +47,9 @@ var documentBasenames = map[string]string{
 	".env": "dotenv", ".env.local": "dotenv", ".env.example": "dotenv",
 	"pyproject.toml": "toml", "cargo.toml": "toml",
 	"package.json": "json", "tsconfig.json": "json",
+	"go.mod": "gomod", "go.sum": "gomod", "go.work": "gomod", "go.work.sum": "gomod",
+	"pipfile": "toml",
+	"gemfile": "text", "rakefile": "text", "procfile": "text",
 }
 
 func detectLanguage(rel string) string {

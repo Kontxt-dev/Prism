@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from app.infrastructure.llm_gateway import LLMGateway, _parse_summary_payload
 from app.repositories.project_repository import _normalize_github_remote
 
@@ -48,7 +47,7 @@ async def test_summarize_batch_repairs_missing_ids(monkeypatch):
     gateway = LLMGateway()
     calls: list[str] = []
 
-    async def fake_complete(*, model, api_key, prompt, max_tokens=120, response_format=None):
+    async def fake_complete(*, model, prompt, max_tokens=120, response_format=None):
         calls.append(prompt)
         if "Previous response was invalid" in prompt:
             return '{"summaries":[{"symbol_id":"b","summary":"Second symbol summary here"}]}'
@@ -56,7 +55,8 @@ async def test_summarize_batch_repairs_missing_ids(monkeypatch):
         return '{"summaries":[{"symbol_id":"a","summary":"First symbol summary here"}]}'
 
     monkeypatch.setattr(gateway, "_complete_with_retry", fake_complete)
-    monkeypatch.setattr(gateway, "_resolve_model", lambda: ("groq/test", "key"))
+    monkeypatch.setattr(gateway, "_primary_model", lambda: "groq/test")
+    monkeypatch.setattr("app.infrastructure.llm_gateway._get_client", lambda: object())
 
     result = await gateway.summarize_symbols_batch(
         [
