@@ -12,10 +12,8 @@ import (
 
 const launchAgentLabel = "app.prism.agent"
 
-// Supported reports whether launch-at-login can be toggled on this platform.
 func Supported() bool { return true }
 
-// Enabled reports whether the agent is registered to launch at login.
 func Enabled() (bool, error) {
 	path, err := plistPath()
 	if err != nil {
@@ -30,7 +28,6 @@ func Enabled() (bool, error) {
 	return true, nil
 }
 
-// SetEnabled writes or removes the LaunchAgent plist for the running binary.
 func SetEnabled(on bool) error {
 	path, err := plistPath()
 	if err != nil {
@@ -53,12 +50,10 @@ func SetEnabled(on bool) error {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		return err
 	}
-	// Best effort: registers it for this session too, not just the next login.
 	_ = exec.Command("launchctl", "load", path).Run()
 	return nil
 }
 
-// Sync rewrites the LaunchAgent when it points at a stale binary path.
 func Sync() error {
 	enabled, err := Enabled()
 	if err != nil || !enabled {

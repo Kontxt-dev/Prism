@@ -43,21 +43,29 @@
       <button id="disconnect-btn" class="btn btn-ghost">Disconnect</button>
     </section>
 
-    <section id="manual-repos-section" class="card hidden">
-      <h2>Repositories to index</h2>
-      <p class="hint">
-        Prism auto-scans common project folders. If yours isn't showing up in the web app,
-        add it here — it'll appear in Prism → Projects → Local agent within 15 seconds.
-      </p>
-      <button id="browse-repo-btn" class="btn btn-secondary">Browse for folder…</button>
-      <p id="manual-repo-hint" class="hint save-hint"></p>
-      <ul id="manual-repo-list" class="repo-list"></ul>
-    </section>
+    <details id="manual-repos-section" class="card disclosure hidden">
+      <summary>
+        <h2>Repositories to index</h2>
+        <span id="repo-count" class="count">0</span>
+        <svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+      </summary>
+      <div class="disclosure-body">
+        <p class="hint">
+          Prism auto-scans common project folders. If yours isn't showing up in the web app,
+          add it here — it'll appear in Prism → Projects → Local agent within 15 seconds.
+        </p>
+        <button id="browse-repo-btn" class="btn btn-secondary">Browse for folder…</button>
+        <p id="manual-repo-hint" class="hint save-hint"></p>
+        <ul id="manual-repo-list" class="repo-list"></ul>
+      </div>
+    </details>
 
     <section id="startup-section" class="card hidden">
-      <div class="toggle-row">
+      <h2>Startup &amp; background</h2>
+
+      <div id="auto-launch-row" class="toggle-row">
         <div class="toggle-copy">
-          <h2>Launch at login</h2>
+          <span class="toggle-title">Launch at login</span>
           <p class="hint">Add Prism Agent to your startup apps so your code stays indexed without opening it.</p>
         </div>
         <label class="switch">
@@ -65,7 +73,20 @@
           <span class="track"><span class="thumb"></span></span>
         </label>
       </div>
-      <p id="auto-launch-hint" class="hint save-hint"></p>
+
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <span class="toggle-title">Run in the background</span>
+          <p class="hint">Closing the window keeps indexing instead of quitting. Open Prism Agent again to bring this window back.</p>
+        </div>
+        <label class="switch">
+          <input id="run-background" type="checkbox" />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+
+      <p id="startup-hint" class="hint save-hint"></p>
+      <button id="quit-btn" class="btn btn-ghost hidden">Quit Prism Agent</button>
     </section>
 
     <p id="error" class="error hidden"></p>

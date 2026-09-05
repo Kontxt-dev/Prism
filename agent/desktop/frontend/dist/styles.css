@@ -20,9 +20,6 @@ body {
   background: radial-gradient(ellipse 80% 50% at 50% -20%, rgba(34, 211, 238, 0.12), transparent), var(--bg);
   color: var(--text);
   min-height: 100vh;
-  /* The window sizes itself to the content, so there is normally nothing to
-     scroll; if the content ever outgrows the screen it still scrolls, just
-     without a visible bar. */
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: none;
@@ -81,6 +78,26 @@ input:focus { outline: none; border-color: rgba(34, 211, 238, 0.45); }
 .footer { text-align: center; font-size: 10px; color: var(--muted); margin-top: 16px; }
 .hidden { display: none !important; }
 
+.disclosure { padding: 0; }
+.disclosure > summary {
+  display: flex; align-items: center; gap: 8px;
+  padding: 18px; cursor: pointer; list-style: none;
+}
+.disclosure > summary::-webkit-details-marker { display: none; }
+.disclosure > summary:focus-visible { outline: none; }
+.disclosure > summary h2 { margin: 0; }
+.disclosure .count {
+  font-size: 10px; color: var(--muted); padding: 2px 8px;
+  border-radius: 999px; border: 1px solid var(--border);
+}
+.disclosure .chevron {
+  flex-shrink: 0; margin-left: auto; color: var(--muted);
+  transition: transform 0.15s, color 0.15s;
+}
+.disclosure[open] > summary .chevron { transform: rotate(180deg); }
+.disclosure > summary:hover .chevron { color: var(--text); }
+.disclosure-body { padding: 0 18px 18px; }
+
 .repo-list {
   list-style: none; margin: 12px 0 0; padding: 0;
   display: flex; flex-direction: column; gap: 6px;
@@ -104,9 +121,12 @@ input:focus { outline: none; border-color: rgba(34, 211, 238, 0.45); }
 .icon-btn:hover { color: #fca5a5; border-color: rgba(252, 165, 165, 0.35); }
 
 .toggle-row { display: flex; align-items: flex-start; gap: 12px; }
+.toggle-row + .toggle-row { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
 .toggle-copy { flex: 1; min-width: 0; }
-.toggle-copy h2 { margin: 0 0 4px; }
+.toggle-title { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 4px; }
 .toggle-copy .hint { margin: 0; }
+.no-autolaunch .toggle-row + .toggle-row { margin-top: 0; padding-top: 0; border-top: none; }
+#quit-btn { margin-top: 4px; }
 
 .switch { position: relative; display: inline-flex; flex-shrink: 0; margin-top: 2px; cursor: pointer; }
 .switch input {

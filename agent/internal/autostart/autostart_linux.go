@@ -11,10 +11,8 @@ import (
 
 const desktopFileName = "prism-agent.desktop"
 
-// Supported reports whether launch-at-login can be toggled on this platform.
 func Supported() bool { return true }
 
-// Enabled reports whether the agent is registered to launch at login.
 func Enabled() (bool, error) {
 	path, err := desktopPath()
 	if err != nil {
@@ -29,7 +27,6 @@ func Enabled() (bool, error) {
 	return true, nil
 }
 
-// SetEnabled writes or removes the XDG autostart entry for the running binary.
 func SetEnabled(on bool) error {
 	path, err := desktopPath()
 	if err != nil {
@@ -51,7 +48,6 @@ func SetEnabled(on bool) error {
 	return os.WriteFile(path, []byte(body), 0o644)
 }
 
-// Sync rewrites the autostart entry when it points at a stale binary path.
 func Sync() error {
 	enabled, err := Enabled()
 	if err != nil || !enabled {

@@ -2,7 +2,6 @@ package autostart
 
 import "testing"
 
-// TestEnabledIsReadOnly checks the OS lookup path without changing anything.
 func TestEnabledIsReadOnly(t *testing.T) {
 	if !Supported() {
 		t.Skip("auto launch not supported on this platform")

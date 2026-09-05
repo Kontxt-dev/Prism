@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/prism-app/prism-agent/internal/agent"
 	"github.com/prism-app/prism-agent/internal/autostart"
@@ -15,13 +16,12 @@ import (
 
 const agentVersion = "1.0.0"
 
-// minWindowHeight keeps the window usable if the page ever reports a
-// nonsensical content height.
 const minWindowHeight = 200
 
 type App struct {
-	ctx context.Context
-	rt  *agent.Runtime
+	ctx      context.Context
+	rt       *agent.Runtime
+	quitting atomic.Bool
 }
 
 func NewApp() *App {
@@ -30,17 +30,12 @@ func NewApp() *App {
 
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
-	// If the binary moved since auto launch was switched on, repoint the entry.
 	_ = autostart.Sync()
 	if a.rt.IsConnected() {
 		a.rt.StartDaemon()
 	}
 }
 
-// FitWindowToContent sizes the window so the whole page is visible without a
-// scrollbar. contentHeight is the rendered height of the page, viewportHeight
-// the webview's inner height — the difference against the current window size
-// gives us the OS chrome (title bar, borders) to add on top.
 func (a *App) FitWindowToContent(contentHeight, viewportHeight int) {
 	if a.ctx == nil || contentHeight <= 0 || viewportHeight <= 0 {
 		return
@@ -63,8 +58,6 @@ func (a *App) FitWindowToContent(contentHeight, viewportHeight int) {
 	runtime.WindowSetSize(a.ctx, width, target)
 }
 
-// maxWindowHeight is the usable height of the screen the window is on, leaving
-// room for the taskbar/dock. Returns 0 when the screen can't be determined.
 func (a *App) maxWindowHeight() int {
 	screens, err := runtime.ScreenGetAll(a.ctx)
 	if err != nil {
@@ -90,18 +83,45 @@ func (a *App) maxWindowHeight() int {
 	return height - 80
 }
 
-// IsAutoLaunchSupported reports whether the launch-at-login toggle applies to
-// this platform.
+func (a *App) ShouldHideOnClose() bool {
+	return !a.quitting.Load() && a.rt.RunInBackground()
+}
+
+func (a *App) ShowWindow() {
+	if a.ctx == nil {
+		return
+	}
+	runtime.WindowUnminimise(a.ctx)
+	runtime.WindowShow(a.ctx)
+}
+
+func (a *App) GetRunInBackground() bool {
+	return a.rt.RunInBackground()
+}
+
+func (a *App) SetRunInBackground(enabled bool) error {
+	if err := a.rt.SetRunInBackground(enabled); err != nil {
+		return fmt.Errorf("could not save background setting: %w", err)
+	}
+	return nil
+}
+
+func (a *App) QuitApp() {
+	if a.ctx == nil {
+		return
+	}
+	a.quitting.Store(true)
+	runtime.Quit(a.ctx)
+}
+
 func (a *App) IsAutoLaunchSupported() bool {
 	return autostart.Supported()
 }
 
-// IsAutoLaunchEnabled reports whether Prism Agent starts when the user signs in.
 func (a *App) IsAutoLaunchEnabled() (bool, error) {
 	return autostart.Enabled()
 }
 
-// SetAutoLaunch adds or removes Prism Agent from the OS startup apps.
 func (a *App) SetAutoLaunch(enabled bool) error {
 	if err := autostart.SetEnabled(enabled); err != nil {
 		return fmt.Errorf("could not update startup apps: %w", err)

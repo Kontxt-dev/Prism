@@ -138,6 +138,19 @@ func (r *Runtime) SaveAPIURL() error {
 	return nil
 }
 
+func (r *Runtime) RunInBackground() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cfg.RunInBackground
+}
+
+func (r *Runtime) SetRunInBackground(enabled bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cfg.RunInBackground = enabled
+	return store.SaveConfig(r.cfg)
+}
+
 func (r *Runtime) Pair(code string) (string, error) {
 	info := sysinfo.Collect(api.Version)
 	sysMap := map[string]any{

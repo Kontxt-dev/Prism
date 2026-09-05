@@ -14,10 +14,8 @@ const (
 	valueName  = "PrismAgent"
 )
 
-// Supported reports whether launch-at-login can be toggled on this platform.
 func Supported() bool { return true }
 
-// Enabled reports whether the agent is registered to launch at login.
 func Enabled() (bool, error) {
 	value, err := currentCommand()
 	if err != nil {
@@ -26,7 +24,6 @@ func Enabled() (bool, error) {
 	return value != "", nil
 }
 
-// SetEnabled registers or unregisters the running binary for launch at login.
 func SetEnabled(on bool) error {
 	if !on {
 		key, err := registry.OpenKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
@@ -55,9 +52,6 @@ func SetEnabled(on bool) error {
 	return key.SetStringValue(valueName, command)
 }
 
-// Sync rewrites the startup entry when it points at a stale path — for example
-// after the user moved or reinstalled the binary. It is a no-op when auto
-// launch is off.
 func Sync() error {
 	current, err := currentCommand()
 	if err != nil || current == "" {

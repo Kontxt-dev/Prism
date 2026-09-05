@@ -1,6 +1,3 @@
-// Package autostart registers Prism Agent with the OS so it launches when the
-// user signs in. Each platform has its own mechanism (registry Run key on
-// Windows, a LaunchAgent on macOS, an XDG .desktop entry on Linux).
 package autostart
 
 import (
@@ -8,14 +5,14 @@ import (
 	"path/filepath"
 )
 
-// StartupFlag is passed to the agent when the OS launches it at login, so the
-// window can come up minimised instead of stealing focus.
 const StartupFlag = "--startup"
 
-// LaunchedAtStartup reports whether this process was started by the OS login
-// hook rather than by the user.
 func LaunchedAtStartup() bool {
-	for _, arg := range os.Args[1:] {
+	return IsStartupArgs(os.Args[1:])
+}
+
+func IsStartupArgs(args []string) bool {
+	for _, arg := range args {
 		if arg == StartupFlag {
 			return true
 		}
@@ -23,7 +20,6 @@ func LaunchedAtStartup() bool {
 	return false
 }
 
-// exePath returns the absolute, symlink-free path of the running binary.
 func exePath() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
