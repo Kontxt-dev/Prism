@@ -127,7 +127,7 @@ class Settings(BaseSettings):
     llm_timeout_sec: int = 90
     llm_summary_batch_size: int = 8
     # Tool rounds stay short; final answers use a larger budget.
-    llm_tool_max_tokens: int = 1024
+    llm_tool_max_tokens: int = 4096
     llm_answer_max_tokens: int = 8192
 
     retrieval_llm_model: str | None = None
@@ -144,7 +144,14 @@ class Settings(BaseSettings):
     # Thought tokens bill at the output rate. -1 keeps Gemini's dynamic
     # thinking (current behaviour); >= 0 caps the budget per call.
     llm_answer_thinking_budget: int = -1
-    llm_tool_thinking_budget: int = -1
+    llm_tool_thinking_budget: int = 256
+
+    # First-party chat/enhance backend-first pack.
+    chat_prepack_enabled: bool = True
+    chat_auto_read_top_n: int = 4
+    chat_auto_read_max_chars: int = 48000
+    chat_scaffold_seam_reads: int = 3
+    chat_post_prepack_max_tool_rounds: int = 8
 
     # Index-time enrichment LLM pool (isolated semaphore/RPM from chat).
     # Enrichment writes one or two flat descriptive sentences per chunk/symbol

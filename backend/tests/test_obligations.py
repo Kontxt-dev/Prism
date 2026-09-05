@@ -341,3 +341,15 @@ def test_expansion_queries_are_sanitized():
     assert "revoke_token" in expansions
     assert "sign_revocation" in expansions
     assert all(" " not in e for e in expansions)
+
+
+def test_assemble_accepts_prefer_scaffold_default_false():
+    import inspect
+
+    from app.context.assembler import ContextAssembler
+
+    sig = inspect.signature(ContextAssembler.assemble)
+    assert "prefer_scaffold" in sig.parameters
+    assert sig.parameters["prefer_scaffold"].default is False
+    assert "pinned_work_key" in sig.parameters
+    assert sig.parameters["auto_read"].default is False

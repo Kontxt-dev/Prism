@@ -22,7 +22,7 @@ from app.context.obligations import (
 from app.core.logging import get_logger
 from app.infrastructure.llm_gateway import get_llm_gateway
 from app.intelligence.file_listing import ListingResult
-from app.intelligence.file_reader import FileReadResult
+from app.intelligence.file_reader import FileReadResult, read_evidence_symbols
 from app.intelligence.iterative_retrieval import (
     build_expansion_queries,
     heuristic_answerability,
@@ -91,6 +91,9 @@ class AssembledContext:
     answerability: dict[str, Any] | None = None
     retrieval_trace: dict[str, Any] = field(default_factory=dict)
     mode: str = "grounded"
+    auto_read_paths: list[str] = field(default_factory=list)
+    seam_paths: list[str] = field(default_factory=list)
+    manifest_paths: list[str] = field(default_factory=list)
 
     def to_retrieved_context(self) -> dict[str, Any]:
         # Compute confidence breakdown
@@ -147,6 +150,9 @@ class AssembledContext:
             "answerability": self.answerability,
             "retrieval_trace": self.retrieval_trace,
             "mode": self.mode,
+            "auto_read_paths": self.auto_read_paths,
+            "seam_paths": self.seam_paths,
+            "manifest_paths": self.manifest_paths,
         }
 
 
@@ -216,6 +222,9 @@ class ContextAssembler:
         self_correct: bool = True,
         about_project_setup: bool = False,
         overlay_project_id: UUID | None = None,
+        prefer_scaffold: bool = False,
+        pinned_work_key: str | None = None,
+        auto_read: bool = False,
     ) -> AssembledContext:
         started = time.perf_counter()
         _overlay_pid = overlay_project_id
@@ -240,8 +249,14 @@ class ContextAssembler:
         should_resolve_work = (
             include_work and self._work_recall_factory is not None and db_session is not None
         )
-        work_key_in_query = _extract_work_key(query) if should_resolve_work else None
-        if should_resolve_work and (work_key_in_query or _looks_like_work_query(query)):
+        work_key_in_query = (
+            (_extract_work_key(query) or (pinned_work_key or "").strip() or None)
+            if should_resolve_work
+            else None
+        )
+        if should_resolve_work and (
+            work_key_in_query or _looks_like_work_query(query) or pinned_work_key
+        ):
             try:
                 recall = self._work_recall_factory(db_session)
                 resolved_work_snapshot = await recall.build_snapshot(
@@ -468,7 +483,7 @@ class ContextAssembler:
             # can only ever be grounded here, never by code search results.
             raw_hits = [ticket_hit] + raw_hits
 
-        if about_project_setup:
+        if about_project_setup or prefer_scaffold:
             try:
                 manifests = self._query.fetch_manifests(
                     project_id, query=query, limit=6, overlay_project_id=_overlay_pid
@@ -488,6 +503,10 @@ class ContextAssembler:
                     if str(m.get("hit_id") or m.get("symbol_id") or m.get("chunk_id"))
                     not in known
                 ] + raw_hits
+                for m in manifests:
+                    channels = set(m.get("match_channels") or [])
+                    channels.add("scaffold_manifest")
+                    m["match_channels"] = sorted(channels)
 
         if obligation_hits:
             raw_hits = merge_iterative_hits(
@@ -514,7 +533,7 @@ class ContextAssembler:
         )
         pack = self._apply_coverage(pack, answer)
 
-        scaffold_mode = looks_like_new_feature(query, query_class, answer)
+        scaffold_mode = prefer_scaffold or looks_like_new_feature(query, query_class, answer)
         if scaffold_mode:
             primary_hits, definition_hits, pack = await self._gather_scaffold_evidence(
                 project_id,
@@ -527,6 +546,7 @@ class ContextAssembler:
                 reserve=reserve,
                 overlay_project_id=_overlay_pid,
             )
+            trace["seam_files"] = list((pack or {}).get("seam_files") or [])
 
         confidence, conf_warnings = score_pack_confidence(
             primary_hits,
@@ -749,6 +769,14 @@ class ContextAssembler:
             definition_hits, user_id=user_id, project_id=project_id
         )
 
+        auto_read_paths: list[str] = []
+        if auto_read:
+            primary_hits, auto_read_paths = self._auto_read_top_spans(
+                project_id,
+                primary_hits,
+                overlay_project_id=_overlay_pid,
+            )
+
         symbols = [_compact_symbol(h) for h in primary_hits[: max(limit, 8)]]
         memories: list[dict[str, Any]] = []
         if include_memory and self._memory is not None:
@@ -780,6 +808,14 @@ class ContextAssembler:
                 "No existing implementation found — evidence below is analogous/scaffolding "
                 "context to build from, not a direct match."
             )
+            if not (trace.get("seam_files") or pack.get("seam_files")):
+                warnings.append(
+                    "No registration seam was read — do not invent routers; list Open Questions."
+                )
+            if not trace.get("manifest_files"):
+                warnings.append(
+                    "No dependency manifest was read — do not claim libraries are installed."
+                )
         elif obl_plan.obligations and answer.get("uncovered_obligations"):
             warnings.append(
                 "Uncovered obligations: "
@@ -894,6 +930,11 @@ class ContextAssembler:
             answerability=answer,
             retrieval_trace=trace,
             mode="scaffold" if scaffold_mode else "grounded",
+            auto_read_paths=auto_read_paths,
+            seam_paths=list(trace.get("seam_files") or []),
+            manifest_paths=[
+                str(p) for p in (trace.get("manifest_files") or []) if p
+            ],
         )
 
     async def _recall_memories(
@@ -1000,6 +1041,7 @@ class ContextAssembler:
         project conventions/docs and shared utilities/types.
         """
         extra_hits: list[dict[str, Any]] = []
+        seam_paths: list[str] = []
         try:
             docs_hits = await self._query.search(
                 project_id,
@@ -1037,14 +1079,31 @@ class ContextAssembler:
         except Exception as exc:
             logger.warning("assembler.scaffold_shared_failed", error=str(exc))
 
+        analog_hits = list(primary_hits)
+        seam_hits, seam_paths = self._scaffold_seam_hits(
+            project_id,
+            analog_hits,
+            overlay_project_id=overlay_project_id,
+        )
+        extra_hits.extend(seam_hits)
+
         if not extra_hits:
-            return primary_hits, definition_hits, self._query.pack_context(
+            pack = self._query.pack_context(
                 project_id,
                 query,
                 primary_hits,
                 token_budget=plan.pack_token_budget,
                 definition_hits=definition_hits,
             )
+            pack = dict(pack)
+            pack["seam_files"] = seam_paths
+            if not seam_paths:
+                warnings = list(pack.get("warnings") or [])
+                warnings.append(
+                    "No registration seam or analog folder was listed — do not invent routers."
+                )
+                pack["warnings"] = warnings
+            return primary_hits, definition_hits, pack
 
         merged = merge_iterative_hits(
             primary_hits + definition_hits,
@@ -1064,7 +1123,186 @@ class ContextAssembler:
             token_budget=plan.pack_token_budget,
             definition_hits=new_definitions,
         )
+        pack = dict(pack)
+        pack["seam_files"] = seam_paths
+        if not seam_paths:
+            warnings = list(pack.get("warnings") or [])
+            warnings.append(
+                "No registration seam or analog folder was listed — do not invent routers."
+            )
+            pack["warnings"] = warnings
         return new_primary, new_definitions, pack
+
+    _SEAM_BASENAMES = (
+        "App.tsx",
+        "main.py",
+        "urls.py",
+        "router.ts",
+        "router.py",
+        "app.ts",
+        "server.ts",
+        "server.go",
+        "main.go",
+        "main.ts",
+        "routes.ts",
+        "index.ts",
+    )
+
+    def _scaffold_seam_hits(
+        self,
+        project_id: UUID,
+        analog_hits: list[dict[str, Any]],
+        *,
+        overlay_project_id: UUID | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        extra: list[dict[str, Any]] = []
+        seam_paths: list[str] = []
+        max_reads = max(1, int(getattr(settings, "chat_scaffold_seam_reads", 3) or 3))
+
+        analog_path = ""
+        for hit in analog_hits:
+            path = str(hit.get("file_path") or "").replace("\\", "/")
+            if path and not _hit_is_non_code(hit) and not _path_is_noise(path):
+                analog_path = path
+                break
+        if analog_path and "/" in analog_path:
+            parent = analog_path.rsplit("/", 1)[0]
+            try:
+                listing = self.list_files(
+                    project_id, path=parent, overlay_project_id=overlay_project_id
+                )
+                listing_hit = {
+                    "hit_id": f"scaffold-listing:{parent}",
+                    "file_path": parent,
+                    "qualified_name": parent,
+                    "chunk_text": listing.render()[:2000],
+                    "kind": "listing",
+                    "match_channels": ["scaffold_listing"],
+                }
+                extra.append(listing_hit)
+            except Exception as exc:
+                logger.warning("assembler.scaffold_listing_failed", error=str(exc), path=parent)
+
+        found: list[str] = []
+        for name in self._SEAM_BASENAMES:
+            if len(found) >= max_reads:
+                break
+            try:
+                listing = self.list_files(
+                    project_id, pattern=name, overlay_project_id=overlay_project_id
+                )
+            except Exception as exc:
+                logger.warning("assembler.scaffold_seam_list_failed", error=str(exc), pattern=name)
+                continue
+            for path in (listing.files or [])[:2]:
+                if path in found:
+                    continue
+                found.append(path)
+                if len(found) >= max_reads:
+                    break
+
+        for path in found:
+            try:
+                read_result = self.read_file(
+                    project_id, path=path, overlay_project_id=overlay_project_id
+                )
+                if read_result.kind == "outline" and read_result.symbols:
+                    read_result = self.read_file(
+                        project_id,
+                        path=path,
+                        symbol=read_result.symbols[0].name,
+                        overlay_project_id=overlay_project_id,
+                    )
+                rows = read_evidence_symbols(read_result)
+                if not rows:
+                    continue
+                for row in rows:
+                    row = dict(row)
+                    channels = set(row.get("match_channels") or [])
+                    channels.add("scaffold_seam")
+                    row["match_channels"] = sorted(channels)
+                    extra.append(row)
+                seam_paths.append(path)
+            except Exception as exc:
+                logger.warning("assembler.scaffold_seam_read_failed", error=str(exc), path=path)
+
+        if analog_hits and not seam_paths:
+            logger.info("assembler.scaffold_seams_empty", analog=analog_path)
+        return extra, seam_paths
+
+    def _auto_read_top_spans(
+        self,
+        project_id: UUID,
+        primary_hits: list[dict[str, Any]],
+        *,
+        overlay_project_id: UUID | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        top_n = max(1, int(getattr(settings, "chat_auto_read_top_n", 4) or 4))
+        max_chars = max(4000, int(getattr(settings, "chat_auto_read_max_chars", 48000) or 48000))
+        used_chars = 0
+        seen_paths: set[str] = set()
+        read_paths: list[str] = []
+        prepend: list[dict[str, Any]] = []
+
+        for hit in primary_hits:
+            if len(read_paths) >= top_n or used_chars >= max_chars:
+                break
+            if _hit_is_non_code(hit):
+                continue
+            path = str(hit.get("file_path") or "").replace("\\", "/")
+            if not path or path in seen_paths or _path_is_noise(path):
+                continue
+            seen_paths.add(path)
+            symbol, start_line, end_line = _hit_read_args(hit)
+            try:
+                result = self.read_file(
+                    project_id,
+                    path=path,
+                    symbol=symbol,
+                    start_line=start_line,
+                    end_line=end_line,
+                    overlay_project_id=overlay_project_id,
+                )
+                if result.kind == "outline":
+                    retry_symbol = symbol
+                    if result.symbols:
+                        if symbol:
+                            match = next(
+                                (s for s in result.symbols if s.name == symbol or symbol in s.name),
+                                result.symbols[0],
+                            )
+                            retry_symbol = match.name
+                        else:
+                            retry_symbol = result.symbols[0].name
+                    result = self.read_file(
+                        project_id,
+                        path=path,
+                        symbol=retry_symbol,
+                        start_line=start_line if not retry_symbol else None,
+                        end_line=end_line if not retry_symbol else None,
+                        overlay_project_id=overlay_project_id,
+                    )
+                rows = read_evidence_symbols(result)
+                if not rows:
+                    continue
+                body_len = sum(len(str(r.get("code") or r.get("chunk_text") or "")) for r in rows)
+                if used_chars and used_chars + body_len > max_chars:
+                    break
+                used_chars += body_len
+                prepend.extend(rows)
+                read_paths.append(path)
+            except Exception as exc:
+                logger.warning("assembler.auto_read_failed", error=str(exc), path=path)
+
+        if not prepend:
+            return primary_hits, read_paths
+        merged = prepend + [
+            h
+            for h in primary_hits
+            if (h.get("file_path"), h.get("qualified_name"))
+            not in {(r.get("file_path"), r.get("qualified_name")) for r in prepend}
+        ]
+        return merged, read_paths
 
     async def _judge(
         self,
@@ -1457,15 +1695,67 @@ def _fact_is_usable(text: str | None, *, file_path: str | None = None) -> bool:
     return True
 
 
+_NOISE_PATH_NEEDLES = (
+    "/landing/",
+    "/marketing/",
+    "next.config",
+    "/apps/admin",
+    "howitworks",
+)
+
+
+def _path_is_noise(path: str) -> bool:
+    p = (path or "").replace("\\", "/").lower()
+    return any(n in p for n in _NOISE_PATH_NEEDLES)
+
+
+def _hit_is_non_code(hit: dict[str, Any]) -> bool:
+    if str(hit.get("kind") or "").lower() == "ticket":
+        return True
+    path = str(hit.get("file_path") or "").replace("\\", "/").strip().lower()
+    if not path:
+        return True
+    if path in {"jira-ticket", "notion-page"}:
+        return True
+    if path.startswith("jira-") or path.startswith("notion:"):
+        return True
+    return False
+
+
+def _hit_read_args(hit: dict[str, Any]) -> tuple[str | None, int | None, int | None]:
+    name = str(hit.get("name") or "").strip()
+    qualified = str(hit.get("qualified_name") or "").strip()
+    symbol = name or qualified
+    if not symbol or "/" in symbol or "\\" in symbol or symbol.endswith(
+        (".py", ".ts", ".tsx", ".js", ".go", ".rs")
+    ):
+        symbol = name if name and "/" not in name else None
+    start = hit.get("chunk_start_line") or hit.get("start_line")
+    end = hit.get("chunk_end_line") or hit.get("end_line")
+    try:
+        start_line = int(start) if start is not None else None
+    except (TypeError, ValueError):
+        start_line = None
+    try:
+        end_line = int(end) if end is not None else None
+    except (TypeError, ValueError):
+        end_line = None
+    return symbol or None, start_line, end_line
+
+
 def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
     qualified_name = hit.get("qualified_name") or hit.get("file_path") or "unknown"
     start_line = hit.get("chunk_start_line") or hit.get("start_line")
     end_line = hit.get("chunk_end_line") or hit.get("end_line")
     lines = f"{start_line}-{end_line}" if start_line is not None and end_line is not None else "?"
-    code = hit.get("chunk_text") or hit.get("body_snippet")
-    if code:
+    code = hit.get("chunk_text") or hit.get("body_snippet") or hit.get("code")
+    channels = hit.get("match_channels") or []
+    is_read = "read_file" in channels or hit.get("kind") == "file_read"
+    if code and not is_read:
         limit = _MAX_TICKET_CODE_CHARS if hit.get("kind") == "ticket" else _MAX_CODE_CHARS
         code = code[:limit]
+    elif code and is_read:
+        code = str(code)
     return {
         "qualified_name": qualified_name,
         "file_path": hit.get("file_path") or "unknown",
@@ -1475,9 +1765,10 @@ def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
         "code": code,
         "score": hit.get("score"),
         "rerank_score": hit.get("rerank_score"),
-        "match_channels": hit.get("match_channels"),
+        "match_channels": channels,
         "channel_scores": hit.get("channel_scores"),
         "kind": hit.get("kind"),
+        "chunk_text": code if is_read else None,
     }
 
 
