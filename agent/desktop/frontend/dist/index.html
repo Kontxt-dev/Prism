@@ -54,6 +54,20 @@
       <ul id="manual-repo-list" class="repo-list"></ul>
     </section>
 
+    <section id="startup-section" class="card hidden">
+      <div class="toggle-row">
+        <div class="toggle-copy">
+          <h2>Launch at login</h2>
+          <p class="hint">Add Prism Agent to your startup apps so your code stays indexed without opening it.</p>
+        </div>
+        <label class="switch">
+          <input id="auto-launch" type="checkbox" />
+          <span class="track"><span class="thumb"></span></span>
+        </label>
+      </div>
+      <p id="auto-launch-hint" class="hint save-hint"></p>
+    </section>
+
     <p id="error" class="error hidden"></p>
     <p class="footer">v<span id="agent-version">1.0.0</span></p>
   </div>

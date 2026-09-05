@@ -15,10 +15,61 @@ function showError(msg) {
   el.classList.remove("hidden");
 }
 
+// --- window sizing -------------------------------------------------------
+// The window has no scrollbar; instead it grows and shrinks to whatever the
+// page currently renders. We hand Go both the content height and the webview's
+// inner height so it can work out the OS chrome to add on top.
+let lastFittedHeight = 0;
+
+function fitWindowToContent() {
+  const api = app();
+  if (!api?.FitWindowToContent) return;
+  const root = document.querySelector(".app");
+  if (!root) return;
+  const content = Math.ceil(root.getBoundingClientRect().height);
+  const viewport = Math.ceil(window.innerHeight);
+  if (!content || !viewport) return;
+  if (Math.abs(content - lastFittedHeight) < 2) return;
+  lastFittedHeight = content;
+  try {
+    api.FitWindowToContent(content, viewport);
+  } catch (err) {
+    // Sizing is best-effort — never block the UI on it.
+  }
+}
+
+function watchContentHeight() {
+  const root = document.querySelector(".app");
+  if (!root) return;
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => fitWindowToContent()).observe(root);
+  }
+  fitWindowToContent();
+  // Fonts can land after first paint and nudge the height.
+  document.fonts?.ready.then(() => fitWindowToContent()).catch(() => {});
+}
+
 function showSaved(msg) {
   const el = $("save-hint");
   if (!el) return;
   el.textContent = msg || "";
+}
+
+async function refreshAutoLaunch() {
+  const api = app();
+  const section = $("startup-section");
+  const toggle = $("auto-launch");
+  if (!api?.IsAutoLaunchEnabled || !section || !toggle) return;
+  try {
+    if (api.IsAutoLaunchSupported && !(await api.IsAutoLaunchSupported())) {
+      section.classList.add("hidden");
+      return;
+    }
+    toggle.checked = !!(await api.IsAutoLaunchEnabled());
+    section.classList.remove("hidden");
+  } catch (err) {
+    section.classList.add("hidden");
+  }
 }
 
 function setConnectedUI(connected) {
@@ -123,6 +174,8 @@ async function init() {
     }
     await refresh();
     await refreshManualRepos();
+    await refreshAutoLaunch();
+    watchContentHeight();
     setInterval(refresh, 5000);
   } catch (err) {
     showError(String(err));
@@ -208,6 +261,27 @@ $("manual-repo-list").addEventListener("click", async (e) => {
     await refreshManualRepos();
   } catch (err) {
     showError(String(err));
+  }
+});
+
+$("auto-launch").addEventListener("change", async (e) => {
+  showError("");
+  const api = app();
+  const toggle = e.target;
+  if (!api?.SetAutoLaunch) return;
+  const wanted = toggle.checked;
+  toggle.disabled = true;
+  try {
+    await api.SetAutoLaunch(wanted);
+    $("auto-launch-hint").textContent = wanted
+      ? "Prism Agent will start when you sign in"
+      : "Removed from startup apps";
+    setTimeout(() => { $("auto-launch-hint").textContent = ""; }, 3000);
+  } catch (err) {
+    toggle.checked = !wanted;
+    showError(String(err));
+  } finally {
+    toggle.disabled = false;
   }
 });
 

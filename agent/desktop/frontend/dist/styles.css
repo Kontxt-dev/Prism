@@ -11,12 +11,21 @@
 
 * { box-sizing: border-box; }
 
+html { scrollbar-width: none; }
+html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0; height: 0; }
+
 body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   background: radial-gradient(ellipse 80% 50% at 50% -20%, rgba(34, 211, 238, 0.12), transparent), var(--bg);
   color: var(--text);
   min-height: 100vh;
+  /* The window sizes itself to the content, so there is normally nothing to
+     scroll; if the content ever outgrows the screen it still scrolls, just
+     without a visible bar. */
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
 }
 
 .app { padding: 24px; max-width: 480px; margin: 0 auto; }
@@ -74,7 +83,6 @@ input:focus { outline: none; border-color: rgba(34, 211, 238, 0.45); }
 
 .repo-list {
   list-style: none; margin: 12px 0 0; padding: 0;
-  max-height: 220px; overflow-y: auto;
   display: flex; flex-direction: column; gap: 6px;
 }
 .repo-item {
@@ -94,3 +102,27 @@ input:focus { outline: none; border-color: rgba(34, 211, 238, 0.45); }
   cursor: pointer; font-size: 0.75rem; line-height: 1;
 }
 .icon-btn:hover { color: #fca5a5; border-color: rgba(252, 165, 165, 0.35); }
+
+.toggle-row { display: flex; align-items: flex-start; gap: 12px; }
+.toggle-copy { flex: 1; min-width: 0; }
+.toggle-copy h2 { margin: 0 0 4px; }
+.toggle-copy .hint { margin: 0; }
+
+.switch { position: relative; display: inline-flex; flex-shrink: 0; margin-top: 2px; cursor: pointer; }
+.switch input {
+  position: absolute; opacity: 0; width: 0; height: 0; margin: 0; padding: 0;
+}
+.switch .track {
+  display: block; width: 40px; height: 22px; border-radius: 999px;
+  background: rgba(0, 0, 0, 0.35); border: 1px solid var(--border);
+  transition: background 0.15s, border-color 0.15s;
+}
+.switch .thumb {
+  display: block; width: 16px; height: 16px; border-radius: 50%;
+  background: var(--muted); margin: 2px 0 0 2px;
+  transition: transform 0.15s, background 0.15s;
+}
+.switch input:checked + .track { background: rgba(34, 211, 238, 0.22); border-color: rgba(34, 211, 238, 0.45); }
+.switch input:checked + .track .thumb { background: var(--cyan); transform: translateX(18px); }
+.switch input:focus-visible + .track { border-color: rgba(34, 211, 238, 0.65); }
+.switch input:disabled + .track { opacity: 0.5; }
