@@ -939,6 +939,192 @@ export async function triggerBindingSync(
   return parseResponse<{ job_id: string; status: string }>(res);
 }
 
+// ── Gemini usage & cost ─────────────────────────────────────────────
+// Vertex Gemini only: embedding / rerank spend is not metered here.
+
+export interface UsageTotals {
+  requests: number;
+  errors: number;
+  prompt_tokens: number;
+  cached_prompt_tokens: number;
+  billable_input_tokens: number;
+  output_tokens: number;
+  thoughts_tokens: number;
+  tool_prompt_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  avg_cost_usd: number;
+  avg_latency_ms: number;
+  cache_hit_ratio: number;
+}
+
+export interface UsageBreakdownRow extends UsageTotals {
+  key: string;
+}
+
+export interface UsageDayRow extends UsageTotals {
+  day: string;
+}
+
+export interface UsageStackPoint {
+  day: string;
+  operation: string;
+  cost_usd: number;
+  total_tokens: number;
+}
+
+export interface UsageSummary {
+  start: string;
+  end: string;
+  provider: string;
+  priced: boolean;
+  pricing_version: string;
+  totals: UsageTotals;
+  by_operation: UsageBreakdownRow[];
+  by_model: UsageBreakdownRow[];
+  by_project: UsageBreakdownRow[];
+}
+
+export interface UsageSeries {
+  start: string;
+  end: string;
+  series: UsageDayRow[];
+  stacked: UsageStackPoint[];
+}
+
+export interface UsageEvent {
+  id: string;
+  created_at: string;
+  operation: string;
+  pool: string;
+  model: string;
+  model_version: string | null;
+  traffic_type: string | null;
+  call_kind: string;
+  attempt: number;
+  status: string;
+  finish_reason: string | null;
+  prompt_tokens: number;
+  cached_prompt_tokens: number;
+  output_tokens: number;
+  thoughts_tokens: number;
+  tool_prompt_tokens: number;
+  total_tokens: number;
+  cost_usd: number | null;
+  latency_ms: number | null;
+  ttft_ms: number | null;
+  usage_source: string;
+  billing_actor: string;
+  project_id: string | null;
+  conversation_id: string | null;
+  error_code: string | null;
+}
+
+export interface UsageEventsPage {
+  events: UsageEvent[];
+  next_before: string | null;
+}
+
+export interface TeamUsageMemberRow extends UsageTotals {
+  user_id: string;
+  email: string | null;
+  full_name: string | null;
+}
+
+export interface TeamUsage {
+  start: string;
+  end: string;
+  team_id: string;
+  team_name: string;
+  totals: UsageTotals;
+  members: TeamUsageMemberRow[];
+  by_operation: UsageBreakdownRow[];
+}
+
+export interface UsageRange {
+  from?: string;
+  to?: string;
+  projectId?: string;
+}
+
+function usageQuery(range: UsageRange, extra?: Record<string, string | number | undefined>): string {
+  const params = new URLSearchParams();
+  if (range.from) params.set("from", range.from);
+  if (range.to) params.set("to", range.to);
+  if (range.projectId) params.set("project_id", range.projectId);
+  for (const [key, value] of Object.entries(extra ?? {})) {
+    if (value !== undefined && value !== "") params.set(key, String(value));
+  }
+  const query = params.toString();
+  return query ? `?${query}` : "";
+}
+
+export async function getUsageSummary(
+  accessToken: string,
+  range: UsageRange = {},
+): Promise<UsageSummary> {
+  const res = await fetch(apiUrl(`/api/v1/usage/me/summary${usageQuery(range)}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<UsageSummary>(res);
+}
+
+export async function getUsageSeries(
+  accessToken: string,
+  range: UsageRange = {},
+): Promise<UsageSeries> {
+  const res = await fetch(apiUrl(`/api/v1/usage/me/series${usageQuery(range)}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<UsageSeries>(res);
+}
+
+export async function getUsageEvents(
+  accessToken: string,
+  range: UsageRange = {},
+  options: { operation?: string; limit?: number; before?: string } = {},
+): Promise<UsageEventsPage> {
+  const query = usageQuery(range, {
+    operation: options.operation,
+    limit: options.limit ?? 50,
+    before: options.before,
+  });
+  const res = await fetch(apiUrl(`/api/v1/usage/me/events${query}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<UsageEventsPage>(res);
+}
+
+export async function getTeamUsage(
+  accessToken: string,
+  range: UsageRange = {},
+): Promise<TeamUsage> {
+  const res = await fetch(apiUrl(`/api/v1/usage/team/summary${usageQuery(range)}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<TeamUsage>(res);
+}
+
+/** Downloads rather than returns: the CSV is streamed straight to the browser. */
+export async function downloadUsageCsv(
+  accessToken: string,
+  range: UsageRange = {},
+  scope: "me" | "team" = "me",
+): Promise<Blob> {
+  const res = await fetch(apiUrl(`/api/v1/usage/export.csv${usageQuery(range, { scope })}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new ApiError(`Export failed (${res.status})`, res.status, "export_failed");
+  }
+  return res.blob();
+}
+
 export interface OpsHealth {
   status: string;
   projects: number;

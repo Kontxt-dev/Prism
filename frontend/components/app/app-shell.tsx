@@ -15,6 +15,7 @@ import {
   IconProjects,
   IconSessions,
   IconSettings,
+  IconUsage,
   IconSignOut,
   IconSun,
 } from "@/components/app/sidebar-icons";
@@ -34,6 +35,7 @@ const primaryNav = [
 const secondaryNav = [
   { href: "/app/connections", label: "Connections", icon: IconConnections },
   { href: "/app/sessions", label: "Sessions", icon: IconSessions },
+  { href: "/app/usage", label: "Gemini usage", icon: IconUsage },
   { href: "/app/settings", label: "Settings", icon: IconSettings },
 ] as const;
 
