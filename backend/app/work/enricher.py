@@ -13,6 +13,7 @@ from typing import Any
 from app.core.logging import get_logger
 
 from app.infrastructure.llm_gateway import get_llm_gateway
+from app.observability.usage_context import OP_WORK_ENRICH, usage_scope
 
 
 
@@ -314,7 +315,8 @@ class WorkEnricher:
         )
 
         try:
-            content = await gateway.complete(prompt) or ""
+            with usage_scope(operation=OP_WORK_ENRICH):
+                content = await gateway.complete(prompt) or ""
 
             start = content.find("{")
 

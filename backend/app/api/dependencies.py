@@ -1,3 +1,4 @@
+import time
 from collections.abc import AsyncGenerator
 
 from fastapi import Depends, Request
@@ -7,10 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import jwt
 
 from app.core.exceptions import ForbiddenError, UnauthorizedError
-from app.core.logging import bind_context
+from app.core.logging import bind_context, get_correlation_id
 from app.core.security import API_KEY_PREFIX, decode_access_token
 from app.db.models.user import User
 from app.db.session import get_db_session
+from app.observability.usage_context import set_usage_context
 from app.repositories.user_repository import UserRepository
 from app.services.rate_limit_service import RateLimitService, get_rate_limit_policy, get_rate_limit_service
 from app.services.session_service import SessionService, get_session_service
@@ -67,6 +69,31 @@ def get_user_service(
     return UserService(user_repository)
 
 
+_ORG_CACHE_TTL_SEC = 300
+_org_cache: dict[str, tuple[float, str | None]] = {}
+
+
+async def _cached_org_id(user: User, user_service: UserService) -> str | None:
+    """The user's team id, memoised in-process for a few minutes.
+
+    Usage rows carry org_id so team admins can see per-member spend; resolving
+    it per request would add a join to every authenticated call.
+    """
+    key = str(user.id)
+    cached = _org_cache.get(key)
+    now = time.monotonic()
+    if cached is not None and now - cached[0] < _ORG_CACHE_TTL_SEC:
+        return cached[1]
+    org_id: str | None = None
+    try:
+        team = await user_service.get_user_team(user.id)
+        org_id = str(team.id) if team is not None else None
+    except Exception:
+        org_id = cached[1] if cached else None
+    _org_cache[key] = (now, org_id)
+    return org_id
+
+
 async def get_current_user_allow_pw_change(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
@@ -102,6 +129,12 @@ async def get_current_user_allow_pw_change(
     request.state.user = user
     request.state.user_id = str(user.id)
     bind_context(user_id=str(user.id))
+    # Attributes every Vertex call made while serving this request.
+    set_usage_context(
+        user_id=str(user.id),
+        org_id=await _cached_org_id(user, user_service),
+        correlation_id=get_correlation_id(),
+    )
 
     return user
 

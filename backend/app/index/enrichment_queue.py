@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid as uuid_lib
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,7 @@ from app.intelligence.dependencies import get_intelligence_repository
 from app.intelligence.embedder import build_embed_text
 from app.intelligence.hashing import sha256_text
 from app.intelligence.services import IngestService
+from app.observability.usage_context import BILLING_ACTOR_SYSTEM, usage_scope
 from app.repositories.project_repository import ProjectRepository
 
 logger = get_logger(__name__)
@@ -1566,6 +1568,78 @@ async def _process_graph_job(payload: dict) -> None:
     )
 
 
+# Enrichment runs unattended, so usage is billed to the project owner rather
+# than to whoever happened to trigger the index. Memberships change rarely, so
+# the lookup is memoised per worker process.
+_BILLING_CACHE_TTL_SEC = 600
+_billing_cache: dict[str, tuple[float, tuple[str | None, str | None]]] = {}
+
+
+async def _project_billing_identity(project_id: str) -> tuple[str | None, str | None]:
+    """Return ``(owner_user_id, org_id)`` for a project, or ``(None, None)``."""
+    cached = _billing_cache.get(project_id)
+    now = time.monotonic()
+    if cached is not None and now - cached[0] < _BILLING_CACHE_TTL_SEC:
+        return cached[1]
+    identity: tuple[str | None, str | None] = (None, None)
+    try:
+        from sqlalchemy import select
+
+        from app.db.models.organization import OrganizationMembership
+
+        async with async_session_factory() as session:
+            owner_id = (
+                await session.execute(
+                    select(Project.user_id).where(Project.id == UUID(project_id))
+                )
+            ).scalar_one_or_none()
+            org_id = None
+            if owner_id is not None:
+                org_id = (
+                    await session.execute(
+                        select(OrganizationMembership.organization_id)
+                        .where(OrganizationMembership.user_id == owner_id)
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+            identity = (
+                str(owner_id) if owner_id else None,
+                str(org_id) if org_id else None,
+            )
+    except Exception as exc:
+        logger.warning("index.enrich.billing_identity_failed", project_id=project_id, error=str(exc))
+        if cached is not None:
+            return cached[1]
+    _billing_cache[project_id] = (now, identity)
+    return identity
+
+
+async def _dispatch_enrichment_job(queue: str, payload: dict[str, Any]) -> None:
+    """Run one enrichment job with its Vertex usage attributed to the owner."""
+    project_id = payload.get("project_id")
+    user_id, org_id = (
+        await _project_billing_identity(str(project_id)) if project_id else (None, None)
+    )
+    with usage_scope(
+        project_id=str(project_id) if project_id else None,
+        user_id=user_id,
+        org_id=org_id,
+        billing_actor=BILLING_ACTOR_SYSTEM,
+    ):
+        if queue == ENRICH_SYMBOL_QUEUE:
+            await _process_symbol_embed_job(payload)
+        elif queue == ENRICH_CHUNK_QUEUE:
+            await _process_chunk_embed_job(payload)
+        elif queue == ENRICH_SUMMARY_QUEUE:
+            await _process_summary_job(payload)
+        elif queue == ENRICH_GRAPH_QUEUE:
+            await _process_graph_job(payload)
+        elif queue == ENRICH_CHUNK_CONTEXT_QUEUE:
+            await _process_chunk_context_file_job(payload)
+        else:
+            await _process_enrichment_job(payload)
+
+
 async def process_enrichment_queues_once(queues: list[str] | None = None) -> bool:
     redis = get_redis()
     active_queues = queues or [
@@ -1590,18 +1664,7 @@ async def process_enrichment_queues_once(queues: list[str] | None = None) -> boo
     retry_count = int(payload.get("retry_count", 0))
     project_id = payload.get("project_id")
     try:
-        if queue == ENRICH_SYMBOL_QUEUE:
-            await _process_symbol_embed_job(payload)
-        elif queue == ENRICH_CHUNK_QUEUE:
-            await _process_chunk_embed_job(payload)
-        elif queue == ENRICH_SUMMARY_QUEUE:
-            await _process_summary_job(payload)
-        elif queue == ENRICH_GRAPH_QUEUE:
-            await _process_graph_job(payload)
-        elif queue == ENRICH_CHUNK_CONTEXT_QUEUE:
-            await _process_chunk_context_file_job(payload)
-        else:
-            await _process_enrichment_job(payload)
+        await _dispatch_enrichment_job(queue, payload)
     except Exception as exc:
         logger.warning(
             "index.enrich.failed",

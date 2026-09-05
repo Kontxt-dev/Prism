@@ -22,6 +22,12 @@ from app.intelligence.file_listing import listing_summary
 from app.intelligence.file_reader import read_evidence_symbols, read_summary
 from app.intelligence.generation_quality import looks_truncated
 from app.intelligence.query_parser import parse_query_constraints
+from app.observability.usage_context import (
+    OP_CHAT_CANVAS,
+    OP_CHAT_TITLE,
+    set_usage_context,
+    usage_scope,
+)
 from app.repositories.chat_repository import (
     ChatConversationRepository,
     ChatMessageRepository,
@@ -1106,7 +1112,8 @@ class ChatService:
         if not gateway.is_configured():
             return fallback
         try:
-            raw = await gateway.complete(_TITLE_PROMPT.format(text=text[:2000]))
+            with usage_scope(operation=OP_CHAT_TITLE):
+                raw = await gateway.complete(_TITLE_PROMPT.format(text=text[:2000]))
         except Exception as exc:
             logger.warning("chat.title_generation_failed", error=str(exc))
             return fallback
@@ -1119,6 +1126,14 @@ class ChatService:
         conversation = await self._require_conversation(user_id, conversation_id)
         project = await self._require_project(user_id, conversation.project_id)
         overlay_pid = await self._active_overlay_id(user_id, project.id)
+        # Not usage_scope(): this is an async generator, so a scope spanning a
+        # yield would reset inside the caller's context. The request task owns
+        # this context and discards it when the turn ends.
+        set_usage_context(
+            user_id=str(user_id),
+            project_id=str(project.id),
+            conversation_id=str(conversation_id),
+        )
 
         prior = await self._messages.list_for_conversation(conversation_id)
 
@@ -2190,6 +2205,12 @@ class ChatService:
             raise ValidationError("Canvas generation is only available for 'enhance' conversations")
         project = await self._require_project(user_id, conversation.project_id)
         overlay_pid = await self._active_overlay_id(user_id, project.id)
+        set_usage_context(
+            user_id=str(user_id),
+            project_id=str(project.id),
+            conversation_id=str(conversation_id),
+            operation=OP_CHAT_CANVAS,
+        )
 
         pins, cleaned_draft = extract_pins(draft_text)
         if pins:

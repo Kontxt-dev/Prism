@@ -13,6 +13,7 @@ from app.index.structural_queue import structural_worker_loop
 from app.infrastructure.qdrant_client import close_vector_store, init_vector_store
 from app.infrastructure.redis_client import close_redis, init_redis
 from app.intelligence.dependencies import init_intelligence_store
+from app.observability.usage_recorder import start_usage_recorder, stop_usage_recorder
 
 logger = get_logger(__name__)
 
@@ -22,6 +23,7 @@ async def _run() -> None:
     await init_redis()
     await init_db()
     init_intelligence_store(Path(settings.intelligence_db_path))
+    start_usage_recorder()
     init_vector_store()
     logger.info("index.ingest.worker_started")
     try:
@@ -30,6 +32,7 @@ async def _run() -> None:
             scan_worker_loop(),
         )
     finally:
+        await stop_usage_recorder()
         close_vector_store()
         await close_redis()
         await close_db()
