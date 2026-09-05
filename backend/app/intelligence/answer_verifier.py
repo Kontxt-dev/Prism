@@ -8,12 +8,14 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from app.intelligence.citation_scan import scan_citations
 from app.intelligence.evidence_span import (
     EvidenceSpan,
     build_evidence_pack,
     make_evidence_id,
     source_hash,
 )
+from app.intelligence.markdown_doc import parse_markdown, split_sentences
 
 # Keep re-exports for existing imports.
 __all__ = [
@@ -29,24 +31,63 @@ __all__ = [
 ]
 
 
-_CITATION_RE = re.compile(
-    r"(?P<path>[\w./\\-]+\.\w+):(?P<start>\d+)(?:-(?P<end>\d+))?"
-)
-_MARKDOWN_PATH_RE = re.compile(
-    r"[`*]*(?P<path>[\w./\\-]+\.(?:go|py|ts|tsx|js|jsx|rs|java|rb|md))[`*]*"
-    r"(?:\s*\((?:lines?\s*)?(?P<start>\d+)(?:-(?P<end>\d+))?\))?",
-    re.IGNORECASE,
-)
 _EXISTING_BEHAVIOR_RE = re.compile(
     r"\b(already|currently|does not|doesn't|will not|the code (does|is)|"
     r"this (function|file|endpoint|handler) (does|is)|implemented|buffers|blocks|"
     r"guarantees|existing behavior)\b",
     re.IGNORECASE,
 )
-_STRUCTURED_CLAIM_RE = re.compile(
-    r"\{\s*\"claim\"\s*:.*?\}",
-    re.DOTALL,
-)
+
+
+def _iter_json_objects(text: str, key: str) -> list[dict[str, Any]]:
+    """Balanced-brace scan for top-level objects containing ``key``.
+
+    ``re.compile(r'\\{\\s*"claim"\\s*:.*?\\}', re.DOTALL)`` stopped at the first
+    ``}``, so any claim carrying a nested object or an escaped brace in a string
+    failed to parse and was silently dropped — the model's own claim ledger
+    thrown away in favour of sentence splitting.
+    """
+    body = text or ""
+    out: list[dict[str, Any]] = []
+    idx = 0
+    while True:
+        idx = body.find("{", idx)
+        if idx < 0:
+            return out
+        depth = 0
+        in_string = False
+        escaped = False
+        end = -1
+        for pos in range(idx, len(body)):
+            ch = body[pos]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos + 1
+                    break
+        if end < 0:
+            return out
+        try:
+            payload = json.loads(body[idx:end])
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and payload.get(key):
+            out.append(payload)
+            idx = end
+        else:
+            idx += 1
 
 
 @dataclass
@@ -139,21 +180,15 @@ def _link_sentence_to_evidence(
     evidence_ids: list[str] = []
     citations: list[str] = []
 
-    for match in _CITATION_RE.finditer(sentence):
-        path = match.group("path")
-        start = int(match.group("start"))
-        end = int(match.group("end") or start)
-        span = _pick_span(by_path, path, start, end)
-        if span:
-            evidence_ids.append(span.evidence_id)
-            citations.append(render_citation(span))
-
-    if not evidence_ids:
-        for match in _MARKDOWN_PATH_RE.finditer(sentence):
-            path = match.group("path")
-            start = int(match.group("start")) if match.group("start") else None
-            end = int(match.group("end")) if match.group("end") else start
-            span = _pick_span(by_path, path, start, end)
+    # Line-anchored citations first; bare path mentions only if none resolved.
+    found = scan_citations(sentence, include_fences=True)
+    for anchored in (True, False):
+        if evidence_ids and anchored is False:
+            break
+        for citation in found:
+            if (citation.start_line is not None) is not anchored:
+                continue
+            span = _pick_span(by_path, citation.path, citation.start_line, citation.end_line)
             if span:
                 evidence_ids.append(span.evidence_id)
                 citations.append(render_citation(span))
@@ -189,13 +224,7 @@ def extract_claims_from_answer(answer: str, evidence: list[EvidenceSpan]) -> lis
     by_id = {e.evidence_id: e for e in evidence}
 
     # Prefer structured claim objects if the model emitted them.
-    for idx, match in enumerate(_STRUCTURED_CLAIM_RE.finditer(answer or "")):
-        try:
-            payload = json.loads(match.group(0))
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(payload, dict) or not payload.get("claim"):
-            continue
+    for idx, payload in enumerate(_iter_json_objects(answer or "", "claim")):
         eids = [str(x) for x in (payload.get("evidence_ids") or []) if x in by_id]
         quotes = [str(q) for q in (payload.get("quotes") or []) if q]
         kind = str(payload.get("certainty") or payload.get("kind") or "observed")
@@ -215,7 +244,10 @@ def extract_claims_from_answer(answer: str, evidence: list[EvidenceSpan]) -> lis
     if claims:
         return claims
 
-    sentences = re.split(r"(?<=[.!?])\s+", answer or "")
+    # Sentence-split prose only: a fenced code block is quoted evidence, not a
+    # claim, and splitting on every "." turned each of its lines into one.
+    doc = parse_markdown(answer or "")
+    sentences = [s for _line, block in doc.prose_blocks() for s in split_sentences(block)]
     for idx, sentence in enumerate(sentences):
         cleaned = sentence.strip()
         if len(cleaned) < 20:
@@ -292,9 +324,7 @@ def verify_answer(
 
     for claim in claims:
         if claim.kind in {"recommendation", "assumption"}:
-            cites_code = bool(
-                _CITATION_RE.search(claim.text or "") or _MARKDOWN_PATH_RE.search(claim.text or "")
-            )
+            cites_code = bool(scan_citations(claim.text or "", include_fences=True))
             states_existing = bool(_EXISTING_BEHAVIOR_RE.search(claim.text or ""))
             if not cites_code and not states_existing:
                 claim.supported = True

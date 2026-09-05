@@ -1,36 +1,78 @@
-"""Section-level checks for enhance-prompt canvases (not Q&A claim splitting)."""
+"""Section-level checks for enhance-prompt canvases (not Q&A claim splitting).
+
+Structure comes from :mod:`app.intelligence.markdown_doc` and citations from
+:mod:`app.intelligence.citation_scan`. Both replace regexes that could not
+survive real model output — see those modules for what specifically broke.
+
+The remaining phrase checks ("already exists", manifest claims) run over
+normalized prose with fenced code removed, so a phrase quoted inside a code
+block no longer reads as a claim the canvas is making.
+"""
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.intelligence.answer_verifier import _CITATION_RE, _MARKDOWN_PATH_RE
+from app.intelligence.citation_scan import Citation, scan_citations
+from app.intelligence.markdown_doc import MarkdownDoc, parse_markdown
 from app.intelligence.task_kind import CHANGE_EXISTING, DEBUG, IMPLEMENT_NEW, is_non_code_path
 
-_ROOT_CAUSE_RE = re.compile(r"(?im)^##\s+Root Cause\b")
-_OPEN_Q_RE = re.compile(r"(?im)^##\s+Open Questions\b")
-_ALREADY_EXISTS_RE = re.compile(
-    r"\b(already exists|currently implemented|the (feature|api|endpoint) (is|lives) in|"
-    r"existing implementation of this feature)\b",
-    re.IGNORECASE,
+_ROOT_CAUSE_TITLES = ("Root Cause", "Root Causes", "Root-Cause")
+_OPEN_Q_TITLES = ("Open Questions", "Open Question", "Unknowns", "Unresolved Questions")
+_FILES_TITLES = (
+    "Files Likely Touched",
+    "Files To Touch",
+    "Files Likely Changed",
+    "Files Touched",
+    "Files",
 )
-_FILES_SECTION_RE = re.compile(
-    r"(?im)^##\s+Files Likely Touched\b.*?(?=^##\s|\Z)",
-    re.DOTALL,
+_CONTEXT_TITLES = ("Context", "Retrieved Context", "Evidence", "Grounding")
+
+# Phrases are matched against normalized prose (see ``_normalize``), so they must
+# be written the way normalization leaves them: lowercase, punctuation collapsed.
+_ALREADY_EXISTS_PHRASES = (
+    "already exists",
+    "already implemented",
+    "already present",
+    "currently implemented",
+    "existing implementation of this feature",
+    "the feature is in",
+    "the feature lives in",
+    "the api is in",
+    "the api lives in",
+    "the endpoint is in",
+    "the endpoint lives in",
 )
-_CONTEXT_SECTION_RE = re.compile(
-    r"(?im)^##\s+Context\b.*?(?=^##\s|\Z)",
-    re.DOTALL,
+_MANIFEST_CLAIM_PHRASES = (
+    "already includes",
+    "already has",
+    "already installed",
+    "already depends on",
+    "is already a dependency",
+    "is in the dependencies",
+    "is already available as a dependency",
 )
-_PROPOSED_HINT_RE = re.compile(
-    r"\b(proposed|new to create|to create \(proposed\)|new file)\b",
-    re.IGNORECASE,
+# A path the canvas is proposing to create, not claiming to have read.
+_PROPOSAL_PHRASES = (
+    "proposed",
+    "propose",
+    "new file",
+    "new files",
+    "new to create",
+    "to create",
+    "create new",
+    "will be created",
+    "does not exist yet",
+    "doesn t exist yet",
+    "to be added",
+    "new module",
 )
+
 _ANALOG_CHANNELS = frozenset(
     {
         "read_file",
+        "scaffold_analog",
         "scaffold_seam",
         "scaffold_manifest",
         "manifest",
@@ -39,6 +81,23 @@ _ANALOG_CHANNELS = frozenset(
         "scaffold_listing",
     }
 )
+
+
+def _normalize(text: str) -> str:
+    """Casefold and flatten punctuation so phrase lookups are word-boundary safe."""
+    out = []
+    for ch in (text or "").casefold():
+        out.append(ch if ch.isalnum() else " ")
+    return " " + " ".join("".join(out).split()) + " "
+
+
+_ALREADY_EXISTS_KEYS = tuple(_normalize(p) for p in _ALREADY_EXISTS_PHRASES)
+_MANIFEST_CLAIM_KEYS = tuple(_normalize(p) for p in _MANIFEST_CLAIM_PHRASES)
+_PROPOSAL_KEYS = tuple(_normalize(p) for p in _PROPOSAL_PHRASES)
+
+
+def _contains_any(normalized: str, keys: tuple[str, ...]) -> bool:
+    return any(key in normalized for key in keys)
 
 
 @dataclass
@@ -95,17 +154,30 @@ def _analog_dirs(symbols: list[dict[str, Any]], listing_dirs: list[str] | None) 
 
 
 def _cited_paths(text: str) -> list[tuple[str, int | None, int | None]]:
-    found: list[tuple[str, int | None, int | None]] = []
-    for match in _CITATION_RE.finditer(text or ""):
-        start = int(match.group("start"))
-        end = int(match.group("end") or start)
-        found.append((match.group("path").replace("\\", "/"), start, end))
-    for match in _MARKDOWN_PATH_RE.finditer(text or ""):
-        path = match.group("path").replace("\\", "/")
-        start = int(match.group("start")) if match.group("start") else None
-        end = int(match.group("end")) if match.group("end") else start
-        found.append((path, start, end))
-    return found
+    """Back-compat shim: paths only, fenced code excluded."""
+    return [(c.path, c.start_line, c.end_line) for c in scan_citations(text)]
+
+
+def _is_proposal(doc: MarkdownDoc, citation: Citation) -> bool:
+    """Is this citation labelled as a file to create, near where it is written?
+
+    The old check searched the whole canvas for the word "proposed", so a single
+    occurrence anywhere excused every unopened path in the document. Proposal
+    intent is local: it lives on the citation's own line, the list header just
+    above it, or the section heading.
+    """
+    scopes = [citation.text]
+    section = doc.section_at(citation.source_line)
+    if section is not None:
+        scopes.append(section.title)
+        # The nearest non-empty prose line above, e.g. "New files to create:".
+        for line in reversed(section.lines):
+            if line.number >= citation.source_line or not line.is_prose:
+                continue
+            if line.text.strip():
+                scopes.append(line.text)
+                break
+    return any(_contains_any(_normalize(scope), _PROPOSAL_KEYS) for scope in scopes)
 
 
 def _has_manifest_span(symbols: list[dict[str, Any]]) -> bool:
@@ -137,35 +209,38 @@ def verify_canvas(
 ) -> CanvasVerification:
     symbols = symbols or []
     violations: list[str] = []
-    body = text or ""
+    doc = parse_markdown(text or "")
+    prose = _normalize(doc.prose)
 
-    if task_kind == IMPLEMENT_NEW and _ROOT_CAUSE_RE.search(body):
+    has_root_cause = doc.has_section(*_ROOT_CAUSE_TITLES)
+    has_open_questions = doc.has_section(*_OPEN_Q_TITLES)
+
+    if task_kind == IMPLEMENT_NEW and has_root_cause:
         violations.append("Root Cause must be omitted for new-feature canvases.")
 
-    if task_kind == DEBUG:
-        if not _ROOT_CAUSE_RE.search(body) and not _OPEN_Q_RE.search(body):
-            violations.append("Bug canvases need Root Cause or Open Questions.")
+    if task_kind == DEBUG and not has_root_cause and not has_open_questions:
+        violations.append("Bug canvases need Root Cause or Open Questions.")
 
-    if _ALREADY_EXISTS_RE.search(body) and task_kind == IMPLEMENT_NEW:
+    if task_kind == IMPLEMENT_NEW and _contains_any(prose, _ALREADY_EXISTS_KEYS):
         violations.append("Canvas claims the feature already exists.")
 
     allowed = _content_paths(symbols)
     analog_dirs = _analog_dirs(symbols, listing_dirs)
-    for path, _start, _end in _cited_paths(body):
+    for citation in scan_citations(doc):
+        path = citation.path
         if is_non_code_path(path):
             continue
-        base = path.rsplit("/", 1)[-1]
-        parent = path.rsplit("/", 1)[0] if "/" in path else ""
-        if path in allowed or base in allowed:
+        if path in allowed or citation.basename in allowed:
             if task_kind == IMPLEMENT_NEW and not _path_has_analog_channel(symbols, path):
                 violations.append(f"Analog citation is not from analog/seam/manifest: {path}")
             continue
-        parent_is_analog = bool(parent) and (
-            parent in analog_dirs
-            or any(parent == d or parent.startswith(d + "/") for d in analog_dirs)
+        parent = citation.parent
+        parent_is_analog = bool(parent) and any(
+            parent == d or parent.startswith(d + "/") for d in analog_dirs
         )
-        # Unopened paths are allowed only as labeled proposals next to a listed analog dir.
-        if parent_is_analog and _PROPOSED_HINT_RE.search(body):
+        # Unopened paths are allowed only as locally labelled proposals next to a
+        # listed analog dir.
+        if parent_is_analog and _is_proposal(doc, citation):
             continue
         violations.append(f"Cited existing path not in retrieved content: {path}")
 
@@ -180,28 +255,25 @@ def verify_canvas(
     has_seam = bool(seam_paths) or any(
         "scaffold_seam" in (row.get("match_channels") or []) for row in symbols
     )
-    if task_kind == IMPLEMENT_NEW and not has_analog and not has_seam:
-        if not _OPEN_Q_RE.search(body):
-            violations.append(
-                "Missing analog and registration seam — Open Questions is required."
-            )
+    if task_kind == IMPLEMENT_NEW and not has_analog and not has_seam and not has_open_questions:
+        violations.append("Missing analog and registration seam — Open Questions is required.")
 
-    lib_claim = re.search(
-        r"\b(already (includes|has)|use (react query|lodash|express))\b", body, re.I
-    )
-    if lib_claim and not _has_manifest_span(symbols):
+    if _contains_any(prose, _MANIFEST_CLAIM_KEYS) and not _has_manifest_span(symbols):
         violations.append("Library/manifest claim without a retrieved manifest.")
 
     if task_kind in {CHANGE_EXISTING, DEBUG}:
-        section = _FILES_SECTION_RE.search(body)
-        if section:
-            for path, _start, _end in _cited_paths(section.group(0)):
-                if is_non_code_path(path):
+        section = doc.section(*_FILES_TITLES)
+        if section is not None:
+            for citation in scan_citations(section):
+                if is_non_code_path(citation.path):
                     continue
-                base = path.rsplit("/", 1)[-1]
-                if path in allowed or base in allowed:
+                if citation.path in allowed or citation.basename in allowed:
                     continue
-                violations.append(f"Files Likely Touched includes unopened path: {path}")
+                if _is_proposal(doc, citation):
+                    continue
+                violations.append(
+                    f"Files Likely Touched includes unopened path: {citation.path}"
+                )
 
     return CanvasVerification(ok=not violations, violations=violations)
 
@@ -245,9 +317,11 @@ def strip_canvas(draft: str, task: str, violations: list[str]) -> str:
     """Keep Task plus grounded Context plus Open Questions when verification still fails."""
     task_line = (task or "").strip() or "Complete the user's request using only retrieved evidence."
     ctx = ""
-    match = _CONTEXT_SECTION_RE.search(draft or "")
-    if match:
-        ctx = match.group(0).strip() + "\n\n"
+    section = parse_markdown(draft or "").section(*_CONTEXT_TITLES)
+    if section is not None:
+        body = section.text.strip()
+        if body:
+            ctx = body + "\n\n"
     q_items = "\n".join(f"- {v}" for v in violations[:8]) or "- Evidence was too thin to compose a full brief."
     return (
         f"## Task\n{task_line}\n\n"
