@@ -203,7 +203,10 @@ def should_skip_drill(
     content_spans: int,
     missing_obligations: bool = False,
 ) -> bool:
-    if kind == EXPLAIN and content_spans >= 2:
+    # Answerability is computed on every turn; skipping the drill without
+    # consulting it meant an EXPLAIN question whose own entities were flagged
+    # uncovered still never got the chance to search.
+    if kind == EXPLAIN and content_spans >= 2 and not missing_obligations:
         return True
     if kind == CHANGE_EXISTING and content_spans >= 2 and not missing_obligations:
         return True

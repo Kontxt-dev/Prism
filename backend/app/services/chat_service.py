@@ -1198,6 +1198,21 @@ def _missing_obligations(context_data: dict[str, Any] | None) -> bool:
     return bool(ans.get("uncovered_obligations") or ans.get("missing_entities"))
 
 
+def _force_tool_use(context_data: dict[str, Any] | None) -> bool:
+    """Should the first drill round require a tool call rather than offer one?
+
+    With ``tool_choice="auto"`` the model may decline to search and answer "not
+    found" straight from the prepack — which is what it did on the two eval
+    questions that needed a second lookup. When retrieval has already told us
+    the evidence is short (uncovered obligations, or scaffold mode, where the
+    first pass found no direct implementation), declining is not a valid move.
+    """
+    data = context_data or {}
+    if _missing_obligations(data):
+        return True
+    return str(data.get("mode") or "") == "scaffold"
+
+
 def _extract_canvas_task(text: str, fallback: str) -> str:
     match = re.search(r"(?im)^##\s+Task\s*\n+(.+?)(?=\n##\s|\Z)", text or "", re.S)
     if match:
@@ -1729,7 +1744,11 @@ class ChatService:
                     await asyncio.sleep(0)
                     decision = _coerce_tool_decision(
                         await gateway.chat_with_tools(
-                            chat_messages_payload, tools=tools, tool_choice="auto"
+                            chat_messages_payload,
+                            tools=tools,
+                            tool_choice=(
+                                "required" if _force_tool_use(context_data) else "auto"
+                            ),
                         )
                     )
 
@@ -2465,6 +2484,9 @@ class ChatService:
 
                     yield _status("thinking")
                     await asyncio.sleep(0)
+                    # Always "auto" here: this is the loop's continuation, and the
+                    # model returning no tool calls is how the loop terminates.
+                    # Forcing a call would strand it at max_tool_rounds every time.
                     decision = _coerce_tool_decision(
                         await gateway.chat_with_tools(
                             chat_messages_payload, tools=tools, tool_choice="auto"

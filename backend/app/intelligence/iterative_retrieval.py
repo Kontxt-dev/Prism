@@ -230,17 +230,26 @@ def merge_iterative_hits(
         if "obligation" in channels:
             # Mild pin so obligation evidence survives diversify/top-k.
             candidate = max(candidate, own * 1.05 if own > 0 else rank_contrib * 2.0)
+        if "scaffold_analog" in channels:
+            # The sibling implementation a "build something new" query is
+            # modelled on. Without a pin it loses top-k to docs and manifests,
+            # which is how "add an HTTP method shortcut" came back citing
+            # pyproject.toml instead of the file defining every shortcut.
+            candidate = max(candidate, own * 1.05 if own > 0 else rank_contrib * 2.0)
 
         if key in scores:
             scores[key] = max(scores[key], candidate)
         else:
             scores[key] = candidate
 
+        # Carry the secondary row's own channels across. Merging only the
+        # literal "iterative" silently dropped scaffold_analog/_docs/_shared,
+        # so nothing downstream could tell what kind of evidence this was.
         if key not in meta:
             meta[key] = dict(row)
-            _merge_channels(meta[key], "iterative")
+            _merge_channels(meta[key], "iterative", *channels)
         else:
-            _merge_channels(meta[key], "iterative")
+            _merge_channels(meta[key], "iterative", *channels)
             # Prefer richer body text from the higher-scoring representation.
             if own >= float(meta[key].get("score") or 0.0):
                 for field in (

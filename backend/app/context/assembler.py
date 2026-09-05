@@ -56,12 +56,17 @@ _FAIL_LOUD_INSTRUCTIONS = (
 )
 
 _SCAFFOLD_INSTRUCTIONS = (
-    "No existing implementation of this was found — you are building something new. "
-    "Use the evidence below (analogous existing features, architecture entry points, "
-    "shared utilities/types, and project conventions) as the pattern to follow. Reuse "
-    "existing utilities/types and match the codebase's conventions rather than inventing "
-    "new patterns. Cite the analogous files you're basing the design on. Do not claim "
-    "this feature already exists."
+    "The first retrieval pass did not surface a direct implementation of this — treat "
+    "that as the starting point of your search, NOT as a finding. Before concluding "
+    "anything is absent, search for the closest analogous feature and read it; a "
+    "sibling implementation almost always exists even when the exact name does not. "
+    "Never write that a pattern 'was not found' or 'has no precedent' on the strength "
+    "of this note alone — say it only after your own searches came back empty, and say "
+    "which searches you ran. Use the evidence below (analogous existing features, "
+    "architecture entry points, shared utilities/types, and project conventions) as the "
+    "pattern to follow. Reuse existing utilities/types and match the codebase's "
+    "conventions rather than inventing new patterns. Cite the analogous files you're "
+    "basing the design on. Do not claim this feature already exists."
 )
 
 _MAX_MEMORIES = 5
@@ -805,8 +810,9 @@ class ContextAssembler:
             warnings.append("Iteratively expanded retrieval based on answerability/coverage")
         if scaffold_mode:
             warnings.append(
-                "No existing implementation found — evidence below is analogous/scaffolding "
-                "context to build from, not a direct match."
+                "First pass found no direct match — evidence below is analogous/scaffolding "
+                "context to build from. Search for the nearest sibling before stating that "
+                "anything is missing."
             )
             if not (trace.get("seam_files") or pack.get("seam_files")):
                 warnings.append(
@@ -1042,6 +1048,32 @@ class ContextAssembler:
         """
         extra_hits: list[dict[str, Any]] = []
         seam_paths: list[str] = []
+
+        # The sibling implementation, searched literally. Scaffold mode used to
+        # treat `primary_hits` as its own analogs and then spend its extra
+        # searches on docs and shared utils — so a query like "add a new HTTP
+        # method shortcut" pulled in READMEs and manifests while the file that
+        # defines every existing shortcut never entered the pool, even though
+        # lexical search ranks it second for those exact words.
+        try:
+            analog_search = await self._query.search(
+                project_id,
+                query,
+                limit=8,
+                mode="lexical",
+                overlay_project_id=overlay_project_id,
+            )
+            for hit in analog_search:
+                if self._looks_like_doc(str(hit.get("file_path") or "")):
+                    continue
+                hit = dict(hit)
+                channels = set(hit.get("match_channels") or [])
+                channels.add("scaffold_analog")
+                hit["match_channels"] = sorted(channels)
+                extra_hits.append(hit)
+        except Exception as exc:
+            logger.warning("assembler.scaffold_analog_failed", error=str(exc))
+
         try:
             docs_hits = await self._query.search(
                 project_id,

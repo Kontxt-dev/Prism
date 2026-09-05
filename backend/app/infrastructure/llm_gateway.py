@@ -214,6 +214,11 @@ def _tools_to_genai(tools: list[dict[str, Any]]) -> list[types.Tool]:
 def _tool_choice_to_config(tool_choice: str | dict[str, Any]) -> types.ToolConfig:
     if tool_choice == "none":
         return types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE"))
+    # "required"/"any": the model must call something, but picks which. Only the
+    # single-named form was reachable before, so a caller that knew the evidence
+    # was incomplete still had no way to insist the model go look.
+    if tool_choice in {"required", "any"}:
+        return types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="ANY"))
     if isinstance(tool_choice, dict):
         name = (tool_choice.get("function") or {}).get("name")
         if name:
