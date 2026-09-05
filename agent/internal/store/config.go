@@ -7,12 +7,13 @@ import (
 )
 
 type Config struct {
-	APIURL      string   `json:"api_url"`
-	DeviceToken string   `json:"device_token"`
-	DeviceID    string   `json:"device_id"`
-	ProjectID   string   `json:"project_id,omitempty"`
-	RootPath    string   `json:"root_path,omitempty"`
-	ManualRepos []string `json:"manual_repos,omitempty"`
+	APIURL          string   `json:"api_url"`
+	DeviceToken     string   `json:"device_token"`
+	DeviceID        string   `json:"device_id"`
+	ProjectID       string   `json:"project_id,omitempty"`
+	RootPath        string   `json:"root_path,omitempty"`
+	ManualRepos     []string `json:"manual_repos,omitempty"`
+	RunInBackground bool     `json:"run_in_background,omitempty"`
 }
 
 func configPath() (string, error) {
