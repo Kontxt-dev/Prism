@@ -132,8 +132,23 @@ class Settings(BaseSettings):
 
     retrieval_llm_model: str | None = None
 
+    # -- Gemini token metering / costing -------------------------------
+    llm_usage_enabled: bool = True
+    llm_usage_flush_interval_sec: float = 2.0
+    llm_usage_flush_batch: int = 200
+    llm_usage_queue_max: int = 10_000
+    llm_usage_retention_days: int = 90
+    # JSON object of {model: {input, output, cached_input, ...}} in USD per 1M
+    # tokens. Overrides app.infrastructure.llm_pricing defaults at runtime.
+    llm_pricing_json: str | None = None
+    # Thought tokens bill at the output rate. -1 keeps Gemini's dynamic
+    # thinking (current behaviour); >= 0 caps the budget per call.
+    llm_answer_thinking_budget: int = -1
+    llm_tool_thinking_budget: int = -1
+
     # Index-time enrichment LLM pool (isolated semaphore/RPM from chat).
     enrich_llm_model: str | None = None
+
     enrich_llm_max_concurrent: int = 24
     enrich_llm_max_rpm: int = 200
     enrich_llm_rpm_wait_max_sec: float = 30.0
