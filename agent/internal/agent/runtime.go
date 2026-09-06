@@ -293,6 +293,7 @@ func (r *Runtime) StartDaemon() {
 	r.mu.Unlock()
 	r.restoreFileWatchers()
 	go r.daemonLoop()
+	go r.wsLoop()
 }
 
 func (r *Runtime) restoreFileWatchers() {

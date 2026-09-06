@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -259,4 +260,49 @@ func secretDenied(rel string) bool {
 		return true
 	}
 	return false
+}
+
+// IsAllowedPath is the authoritative boundary for a live (non-indexing) file
+// read requested by the backend over the agent WebSocket RPC channel: it
+// resolves relPath against root and rejects anything that would escape root,
+// or that indexing itself would already exclude (default-ignored
+// directories, .gitignore/.prismignore patterns, or a secret-denied
+// filename). Returns the resolved absolute path on success.
+func IsAllowedPath(root, relPath string) (string, error) {
+	relPath = filepath.ToSlash(strings.TrimSpace(relPath))
+	isWindowsDriveLetter := len(relPath) >= 2 && relPath[1] == ':'
+	if relPath == "" ||
+		strings.Contains(relPath, "..") ||
+		filepath.IsAbs(relPath) ||
+		strings.HasPrefix(relPath, "/") ||
+		isWindowsDriveLetter {
+		// Rejected independent of host OS: filepath.IsAbs alone only
+		// recognizes the current platform's absolute-path syntax (e.g. a
+		// bare "/etc/passwd" is not "absolute" by Go's definition on
+		// Windows), but a request carrying either syntax is never a
+		// legitimate project-relative path.
+		return "", fmt.Errorf("invalid path: %q", relPath)
+	}
+
+	root = filepath.Clean(root)
+	abs := filepath.Clean(filepath.Join(root, filepath.FromSlash(relPath)))
+	rel, err := filepath.Rel(root, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path escapes project root: %q", relPath)
+	}
+	relSlash := filepath.ToSlash(rel)
+
+	for _, part := range strings.Split(relSlash, "/") {
+		if _, skip := defaultIgnoreDirs[part]; skip {
+			return "", fmt.Errorf("path is in an ignored directory: %q", relPath)
+		}
+	}
+	if secretDenied(relSlash) {
+		return "", fmt.Errorf("path is denied: %q", relPath)
+	}
+	specs, _ := loadIgnoreSpecs(root)
+	if ignored(relSlash, specs) {
+		return "", fmt.Errorf("path is ignored: %q", relPath)
+	}
+	return abs, nil
 }
