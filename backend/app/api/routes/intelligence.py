@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, WebSocket, WebSocketDisconnect, status
 
 from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
 from app.core.enums import IndexStatus, ProjectSource
@@ -353,6 +353,54 @@ async def agent_heartbeat(
             ),
         }
     return AgentHeartbeatResponse(device_id=device.id, online=True, command=command)
+
+
+@agent_router.websocket("/ws")
+async def agent_ws(
+    websocket: WebSocket,
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+) -> None:
+    """Live RPC channel: backend asks a connected agent to read/list files now.
+
+    The agent never initiates a request here — it only ever sends replies to
+    requests the backend pushed, so the receive loop below just routes each
+    incoming message to the pending future waiting on its `id`.
+    """
+    from app.config import settings
+    from app.services.agent_connection_registry import get_agent_registry
+    from app.services.agent_rpc_client import AgentOfflineError
+
+    if not settings.agent_ws_enabled:
+        await websocket.close(code=4404)
+        return
+
+    auth_header = websocket.headers.get("authorization", "")
+    token = auth_header[7:] if auth_header.lower().startswith("bearer ") else ""
+    if not token:
+        await websocket.close(code=4401)
+        return
+    try:
+        device = await device_service.authenticate(token)
+    except Exception:
+        await websocket.close(code=4401)
+        return
+
+    await websocket.accept()
+    registry = get_agent_registry()
+    conn = registry.register(device.id, websocket)
+    try:
+        while True:
+            message = await websocket.receive_json()
+            request_id = message.get("id")
+            if request_id:
+                conn.resolve(request_id, message)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        registry.unregister(device.id)
+        conn.fail_all(AgentOfflineError("Agent disconnected"))
 
 
 @agent_router.get("/projects/{project_id}/remote-hashes")

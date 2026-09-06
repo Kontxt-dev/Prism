@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     zoekt_timeout_sec: int = 5
     zoekt_num_context_lines: int = 2
 
+    agent_ws_enabled: bool = True
+    agent_rpc_timeout_sec: float = 4.0
+
     # Retrieval hardening (Layers 1–5)
     retrieval_gen_limit: int = 320
     retrieval_dense_gen_limit: int = 120
