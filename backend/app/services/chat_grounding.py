@@ -236,6 +236,7 @@ class GroundingResult:
     seen_search_queries: dict[str, dict[str, Any]] = field(default_factory=dict)
     seen_reads: dict[str, dict[str, Any]] = field(default_factory=dict)
     seen_listings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    mandatory_open_questions: list[str] = field(default_factory=list)
 
 
 async def run_prepack(
@@ -324,6 +325,25 @@ async def run_prepack(
         }
         result.context_data = attach_ledger(round_context, task_kind=task_kind)
 
+        if task_kind == IMPLEMENT_NEW:
+            from app.intelligence.query_literals import extract_query_literals
+            from app.intelligence.subject_grounding import hit_text_blob
+
+            route_literals = list(extract_query_literals(query).routes)
+            if route_literals:
+                evidence_blob = "\n".join(hit_text_blob(s) for s in symbols).lower()
+                for route in route_literals:
+                    if route.lower() not in evidence_blob:
+                        result.mandatory_open_questions.append(
+                            f"API route `{route}` was not found in the indexed codebase"
+                            " — confirm it exists before implementing or list as Open Question"
+                        )
+        gap = round_context.get("composition_open_question")
+        if gap and gap not in result.mandatory_open_questions:
+            result.mandatory_open_questions.append(str(gap))
+        if result.mandatory_open_questions:
+            result.context_data["mandatory_open_questions"] = result.mandatory_open_questions
+
         listing_rows = [
             s
             for s in symbols
@@ -405,13 +425,15 @@ async def run_prepack(
                 result.seen_reads[lined] = cached_entry
 
         result.content_spans = content_span_count(symbols)
-        missing_obl = bool(
-            (round_context.get("answerability") or {}).get("uncovered_obligations")
-        )
+        ans = round_context.get("answerability") or {}
+        missing_obl = bool(ans.get("uncovered_obligations") or ans.get("missing_entities"))
         result.skip_drill = should_skip_drill(
             task_kind,
             content_spans=result.content_spans,
+            query=query,
+            symbols=symbols,
             missing_obligations=missing_obl,
+            hop_pending=bool(round_context.get("hop_pending")),
         )
         if task_kind == DEBUG:
             result.skip_drill = False

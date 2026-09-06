@@ -1566,11 +1566,21 @@ class LLMGateway:
         except Exception as exc:
             logger.warning("llm.answerability_timeout", error=str(exc))
             return _answerability_timeout_fallback(
-                heuristic, evidence, pack=pack, empty=empty, reason="llm_timeout_heuristic_fallback"
+                heuristic,
+                evidence,
+                pack=pack,
+                empty=empty,
+                reason="llm_timeout_heuristic_fallback",
+                query=query,
             )
         if not raw:
             return _answerability_timeout_fallback(
-                heuristic, evidence, pack=pack, empty=empty, reason="llm_empty_heuristic_fallback"
+                heuristic,
+                evidence,
+                pack=pack,
+                empty=empty,
+                reason="llm_empty_heuristic_fallback",
+                query=query,
             )
         try:
             data = json.loads(_strip_json_fence(raw))
@@ -1645,17 +1655,14 @@ def _answerability_timeout_fallback(
     pack: dict[str, Any] | None,
     empty: dict[str, Any],
     reason: str,
+    query: str = "",
 ) -> dict[str, Any]:
-    """On judge timeout/empty: soft-degrade to answerable when evidence is strong."""
+    """On judge timeout/empty: keep heuristic unless distinctive tokens are grounded."""
+    from app.intelligence.subject_grounding import subject_grounded
+
     base = dict(heuristic) if heuristic is not None else dict(empty)
     base["source"] = "heuristic_fallback"
-    coverage_ratio = _pack_coverage_ratio(pack)
-    strong = len(evidence) >= 8 and (
-        bool(base.get("answerable"))
-        or _evidence_has_impl_def(evidence)
-        or (coverage_ratio is not None and coverage_ratio >= 0.7)
-    )
-    if strong:
+    if subject_grounded(query, list(evidence or [])):
         base["answerable"] = True
         base["reason"] = "judge_timeout_degraded"
         base["followup_searches"] = []

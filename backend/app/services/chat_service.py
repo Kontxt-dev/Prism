@@ -103,6 +103,8 @@ _FORCE_ANSWER_GROUNDED_PROMPT = (
     "earlier in your answer does not license a confident claim later in it: if you did not "
     "see the specific implementing code for a claim, mark that claim itself as inferred or "
     "unverified at the point you make it, rather than stating it as fact. "
+    "Do not say a contract, key, or refresh path is missing or 'likely' unless you searched "
+    "or read it; if a relative import of a file you read was not opened, say that hop is unread. "
     "(7) Complete the full answer — do not stop mid-sentence or mid-list. "
     "(8) If the request was genuinely ambiguous and you decided to ask the user a clarifying "
     "question instead of answering, ask it — do not guess just to fill the turn. "
@@ -142,10 +144,14 @@ _CONTINUE_ANSWER_PROMPT = (
 )
 
 _CANVAS_INVESTIGATE_PROMPT = (
-    "A first evidence pack (search plus file reads) is already in this thread. "
-    "Call more tools only if a named registration seam, analog file, manifest, or symbol "
-    "from that pack is still missing — new arguments, not a repeat. Otherwise stop calling "
-    "tools and write the composed prompt.\n\n"
+    "A first evidence pack is already in this thread. "
+    "Continue calling tools until you can cite the specific functions or classes "
+    "that implement the requested behavior in their actual code bodies — not just "
+    "their imports, re-exports, or route registrations. A file that only imports "
+    "or routes to the implementation is not sufficient evidence. "
+    "Only stop calling tools and write the composed prompt when you have "
+    "retrieved at least one code body (function, class, or method definition) "
+    "that directly performs the described behavior.\n\n"
     "If the request describes a bug: finding code that looks related is not the same as "
     "proving it causes the symptom. Before concluding, try to actually trace the mechanism — "
     "does this code run on the path that produces the symptom, and does its actual behavior "
@@ -174,7 +180,10 @@ _CANVAS_IMPLEMENT_NEW_ADDENDUM = (
 
 _CANVAS_WRITE_NOW_PROMPT = (
     "Write the final composed prompt now, following the structure and output contract "
-    "given earlier. Output only the prompt itself — no preamble, no tool calls."
+    "given earlier. Output only the prompt itself — no preamble, no tool calls. "
+    "Do not say a contract, key, or refresh path is missing or 'likely' unless you "
+    "searched or read it; if a relative import of a file you read was not opened, "
+    "say that hop is unread."
 )
 
 _MAX_STALLED_ROUNDS = 3
@@ -1064,6 +1073,7 @@ class _TitleEmitter:
 def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     if not base:
         return new
+    original_query = base.get("query")
     merged = dict(new)
     symbols = list(base.get("symbols") or [])
     seen = {(s.get("qualified_name"), s.get("file_path")) for s in symbols}
@@ -1076,14 +1086,28 @@ def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[
     merged["warnings"] = list(
         dict.fromkeys((base.get("warnings") or []) + (new.get("warnings") or []))
     )
-    for key in ("auto_read_paths", "seam_paths", "manifest_paths"):
+    for key in ("auto_read_paths", "seam_paths", "manifest_paths", "import_follow_paths"):
         merged[key] = list(dict.fromkeys((base.get(key) or []) + (new.get(key) or [])))
+    if base.get("hop_pending") and not merged.get("hop_pending"):
+        merged["hop_pending"] = list(base.get("hop_pending") or [])
+    if new.get("hop_pending"):
+        merged["hop_pending"] = list(
+            dict.fromkeys((base.get("hop_pending") or []) + list(new.get("hop_pending") or []))
+        )
     if base.get("task_kind") and not merged.get("task_kind"):
         merged["task_kind"] = base["task_kind"]
     if base.get("evidence_ledger") and not merged.get("evidence_ledger"):
         merged["evidence_ledger"] = base["evidence_ledger"]
     if base.get("mode") and not merged.get("mode"):
         merged["mode"] = base["mode"]
+    # Drill rounds produce a fresh context dict that lacks mandatory_open_questions;
+    # preserve the field from the first grounding pass so the canvas write prompt
+    # always sees the CONTRACT GAPS block even after iterative retrieval rounds.
+    if base.get("mandatory_open_questions") and not merged.get("mandatory_open_questions"):
+        merged["mandatory_open_questions"] = base["mandatory_open_questions"]
+    # Drill searches must not replace the user's original question used for grounding.
+    if original_query:
+        merged["query"] = original_query
     return merged
 
 
@@ -1198,19 +1222,29 @@ def _missing_obligations(context_data: dict[str, Any] | None) -> bool:
     return bool(ans.get("uncovered_obligations") or ans.get("missing_entities"))
 
 
-def _force_tool_use(context_data: dict[str, Any] | None) -> bool:
-    """Should the first drill round require a tool call rather than offer one?
+def _force_tool_use(
+    context_data: dict[str, Any] | None, *, continuation: bool = False
+) -> bool:
+    """Require a tool call when distinctive tokens are still ungrounded.
 
-    With ``tool_choice="auto"`` the model may decline to search and answer "not
-    found" straight from the prepack — which is what it did on the two eval
-    questions that needed a second lookup. When retrieval has already told us
-    the evidence is short (uncovered obligations, or scaffold mode, where the
-    first pass found no direct implementation), declining is not a valid move.
+    Continuation rounds use the same predicate so the loop can stop once
+    bodies contain the query tokens, instead of always ``auto`` (early stop)
+    or always ``required`` (stranded at max rounds).
     """
+    from app.intelligence.subject_grounding import subject_grounded
+
     data = context_data or {}
     if _missing_obligations(data):
         return True
-    return str(data.get("mode") or "") == "scaffold"
+    if data.get("hop_pending"):
+        return True
+    query = str(data.get("query") or "")
+    symbols = list(data.get("symbols") or [])
+    if query and not subject_grounded(query, symbols):
+        return True
+    if not continuation and str(data.get("mode") or "") == "scaffold":
+        return True
+    return False
 
 
 def _extract_canvas_task(text: str, fallback: str) -> str:
@@ -1721,15 +1755,17 @@ class ChatService:
                 task_kind = refine_task_kind(task_kind, context_data, mode=mode)
                 prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode=mode)
                 context_data["task_kind"] = task_kind
+                context_data.setdefault("query", user_text)
                 content_spans = content_span_count(context_data.get("symbols"))
                 if grounding.assemble_failed:
-                    skip_drill = True
-                elif task_kind == EXPLAIN and content_spans < 1:
                     skip_drill = True
                 elif should_skip_drill(
                     task_kind,
                     content_spans=content_spans,
+                    query=context_data.get("query") or user_text,
+                    symbols=context_data.get("symbols") or [],
                     missing_obligations=_missing_obligations(context_data),
+                    hop_pending=bool(context_data.get("hop_pending")),
                 ):
                     skip_drill = True
                 else:
@@ -1818,6 +1854,7 @@ class ChatService:
                                     symbols=context_data.get("symbols") or [],
                                     listing_dirs=listing_dirs_from_context(context_data),
                                     seam_paths=list(context_data.get("seam_paths") or []),
+                                    query=user_text,
                                 )
                                 if not canvas_report.ok:
                                     stripped = strip_canvas(
@@ -2484,12 +2521,15 @@ class ChatService:
 
                     yield _status("thinking")
                     await asyncio.sleep(0)
-                    # Always "auto" here: this is the loop's continuation, and the
-                    # model returning no tool calls is how the loop terminates.
-                    # Forcing a call would strand it at max_tool_rounds every time.
                     decision = _coerce_tool_decision(
                         await gateway.chat_with_tools(
-                            chat_messages_payload, tools=tools, tool_choice="auto"
+                            chat_messages_payload,
+                            tools=tools,
+                            tool_choice=(
+                                "required"
+                                if _force_tool_use(context_data, continuation=True)
+                                else "auto"
+                            ),
                         )
                     )
 
@@ -2884,6 +2924,7 @@ class ChatService:
                 task_kind = refine_task_kind(task_kind, context_data, mode="enhance")
                 prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode="enhance")
                 context_data["task_kind"] = task_kind
+                context_data.setdefault("query", draft_text)
                 content_spans = content_span_count(context_data.get("symbols"))
                 canvas_system_prompt = _build_canvas_system_prompt(
                     target_agent, task_kind=task_kind
@@ -2897,7 +2938,10 @@ class ChatService:
                 elif should_skip_drill(
                     task_kind,
                     content_spans=content_spans,
+                    query=context_data.get("query") or draft_text,
+                    symbols=context_data.get("symbols") or [],
                     missing_obligations=_missing_obligations(context_data),
+                    hop_pending=bool(context_data.get("hop_pending")),
                 ):
                     skip_drill = True
                 else:
@@ -2912,7 +2956,12 @@ class ChatService:
                     await asyncio.sleep(0)
                     decision = _coerce_tool_decision(
                         await gateway.chat_with_tools(
-                            canvas_messages, tools=tools, tool_choice="auto", include_reasoning=True
+                            canvas_messages,
+                            tools=tools,
+                            tool_choice=(
+                                "required" if _force_tool_use(context_data) else "auto"
+                            ),
+                            include_reasoning=True,
                         )
                     )
 
@@ -3335,7 +3384,14 @@ class ChatService:
 
                     decision = _coerce_tool_decision(
                         await gateway.chat_with_tools(
-                            canvas_messages, tools=tools, tool_choice="auto", include_reasoning=True
+                            canvas_messages,
+                            tools=tools,
+                            tool_choice=(
+                                "required"
+                                if _force_tool_use(context_data, continuation=True)
+                                else "auto"
+                            ),
+                            include_reasoning=True,
                         )
                     )
 
@@ -3371,6 +3427,14 @@ class ChatService:
                     write_now = (
                         "Search failed. Output only ## Task (restating the draft) and "
                         "## Open Questions. Do not invent existing APIs, modules, or file paths."
+                    )
+                mandatory_oqs = context_data.get("mandatory_open_questions") or []
+                if mandatory_oqs:
+                    write_now += (
+                        "\n\nCONTRACT GAPS — these were NOT found in the indexed codebase:\n"
+                        + "\n".join(f"- {q}" for q in mandatory_oqs)
+                        + "\nEach gap MUST appear as a bullet under ## Open Questions. "
+                        "Do NOT invent their implementation details."
                     )
                 canvas_messages.append({"role": "user", "content": write_now})
 
@@ -3501,6 +3565,7 @@ class ChatService:
                 symbols=context_data.get("symbols") or [],
                 listing_dirs=analog_dirs,
                 seam_paths=list(context_data.get("seam_paths") or []),
+                query=draft_text,
             )
         if not canvas_report.ok and gateway.is_configured():
             repair = _CANVAS_REPAIR_PROMPT.format(
@@ -3523,6 +3588,7 @@ class ChatService:
                         symbols=context_data.get("symbols") or [],
                         listing_dirs=analog_dirs,
                         seam_paths=list(context_data.get("seam_paths") or []),
+                        query=draft_text,
                     )
                     if repaired_report.ok:
                         canvas_text = repaired_text

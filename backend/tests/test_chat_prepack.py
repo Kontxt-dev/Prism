@@ -111,6 +111,9 @@ class FakeConversations:
     async def touch(self, _c):
         return None
 
+    async def update_canvas_content(self, _c, _text):
+        return None
+
 
 def _service(assembler, messages=None, overlay=None):
     conv = SimpleNamespace(
@@ -168,12 +171,12 @@ async def test_payload_order_assistant_tool_calls_then_tool():
 async def test_run_prepack_seeds_cache_and_overlay(monkeypatch):
     overlay = uuid4()
     asm = FakeAssembler()
-    payload: list[dict] = [{"role": "user", "content": "How does foo work?"}]
+    payload: list[dict] = [{"role": "user", "content": "How does useAiChat work?"}]
     result = await run_prepack(
         assembler=asm,
         user_id=uuid4(),
         project_id=uuid4(),
-        query="How does foo work? Do not use demos",
+        query="How does useAiChat work? Do not use demos",
         task_kind=EXPLAIN,
         payload=payload,
         overlay_project_id=overlay,
@@ -187,8 +190,9 @@ async def test_run_prepack_seeds_cache_and_overlay(monkeypatch):
     assert call["pinned_work_key"] == "KAN-115"
     assert call["include_memory"] is False
     assert call["auto_read"] is True
-    assert any("how does foo work" in k for k in result.seen_search_queries)
-    assert result.skip_drill is True
+    assert any("useaichat" in k for k in result.seen_search_queries)
+    # Hub-file-shaped prepack (foo/bar, no useAiChat body) must keep drilling.
+    assert result.skip_drill is False
     assert result.content_spans >= 2
 
 
@@ -215,8 +219,8 @@ async def test_assemble_before_chat_with_tools(monkeypatch):
     merged = _merge_user_constraints_into_query(user_q, user_q)
     assert "do not use demos" in merged.lower()
     assert "do not use demos" in asm.assemble_calls[0]["query"].lower()
-    # Rich explain pack skips the drill LLM call.
-    assert gateway.tool_payloads == []
+    # Ungrounded explain pack must drill instead of answering from hub-file reads.
+    assert gateway.tool_payloads
     assert gateway.stream_payloads
     force = gateway.stream_payloads[0][-1]["content"]
     assert "already finished investigating" not in force.lower()
@@ -351,3 +355,281 @@ def test_pinned_work_key_and_ledger():
     assert msg is not None
     assert "a.py" in msg["content"]
     assert "not a substitute" in msg["content"]
+
+
+@pytest.mark.asyncio
+async def test_enhance_forces_tool_when_ungrounded(monkeypatch):
+    from app.infrastructure import llm_gateway as gw_mod
+    from app.services import chat_service as chat_mod
+    from app.services.chat_service import _force_tool_use
+
+    hub = [
+        {
+            "file_path": "src/App.tsx",
+            "qualified_name": "App",
+            "lines": "1-8",
+            "code": "import { useAiChat } from './hooks/use-ai-chat'\n",
+            "chunk_text": "import { useAiChat } from './hooks/use-ai-chat'\n",
+            "match_channels": ["read_file"],
+            "kind": "import",
+            "chunk_kind": "import",
+        }
+    ]
+    query = "How does useAiChat stream tokens?"
+    assert _force_tool_use({"query": query, "symbols": hub, "mode": "grounded"}) is True
+
+    class HubAssembled:
+        def to_retrieved_context(self):
+            return {
+                "query": query,
+                "symbols": hub,
+                "mode": "grounded",
+                "confidence": 0.4,
+                "auto_read_paths": ["src/App.tsx"],
+                "seam_paths": [],
+                "manifest_paths": [],
+                "warnings": [],
+            }
+
+    class CapturingGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.tool_choices: list[str] = []
+
+        async def chat_with_tools(self, messages, **kwargs):
+            self.tool_choices.append(str(kwargs.get("tool_choice") or "auto"))
+            self.tool_payloads.append(list(messages))
+            return {"content": "ok", "tool_calls": []}
+
+        async def stream_chat(
+            self, messages, *, max_tokens=None, meta=None, temperature=0.2, emit_reasoning=False
+        ):
+            self.stream_payloads.append(list(messages))
+            text = "## Task\nTrace useAiChat\n\n## Context\nSee analog.\n"
+            if emit_reasoning:
+                yield {"type": "text", "delta": text}
+            else:
+                yield text
+            if meta is not None:
+                meta["finish_reason"] = "stop"
+                meta["chars"] = len(text)
+
+    asm = FakeAssembler(assembled=HubAssembled())
+    gateway = CapturingGateway()
+    monkeypatch.setattr(gw_mod, "get_llm_gateway", lambda: gateway)
+    monkeypatch.setattr(chat_mod, "get_llm_gateway", lambda: gateway)
+    svc, conv, _p = _service(asm)
+    conv.mode = "enhance"
+    async for _ev in svc.generate_canvas(uuid4(), conv.id, query):
+        pass
+    assert "required" in gateway.tool_choices
+
+
+# ── Fix 5: Missing-Contract Open Questions ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_mandatory_open_questions_populated_for_missing_route():
+    """IMPLEMENT_NEW query with an API route absent from evidence populates mandatory_open_questions."""
+    from uuid import uuid4
+
+    from app.intelligence.task_kind import IMPLEMENT_NEW
+
+    # Route is referenced in the query but NOT in any evidence chunk
+    query = "Login response has expires_in but we never refresh tokens — add /api/auth/refresh endpoint"
+
+    class RouteAbsentAssembled:
+        def to_retrieved_context(self):
+            return {
+                "query": query,
+                "symbols": [
+                    {
+                        "kind": "function",
+                        "chunk_kind": "function",
+                        "file_path": "src/auth/login.ts",
+                        "chunk_text": "function login() { return apiClient.post('/api/auth/login'); }",
+                        "qualified_name": "login",
+                        "match_channels": ["dense"],
+                    }
+                ],
+                "mode": "scaffold",
+                "confidence": 0.5,
+                "auto_read_paths": [],
+                "seam_paths": [],
+                "manifest_paths": [],
+                "warnings": [],
+            }
+
+    asm = FakeAssembler(assembled=RouteAbsentAssembled())
+    payload: list[dict] = []
+    result = await run_prepack(
+        assembler=asm,
+        user_id=uuid4(),
+        project_id=uuid4(),
+        query=query,
+        task_kind=IMPLEMENT_NEW,
+        payload=payload,
+    )
+    assert result.mandatory_open_questions, (
+        "mandatory_open_questions must be non-empty when query route is absent from evidence"
+    )
+    combined = " ".join(result.mandatory_open_questions)
+    assert "/api/auth/refresh" in combined
+
+
+@pytest.mark.asyncio
+async def test_mandatory_open_questions_empty_when_route_present():
+    """mandatory_open_questions stays empty when the route IS in the evidence."""
+    from uuid import uuid4
+
+    from app.intelligence.task_kind import IMPLEMENT_NEW
+
+    query = "add /api/auth/refresh endpoint for silent token renewal"
+
+    class RoutePresntAssembled:
+        def to_retrieved_context(self):
+            return {
+                "query": query,
+                "symbols": [
+                    {
+                        "kind": "function",
+                        "chunk_kind": "function",
+                        "file_path": "src/auth/refresh.ts",
+                        # Route appears in the body text
+                        "chunk_text": "async function refresh() { return post('/api/auth/refresh', {}); }",
+                        "qualified_name": "refresh",
+                        "match_channels": ["dense"],
+                    }
+                ],
+                "mode": "grounded",
+                "confidence": 0.7,
+                "auto_read_paths": [],
+                "seam_paths": [],
+                "manifest_paths": [],
+                "warnings": [],
+            }
+
+    asm = FakeAssembler(assembled=RoutePresntAssembled())
+    payload: list[dict] = []
+    result = await run_prepack(
+        assembler=asm,
+        user_id=uuid4(),
+        project_id=uuid4(),
+        query=query,
+        task_kind=IMPLEMENT_NEW,
+        payload=payload,
+    )
+    assert result.mandatory_open_questions == [], (
+        "mandatory_open_questions must be empty when route is found in evidence"
+    )
+
+
+def test_mandatory_open_questions_preserved_after_merge():
+    """mandatory_open_questions survives two successive _merge_retrieved_context calls."""
+    from app.services.chat_service import _merge_retrieved_context
+
+    base = {
+        "query": "add /api/logout",
+        "symbols": [],
+        "warnings": [],
+        "auto_read_paths": [],
+        "seam_paths": [],
+        "manifest_paths": [],
+        "mandatory_open_questions": [
+            "API route `/api/logout` was not found in the indexed codebase"
+        ],
+    }
+    # First drill round — no mandatory_open_questions in the new context
+    round1 = {
+        "query": "add /api/logout",
+        "symbols": [{"kind": "function", "file_path": "src/auth.ts", "qualified_name": "logout"}],
+        "warnings": [],
+        "auto_read_paths": [],
+        "seam_paths": [],
+        "manifest_paths": [],
+    }
+    merged1 = _merge_retrieved_context(base, round1)
+    assert merged1.get("mandatory_open_questions"), (
+        "mandatory_open_questions must survive the first merge"
+    )
+
+    # Second drill round
+    round2 = {
+        "query": "add /api/logout",
+        "symbols": [{"kind": "function", "file_path": "src/logout.ts", "qualified_name": "doLogout"}],
+        "warnings": [],
+        "auto_read_paths": [],
+        "seam_paths": [],
+        "manifest_paths": [],
+    }
+    merged2 = _merge_retrieved_context(merged1, round2)
+    assert merged2.get("mandatory_open_questions"), (
+        "mandatory_open_questions must survive the second merge"
+    )
+
+
+def test_force_tool_use_when_hop_pending():
+    from app.services.chat_service import _force_tool_use
+
+    symbols = [
+        {
+            "kind": "function",
+            "chunk_kind": "function",
+            "file_path": "src/hooks/useAiChat.ts",
+            "chunk_text": "export function useAiChat() { return null }",
+            "match_channels": ["read_file"],
+        }
+    ]
+    assert (
+        _force_tool_use(
+            {
+                "query": "How does useAiChat work?",
+                "symbols": symbols,
+                "mode": "grounded",
+                "hop_pending": ["./useXData"],
+            }
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_composition_gap_becomes_mandatory_open_question():
+    from uuid import uuid4
+
+    from app.intelligence.question_hops import COMPOSITION_GAP_TEXT
+    from app.intelligence.task_kind import IMPLEMENT_NEW
+
+    query = "save named filter presets (date range + keyword contains + column set) on campaign tables"
+
+    class PartialAnalog:
+        def to_retrieved_context(self):
+            return {
+                "query": query,
+                "symbols": [
+                    {
+                        "kind": "function",
+                        "file_path": "src/ui/DateRangePicker.tsx",
+                        "chunk_text": "export type Preset = { label: string }",
+                        "match_channels": ["scaffold_analog", "read_file"],
+                    }
+                ],
+                "mode": "scaffold",
+                "confidence": 0.5,
+                "auto_read_paths": ["src/ui/DateRangePicker.tsx"],
+                "seam_paths": [],
+                "manifest_paths": [],
+                "warnings": [],
+                "composition_open_question": COMPOSITION_GAP_TEXT,
+            }
+
+    result = await run_prepack(
+        assembler=FakeAssembler(assembled=PartialAnalog()),
+        user_id=uuid4(),
+        project_id=uuid4(),
+        query=query,
+        task_kind=IMPLEMENT_NEW,
+        payload=[],
+    )
+    assert result.mandatory_open_questions
+    assert any("analog is partial" in q.lower() for q in result.mandatory_open_questions)
