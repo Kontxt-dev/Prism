@@ -327,7 +327,6 @@ def _role_features(path: str, kind: str, name: str, query_idents: set[str]) -> d
             "/marketing/",
             "/website/",
             "/apps/admin",
-            "howitworks",
             "next.config",
         )
     )
@@ -497,7 +496,6 @@ def feature_rerank(
                 "/demo/",
                 "/demos/",
                 "/apps/admin",
-                "howitworks",
                 "next.config",
                 "readme",
                 "testing_guide",
@@ -551,7 +549,11 @@ def feature_rerank(
             - 0.25 * roles["name_only_usage"]
         )
         entrypoint_boost = 0.0
-        if classification.query_class.value in _ENTRYPOINT_QUERY_CLASSES:
+        has_literals = bool(pin_terms or ident_set)
+        if (
+            classification.query_class.value in _ENTRYPOINT_QUERY_CLASSES
+            and not has_literals
+        ):
             entrypoint_boost = 0.20 * roles.get("is_entrypoint", 0.0)
         role_boost += entrypoint_boost
 

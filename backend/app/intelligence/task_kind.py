@@ -169,8 +169,8 @@ def refine_task_kind(
     content_reads = content_span_count(symbols)
 
     if kind == IMPLEMENT_NEW and (has_impl or content_reads >= 2):
-        # Build-verb query that actually found an implementation → change existing.
-        if (mode or "").strip().lower() != "enhance" or has_impl:
+        # Enhance must stay IMPLEMENT_NEW so skip-drill cannot fire on a partial analog.
+        if (mode or "").strip().lower() != "enhance":
             if has_impl and content_reads:
                 return CHANGE_EXISTING
 
@@ -201,16 +201,20 @@ def should_skip_drill(
     kind: str,
     *,
     content_spans: int,
+    query: str = "",
+    symbols: list[dict[str, Any]] | None = None,
     missing_obligations: bool = False,
+    hop_pending: bool = False,
 ) -> bool:
-    # Answerability is computed on every turn; skipping the drill without
-    # consulting it meant an EXPLAIN question whose own entities were flagged
-    # uncovered still never got the chance to search.
-    if kind == EXPLAIN and content_spans >= 2 and not missing_obligations:
-        return True
-    if kind == CHANGE_EXISTING and content_spans >= 2 and not missing_obligations:
-        return True
-    return False
+    from app.intelligence.subject_grounding import subject_grounded
+
+    if kind not in {EXPLAIN, CHANGE_EXISTING}:
+        return False
+    if missing_obligations or hop_pending:
+        return False
+    if content_spans < 1:
+        return False
+    return subject_grounded(query, symbols or [])
 
 
 def should_skip_verification(kind: str) -> bool:

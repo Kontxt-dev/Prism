@@ -74,10 +74,57 @@ def test_refine_scaffold_mode_forces_implement_new():
     assert refine_task_kind(EXPLAIN, Fake(), mode="enhance") == IMPLEMENT_NEW
 
 
-def test_skip_drill_when_explain_has_two_content_spans():
-    assert should_skip_drill(EXPLAIN, content_spans=2) is True
+def test_skip_drill_requires_subject_grounding():
+    assert should_skip_drill(EXPLAIN, content_spans=2) is False
     assert should_skip_drill(IMPLEMENT_NEW, content_spans=4) is False
-    assert should_skip_drill(CHANGE_EXISTING, content_spans=2) is True
+    assert should_skip_drill(CHANGE_EXISTING, content_spans=2) is False
     assert should_skip_drill(
         CHANGE_EXISTING, content_spans=2, missing_obligations=True
     ) is False
+    grounded = [
+        {
+            "kind": "function",
+            "chunk_kind": "function",
+            "chunk_text": "export function useAiChat() { return null }",
+            "file_path": "src/hooks/use-ai-chat.ts",
+        }
+    ]
+    assert (
+        should_skip_drill(
+            EXPLAIN,
+            content_spans=2,
+            query="How does useAiChat work?",
+            symbols=grounded,
+        )
+        is True
+    )
+    assert (
+        should_skip_drill(
+            EXPLAIN,
+            content_spans=2,
+            query="How does useAiChat work?",
+            symbols=grounded,
+            hop_pending=True,
+        )
+        is False
+    )
+
+
+def test_enhance_implement_new_does_not_flip_to_change():
+    class Analog:
+        mode = "grounded"
+        symbols = [
+            {
+                "kind": "function",
+                "chunk_kind": "function",
+                "file_path": "src/ads/CampaignTable.tsx",
+                "chunk_text": "export function CampaignTable() { return null }",
+                "match_channels": ["read_file"],
+                "code": "export function CampaignTable() { return null }",
+            }
+        ]
+        pack = {}
+        answerability = {"answerable": True}
+
+    assert refine_task_kind(IMPLEMENT_NEW, Analog(), mode="enhance") == IMPLEMENT_NEW
+    assert refine_task_kind(IMPLEMENT_NEW, Analog(), mode="chat") == CHANGE_EXISTING

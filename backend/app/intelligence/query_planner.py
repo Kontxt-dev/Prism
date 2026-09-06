@@ -56,12 +56,7 @@ def plan_retrieval(
         mode in {"hybrid", "semantic"}
         and "dense" not in disabled
         and float(weights.get("dense", 0)) > 0
-        and qc
-        not in {
-            QueryClass.IDENTIFIER,  # exact/lexical usually enough; dense optional
-        }
     )
-    # Identifier lookups still allow dense in semantic-only mode.
     if mode == "semantic" and "dense" not in disabled:
         run_dense = True
     if run_dense:
@@ -71,7 +66,6 @@ def plan_retrieval(
         mode == "hybrid"
         and "graph" not in disabled
         and float(weights.get("graph", 0)) > 0
-        and qc in {QueryClass.FEATURE, QueryClass.ARCHITECTURE, QueryClass.GENERAL, QueryClass.STACK_TRACE}
     )
     if run_graph:
         channels.append("graph")
@@ -80,17 +74,11 @@ def plan_retrieval(
         mode in {"hybrid", "semantic"}
         and "map" not in disabled
         and float(weights.get("map", 0)) > 0
-        and qc in {QueryClass.ARCHITECTURE, QueryClass.FEATURE, QueryClass.GENERAL}
     )
     if run_map:
         channels.append("map")
 
-    allow_iterative = mode == "hybrid" and qc in {
-        QueryClass.FEATURE,
-        QueryClass.ARCHITECTURE,
-        QueryClass.STACK_TRACE,
-        QueryClass.GENERAL,
-    }
+    allow_iterative = mode == "hybrid"
 
     budget = {
         QueryClass.IDENTIFIER: 3500,
