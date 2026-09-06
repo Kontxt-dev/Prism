@@ -14,6 +14,7 @@ export interface SearchToolOutput {
   directory_count?: number;
   file_count?: number;
   cached?: boolean;
+  source?: "agent" | "index";
 }
 
 export interface SearchToolPart {
@@ -48,6 +49,7 @@ export interface ReadFileToolOutput {
   truncated?: boolean;
   cited_spans?: number;
   cached?: boolean;
+  source?: "agent" | "index";
 }
 
 export interface ReadFileToolPart {
@@ -86,7 +88,8 @@ export function readFileLabel(part: ReadFileToolPart, state: "running" | "done" 
   const range = out.start_line && out.end_line ? `:${out.start_line}-${out.end_line}` : "";
   const suffix = out.symbol ? ` — ${out.symbol}` : "";
   const cachedTag = out.cached ? " (cached)" : "";
-  return `Read ${path}${range}${suffix}${cachedTag}`;
+  const liveTag = out.source === "agent" ? " (live)" : "";
+  return `Read ${path}${range}${suffix}${cachedTag}${liveTag}`;
 }
 
 export function ReadFileCard({ part }: { part: ReadFileToolPart }) {
@@ -124,9 +127,10 @@ export function listingLabel(part: SearchToolPart, state: "running" | "done" | "
 
   const count = part.output?.file_count ?? 0;
   const plural = count === 1 ? "" : "s";
-  if (part.output?.kind === "glob") return `Found ${count} file${plural} matching ${target}`;
+  const liveTag = part.output?.source === "agent" ? " (live)" : "";
+  if (part.output?.kind === "glob") return `Found ${count} file${plural} matching ${target}${liveTag}`;
   const dirs = part.output?.directory_count ?? 0;
-  return `Listed ${target} — ${dirs} folder${dirs === 1 ? "" : "s"}, ${count} file${plural}`;
+  return `Listed ${target} — ${dirs} folder${dirs === 1 ? "" : "s"}, ${count} file${plural}${liveTag}`;
 }
 
 export function ToolCallCard({ part }: { part: SearchToolPart }) {
