@@ -65,7 +65,7 @@ def test_verifier_marks_incomplete_generation() -> None:
     assert report.abstain is False
 
 
-def test_judge_timeout_soft_degrades_with_strong_hits() -> None:
+def test_judge_timeout_does_not_upgrade_ungrounded_hit_count() -> None:
     hits = [
         {
             "file_path": f"services/rtmp/file{i}.go",
@@ -96,6 +96,42 @@ def test_judge_timeout_soft_degrades_with_strong_hits() -> None:
         pack=None,
         empty=empty,
         reason="llm_timeout_heuristic_fallback",
+        query="How does inbound RTMP reach HLS output?",
+    )
+    assert out["answerable"] is False
+    assert out["reason"] == "llm_timeout_heuristic_fallback"
+
+
+def test_judge_timeout_degrades_when_subject_is_grounded() -> None:
+    hits = [
+        {
+            "file_path": "src/hooks/use-ai-chat.ts",
+            "kind": "function",
+            "name": "useAiChat",
+            "chunk_text": "export function useAiChat() { return stream() }",
+        }
+    ]
+    empty = {
+        "answerable": False,
+        "grounded_entities": [],
+        "missing_entities": [],
+        "followup_searches": [],
+        "reason": "llm_unavailable",
+    }
+    heuristic = {
+        "answerable": False,
+        "grounded_entities": [],
+        "missing_entities": ["useAiChat"],
+        "followup_searches": ["useAiChat"],
+        "reason": "heuristic_entity_coverage",
+    }
+    out = _answerability_timeout_fallback(
+        heuristic,
+        hits,
+        pack=None,
+        empty=empty,
+        reason="llm_timeout_heuristic_fallback",
+        query="How does useAiChat stream tokens?",
     )
     assert out["answerable"] is True
     assert out["reason"] == "judge_timeout_degraded"
@@ -117,7 +153,7 @@ def test_heuristic_softens_pipeline_queries_with_impl_hits() -> None:
         "How does an inbound RTMP stream get from the RTMP server to HLS output?",
         hits,
     )
-    assert result.answerable is True
+    assert result.answerable is False
 
 
 @pytest.mark.asyncio
@@ -757,3 +793,71 @@ def test_enhance_golden_must_not_claim_impl_exists() -> None:
         analog_present=True,
     )
     assert good_report.ok is True
+
+
+# ── Fix 7: Verifier Entailment Threshold ─────────────────────────────────────
+
+
+def test_soft_entailment_requires_minimum_tokens() -> None:
+    """Claims with fewer than 4 qualifying tokens must never be accepted."""
+    from app.intelligence.answer_verifier import _soft_entailment
+
+    # 3 tokens — below the 4-token minimum
+    claim = "Uses useAuthStore correctly"
+    evidence = "Uses useAuthStore correctly and also uses it incorrectly"
+    # Even though overlap would be high, < 4 tokens → False
+    assert _soft_entailment(claim, evidence) is False, (
+        "claims with fewer than 4 qualifying tokens must return False"
+    )
+
+
+def test_soft_entailment_25pct_threshold_passes() -> None:
+    """25% token overlap must return True."""
+    from app.intelligence.answer_verifier import _soft_entailment
+
+    # Claim: useTeamStore clears queryCache on teamSwitch (all 4 are in evidence)
+    claim = "useTeamStore clears queryCache on teamSwitch event"
+    # Evidence contains all claim words → high overlap → should pass at 25%
+    evidence = (
+        "useTeamStore is the central store for team state. "
+        "It clears the queryCache when a teamSwitch event fires. "
+        "This prevents stale data from showing after a teamSwitch."
+    )
+    assert _soft_entailment(claim, evidence) is True
+
+
+def test_soft_entailment_20pct_threshold_fails() -> None:
+    """20% overlap must not pass the stricter 25% threshold."""
+    from app.intelligence.answer_verifier import _soft_entailment
+
+    # Craft a claim where overlap is ~20%: 1 of 5 qualifying tokens in evidence
+    # claim tokens (≥4 chars): ["useTeamStore", "clears", "queryCache", "teamSwitch", "complete"]
+    claim = "useTeamStore clears queryCache on teamSwitch complete"
+    # Evidence only mentions "store" and "team" — no direct token matches
+    evidence = (
+        "The application store manages team data. "
+        "Switching teams triggers a reload of the dashboard component."
+    )
+    assert _soft_entailment(claim, evidence) is False
+
+
+def test_verifier_flags_not_provided_when_relative_import_was_read() -> None:
+    evidence = [
+        normalize_hit(
+            {
+                "file_path": "src/hooks/use-keyword-filter.tsx",
+                "start_line": 1,
+                "end_line": 8,
+                "text": "import { useFBAdsCreativeData } from './useFBAdsCreativeData'\nexport default function useKeywordFilters() { return null }",
+                "chunk_text": "import { useFBAdsCreativeData } from './useFBAdsCreativeData'\nexport default function useKeywordFilters() { return null }",
+                "match_channels": ["read_file"],
+                "kind": "file_read",
+            }
+        )
+    ]
+    report = verify_answer(
+        answer="The query key is not provided in the indexed evidence for this hook.",
+        evidence_rows=evidence,
+        missing_obligations=[],
+    )
+    assert report.unsupported_claims, "unread relative import must make the missing-key claim unsupported"

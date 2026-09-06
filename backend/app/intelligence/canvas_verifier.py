@@ -206,6 +206,7 @@ def verify_canvas(
     listing_dirs: list[str] | None = None,
     seam_paths: list[str] | None = None,
     analog_present: bool | None = None,
+    query: str | None = None,
 ) -> CanvasVerification:
     symbols = symbols or []
     violations: list[str] = []
@@ -222,7 +223,15 @@ def verify_canvas(
         violations.append("Bug canvases need Root Cause or Open Questions.")
 
     if task_kind == IMPLEMENT_NEW and _contains_any(prose, _ALREADY_EXISTS_KEYS):
-        violations.append("Canvas claims the feature already exists.")
+        from app.intelligence.subject_grounding import distinctive_tokens, subject_grounded
+
+        task_query = (query or "").strip()
+        if not task_query:
+            task_section = doc.section(*("Task", "Tasks"))
+            task_query = (task_section.text if task_section is not None else "").strip()
+        tokens = distinctive_tokens(task_query)
+        if not tokens or not subject_grounded(task_query, symbols):
+            violations.append("Canvas claims the feature already exists.")
 
     allowed = _content_paths(symbols)
     analog_dirs = _analog_dirs(symbols, listing_dirs)
