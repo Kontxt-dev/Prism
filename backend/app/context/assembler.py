@@ -99,6 +99,9 @@ class AssembledContext:
     auto_read_paths: list[str] = field(default_factory=list)
     seam_paths: list[str] = field(default_factory=list)
     manifest_paths: list[str] = field(default_factory=list)
+    import_follow_paths: list[str] = field(default_factory=list)
+    hop_pending: list[str] = field(default_factory=list)
+    composition_open_question: str | None = None
 
     def to_retrieved_context(self) -> dict[str, Any]:
         # Compute confidence breakdown
@@ -155,9 +158,13 @@ class AssembledContext:
             "answerability": self.answerability,
             "retrieval_trace": self.retrieval_trace,
             "mode": self.mode,
+            "query": self.query,
             "auto_read_paths": self.auto_read_paths,
             "seam_paths": self.seam_paths,
             "manifest_paths": self.manifest_paths,
+            "import_follow_paths": self.import_follow_paths,
+            "hop_pending": self.hop_pending,
+            "composition_open_question": self.composition_open_question,
         }
 
 
@@ -275,8 +282,8 @@ class ContextAssembler:
 
         plan = plan_retrieval(query)
         query_class = plan.classification.query_class.value
-        expanded = expand_query_concepts(query)
-        search_query = expanded if expanded != query.strip() else query
+        concept_expanded = expand_query_concepts(query)
+        search_query = query
         ticket_context_text = _ticket_context_text(resolved_work_snapshot)
         if ticket_context_text:
             search_query = f"{search_query} {ticket_context_text}".strip()
@@ -288,6 +295,9 @@ class ContextAssembler:
             "version": 2,
             "query": query,
             "search_query": search_query,
+            "concept_expansion": (
+                concept_expanded if concept_expanded != (query or "").strip() else None
+            ),
             "query_class": query_class,
             "obligations": [
                 {
@@ -565,18 +575,19 @@ class ContextAssembler:
         llm_budget_ms = settings.retrieval_llm_budget_ms
         deadline = started + (llm_budget_ms / 1000.0)
 
+        from app.intelligence.subject_grounding import subject_grounded
+
         max_rounds = (
-            0
-            if scaffold_mode
-            else (
-                settings.retrieval_answerability_max_rounds
-                if settings.retrieval_answerability_enabled and self_correct
-                else 0
-            )
+            settings.retrieval_answerability_max_rounds
+            if settings.retrieval_answerability_enabled and self_correct
+            else 0
         )
         while (
             rounds_used < max_rounds
-            and not answer.get("answerable")
+            and not (
+                answer.get("answerable")
+                and subject_grounded(query, primary_hits + definition_hits)
+            )
             and time.perf_counter() < deadline
         ):
             rounds_used += 1
@@ -678,7 +689,11 @@ class ContextAssembler:
                     ][:6],
                 }
             )
-            if answer.get("answerable") and not is_low_confidence(confidence):
+            if (
+                answer.get("answerable")
+                and subject_grounded(query, primary_hits + definition_hits)
+                and not is_low_confidence(confidence)
+            ):
                 break
 
         # Legacy soft retry when answerability disabled / still low confidence.
@@ -692,7 +707,7 @@ class ContextAssembler:
             retry_q = (
                 f"{query} {' '.join(terms)}".strip()
                 if terms
-                else expand_query_concepts(query, max_extra_terms=12)
+                else query
             )
             if retry_q.lower() != search_query.lower():
                 retry_hits = await self._query.search(
@@ -775,11 +790,69 @@ class ContextAssembler:
         )
 
         auto_read_paths: list[str] = []
+        import_follow_paths: list[str] = []
+        hop_pending: list[str] = []
+        composition_open_question: str | None = None
         if auto_read:
             primary_hits, auto_read_paths = self._auto_read_top_spans(
                 project_id,
                 primary_hits,
                 overlay_project_id=_overlay_pid,
+                query=query,
+            )
+            primary_hits, import_follow_paths, hop_pending = await self._follow_question_hops(
+                project_id,
+                primary_hits,
+                auto_read_paths,
+                query=query,
+                overlay_project_id=_overlay_pid,
+            )
+            primary_hits = await self._sweep_shared_state_keys(
+                project_id,
+                primary_hits,
+                auto_read_paths + import_follow_paths,
+                overlay_project_id=_overlay_pid,
+            )
+            from app.intelligence.question_hops import (
+                COMPOSITION_GAP_TEXT,
+                composition_score as _composition_score,
+                composition_threshold,
+                split_query_conjuncts,
+            )
+
+            conjuncts = split_query_conjuncts(query)
+            if prefer_scaffold and conjuncts:
+                analog_pool = [
+                    h
+                    for h in primary_hits
+                    if "scaffold_analog" in (h.get("match_channels") or [])
+                ] or primary_hits
+                best = max((_composition_score(h, conjuncts) for h in analog_pool), default=0)
+                if best < composition_threshold(len(conjuncts)):
+                    composition_open_question = COMPOSITION_GAP_TEXT
+            if obl_plan.obligations:
+                answer = await self._judge(
+                    query,
+                    primary_hits + definition_hits,
+                    pack,
+                    obl_plan=obl_plan,
+                    use_llm_judge=False,
+                )
+                pack = self._apply_coverage(pack, answer)
+            read_files = {
+                str(p).replace("\\", "/")
+                for p in (*auto_read_paths, *import_follow_paths)
+                if p
+            }
+            owner_only = bool(auto_read_paths) and len(read_files) <= 1
+            confidence, conf_warnings = score_pack_confidence(
+                primary_hits,
+                pack=pack,
+                query=query,
+                answerability=answer,
+                scaffold_mode=scaffold_mode,
+                hop_pending=hop_pending,
+                owner_only_read=owner_only and not scaffold_mode,
             )
 
         symbols = [_compact_symbol(h) for h in primary_hits[: max(limit, 8)]]
@@ -941,6 +1014,9 @@ class ContextAssembler:
             manifest_paths=[
                 str(p) for p in (trace.get("manifest_files") or []) if p
             ],
+            import_follow_paths=import_follow_paths,
+            hop_pending=hop_pending,
+            composition_open_question=composition_open_question,
         )
 
     async def _recall_memories(
@@ -1048,6 +1124,7 @@ class ContextAssembler:
         """
         extra_hits: list[dict[str, Any]] = []
         seam_paths: list[str] = []
+        analog_rows: list[dict[str, Any]] = []
 
         # The sibling implementation, searched literally. Scaffold mode used to
         # treat `primary_hits` as its own analogs and then spend its extra
@@ -1063,6 +1140,11 @@ class ContextAssembler:
                 mode="lexical",
                 overlay_project_id=overlay_project_id,
             )
+            from app.intelligence.question_hops import composition_score, split_query_conjuncts
+            from app.intelligence.subject_grounding import distinctive_tokens, grounding_score
+
+            conjuncts = split_query_conjuncts(query)
+            analog_rows: list[dict[str, Any]] = []
             for hit in analog_search:
                 if self._looks_like_doc(str(hit.get("file_path") or "")):
                     continue
@@ -1070,9 +1152,24 @@ class ContextAssembler:
                 channels = set(hit.get("match_channels") or [])
                 channels.add("scaffold_analog")
                 hit["match_channels"] = sorted(channels)
-                extra_hits.append(hit)
+                analog_rows.append(hit)
+            if conjuncts:
+                tokens = distinctive_tokens(query)
+                analog_rows.sort(
+                    key=lambda h: (
+                        composition_score(h, conjuncts),
+                        grounding_score(h, tokens) if tokens else 0,
+                    ),
+                    reverse=True,
+                )
+                for hit in analog_rows:
+                    hit["score"] = float(hit.get("score") or 0.0) + 0.15 * composition_score(
+                        hit, conjuncts
+                    )
+            extra_hits.extend(analog_rows)
         except Exception as exc:
             logger.warning("assembler.scaffold_analog_failed", error=str(exc))
+            analog_rows = []
 
         try:
             docs_hits = await self._query.search(
@@ -1111,7 +1208,7 @@ class ContextAssembler:
         except Exception as exc:
             logger.warning("assembler.scaffold_shared_failed", error=str(exc))
 
-        analog_hits = list(primary_hits)
+        analog_hits = analog_rows or list(primary_hits)
         seam_hits, seam_paths = self._scaffold_seam_hits(
             project_id,
             analog_hits,
@@ -1262,21 +1359,349 @@ class ContextAssembler:
             logger.info("assembler.scaffold_seams_empty", analog=analog_path)
         return extra, seam_paths
 
+    def _read_path_rows(
+        self,
+        project_id: UUID,
+        path: str,
+        *,
+        overlay_project_id: UUID | None = None,
+        used_chars: int = 0,
+        max_chars: int = 48000,
+    ) -> tuple[list[dict[str, Any]], int]:
+        try:
+            result = self.read_file(
+                project_id, path=path, overlay_project_id=overlay_project_id
+            )
+            if result.kind == "outline" and result.symbols:
+                result = self.read_file(
+                    project_id,
+                    path=path,
+                    symbol=result.symbols[0].name,
+                    overlay_project_id=overlay_project_id,
+                )
+            rows = read_evidence_symbols(result)
+            if not rows:
+                return [], used_chars
+            body_len = sum(len(str(r.get("code") or r.get("chunk_text") or "")) for r in rows)
+            if used_chars and used_chars + body_len > max_chars:
+                return [], used_chars
+            for row in rows:
+                channels = set(row.get("match_channels") or [])
+                channels.add("import_follow")
+                row["match_channels"] = sorted(channels)
+                row["_hop_symbols"] = list(result.symbols or [])
+            return rows, used_chars + body_len
+        except Exception as exc:
+            logger.warning("assembler.hop_read_failed", error=str(exc), path=path)
+            return [], used_chars
+
+    async def _follow_question_hops(
+        self,
+        project_id: UUID,
+        primary_hits: list[dict[str, Any]],
+        auto_read_paths: list[str],
+        *,
+        query: str = "",
+        overlay_project_id: UUID | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+        from collections import deque
+
+        from app.intelligence.question_hops import (
+            MAX_HOP_DEPTH,
+            MAX_HOP_READS,
+            alias_stem,
+            extract_import_specs,
+            hop_rank_key,
+            inbound_search_terms,
+            is_skip_hop_path,
+            match_stem_paths,
+            resolve_relative_candidates,
+        )
+        from app.intelligence.subject_grounding import distinctive_tokens, grounding_score
+
+        if not auto_read_paths:
+            return primary_hits, [], []
+
+        max_chars = max(4000, int(getattr(settings, "chat_auto_read_max_chars", 48000) or 48000))
+        used_chars = 0
+        for hit in primary_hits:
+            if "read_file" in (hit.get("match_channels") or []):
+                used_chars += len(str(hit.get("code") or hit.get("chunk_text") or ""))
+
+        query_tokens = distinctive_tokens(query) if query else []
+        seen = {p.replace("\\", "/") for p in auto_read_paths if p}
+        follow_paths: list[str] = []
+        pending: list[str] = []
+        extra_reads = 0
+        prepend: list[dict[str, Any]] = []
+        bodies: dict[str, str] = {}
+        symbols_by_path: dict[str, list[Any]] = {}
+        for hit in primary_hits:
+            path = str(hit.get("file_path") or "").replace("\\", "/")
+            if path not in seen:
+                continue
+            bodies[path] = bodies.get(path, "") + "\n" + str(
+                hit.get("code") or hit.get("chunk_text") or ""
+            )
+            extra_syms = hit.get("_hop_symbols") or []
+            if extra_syms:
+                symbols_by_path.setdefault(path, []).extend(extra_syms)
+
+        frontier: deque[tuple[str, int]] = deque((p, 0) for p in auto_read_paths)
+
+        def _stem_matches(stem: str) -> list[str]:
+            try:
+                listing = self.list_files(
+                    project_id,
+                    pattern=f"*{stem}*",
+                    overlay_project_id=overlay_project_id,
+                )
+                return match_stem_paths(list(listing.files or []), stem)
+            except Exception:
+                return []
+
+        while frontier and extra_reads < MAX_HOP_READS and used_chars < max_chars:
+            owner, depth = frontier.popleft()
+            if depth >= MAX_HOP_DEPTH:
+                continue
+            body = bodies.get(owner, "")
+            candidates: list[tuple[tuple[int, int, int, int], str, list[str], str]] = []
+
+            for spec, names, is_relative in extract_import_specs(body):
+                if is_relative:
+                    rel_paths = [
+                        c
+                        for c in resolve_relative_candidates(owner, spec)
+                        if not is_skip_hop_path(c)
+                    ]
+                    if not rel_paths:
+                        pending.append(spec)
+                        continue
+                    if any(c in seen for c in rel_paths):
+                        continue
+                    rank = hop_rank_key(
+                        path=rel_paths[0],
+                        is_relative=True,
+                        imported_names=names,
+                        query_tokens=query_tokens,
+                        is_inbound=False,
+                    )
+                    candidates.append((rank, spec, names, "relative"))
+                else:
+                    stem = alias_stem(spec)
+                    if not stem:
+                        continue
+                    matches = _stem_matches(stem)
+                    if len(matches) != 1:
+                        pending.append(spec)
+                        continue
+                    target = matches[0]
+                    if is_skip_hop_path(target) or target in seen:
+                        continue
+                    rank = hop_rank_key(
+                        path=target,
+                        is_relative=False,
+                        imported_names=names,
+                        query_tokens=query_tokens,
+                        is_inbound=False,
+                    )
+                    candidates.append((rank, target, names, "alias"))
+
+            for name in inbound_search_terms(
+                owner, symbols_by_path.get(owner) or [], limit=2
+            ):
+                rank = hop_rank_key(
+                    path=name,
+                    is_relative=False,
+                    imported_names=[name],
+                    query_tokens=query_tokens,
+                    is_inbound=True,
+                )
+                candidates.append((rank, name, [name], "search"))
+
+            candidates.sort(key=lambda row: row[0], reverse=True)
+            for _rank, target, _names, kind in candidates:
+                if extra_reads >= MAX_HOP_READS or used_chars >= max_chars:
+                    break
+                rows: list[dict[str, Any]] = []
+                if kind == "search":
+                    if self._query is None:
+                        continue
+                    try:
+                        hits = await self._query.search(
+                            project_id,
+                            target,
+                            limit=6,
+                            mode="lexical",
+                            overlay_project_id=overlay_project_id,
+                        )
+                    except Exception as exc:
+                        logger.warning("assembler.hop_inbound_failed", error=str(exc), term=target)
+                        pending.append(target)
+                        continue
+                    others = [
+                        h
+                        for h in hits
+                        if str(h.get("file_path") or "").replace("\\", "/") not in seen
+                        and not is_skip_hop_path(str(h.get("file_path") or ""))
+                    ]
+                    if not others:
+                        pending.append(target)
+                        continue
+                    if query_tokens:
+                        others.sort(key=lambda h: grounding_score(h, query_tokens), reverse=True)
+                    pick = str(others[0].get("file_path") or "").replace("\\", "/")
+                    if not pick or pick in seen:
+                        continue
+                    target = pick
+                elif kind == "relative":
+                    spec = target
+                    picked = ""
+                    for cand in resolve_relative_candidates(owner, spec):
+                        if cand in seen or is_skip_hop_path(cand):
+                            if cand in seen:
+                                picked = ""
+                                break
+                            continue
+                        rows, used_chars = self._read_path_rows(
+                            project_id,
+                            cand,
+                            overlay_project_id=overlay_project_id,
+                            used_chars=used_chars,
+                            max_chars=max_chars,
+                        )
+                        if rows:
+                            picked = cand
+                            break
+                    if not picked:
+                        pending.append(spec)
+                        continue
+                    target = picked
+                if target in seen or is_skip_hop_path(target):
+                    continue
+                if not rows:
+                    rows, used_chars = self._read_path_rows(
+                        project_id,
+                        target,
+                        overlay_project_id=overlay_project_id,
+                        used_chars=used_chars,
+                        max_chars=max_chars,
+                    )
+                if not rows:
+                    pending.append(target)
+                    continue
+                seen.add(target)
+                extra_reads += 1
+                follow_paths.append(target)
+                prepend.extend(rows)
+                bodies[target] = "\n".join(
+                    str(r.get("code") or r.get("chunk_text") or "") for r in rows
+                )
+                for row in rows:
+                    if row.get("_hop_symbols"):
+                        symbols_by_path.setdefault(target, []).extend(row["_hop_symbols"])
+                frontier.append((target, depth + 1))
+
+        if not prepend:
+            return primary_hits, follow_paths, list(dict.fromkeys(pending))
+        merged = prepend + [
+            h
+            for h in primary_hits
+            if (h.get("file_path"), h.get("qualified_name"))
+            not in {(r.get("file_path"), r.get("qualified_name")) for r in prepend}
+        ]
+        return merged, follow_paths, list(dict.fromkeys(pending))
+
+    async def _sweep_shared_state_keys(
+        self,
+        project_id: UUID,
+        primary_hits: list[dict[str, Any]],
+        read_paths: list[str],
+        *,
+        overlay_project_id: UUID | None = None,
+    ) -> list[dict[str, Any]]:
+        from app.intelligence.question_hops import extract_shared_state_keys
+
+        if self._query is None or not read_paths:
+            return primary_hits
+        pathset = {p.replace("\\", "/") for p in read_paths if p}
+        keys: list[str] = []
+        seen_keys: set[str] = set()
+        for hit in primary_hits:
+            path = str(hit.get("file_path") or "").replace("\\", "/")
+            if path not in pathset:
+                continue
+            for key in extract_shared_state_keys(
+                str(hit.get("code") or hit.get("chunk_text") or "")
+            ):
+                low = key.lower()
+                if low in seen_keys:
+                    continue
+                seen_keys.add(low)
+                keys.append(key)
+                if len(keys) >= 3:
+                    break
+            if len(keys) >= 3:
+                break
+        if not keys:
+            return primary_hits
+        extra: list[dict[str, Any]] = []
+        for key in keys:
+            try:
+                hits = await self._query.search(
+                    project_id,
+                    key,
+                    limit=4,
+                    mode="lexical",
+                    overlay_project_id=overlay_project_id,
+                )
+                extra.extend(hits or [])
+            except Exception as exc:
+                logger.warning("assembler.shared_state_search_failed", error=str(exc), key=key)
+        if not extra:
+            return primary_hits
+        from app.intelligence.iterative_retrieval import merge_iterative_hits
+
+        return merge_iterative_hits(primary_hits, extra, limit=max(len(primary_hits), 24))
+
     def _auto_read_top_spans(
         self,
         project_id: UUID,
         primary_hits: list[dict[str, Any]],
         *,
         overlay_project_id: UUID | None = None,
+        query: str = "",
     ) -> tuple[list[dict[str, Any]], list[str]]:
+        from app.intelligence.subject_grounding import distinctive_tokens, grounding_score
+
         top_n = max(1, int(getattr(settings, "chat_auto_read_top_n", 4) or 4))
         max_chars = max(4000, int(getattr(settings, "chat_auto_read_max_chars", 48000) or 48000))
         used_chars = 0
         seen_paths: set[str] = set()
         read_paths: list[str] = []
         prepend: list[dict[str, Any]] = []
+        hits = list(primary_hits)
+        query_tokens = distinctive_tokens(query) if query else []
+        from app.intelligence.question_hops import composition_score, split_query_conjuncts
 
-        for hit in primary_hits:
+        conjuncts = split_query_conjuncts(query) if query else []
+        if conjuncts and len(conjuncts) >= 2:
+            hits = sorted(
+                hits,
+                key=lambda h: (
+                    composition_score(h, conjuncts),
+                    grounding_score(h, query_tokens) if query_tokens else 0,
+                ),
+                reverse=True,
+            )
+        elif query_tokens:
+            hits = sorted(
+                hits,
+                key=lambda h: grounding_score(h, query_tokens),
+                reverse=True,
+            )
+
+        for hit in hits:
             if len(read_paths) >= top_n or used_chars >= max_chars:
                 break
             if _hit_is_non_code(hit):
@@ -1321,6 +1746,8 @@ class ContextAssembler:
                 if used_chars and used_chars + body_len > max_chars:
                     break
                 used_chars += body_len
+                for row in rows:
+                    row["_hop_symbols"] = list(result.symbols or [])
                 prepend.extend(rows)
                 read_paths.append(path)
             except Exception as exc:
@@ -1461,13 +1888,6 @@ class ContextAssembler:
                     judged["missing_entities"] = sanitize_search_terms(
                         list(judged.get("missing_entities") or []), limit=12
                     ) or list(judged.get("missing_entities") or [])
-                    # Timeout must not paint insufficient when evidence is already strong.
-                    if judged.get("reason") in _ANSWERABILITY_TIMEOUT_REASONS:
-                        if judged.get("answerable") is False and len(hits) >= 8:
-                            judged = dict(judged)
-                            judged["answerable"] = True
-                            judged["reason"] = "judge_timeout_degraded"
-                            judged["followup_searches"] = []
                     return judged
         except Exception as exc:
             logger.warning("assembler.answerability_failed", error=str(exc))
@@ -1644,7 +2064,6 @@ def _split_zones(
                 "/marketing/",
                 "next.config",
                 "/apps/admin",
-                "howitworks",
             )
         )
 
@@ -1727,12 +2146,13 @@ def _fact_is_usable(text: str | None, *, file_path: str | None = None) -> bool:
     return True
 
 
+# Paths that reliably contain marketing/config content rather than
+# application logic, across the majority of web project structures.
 _NOISE_PATH_NEEDLES = (
     "/landing/",
     "/marketing/",
     "next.config",
     "/apps/admin",
-    "howitworks",
 )
 
 

@@ -247,6 +247,24 @@ def obligation_coverage(
     covered: list[str] = []
     missing: list[dict[str, str]] = []
     for obl in plan.obligations:
+        if obl.id in {"callers", "consumers"}:
+            files_by_term: dict[str, set[str]] = {}
+            for term in obl.search_terms:
+                t = (term or "").lower()
+                if not t:
+                    continue
+                for row in evidence:
+                    text = " ".join(str(row.get(k) or "") for k in _EVIDENCE_TEXT_KEYS).lower()
+                    if t in text:
+                        path = str(row.get("file_path") or row.get("path") or "").replace("\\", "/")
+                        if path:
+                            files_by_term.setdefault(t, set()).add(path)
+            ok = any(len(files) >= 2 for files in files_by_term.values())
+            if ok:
+                covered.append(obl.id)
+            elif obl.required:
+                missing.append({"id": obl.id, "description": obl.description})
+            continue
         hits = 0
         for term in obl.search_terms:
             if term and term.lower() in blob:
@@ -275,7 +293,12 @@ def obligation_coverage(
 
 
 def _split_clauses(query: str) -> list[str]:
-    parts = re.split(r"\?\s+|\band\b|, then\b|;|\bwhether\b", query, flags=re.IGNORECASE)
+    parts = re.split(
+        r"\?\s+|\band\b|, then\b|;|\bwhether\b|\bvs\.?\b|\bversus\b|"
+        r"\bafter\b|\bbefore\b|\bwithout\b|\bacross\b|\bbetween\b",
+        query,
+        flags=re.IGNORECASE,
+    )
     cleaned = [p.strip(" ,.") for p in parts if len(p.strip()) > 12]
     return cleaned[:6] or [query]
 

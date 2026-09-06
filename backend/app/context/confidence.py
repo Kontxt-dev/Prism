@@ -5,41 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 
-_IMPL_HINTS = (
-    "/sdk/",
-    "/runtime/",
-    "/packages/",
-    "/src/",
-    "/lib/",
-    "/backend/",
-    "/core/",
-    "enforcement",
-    "policy",
-    "middleware",
-    "auth",
-    "evaluator",
-)
-
-_CODE_EXTENSIONS = (
-    ".py",
-    ".ts",
-    ".tsx",
-    ".js",
-    ".jsx",
-    ".go",
-    ".rs",
-    ".java",
-    ".rb",
-    ".php",
-    ".c",
-    ".cpp",
-    ".h",
-    ".cs",
-    ".kt",
-    ".swift",
-    ".scala",
-)
-
 _RELEVANCE_FLOOR = 0.35
 _RELEVANCE_GOOD = 0.50
 
@@ -53,7 +18,6 @@ _DOC_HINTS = (
     "/content/",
     "/apps/admin",
     "readme",
-    "howitworks",
     "next.config",
 )
 
@@ -65,6 +29,8 @@ def score_pack_confidence(
     query: str | None = None,
     answerability: dict[str, Any] | None = None,
     scaffold_mode: bool = False,
+    hop_pending: list[str] | None = None,
+    owner_only_read: bool = False,
 ) -> tuple[float, list[str]]:
     """Return (confidence 0..1, warning list) for a retrieval pack.
 
@@ -85,9 +51,9 @@ def score_pack_confidence(
     files.discard("")
     impl_hits = sum(
         1
-        for f in files
-        if any(x in f for x in _IMPL_HINTS)
-        or (f.endswith(_CODE_EXTENSIONS) and not any(x in f for x in _DOC_HINTS))
+        for h in hits[:12]
+        if (h.get("file_class") or "").lower() == "production"
+        or (h.get("kind") or "").lower() in {"function", "method", "class"}
     )
     doc_hits = sum(1 for f in files if any(x in f for x in _DOC_HINTS))
 
@@ -114,11 +80,10 @@ def score_pack_confidence(
         from app.intelligence.query_literals import extract_query_literals
 
         terms = extract_query_literals(query).pin_terms(limit=10)
+        from app.intelligence.subject_grounding import hit_text_blob
+
         blob = "\n".join(
-            " ".join(
-                str(x.get(k) or "")
-                for k in ("qualified_name", "file_path", "chunk_text", "signature", "body_snippet")
-            )
+            hit_text_blob(x)
             for x in (primary + definitions + hits[:12])
         ).lower()
         for term in terms:
@@ -190,8 +155,10 @@ def score_pack_confidence(
                 ]
                 warnings.append("Uncovered obligations: " + ", ".join(str(x) for x in labels if x))
             elif answerability and answerability.get("answerable") is True:
-                confidence = max(confidence, 0.72)
-                confidence += 0.08
+                if not (hop_pending or owner_only_read):
+                    confidence = max(confidence, 0.72)
+                    if impl_hits > 0:  # body-level implementation confirmed, not identity-only
+                        confidence += 0.08
         elif uncovered_obls:
             confidence = min(confidence, 0.42)
             labels = [
@@ -240,7 +207,14 @@ def score_pack_confidence(
                 f"Evidence only weakly matches the question (reranker best {best_rel:.2f})"
             )
 
-    confidence = max(0.0, min(1.0, confidence))
+    confidence = max(0.0, min(0.90, confidence))  # retrieval alone cannot claim certainty
+    pending = [p for p in (hop_pending or []) if p]
+    if (pending or owner_only_read) and not scaffold_mode:
+        confidence = min(confidence, 0.55)
+        if pending:
+            warnings.append("Unread hops: " + ", ".join(str(p) for p in pending[:6]))
+        elif owner_only_read:
+            warnings.append("Only one file was read; related usages were not opened")
     if confidence < 0.45 and not scaffold_mode:
         warnings.append(
             "Evidence confidence is low — answer only from cited Prism spans; "

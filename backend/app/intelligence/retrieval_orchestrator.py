@@ -17,6 +17,7 @@ from app.intelligence.coverage_pack import rerank_per_obligation, select_coverag
 from app.intelligence.evidence_span import normalize_hits
 from app.intelligence.rerank_apply import apply_voyage_rerank_to_hits
 from app.intelligence.obligation_planner import (
+    Obligation,
     RetrievalPlan,
     obligation_coverage,
     plan_obligations,
@@ -82,6 +83,12 @@ class RetrievalOrchestrator:
             query, self._gateway, stage="retrieval"
         )
         rerank_plan = await plan_obligations_async(query, self._gateway, stage="rerank")
+        # Default path never hits plan_obligations_heuristic's obligation loop.
+        # Copy the soft callers sweep onto both plans so CHANGE queries still
+        # fan out to call sites under the orchestrator.
+        heuristic_plan = _heuristic_obligation_plan(query)
+        inject_caller_sweep(retrieval_plan, heuristic_plan)
+        inject_caller_sweep(rerank_plan, heuristic_plan)
         plan = rerank_plan
         search_calls = 0
         collected: list[dict[str, Any]] = []
@@ -286,6 +293,36 @@ class RetrievalOrchestrator:
                 retrieval_plan=retrieval_plan,
                 rerank_plan=rerank_plan,
             )
+
+
+def _heuristic_obligation_plan(query: str):
+    from app.context.obligations import plan_obligations_heuristic
+
+    return plan_obligations_heuristic(query)
+
+
+def inject_caller_sweep(plan: RetrievalPlan, heuristic_plan: Any | None) -> None:
+    """Copy heuristic callers/consumers/clause hops onto an orchestrator plan."""
+    if plan is None or heuristic_plan is None:
+        return
+    existing = {getattr(o, "id", "") for o in (plan.obligations or [])}
+    for obl in heuristic_plan.obligations or []:
+        oid = getattr(obl, "id", "")
+        if oid not in {"callers", "consumers"} and not str(oid).startswith("clause_"):
+            continue
+        if oid in existing or not obl.search_terms:
+            continue
+        plan.obligations.append(
+            Obligation(
+                id=oid,
+                description=obl.description,
+                search_terms=list(obl.search_terms),
+                path_hints=list(obl.path_hints or []),
+                required=bool(getattr(obl, "must_ground", False)),
+                min_channel_hits=1,
+            )
+        )
+        existing.add(oid)
 
 
 def _dedupe(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

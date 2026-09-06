@@ -293,6 +293,37 @@ def _obl(
     )
 
 
+_CHANGE_VERBS = frozenset(
+    {
+        "fix",
+        "add",
+        "save",
+        "persist",
+        "change",
+        "modify",
+        "implement",
+        "refactor",
+        "replace",
+        "remove",
+        "never",
+        "missing",
+        "broken",
+        "doesn",
+        "isn",
+        "update",
+        "correct",
+        "repair",
+        "solve",
+        "resolve",
+    }
+)
+
+
+def _looks_like_change(q: str) -> bool:
+    """True when the query describes modifying existing code (CHANGE_EXISTING intent)."""
+    return bool(set(re.split(r"\W+", q.lower())) & _CHANGE_VERBS)
+
+
 def plan_obligations_heuristic(query: str) -> ObligationPlan:
     """Rule-based obligation plan for common multi-hop code questions."""
     q = (query or "").strip()
@@ -375,9 +406,63 @@ def plan_obligations_heuristic(query: str) -> ObligationPlan:
             )
         )
 
-    # Deduplicate empty-term obligations
+    # Caller-sweep: for CHANGE-like queries that have code-identifier obligations,
+    # add a soft secondary obligation so the iterative retrieval loop fans out to
+    # call sites of the changed symbol via the existing obligation search machinery.
+    # must_ground=False: populates evidence but does not block answerability.
+    existing_code_terms = [
+        t
+        for o in obligations
+        if o.must_ground
+        for t in (list(o.proof_terms) or list(o.search_terms)[:3])
+        if looks_like_code_term(t)
+    ]
+    if (
+        _looks_like_change(q)
+        and existing_code_terms
+        and not any(o.id == "callers" for o in obligations)
+    ):
+        obligations.append(
+            Obligation(
+                id="callers",
+                description="Call sites and usages of changed symbols",
+                search_terms=tuple(sanitize_search_terms(existing_code_terms[:4], limit=4)),
+                path_hints=(),
+                must_ground=False,
+                proof_terms=(),
+                min_proof_matches=0,
+                role="impl",
+            )
+        )
+
+    relation = intent == "compare" or any(
+        f" {token} " in f" {ql} "
+        for token in ("vs", "vs.", "versus", "after", "before", "without", "across", "between")
+    )
+    if (
+        (relation or len(existing_code_terms) >= 2)
+        and existing_code_terms
+        and not any(o.id == "consumers" for o in obligations)
+    ):
+        obligations.append(
+            Obligation(
+                id="consumers",
+                description="Usages of named symbols in other files",
+                search_terms=tuple(sanitize_search_terms(existing_code_terms[:4], limit=4)),
+                path_hints=(),
+                must_ground=True,
+                proof_terms=(),
+                min_proof_matches=1,
+                role="impl",
+            )
+        )
+
     obligations = [o for o in obligations if o.search_terms]
-    return ObligationPlan(obligations=obligations[:10], source="heuristic", intent=intent)
+    keep_ids = {"callers", "consumers", "literals"}
+    special = [o for o in obligations if o.id in keep_ids]
+    rest = [o for o in obligations if o.id not in keep_ids]
+    obligations = (rest[: max(0, 10 - len(special))] + special)[:10]
+    return ObligationPlan(obligations=obligations, source="heuristic", intent=intent)
 
 
 def expansion_ident_guesses(text: str) -> list[str]:
@@ -391,7 +476,11 @@ def expansion_ident_guesses(text: str) -> list[str]:
 
 
 def _split_clauses(query: str) -> list[str]:
-    parts = re.split(r"[?\n]+|\band\b|,", query or "", flags=re.IGNORECASE)
+    parts = re.split(
+        r"[?\n]+|\bvs\.?\b|\bversus\b|\bafter\b|\bbefore\b|\bwithout\b|\bacross\b|\bbetween\b|\band\b|,",
+        query or "",
+        flags=re.IGNORECASE,
+    )
     return [p.strip() for p in parts if len(p.strip()) > 8]
 
 
@@ -425,31 +514,30 @@ def ground_obligations(
 ) -> dict[str, Any]:
     """Return per-obligation grounding status with multi-predicate proof rules."""
     blob_parts: list[str] = []
+    from app.intelligence.subject_grounding import hit_text_blob
+
+    items: list[dict[str, Any]] = []
     for h in hits[:32]:
-        blob_parts.append(
-            " ".join(
-                str(h.get(k) or "")
-                for k in (
-                    "qualified_name",
-                    "name",
-                    "file_path",
-                    "signature",
-                    "chunk_text",
-                    "body_snippet",
-                    "summary",
-                    "kind",
-                )
-            )
-        )
+        items.append(h)
+        blob_parts.append(hit_text_blob(h, include_kind=True))
     for zone in ("primary_evidence", "definitions", "related_evidence", "docs_claims"):
         for item in ((pack or {}).get(zone) or []):
-            blob_parts.append(
-                " ".join(
-                    str(item.get(k) or "")
-                    for k in ("qualified_name", "file_path", "chunk_text", "signature", "kind")
-                )
-            )
+            items.append(item)
+            blob_parts.append(hit_text_blob(item, include_kind=True))
     blob = "\n".join(blob_parts).lower()
+
+    def _files_with_term(term: str) -> set[str]:
+        t = (term or "").lower()
+        files: set[str] = set()
+        if not t:
+            return files
+        for item in items:
+            text = hit_text_blob(item, include_kind=True).lower()
+            if t in text:
+                path = str(item.get("file_path") or "").replace("\\", "/")
+                if path:
+                    files.add(path)
+        return files
 
     grounded: list[dict[str, Any]] = []
     uncovered: list[dict[str, Any]] = []
@@ -474,6 +562,8 @@ def ground_obligations(
         # Doc-role obligations may ground via path + any term.
         if not ok and obl.role == "doc" and (path_hit or matched_terms or weak_matches):
             ok = True
+        if obl.id in {"callers", "consumers"}:
+            ok = any(len(_files_with_term(t)) >= 2 for t in (matched_terms or distinctive)[:4])
         entry = {
             "id": obl.id,
             "description": obl.description,
