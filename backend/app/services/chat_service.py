@@ -11,6 +11,7 @@ from uuid import UUID
 
 from app.config import settings
 from app.context.assembler import ContextAssembler
+from app.context.live_fs import is_live_available, live_list_files, live_read_file
 from app.context.pin_parser import extract_pins
 from app.context.prompt_block import format_context_block
 from app.core.exceptions import AnchorAmbiguousError, NotFoundError, ValidationError
@@ -33,6 +34,7 @@ from app.repositories.chat_repository import (
     ChatMessageRepository,
 )
 from app.repositories.project_repository import ProjectRepository
+from app.services.agent_rpc_client import AgentOfflineError, AgentRpcError, AgentRpcTimeoutError
 from app.intelligence.task_kind import (
     CHANGE_EXISTING,
     DEBUG,
@@ -1571,6 +1573,242 @@ class ChatService:
                     }
         result_box["text"] = tool_result
 
+    async def _emit_list_files_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        call_name: str,
+        project: Any,
+        overlay_pid: UUID | None,
+        seen_listings: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared list_files execution for chat and canvas loops.
+
+        Prefers a live directory listing from a connected desktop Agent when
+        one is paired; falls back to the index-based listing otherwise, or on
+        any live error. ``result_box["cache_hit"]`` tells the caller whether
+        to bump its round cache-hit counter.
+        """
+        tool_result = ""
+        list_path = (args.get("path") or "").strip() or None
+        list_pattern = (args.get("pattern") or "").strip() or None
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": call_name,
+            "input": {"path": list_path, "pattern": list_pattern},
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        listing_key = make_listing_cache_key(list_path, list_pattern)
+        cached = seen_listings.get(listing_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "list_files", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        else:
+            source = "index"
+            try:
+                if await is_live_available(project):
+                    try:
+                        listing = await live_list_files(
+                            project, path=list_path, pattern=list_pattern
+                        )
+                        source = "agent"
+                    except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
+                        logger.info("chat.live_list_files_fallback", error=str(exc))
+                        listing = self._assembler.list_files(
+                            project.id,
+                            path=list_path,
+                            pattern=list_pattern,
+                            overlay_project_id=overlay_pid,
+                        )
+                else:
+                    listing = self._assembler.list_files(
+                        project.id,
+                        path=list_path,
+                        pattern=list_pattern,
+                        overlay_project_id=overlay_pid,
+                    )
+                tool_result = listing.render()
+                listing_output = {**listing_summary(listing), "source": source}
+                seen_listings[listing_key] = {
+                    "result": tool_result,
+                    "output": listing_output,
+                    "round": tool_rounds,
+                }
+                yield {
+                    "type": "tool-output-available",
+                    "toolCallId": call_id,
+                    "output": listing_output,
+                    "dynamic": True,
+                }
+                await asyncio.sleep(0)
+            except Exception as exc:
+                logger.warning(
+                    "chat.list_files_failed", error=str(exc), path=list_path, pattern=list_pattern
+                )
+                tool_result = (
+                    "Listing the file index failed. Do NOT invent file "
+                    "paths — use search_codebase, or say Prism could not "
+                    "read the index."
+                )
+                yield {
+                    "type": "tool-output-error",
+                    "toolCallId": call_id,
+                    "errorText": str(exc) or "Listing failed",
+                    "dynamic": True,
+                }
+                await asyncio.sleep(0)
+        result_box["text"] = tool_result
+
+    async def _emit_read_file_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        call_name: str,
+        project: Any,
+        overlay_pid: UUID | None,
+        seen_reads: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        context_data: dict[str, Any],
+        reading_status: str,
+        emit_grounding_status: bool = False,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared read_file execution for chat and canvas loops.
+
+        Prefers a live read from a connected desktop Agent when one is
+        paired; falls back to the index-based read otherwise, or on any live
+        error. ``result_box["cache_hit"]`` tells the caller whether to bump
+        its round cache-hit counter.
+        """
+        tool_result = ""
+        read_path = (args.get("path") or "").strip()
+        read_symbol = (args.get("symbol") or "").strip() or None
+        read_start = _as_line_number(args.get("start_line"))
+        read_end = _as_line_number(args.get("end_line"))
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": call_name,
+            "input": {
+                "path": read_path,
+                "symbol": read_symbol,
+                "start_line": read_start,
+                "end_line": read_end,
+            },
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        if not read_path:
+            tool_result = "Error: path is required. Use list_files to find the path first."
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": tool_result,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        read_key = make_read_cache_key(read_path, read_symbol, read_start, read_end)
+        cached = seen_reads.get(read_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "read_file", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        yield _status(reading_status)
+        await asyncio.sleep(0)
+        source = "index"
+        try:
+            if await is_live_available(project):
+                try:
+                    read_result = await live_read_file(
+                        project,
+                        path=read_path,
+                        symbol=read_symbol,
+                        start_line=read_start,
+                        end_line=read_end,
+                    )
+                    source = "agent"
+                except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
+                    logger.info("chat.live_read_file_fallback", error=str(exc))
+                    read_result = self._assembler.read_file(
+                        project.id,
+                        path=read_path,
+                        symbol=read_symbol,
+                        start_line=read_start,
+                        end_line=read_end,
+                        overlay_project_id=overlay_pid,
+                    )
+            else:
+                read_result = self._assembler.read_file(
+                    project.id,
+                    path=read_path,
+                    symbol=read_symbol,
+                    start_line=read_start,
+                    end_line=read_end,
+                    overlay_project_id=overlay_pid,
+                )
+            tool_result = read_result.render()
+            cited = _absorb_read_evidence(
+                context_data, read_evidence_symbols(read_result), project.name
+            )
+            read_output = {**read_summary(read_result), "source": source, "cited_spans": cited}
+            seen_reads[read_key] = {
+                "result": tool_result,
+                "output": read_output,
+                "round": tool_rounds,
+            }
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": read_output,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            if cited and emit_grounding_status:
+                yield _status("grounding", sources=len(context_data.get("symbols") or []))
+                await asyncio.sleep(0)
+        except Exception as exc:
+            logger.warning("chat.read_file_failed", error=str(exc), path=read_path)
+            tool_result = (
+                "Reading that file failed. Do NOT invent its "
+                "contents — use search_codebase, or say Prism "
+                "could not read the file."
+            )
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": str(exc) or "Read failed",
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        result_box["text"] = tool_result
+
     async def _generate_title(self, text: str, *, fallback: str) -> str:
         gateway = get_llm_gateway()
         if not gateway.is_configured():
@@ -2271,171 +2509,38 @@ class ChatService:
                                         "dynamic": True,
                                     }
                                     await asyncio.sleep(0)
-                        elif call_name == "list_files":
-                            list_path = (args.get("path") or "").strip() or None
-                            list_pattern = (args.get("pattern") or "").strip() or None
-                            yield {
-                                "type": "tool-input-available",
-                                "toolCallId": call_id,
-                                "toolName": "list_files",
-                                "input": {"path": list_path, "pattern": list_pattern},
-                                "dynamic": True,
-                            }
-                            await asyncio.sleep(0)
-
-                            listing_key = make_listing_cache_key(list_path, list_pattern)
-                            cached = seen_listings.get(listing_key)
-                            if cached is not None:
+                        elif call_name in {"list_files", "read_file"}:
+                            result_box: dict[str, Any] = {"text": ""}
+                            if call_name == "list_files":
+                                emitter = self._emit_list_files_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    overlay_pid=overlay_pid,
+                                    seen_listings=seen_listings,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            else:
+                                emitter = self._emit_read_file_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    overlay_pid=overlay_pid,
+                                    seen_reads=seen_reads,
+                                    tool_rounds=tool_rounds,
+                                    context_data=context_data,
+                                    reading_status="reading file",
+                                    result_box=result_box,
+                                )
+                            async for event in emitter:
+                                yield event
+                                await asyncio.sleep(0)
+                            if result_box.get("cache_hit"):
                                 round_cache_hits += 1
-                                tool_result = _cached_tool_result(
-                                    cached, "list_files", tool_rounds
-                                )
-                                yield {
-                                    "type": "tool-output-available",
-                                    "toolCallId": call_id,
-                                    "output": {**cached["output"], "cached": True},
-                                    "dynamic": True,
-                                }
-                                await asyncio.sleep(0)
-                            else:
-                                try:
-                                    listing = self._assembler.list_files(
-                                        project.id,
-                                        path=list_path,
-                                        pattern=list_pattern,
-                                        overlay_project_id=overlay_pid,
-                                    )
-                                    tool_result = listing.render()
-                                    listing_output = listing_summary(listing)
-                                    seen_listings[listing_key] = {
-                                        "result": tool_result,
-                                        "output": listing_output,
-                                        "round": tool_rounds,
-                                    }
-                                    yield {
-                                        "type": "tool-output-available",
-                                        "toolCallId": call_id,
-                                        "output": listing_output,
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except Exception as exc:
-                                    logger.warning(
-                                        "chat.list_files_failed",
-                                        error=str(exc),
-                                        path=list_path,
-                                        pattern=list_pattern,
-                                    )
-                                    tool_result = (
-                                        "Listing the file index failed. Do NOT invent file "
-                                        "paths — use search_codebase, or say Prism could not "
-                                        "read the index."
-                                    )
-                                    yield {
-                                        "type": "tool-output-error",
-                                        "toolCallId": call_id,
-                                        "errorText": str(exc) or "Listing failed",
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                        elif call_name == "read_file":
-                            read_path = (args.get("path") or "").strip()
-                            read_symbol = (args.get("symbol") or "").strip() or None
-                            read_start = _as_line_number(args.get("start_line"))
-                            read_end = _as_line_number(args.get("end_line"))
-                            yield {
-                                "type": "tool-input-available",
-                                "toolCallId": call_id,
-                                "toolName": "read_file",
-                                "input": {
-                                    "path": read_path,
-                                    "symbol": read_symbol,
-                                    "start_line": read_start,
-                                    "end_line": read_end,
-                                },
-                                "dynamic": True,
-                            }
-                            await asyncio.sleep(0)
-
-                            if not read_path:
-                                tool_result = (
-                                    "Error: path is required. Use list_files to find the "
-                                    "path first."
-                                )
-                                yield {
-                                    "type": "tool-output-error",
-                                    "toolCallId": call_id,
-                                    "errorText": tool_result,
-                                    "dynamic": True,
-                                }
-                                await asyncio.sleep(0)
-                            else:
-                                read_key = make_read_cache_key(
-                                    read_path, read_symbol, read_start, read_end
-                                )
-                                cached = seen_reads.get(read_key)
-                                if cached is not None:
-                                    round_cache_hits += 1
-                                    tool_result = _cached_tool_result(
-                                        cached, "read_file", tool_rounds
-                                    )
-                                    yield {
-                                        "type": "tool-output-available",
-                                        "toolCallId": call_id,
-                                        "output": {**cached["output"], "cached": True},
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                else:
-                                    yield _status("reading file")
-                                    await asyncio.sleep(0)
-                                    try:
-                                        read_result = self._assembler.read_file(
-                                            project.id,
-                                            path=read_path,
-                                            symbol=read_symbol,
-                                            start_line=read_start,
-                                            end_line=read_end,
-                                            overlay_project_id=overlay_pid,
-                                        )
-                                        tool_result = read_result.render()
-                                        read_output = read_summary(read_result)
-                                        cited = _absorb_read_evidence(
-                                            context_data,
-                                            read_evidence_symbols(read_result),
-                                            project.name,
-                                        )
-                                        read_output["cited_spans"] = cited
-                                        seen_reads[read_key] = {
-                                            "result": tool_result,
-                                            "output": read_output,
-                                            "round": tool_rounds,
-                                        }
-                                        yield {
-                                            "type": "tool-output-available",
-                                            "toolCallId": call_id,
-                                            "output": read_output,
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
-                                    except Exception as exc:
-                                        logger.warning(
-                                            "chat.read_file_failed",
-                                            error=str(exc),
-                                            path=read_path,
-                                        )
-                                        tool_result = (
-                                            "Reading that file failed. Do NOT invent its "
-                                            "contents \u2014 use search_codebase, or say Prism "
-                                            "could not read the file."
-                                        )
-                                        yield {
-                                            "type": "tool-output-error",
-                                            "toolCallId": call_id,
-                                            "errorText": str(exc) or "Read failed",
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
+                            tool_result = result_box.get("text") or ""
                         else:
                             tool_result = (
                                 f"Unknown tool '{call_name}'. Answer with what you already have; "
@@ -3130,175 +3235,39 @@ class ChatService:
                                         "dynamic": True,
                                     }
                                     await asyncio.sleep(0)
-                        elif call_name == "list_files":
-                            list_path = (args.get("path") or "").strip() or None
-                            list_pattern = (args.get("pattern") or "").strip() or None
-                            yield {
-                                "type": "tool-input-available",
-                                "toolCallId": call_id,
-                                "toolName": call_name,
-                                "input": {"path": list_path, "pattern": list_pattern},
-                                "dynamic": True,
-                            }
-                            await asyncio.sleep(0)
-                            listing_key = make_listing_cache_key(list_path, list_pattern)
-                            cached = seen_listings.get(listing_key)
-                            if cached is not None:
+                        elif call_name in {"list_files", "read_file"}:
+                            result_box: dict[str, Any] = {"text": ""}
+                            if call_name == "list_files":
+                                emitter = self._emit_list_files_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    overlay_pid=overlay_pid,
+                                    seen_listings=seen_listings,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            else:
+                                emitter = self._emit_read_file_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    overlay_pid=overlay_pid,
+                                    seen_reads=seen_reads,
+                                    tool_rounds=tool_rounds,
+                                    context_data=context_data,
+                                    reading_status="searching",
+                                    emit_grounding_status=True,
+                                    result_box=result_box,
+                                )
+                            async for event in emitter:
+                                yield event
+                                await asyncio.sleep(0)
+                            if result_box.get("cache_hit"):
                                 round_cache_hits += 1
-                                tool_result = _cached_tool_result(
-                                    cached, "list_files", tool_rounds
-                                )
-                                yield {
-                                    "type": "tool-output-available",
-                                    "toolCallId": call_id,
-                                    "output": {**cached["output"], "cached": True},
-                                    "dynamic": True,
-                                }
-                                await asyncio.sleep(0)
-                            else:
-                                try:
-                                    listing = self._assembler.list_files(
-                                        project.id,
-                                        path=list_path,
-                                        pattern=list_pattern,
-                                        overlay_project_id=overlay_pid,
-                                    )
-                                    tool_result = listing.render()
-                                    listing_output = listing_summary(listing)
-                                    seen_listings[listing_key] = {
-                                        "result": tool_result,
-                                        "output": listing_output,
-                                        "round": tool_rounds,
-                                    }
-                                    yield {
-                                        "type": "tool-output-available",
-                                        "toolCallId": call_id,
-                                        "output": listing_output,
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except Exception as exc:
-                                    logger.warning(
-                                        "chat.canvas_list_files_failed",
-                                        error=str(exc),
-                                        path=list_path,
-                                        pattern=list_pattern,
-                                    )
-                                    tool_result = (
-                                        "Listing the file index failed. Do NOT invent file "
-                                        "paths — use search_codebase, or say Prism could not "
-                                        "read the index."
-                                    )
-                                    yield {
-                                        "type": "tool-output-error",
-                                        "toolCallId": call_id,
-                                        "errorText": str(exc) or "Listing failed",
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                        elif call_name == "read_file":
-                            read_path = (args.get("path") or "").strip()
-                            read_symbol = (args.get("symbol") or "").strip() or None
-                            read_start = _as_line_number(args.get("start_line"))
-                            read_end = _as_line_number(args.get("end_line"))
-                            yield {
-                                "type": "tool-input-available",
-                                "toolCallId": call_id,
-                                "toolName": call_name,
-                                "input": {
-                                    "path": read_path,
-                                    "symbol": read_symbol,
-                                    "start_line": read_start,
-                                    "end_line": read_end,
-                                },
-                                "dynamic": True,
-                            }
-                            await asyncio.sleep(0)
-                            if not read_path:
-                                tool_result = (
-                                    "Error: path is required. Use list_files to find the "
-                                    "path first."
-                                )
-                                yield {
-                                    "type": "tool-output-error",
-                                    "toolCallId": call_id,
-                                    "errorText": tool_result,
-                                    "dynamic": True,
-                                }
-                                await asyncio.sleep(0)
-                            else:
-                                read_key = make_read_cache_key(
-                                    read_path, read_symbol, read_start, read_end
-                                )
-                                cached = seen_reads.get(read_key)
-                                if cached is not None:
-                                    round_cache_hits += 1
-                                    tool_result = _cached_tool_result(
-                                        cached, "read_file", tool_rounds
-                                    )
-                                    yield {
-                                        "type": "tool-output-available",
-                                        "toolCallId": call_id,
-                                        "output": {**cached["output"], "cached": True},
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                else:
-                                    yield _status("searching")
-                                    await asyncio.sleep(0)
-                                    try:
-                                        read_result = self._assembler.read_file(
-                                            project.id,
-                                            path=read_path,
-                                            symbol=read_symbol,
-                                            start_line=read_start,
-                                            end_line=read_end,
-                                            overlay_project_id=overlay_pid,
-                                        )
-                                        tool_result = read_result.render()
-                                        cited = _absorb_read_evidence(
-                                            context_data,
-                                            read_evidence_symbols(read_result),
-                                            project.name,
-                                        )
-                                        read_output = read_summary(read_result)
-                                        read_output["cited_spans"] = cited
-                                        seen_reads[read_key] = {
-                                            "result": tool_result,
-                                            "output": read_output,
-                                            "round": tool_rounds,
-                                        }
-                                        yield {
-                                            "type": "tool-output-available",
-                                            "toolCallId": call_id,
-                                            "output": read_output,
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
-                                        if cited:
-                                            yield _status(
-                                                "grounding",
-                                                sources=len(context_data.get("symbols") or []),
-                                            )
-                                            await asyncio.sleep(0)
-                                    except Exception as exc:
-                                        logger.warning(
-                                            "chat.canvas_read_file_failed",
-                                            error=str(exc),
-                                            path=read_path,
-                                        )
-                                        tool_result = (
-                                            "Reading that file failed. Do NOT invent its "
-                                            "contents — use search_codebase, or say Prism "
-                                            "could not read the file."
-                                        )
-                                        yield {
-                                            "type": "tool-output-error",
-                                            "toolCallId": call_id,
-                                            "errorText": str(exc) or "Read failed",
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
+                            tool_result = result_box.get("text") or ""
                         else:
                             tool_result = (
                                 f"Unknown tool '{call_name}'. Answer with what you already "
