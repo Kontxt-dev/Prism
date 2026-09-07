@@ -75,6 +75,8 @@ def select_coverage_pack(
         selected.append(row)
         used += cost
 
+    selected.sort(key=lambda r: float(r.get("score") or r.get("rerank_score") or 0.0), reverse=True)
+
     coverage = obligation_coverage(plan, selected)
     return PackedEvidence(
         items=selected,
