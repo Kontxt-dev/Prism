@@ -109,7 +109,7 @@ class Settings(BaseSettings):
     retrieval_adaptive_rrf_high_idf: float = 3.0
     retrieval_adaptive_rrf_low_idf: float = 2.0
 
-    contextual_enrichment_enabled: bool = True
+    contextual_enrichment_enabled: bool = False
     contextual_enrichment_model: str = "gemini-2.5-flash"
     contextual_enrichment_max_file_chars: int = 8000
     contextual_enrichment_batch_chunks: int = 12
@@ -151,7 +151,7 @@ class Settings(BaseSettings):
 
     # First-party chat/enhance backend-first pack.
     chat_prepack_enabled: bool = True
-    chat_auto_read_top_n: int = 4
+    chat_auto_read_top_n: int = 6
     chat_auto_read_max_chars: int = 48000
     chat_scaffold_seam_reads: int = 3
     chat_post_prepack_max_tool_rounds: int = 8

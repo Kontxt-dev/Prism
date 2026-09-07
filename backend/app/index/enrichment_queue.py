@@ -552,6 +552,16 @@ async def schedule_semantic_enrichment(
         if embed_ready_chunks:
             await enqueue_chunk_embeddings(project_id, embed_ready_chunks)
     else:
+        # Contextual enrichment is off: nothing will ever move these chunks out of
+        # 'pending' context_status, which would otherwise permanently inflate
+        # count_semantic_lag() and block _finalize_enrichment() forever.
+        stale_context_ids = [
+            c["chunk_id"]
+            for c in all_chunks
+            if (c.get("context_status") or "pending") in ("pending", "failed")
+        ]
+        if stale_context_ids:
+            intel_repo.mark_chunk_context_skipped(str(project_id), stale_context_ids)
         await enqueue_chunk_embeddings(project_id, [c["chunk_id"] for c in chunks])
     await enqueue_graph(project_id, index_generation, batch_seq=batch_seq)
 
@@ -823,7 +833,20 @@ async def _run_graph_step(
 ) -> None:
     await _sync_progress_denominator(project_id, stage="graph", offset=0)
     await progress(stage="graph", offset=0)
-    ingest.run_graph_analysis(project_id, batch_seq=batch_seq)
+    try:
+        # run_graph_analysis is synchronous networkx work; run it off the event
+        # loop with a hard timeout so a slow/hung graph can never wedge this
+        # project (and the shared worker's single graph-queue consumer) forever.
+        await asyncio.wait_for(
+            asyncio.to_thread(ingest.run_graph_analysis, project_id, batch_seq=batch_seq),
+            timeout=120,
+        )
+    except Exception as exc:
+        logger.warning(
+            "index.enrich.graph_step_failed",
+            project_id=str(project_id),
+            error=str(exc),
+        )
     await progress(stage="graph", delta=1, offset=0)
 
     from app.work.code_relink import trigger_work_relink_background
