@@ -359,6 +359,7 @@ async def agent_heartbeat(
 async def agent_ws(
     websocket: WebSocket,
     device_service: AgentDeviceService = Depends(get_agent_device_service),
+    session: AsyncSession = Depends(get_db),
 ) -> None:
     """Live RPC channel: backend asks a connected agent to read/list files now.
 
@@ -381,6 +382,7 @@ async def agent_ws(
         return
     try:
         device = await device_service.authenticate(token)
+        await session.commit()
     except Exception:
         await websocket.close(code=4401)
         return
