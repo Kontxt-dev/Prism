@@ -11,7 +11,12 @@ from uuid import UUID
 
 from app.config import settings
 from app.context.assembler import ContextAssembler
-from app.context.live_fs import is_live_available, live_list_files, live_read_file
+from app.context.live_fs import (
+    is_live_available,
+    live_grep_files,
+    live_list_files,
+    live_read_file,
+)
 from app.context.pin_parser import extract_pins
 from app.context.prompt_block import format_context_block
 from app.core.exceptions import AnchorAmbiguousError, NotFoundError, ValidationError
@@ -22,19 +27,8 @@ from app.infrastructure.llm_gateway import get_llm_gateway
 from app.intelligence.file_listing import listing_summary
 from app.intelligence.file_reader import read_evidence_symbols, read_summary
 from app.intelligence.generation_quality import looks_truncated
+from app.intelligence.grep_search import grep_summary
 from app.intelligence.query_parser import parse_query_constraints
-from app.observability.usage_context import (
-    OP_CHAT_CANVAS,
-    OP_CHAT_TITLE,
-    set_usage_context,
-    usage_scope,
-)
-from app.repositories.chat_repository import (
-    ChatConversationRepository,
-    ChatMessageRepository,
-)
-from app.repositories.project_repository import ProjectRepository
-from app.services.agent_rpc_client import AgentOfflineError, AgentRpcError, AgentRpcTimeoutError
 from app.intelligence.task_kind import (
     CHANGE_EXISTING,
     DEBUG,
@@ -48,9 +42,26 @@ from app.intelligence.task_kind import (
     should_skip_drill,
     should_skip_verification,
 )
+from app.observability.usage_context import (
+    OP_CHAT_CANVAS,
+    OP_CHAT_TITLE,
+    set_usage_context,
+    usage_scope,
+)
+from app.repositories.chat_repository import (
+    ChatConversationRepository,
+    ChatMessageRepository,
+)
+from app.repositories.project_repository import ProjectRepository
+from app.services.agent_rpc_client import (
+    AgentOfflineError,
+    AgentRpcError,
+    AgentRpcTimeoutError,
+)
 from app.services.chat_grounding import (
     attach_ledger,
     compact_ledger_message,
+    make_grep_cache_key,
     make_listing_cache_key,
     make_read_cache_key,
     pinned_work_key_from_conversation,
@@ -235,6 +246,11 @@ _TOOL_SYSTEM_PROMPT = (
     "is citable. A structure outline (symbol names and ranges, no code) is NOT citable — pass "
     "`symbol` or `start_line`/`end_line` to get content. Use it to follow an import, read a "
     "config end to end, or see what a function really does when a ranked snippet is not enough.\n"
+    "- **grep_files**: Regex/exact search over file contents, like grep. Returns every matching "
+    "file:line, not a ranked top-K — use it when you already know the identifier or string "
+    "(a function name, a variable, an error message, a symbol you saw elsewhere) and need every "
+    "place it appears: all call sites, all definitions, all references. Not citable — it shows a "
+    "bare line with no verified context, so read_file the hits that matter before citing them.\n"
     "- **get_work_item**: Fetch a specific Jira ticket or Notion page by key (e.g. KAN-115) or "
     "URL. Returns requirements, description, status, and linked code files.\n"
     "- **search_work**: Search Jira tickets and Notion pages by natural language, for "
@@ -274,6 +290,10 @@ _TOOL_SYSTEM_PROMPT = (
     "- User names a specific file, or you need the whole of one → read_file. Prefer it over "
     "repeated searches against the same file: one read of the right range beats three "
     "searches that each return a different fragment.\n"
+    "- You need EVERY occurrence of a known function/method/variable/class name, or an exact "
+    "string, across the project (all callers, all definitions, all references) → grep_files. "
+    "search_codebase ranks and truncates; grep_files does not miss or drop a hit. Prefer "
+    "search_codebase when you're describing behavior you don't have a name for yet.\n"
     "- User asks to enumerate actual routes/endpoints/URLs (not just files) → a folder listing "
     "gives you filenames, not the URL paths the app actually serves. Frameworks routinely nest, "
     "rewrite, or wrap routes (React Router/Next.js/Express/FastAPI routers), so a file per route "
@@ -305,10 +325,11 @@ _TOOL_SYSTEM_PROMPT = (
     "**What counts as citable**\n"
     "Two things are citable: search_codebase results, and read_file content. read_file "
     "returns exact lines with their real numbers, so cite it exactly like a search hit — "
-    "`path:start-end` plus a verbatim quote. Two things are NOT citable: list_files, which "
-    "only proves a path exists, and a read_file outline, which lists symbol names and line "
-    "ranges but shows you no code. To cite something you saw in an outline, read that symbol "
-    "or line range first.\n\n"
+    "`path:start-end` plus a verbatim quote. NOT citable: list_files, which only proves a path "
+    "exists; a read_file outline, which lists symbol names and line ranges but shows you no "
+    "code; and grep_files, which shows a bare matching line with no verified surrounding "
+    "context. To cite something you found via list_files/grep_files or saw in an outline, "
+    "read_file that path (or symbol/line range) first.\n\n"
     "**Citation contract**\n"
     "Every factual claim about this repo MUST cite evidence as `path:start-end` (for example "
     "`services/rtmp/rtmp.go:62-87`) and include a short verbatim quote from the retrieved span. "
@@ -764,6 +785,48 @@ _READ_FILE_TOOL = {
                 },
             },
             "required": ["path"],
+        },
+    },
+}
+
+_GREP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "grep_files",
+        "description": (
+            "Search file contents for a regex, like grep. Use it to find every occurrence of "
+            "a function, method, variable, or exact string across the project — "
+            "definitions, call sites, imports — things search_codebase's ranked/semantic "
+            "results can miss or truncate to a top few. Returns file:line leads with the "
+            "matching line's text, NOT full context, and is NOT citable on its own — "
+            "read_file the interesting hits before citing them. Prefer this over search_codebase "
+            "when you already know the exact identifier or string you're chasing; prefer "
+            "search_codebase when you're describing behavior instead of naming a symbol."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": (
+                        "Regular expression to search for, e.g. 'func handleLogin' or "
+                        "'\\bUserRepository\\b'. Plain text also works as a literal substring "
+                        "match. Matched per line, not across lines."
+                    ),
+                },
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Optional directory to scope the search to, relative to the repo root "
+                        "(e.g. 'backend/app/services'). Omit to search the whole project."
+                    ),
+                },
+                "case_sensitive": {
+                    "type": "boolean",
+                    "description": "Defaults to true. Set false for a case-insensitive search.",
+                },
+            },
+            "required": ["pattern"],
         },
     },
 }
@@ -1809,6 +1872,125 @@ class ChatService:
             await asyncio.sleep(0)
         result_box["text"] = tool_result
 
+    async def _emit_grep_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        call_name: str,
+        project: Any,
+        overlay_pid: UUID | None,
+        seen_greps: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared grep_files execution for chat and canvas loops.
+
+        Prefers a live regex search over a connected desktop Agent's real disk
+        when one is paired; falls back to a regex scan over indexed chunk
+        content otherwise, or on any live error. ``result_box["cache_hit"]``
+        tells the caller whether to bump its round cache-hit counter.
+        """
+        tool_result = ""
+        grep_pattern = (args.get("pattern") or "").strip()
+        grep_path = (args.get("path") or "").strip() or None
+        case_sensitive = args.get("case_sensitive")
+        case_sensitive = True if case_sensitive is None else bool(case_sensitive)
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": call_name,
+            "input": {"pattern": grep_pattern, "path": grep_path, "case_sensitive": case_sensitive},
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        if not grep_pattern:
+            tool_result = "Error: pattern is required."
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": tool_result,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        grep_key = make_grep_cache_key(grep_pattern, grep_path, case_sensitive)
+        cached = seen_greps.get(grep_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "grep_files", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        source = "index"
+        try:
+            if await is_live_available(project):
+                try:
+                    grep_result = await live_grep_files(
+                        project,
+                        pattern=grep_pattern,
+                        path=grep_path,
+                        case_sensitive=case_sensitive,
+                    )
+                    source = "agent"
+                except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
+                    logger.info("chat.live_grep_fallback", error=str(exc))
+                    grep_result = self._assembler.grep_files(
+                        project.id,
+                        pattern=grep_pattern,
+                        path=grep_path,
+                        case_sensitive=case_sensitive,
+                        overlay_project_id=overlay_pid,
+                    )
+            else:
+                grep_result = self._assembler.grep_files(
+                    project.id,
+                    pattern=grep_pattern,
+                    path=grep_path,
+                    case_sensitive=case_sensitive,
+                    overlay_project_id=overlay_pid,
+                )
+            tool_result = grep_result.render()
+            grep_output = {**grep_summary(grep_result), "source": source}
+            seen_greps[grep_key] = {
+                "result": tool_result,
+                "output": grep_output,
+                "round": tool_rounds,
+            }
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": grep_output,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        except Exception as exc:
+            logger.warning(
+                "chat.grep_failed", error=str(exc), pattern=grep_pattern, path=grep_path
+            )
+            tool_result = (
+                "Searching file contents failed. Do NOT invent matches — use "
+                "search_codebase, or say Prism could not search the project."
+            )
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": str(exc) or "Grep failed",
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        result_box["text"] = tool_result
+
     async def _generate_title(self, text: str, *, fallback: str) -> str:
         gateway = get_llm_gateway()
         if not gateway.is_configured():
@@ -1851,7 +2033,7 @@ class ChatService:
                 user_text = cleaned_text or user_text
 
         # Add work tools if work recall factory is available
-        tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL]
+        tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL, _GREP_TOOL]
         work_tools_available = (
             self._assembler._work_recall_factory is not None and self._db is not None
         )
@@ -1958,6 +2140,7 @@ class ChatService:
                 seen_search_queries: dict[str, dict[str, Any]] = {}
                 seen_listings: dict[str, dict[str, Any]] = {}
                 seen_reads: dict[str, dict[str, Any]] = {}
+                seen_greps: dict[str, dict[str, Any]] = {}
                 prepack_query = _merge_user_constraints_into_query(user_text, user_text)
                 grounding = await run_prepack(
                     assembler=self._assembler,
@@ -2509,7 +2692,7 @@ class ChatService:
                                         "dynamic": True,
                                     }
                                     await asyncio.sleep(0)
-                        elif call_name in {"list_files", "read_file"}:
+                        elif call_name in {"list_files", "read_file", "grep_files"}:
                             result_box: dict[str, Any] = {"text": ""}
                             if call_name == "list_files":
                                 emitter = self._emit_list_files_tool(
@@ -2519,6 +2702,17 @@ class ChatService:
                                     project=project,
                                     overlay_pid=overlay_pid,
                                     seen_listings=seen_listings,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            elif call_name == "grep_files":
+                                emitter = self._emit_grep_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    overlay_pid=overlay_pid,
+                                    seen_greps=seen_greps,
                                     tool_rounds=tool_rounds,
                                     result_box=result_box,
                                 )
@@ -2951,7 +3145,7 @@ class ChatService:
             await asyncio.sleep(0)
         else:
             try:
-                tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL]
+                tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL, _GREP_TOOL]
                 work_tools_available = (
                     self._assembler._work_recall_factory is not None and self._db is not None
                 )
@@ -2990,6 +3184,7 @@ class ChatService:
                 seen_search_queries: dict[str, dict[str, Any]] = {}
                 seen_listings: dict[str, dict[str, Any]] = {}
                 seen_reads: dict[str, dict[str, Any]] = {}
+                seen_greps: dict[str, dict[str, Any]] = {}
                 did_prepack = False
                 assemble_failed = False
                 skip_drill = False
@@ -3235,7 +3430,7 @@ class ChatService:
                                         "dynamic": True,
                                     }
                                     await asyncio.sleep(0)
-                        elif call_name in {"list_files", "read_file"}:
+                        elif call_name in {"list_files", "read_file", "grep_files"}:
                             result_box: dict[str, Any] = {"text": ""}
                             if call_name == "list_files":
                                 emitter = self._emit_list_files_tool(
@@ -3245,6 +3440,17 @@ class ChatService:
                                     project=project,
                                     overlay_pid=overlay_pid,
                                     seen_listings=seen_listings,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            elif call_name == "grep_files":
+                                emitter = self._emit_grep_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    overlay_pid=overlay_pid,
+                                    seen_greps=seen_greps,
                                     tool_rounds=tool_rounds,
                                     result_box=result_box,
                                 )
