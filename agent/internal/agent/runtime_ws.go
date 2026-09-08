@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,6 +24,7 @@ func (r *Runtime) wsLoop() {
 	handlers := map[string]wsclient.Handler{
 		"list_files": r.handleLiveListFiles,
 		"read_file":  r.handleLiveReadFile,
+		"grep_files": r.handleLiveGrep,
 	}
 
 	for {
@@ -159,4 +162,78 @@ func (r *Runtime) handleLiveReadFile(raw json.RawMessage) (any, error) {
 		totalLines = strings.Count(text, "\n") + 1
 	}
 	return map[string]any{"content": text, "total_lines": totalLines}, nil
+}
+
+type liveGrepParams struct {
+	ProjectID     string `json:"project_id"`
+	Pattern       string `json:"pattern"`
+	Path          string `json:"path"`
+	CaseSensitive bool   `json:"case_sensitive"`
+}
+
+type grepMatch struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Text string `json:"text"`
+}
+
+const maxGrepMatches = 200
+const maxGrepLineChars = 300
+
+func (r *Runtime) handleLiveGrep(raw json.RawMessage) (any, error) {
+	var params liveGrepParams
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(params.Pattern) == "" {
+		return nil, fmt.Errorf("pattern is required")
+	}
+	root, err := r.resolveProjectRoot(params.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	pattern := params.Pattern
+	if !params.CaseSensitive {
+		pattern = "(?i)" + pattern
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("invalid pattern: %w", err)
+	}
+	result, err := scanner.Scan(root)
+	if err != nil {
+		return nil, err
+	}
+	pathPrefix := strings.Trim(filepath.ToSlash(params.Path), "/")
+
+	matches := make([]grepMatch, 0, 32)
+	truncated := false
+	for _, f := range result.Files {
+		if pathPrefix != "" && f.Path != pathPrefix && !strings.HasPrefix(f.Path, pathPrefix+"/") {
+			continue
+		}
+		abs := filepath.Join(root, filepath.FromSlash(f.Path))
+		content, err := os.ReadFile(abs)
+		if err != nil {
+			continue
+		}
+		for i, line := range strings.Split(string(content), "\n") {
+			if !re.MatchString(line) {
+				continue
+			}
+			text := line
+			if len(text) > maxGrepLineChars {
+				text = text[:maxGrepLineChars] + "..."
+			}
+			matches = append(matches, grepMatch{Path: f.Path, Line: i + 1, Text: text})
+			if len(matches) >= maxGrepMatches {
+				truncated = true
+				break
+			}
+		}
+		if truncated {
+			break
+		}
+	}
+	return map[string]any{"matches": matches, "truncated": truncated}, nil
 }
