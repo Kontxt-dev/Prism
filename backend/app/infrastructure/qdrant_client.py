@@ -51,6 +51,7 @@ class VectorStore:
             current_dim = info.config.params.vectors.size
             if current_dim == dim:
                 self._collection = name
+                self._ensure_project_id_index(name)
                 return
             logger.warning(
                 "qdrant.collection_dimension_mismatch_skip_wipe",
@@ -64,6 +65,14 @@ class VectorStore:
             vectors_config=qmodels.VectorParams(size=dim, distance=qmodels.Distance.COSINE),
         )
         logger.info("qdrant.collection_created", collection=preferred, dimension=dim)
+        self._ensure_project_id_index(preferred)
+
+    def _ensure_project_id_index(self, collection_name: str) -> None:
+        self._client.create_payload_index(
+            collection_name=collection_name,
+            field_name="project_id",
+            field_schema=qmodels.PayloadSchemaType.KEYWORD,
+        )
 
     def upsert_vectors(
         self,
