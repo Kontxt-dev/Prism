@@ -11,7 +11,7 @@ function cardWrapperClass(spacious: boolean) {
   return cn(
     "w-full",
     spacious
-      ? "rounded-xl border border-line bg-elevated/40 px-3.5 py-3 text-[12.5px] leading-relaxed text-ink-soft shadow-sm"
+      ? "rounded-xl bg-elevated/40 px-3.5 py-3 text-[12.5px] leading-relaxed text-ink-soft"
       : "mb-2 border-l-2 border-line pl-2.5 text-[11px] text-ink-muted",
   );
 }
@@ -109,7 +109,6 @@ export function ReadFileCard({ part, spacious = false }: { part: ReadFileToolPar
   const running = part.state === "input-streaming" || part.state === "input-available";
   const failed = part.state === "output-error";
   const done = part.state === "output-available";
-  const notFound = done && part.output?.kind === "not_found";
 
   return (
     <div className={cardWrapperClass(spacious)}>
@@ -122,9 +121,6 @@ export function ReadFileCard({ part, spacious = false }: { part: ReadFileToolPar
           {done && readFileLabel(part, "done")}
           {failed && readFileLabel(part, "failed")}
         </span>
-        {done && typeof part.output?.total_lines === "number" && !notFound && (
-          <span className="text-[10px] text-ink-faint">{part.output.total_lines} lines total</span>
-        )}
       </div>
       {failed && part.errorText && <p className="mt-1 text-red-600">{part.errorText}</p>}
     </div>
