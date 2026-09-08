@@ -7,10 +7,10 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-
 from app.context import live_fs
 from app.intelligence.file_listing import ListingResult
 from app.intelligence.file_reader import FileReadResult
+from app.intelligence.grep_search import GrepResult
 from app.services import agent_rpc_client
 from app.services.agent_rpc_client import (
     AgentOfflineError,
@@ -36,6 +36,7 @@ class FakeAssembler:
     def __init__(self):
         self.list_files_calls: list[dict] = []
         self.read_file_calls: list[dict] = []
+        self.grep_files_calls: list[dict] = []
 
     def list_files(self, project_id, *, path, pattern, overlay_project_id=None):
         self.list_files_calls.append({"path": path, "pattern": pattern})
@@ -50,6 +51,16 @@ class FakeAssembler:
             start_line=1,
             end_line=1,
             lines=[(1, "print('hello')")],
+        )
+
+    def grep_files(self, project_id, *, pattern, path=None, case_sensitive=True, overlay_project_id=None):
+        self.grep_files_calls.append({"pattern": pattern, "path": path})
+        return GrepResult(
+            kind="matches",
+            pattern=pattern,
+            path=path or "",
+            matches=[],
+            total_matches=0,
         )
 
 
@@ -272,6 +283,129 @@ async def test_list_files_tool_skips_live_path_when_unavailable(monkeypatch):
 
     assert called["live"] is False
     assert len(assembler.list_files_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_grep_tool_falls_back_to_index_on_agent_error(monkeypatch):
+    device_id = uuid4()
+    project = _project(device_id=device_id)
+    assembler = FakeAssembler()
+    service = _service(assembler)
+
+    async def _raise_error(*args, **kwargs):
+        raise AgentRpcError("boom")
+
+    monkeypatch.setattr("app.services.chat_service.is_live_available", _always_true)
+    monkeypatch.setattr("app.services.chat_service.live_grep_files", _raise_error)
+
+    result_box: dict = {"text": ""}
+    events = await _drain(
+        service._emit_grep_tool(
+            args={"pattern": "handleLogin"},
+            call_id="call-4",
+            call_name="grep_files",
+            project=project,
+            overlay_pid=None,
+            seen_greps={},
+            tool_rounds=1,
+            result_box=result_box,
+        )
+    )
+
+    output_events = [e for e in events if e["type"] == "tool-output-available"]
+    assert len(output_events) == 1
+    assert output_events[0]["output"]["source"] == "index"
+    assert assembler.grep_files_calls == [{"pattern": "handleLogin", "path": None}]
+
+
+@pytest.mark.asyncio
+async def test_grep_tool_uses_live_source_when_agent_succeeds(monkeypatch):
+    device_id = uuid4()
+    project = _project(device_id=device_id)
+    assembler = FakeAssembler()
+    service = _service(assembler)
+
+    async def _live_ok(*args, **kwargs):
+        return GrepResult(
+            kind="matches",
+            pattern="handleLogin",
+            matches=[],
+            total_matches=0,
+        )
+
+    monkeypatch.setattr("app.services.chat_service.is_live_available", _always_true)
+    monkeypatch.setattr("app.services.chat_service.live_grep_files", _live_ok)
+
+    result_box: dict = {"text": ""}
+    events = await _drain(
+        service._emit_grep_tool(
+            args={"pattern": "handleLogin"},
+            call_id="call-5",
+            call_name="grep_files",
+            project=project,
+            overlay_pid=None,
+            seen_greps={},
+            tool_rounds=1,
+            result_box=result_box,
+        )
+    )
+
+    output_events = [e for e in events if e["type"] == "tool-output-available"]
+    assert output_events[0]["output"]["source"] == "agent"
+    assert assembler.grep_files_calls == []
+
+
+@pytest.mark.asyncio
+async def test_grep_tool_skips_live_path_when_unavailable(monkeypatch):
+    project = _project(device_id=None)
+    assembler = FakeAssembler()
+    service = _service(assembler)
+
+    async def _should_not_be_called(*args, **kwargs):
+        raise AssertionError("live_grep_files should not be called when unavailable")
+
+    monkeypatch.setattr("app.services.chat_service.is_live_available", _always_false)
+    monkeypatch.setattr("app.services.chat_service.live_grep_files", _should_not_be_called)
+
+    result_box: dict = {"text": ""}
+    await _drain(
+        service._emit_grep_tool(
+            args={"pattern": "handleLogin"},
+            call_id="call-6",
+            call_name="grep_files",
+            project=project,
+            overlay_pid=None,
+            seen_greps={},
+            tool_rounds=1,
+            result_box=result_box,
+        )
+    )
+
+    assert len(assembler.grep_files_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_grep_tool_requires_pattern():
+    project = _project(device_id=None)
+    assembler = FakeAssembler()
+    service = _service(assembler)
+
+    result_box: dict = {"text": ""}
+    events = await _drain(
+        service._emit_grep_tool(
+            args={"pattern": ""},
+            call_id="call-7",
+            call_name="grep_files",
+            project=project,
+            overlay_pid=None,
+            seen_greps={},
+            tool_rounds=1,
+            result_box=result_box,
+        )
+    )
+
+    assert any(e["type"] == "tool-output-error" for e in events)
+    assert assembler.grep_files_calls == []
 
 
 async def _always_true(*args, **kwargs):
