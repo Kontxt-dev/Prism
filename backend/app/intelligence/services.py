@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -37,12 +37,14 @@ from app.intelligence.file_reader import (
     build_file_read,
     file_candidates,
     resolve_file,
+    strip_chunk_header,
 )
 from app.intelligence.graph_build import (
     _drop_superseded_ambiguous_calls,
     build_cross_file_edges,
     build_file_payload,
 )
+from app.intelligence.grep_search import MAX_GREP_MATCHES, GrepResult, build_grep
 from app.intelligence.hashing import (
     build_merkle_root,
     normalize_newlines,
@@ -2424,6 +2426,79 @@ class QueryService:
             end_line=end_line,
             max_lines=max_lines,
         )
+
+    def grep_project_files(
+        self,
+        project_id: UUID | str,
+        *,
+        pattern: str,
+        path: str | None = None,
+        case_sensitive: bool = True,
+        max_results: int = MAX_GREP_MATCHES,
+        overlay_project_id: UUID | str | None = None,
+    ) -> GrepResult:
+        """Regex line search over indexed file content — no ranking, no embeddings."""
+        try:
+            regex = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+        except re.error as exc:
+            return GrepResult(kind="invalid_pattern", pattern=pattern, error=str(exc))
+
+        parent_matches, truncated = self._grep_one_project(
+            project_id, regex, path, max_results
+        )
+        if overlay_project_id is None:
+            return build_grep(parent_matches, pattern=pattern, path=path, truncated=truncated)
+
+        overlay_matches, overlay_truncated = self._grep_one_project(
+            overlay_project_id, regex, path, max_results
+        )
+        overlay_paths = {m["path"] for m in overlay_matches}
+        merged = overlay_matches + [m for m in parent_matches if m["path"] not in overlay_paths]
+        merged.sort(key=lambda m: (m["path"], m["line"]))
+        merged = merged[:max_results]
+        return build_grep(
+            merged,
+            pattern=pattern,
+            path=path,
+            truncated=truncated or overlay_truncated or len(merged) >= max_results,
+        )
+
+    def _grep_one_project(
+        self,
+        project_id: UUID | str,
+        regex: re.Pattern[str],
+        path_prefix: str | None,
+        max_results: int,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        pid = str(project_id)
+        paths = [str(r.get("path") or "") for r in self._repo.list_files(pid) if r.get("path")]
+        if path_prefix:
+            norm = path_prefix.replace("\\", "/").strip("/")
+            paths = [p for p in paths if p == norm or p.startswith(norm + "/")]
+        if not paths:
+            return [], False
+
+        chunk_ids = self._repo.list_chunk_ids_for_paths(pid, paths)
+        chunks = self._repo.list_chunks_by_ids(pid, chunk_ids)
+        chunks.sort(key=lambda c: (str(c.get("file_path") or ""), int(c.get("start_line") or 0)))
+
+        matches: list[dict[str, Any]] = []
+        seen: set[tuple[str, int]] = set()
+        for chunk in chunks:
+            file_path = str(chunk.get("file_path") or "").replace("\\", "/")
+            text = strip_chunk_header(str(chunk.get("text") or ""))
+            start_line = int(chunk.get("start_line") or 1)
+            for offset, line in enumerate(text.split("\n")):
+                if not regex.search(line):
+                    continue
+                key = (file_path, start_line + offset)
+                if key in seen:
+                    continue
+                seen.add(key)
+                matches.append({"path": file_path, "line": key[1], "text": line})
+                if len(matches) >= max_results:
+                    return matches, True
+        return matches, False
 
     def fetch_manifests(
         self,

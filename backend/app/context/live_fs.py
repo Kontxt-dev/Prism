@@ -14,6 +14,7 @@ from typing import Any
 from app.config import settings
 from app.intelligence.file_listing import ListingResult, build_listing
 from app.intelligence.file_reader import FileReadResult, build_file_read
+from app.intelligence.grep_search import GrepResult, build_grep
 from app.services.agent_connection_registry import get_agent_registry
 from app.services.agent_rpc_client import AgentRpcClient
 
@@ -88,3 +89,22 @@ async def live_read_file(
         start_line=start_line,
         end_line=end_line,
     )
+
+
+async def live_grep_files(
+    project: Any, *, pattern: str, path: str | None, case_sensitive: bool
+) -> GrepResult:
+    _reject_unsafe(path)
+    reply = await AgentRpcClient().request(
+        project.device_id,
+        "grep_files",
+        {
+            "project_id": str(project.id),
+            "pattern": pattern,
+            "path": path or "",
+            "case_sensitive": case_sensitive,
+        },
+    )
+    raw_matches = reply.get("matches") or []
+    truncated = bool(reply.get("truncated"))
+    return build_grep(raw_matches, pattern=pattern, path=path, truncated=truncated)

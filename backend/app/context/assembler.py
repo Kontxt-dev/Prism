@@ -23,6 +23,7 @@ from app.core.logging import get_logger
 from app.infrastructure.llm_gateway import get_llm_gateway
 from app.intelligence.file_listing import ListingResult
 from app.intelligence.file_reader import FileReadResult, read_evidence_symbols
+from app.intelligence.grep_search import GrepResult
 from app.intelligence.iterative_retrieval import (
     build_expansion_queries,
     heuristic_answerability,
@@ -193,6 +194,24 @@ class ContextAssembler:
         """Structural lookup over the file index — no retrieval, no ranking."""
         return self._query.list_project_files(
             project_id, path=path, pattern=pattern, overlay_project_id=overlay_project_id
+        )
+
+    def grep_files(
+        self,
+        project_id: UUID,
+        *,
+        pattern: str,
+        path: str | None = None,
+        case_sensitive: bool = True,
+        overlay_project_id: UUID | None = None,
+    ) -> GrepResult:
+        """Regex line search over the indexed file inventory — no retrieval, no ranking."""
+        return self._query.grep_project_files(
+            project_id,
+            pattern=pattern,
+            path=path,
+            case_sensitive=case_sensitive,
+            overlay_project_id=overlay_project_id,
         )
 
     def project_overview(

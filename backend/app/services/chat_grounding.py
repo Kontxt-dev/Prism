@@ -207,6 +207,13 @@ def make_listing_cache_key(path: str | None = None, pattern: str | None = None) 
     return f"{(path or '').lower()}|{(pattern or '').lower()}"
 
 
+def make_grep_cache_key(
+    pattern: str, path: str | None = None, case_sensitive: bool = True
+) -> str:
+    """Must match live grep_files cache keys in chat_service."""
+    return f"{pattern}|{(path or '').lower()}|{bool(case_sensitive)}"
+
+
 def _truncate_search_block(block: str) -> str:
     if len(block) <= _CHAT_CONTEXT_BLOCK_MAX_CHARS:
         return block
