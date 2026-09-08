@@ -27,24 +27,29 @@ export function ResearchTrace({
   activeReasoningKey: string | null;
 }) {
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex flex-col gap-3">
       {order.map((item) => {
         if (item.kind === "reasoning") {
           const text = reasoningBursts[item.key] ?? "";
           if (!text) return null;
           return (
-            <Reasoning key={item.key} text={text} isStreaming={item.key === activeReasoningKey} />
+            <Reasoning
+              key={item.key}
+              text={text}
+              isStreaming={item.key === activeReasoningKey}
+              className="mb-0"
+            />
           );
         }
         const part = toolParts[item.key];
         if (!part) return null;
         if (part.toolName === "read_file") {
-          return <ReadFileCard key={item.key} part={part as ReadFileToolPart} />;
+          return <ReadFileCard key={item.key} part={part as ReadFileToolPart} spacious />;
         }
         if (part.toolName === "grep_files") {
-          return <GrepFileCard key={item.key} part={part as GrepFileToolPart} />;
+          return <GrepFileCard key={item.key} part={part as GrepFileToolPart} spacious />;
         }
-        return <ToolCallCard key={item.key} part={part as SearchToolPart} />;
+        return <ToolCallCard key={item.key} part={part as SearchToolPart} spacious />;
       })}
     </div>
   );
