@@ -31,6 +31,10 @@ services:
     image: qdrant/qdrant:v1.12.5
     ports:
       - "6333:6333"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
