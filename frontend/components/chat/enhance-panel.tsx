@@ -6,7 +6,7 @@ import { ChatPanel } from "@/components/chat/chat-panel";
 import { CanvasPane, type CanvasPaneHandle } from "@/components/chat/canvas-pane";
 import { NewChatComposer, TARGET_AGENT_OPTIONS, type TargetAgent } from "@/components/chat/new-chat-composer";
 import { ResearchTrace, type ActivityItem } from "@/components/chat/research-trace";
-import type { ReadFileToolPart, SearchToolPart } from "@/components/chat/tool-cards";
+import type { GrepFileToolPart, ReadFileToolPart, SearchToolPart } from "@/components/chat/tool-cards";
 import {
   chatApiUrl,
   createChatConversation,
@@ -50,7 +50,7 @@ export function EnhancePanel({
   const [statusState, setStatusState] = useState<string | null>(null);
   const [sourcesFound, setSourcesFound] = useState<number | null>(null);
   const [activityOrder, setActivityOrder] = useState<ActivityItem[]>([]);
-  const [toolParts, setToolParts] = useState<Record<string, SearchToolPart | ReadFileToolPart>>(
+  const [toolParts, setToolParts] = useState<Record<string, SearchToolPart | ReadFileToolPart | GrepFileToolPart>>(
     {},
   );
   const [reasoningBursts, setReasoningBursts] = useState<Record<string, string>>({});
@@ -147,7 +147,7 @@ export function EnhancePanel({
 
         let accumulated = "";
         let order: ActivityItem[] = [];
-        const tools: Record<string, SearchToolPart | ReadFileToolPart> = {};
+        const tools: Record<string, SearchToolPart | ReadFileToolPart | GrepFileToolPart> = {};
         const bursts: Record<string, string> = {};
         let burstCounter = 0;
         let openBurstKey: string | null = null;

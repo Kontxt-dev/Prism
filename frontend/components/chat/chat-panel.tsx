@@ -16,8 +16,10 @@ import { chatApiUrl, getApiBaseUrl, type ChatMessageRecord, type WorkPin } from 
 import { cn } from "@/lib/utils";
 import { CitationsPanel, type RetrievedContext } from "@/components/chat/citations-panel";
 import {
+  getGrepFileParts,
   getReadFileParts,
   getToolParts,
+  GrepFileCard,
   ReadFileCard,
   ToolCallCard,
 } from "@/components/chat/tool-cards";
@@ -439,6 +441,7 @@ export function ChatPanel({
             const text = getTextFromParts(message);
             const toolParts = getToolParts(message);
             const readFileParts = getReadFileParts(message);
+            const grepFileParts = getGrepFileParts(message);
             const editParts = getEditProposalParts(message);
             const isLast = message.id === messages[messages.length - 1]?.id;
             return (
@@ -449,6 +452,9 @@ export function ChatPanel({
                   ))}
                   {readFileParts.map((part) => (
                     <ReadFileCard key={part.toolCallId} part={part} />
+                  ))}
+                  {grepFileParts.map((part) => (
+                    <GrepFileCard key={part.toolCallId} part={part} />
                   ))}
                   {editParts.map((part) => (
                     <EditProposalCard

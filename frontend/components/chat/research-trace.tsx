@@ -2,8 +2,10 @@
 
 import { Reasoning } from "@/components/ai-elements/reasoning";
 import {
+  GrepFileCard,
   ReadFileCard,
   ToolCallCard,
+  type GrepFileToolPart,
   type ReadFileToolPart,
   type SearchToolPart,
 } from "@/components/chat/tool-cards";
@@ -20,7 +22,7 @@ export function ResearchTrace({
   activeReasoningKey,
 }: {
   order: ActivityItem[];
-  toolParts: Record<string, SearchToolPart | ReadFileToolPart>;
+  toolParts: Record<string, SearchToolPart | ReadFileToolPart | GrepFileToolPart>;
   reasoningBursts: Record<string, string>;
   activeReasoningKey: string | null;
 }) {
@@ -38,6 +40,9 @@ export function ResearchTrace({
         if (!part) return null;
         if (part.toolName === "read_file") {
           return <ReadFileCard key={item.key} part={part as ReadFileToolPart} />;
+        }
+        if (part.toolName === "grep_files") {
+          return <GrepFileCard key={item.key} part={part as GrepFileToolPart} />;
         }
         return <ToolCallCard key={item.key} part={part as SearchToolPart} />;
       })}

@@ -1,6 +1,6 @@
 "use client";
 
-import { FileText, FolderTree, Search } from "lucide-react";
+import { FileText, FolderTree, Regex, Search } from "lucide-react";
 import type { UIMessage } from "ai";
 
 export interface SearchToolOutput {
@@ -161,6 +161,83 @@ export function ToolCallCard({ part }: { part: SearchToolPart }) {
         {done && typeof part.output?.confidence === "number" && (
           <span className="text-[10px] text-ink-faint">confidence {part.output.confidence.toFixed(2)}</span>
         )}
+      </div>
+      {done && files.length > 0 && (
+        <ul className="mt-1 list-disc space-y-0.5 pl-5 text-[10.5px] text-ink-faint">
+          {files.map((f, i) => (
+            <li key={i}>{f}</li>
+          ))}
+        </ul>
+      )}
+      {failed && part.errorText && <p className="mt-1 text-red-600">{part.errorText}</p>}
+    </div>
+  );
+}
+
+export interface GrepFileToolOutput {
+  kind?: "matches" | "empty" | "invalid_pattern";
+  pattern?: string;
+  path?: string;
+  match_count?: number;
+  truncated?: boolean;
+  files?: string[];
+  cached?: boolean;
+  source?: "agent" | "index";
+}
+
+export interface GrepFileToolPart {
+  type: "dynamic-tool";
+  toolName: "grep_files";
+  toolCallId: string;
+  state: "input-streaming" | "input-available" | "output-available" | "output-error";
+  input?: { pattern?: string; path?: string | null; case_sensitive?: boolean };
+  output?: GrepFileToolOutput;
+  errorText?: string;
+}
+
+export function getGrepFileParts(message: UIMessage): GrepFileToolPart[] {
+  return (message.parts ?? []).filter(
+    (p) =>
+      (p as { type?: string }).type === "dynamic-tool" &&
+      (p as { toolName?: string }).toolName === "grep_files",
+  ) as unknown as GrepFileToolPart[];
+}
+
+export function grepFileLabel(part: GrepFileToolPart, state: "running" | "done" | "failed") {
+  const pattern = part.input?.pattern ?? part.output?.pattern;
+  const path = part.input?.path ?? part.output?.path;
+  const target = pattern ? `"${pattern}"${path ? ` in ${path}/` : ""}` : "the codebase";
+
+  if (state === "running") return `Grepping for ${target}`;
+  if (state === "failed") return `Grep failed for ${target}`;
+
+  const out = part.output;
+  if (out?.kind === "invalid_pattern") return `Invalid pattern: ${target}`;
+  if (out?.kind === "empty") return `No matches for ${target}`;
+
+  const count = out?.match_count ?? 0;
+  const plural = count === 1 ? "" : "es";
+  const liveTag = out?.source === "agent" ? " (live)" : "";
+  const cachedTag = out?.cached ? " (cached)" : "";
+  const truncatedTag = out?.truncated ? "+" : "";
+  return `Grepped ${target} — ${count}${truncatedTag} match${plural}${liveTag}${cachedTag}`;
+}
+
+export function GrepFileCard({ part }: { part: GrepFileToolPart }) {
+  const running = part.state === "input-streaming" || part.state === "input-available";
+  const failed = part.state === "output-error";
+  const done = part.state === "output-available";
+  const files = part.output?.files ?? [];
+
+  return (
+    <div className="mb-2 w-full border-l-2 border-line pl-2.5 text-[11px] text-ink-muted">
+      <div className="flex items-center gap-2">
+        <Regex className={`h-3.5 w-3.5 shrink-0 ${running ? "animate-pulse" : ""}`} />
+        <span>
+          {running && grepFileLabel(part, "running")}
+          {done && grepFileLabel(part, "done")}
+          {failed && grepFileLabel(part, "failed")}
+        </span>
       </div>
       {done && files.length > 0 && (
         <ul className="mt-1 list-disc space-y-0.5 pl-5 text-[10.5px] text-ink-faint">
