@@ -1643,6 +1643,7 @@ class ChatService:
         call_id: str,
         call_name: str,
         project: Any,
+        user_id: UUID,
         overlay_pid: UUID | None,
         seen_listings: dict[str, dict[str, Any]],
         tool_rounds: int,
@@ -1682,10 +1683,14 @@ class ChatService:
         else:
             source = "index"
             try:
-                if await is_live_available(project):
+                if await is_live_available(project, user_id=user_id, session=self._projects.session):
                     try:
                         listing = await live_list_files(
-                            project, path=list_path, pattern=list_pattern
+                            project,
+                            path=list_path,
+                            pattern=list_pattern,
+                            user_id=user_id,
+                            session=self._projects.session,
                         )
                         source = "agent"
                     except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
@@ -1742,6 +1747,7 @@ class ChatService:
         call_id: str,
         call_name: str,
         project: Any,
+        user_id: UUID,
         overlay_pid: UUID | None,
         seen_reads: dict[str, dict[str, Any]],
         tool_rounds: int,
@@ -1807,7 +1813,7 @@ class ChatService:
         await asyncio.sleep(0)
         source = "index"
         try:
-            if await is_live_available(project):
+            if await is_live_available(project, user_id=user_id, session=self._projects.session):
                 try:
                     read_result = await live_read_file(
                         project,
@@ -1815,6 +1821,8 @@ class ChatService:
                         symbol=read_symbol,
                         start_line=read_start,
                         end_line=read_end,
+                        user_id=user_id,
+                        session=self._projects.session,
                     )
                     source = "agent"
                 except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
@@ -1879,6 +1887,7 @@ class ChatService:
         call_id: str,
         call_name: str,
         project: Any,
+        user_id: UUID,
         overlay_pid: UUID | None,
         seen_greps: dict[str, dict[str, Any]],
         tool_rounds: int,
@@ -1934,13 +1943,15 @@ class ChatService:
 
         source = "index"
         try:
-            if await is_live_available(project):
+            if await is_live_available(project, user_id=user_id, session=self._projects.session):
                 try:
                     grep_result = await live_grep_files(
                         project,
                         pattern=grep_pattern,
                         path=grep_path,
                         case_sensitive=case_sensitive,
+                        user_id=user_id,
+                        session=self._projects.session,
                     )
                     source = "agent"
                 except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
@@ -2700,6 +2711,7 @@ class ChatService:
                                     call_id=call_id,
                                     call_name=call_name,
                                     project=project,
+                                    user_id=user_id,
                                     overlay_pid=overlay_pid,
                                     seen_listings=seen_listings,
                                     tool_rounds=tool_rounds,
@@ -2711,6 +2723,7 @@ class ChatService:
                                     call_id=call_id,
                                     call_name=call_name,
                                     project=project,
+                                    user_id=user_id,
                                     overlay_pid=overlay_pid,
                                     seen_greps=seen_greps,
                                     tool_rounds=tool_rounds,
@@ -2722,6 +2735,7 @@ class ChatService:
                                     call_id=call_id,
                                     call_name=call_name,
                                     project=project,
+                                    user_id=user_id,
                                     overlay_pid=overlay_pid,
                                     seen_reads=seen_reads,
                                     tool_rounds=tool_rounds,
@@ -3438,6 +3452,7 @@ class ChatService:
                                     call_id=call_id,
                                     call_name=call_name,
                                     project=project,
+                                    user_id=user_id,
                                     overlay_pid=overlay_pid,
                                     seen_listings=seen_listings,
                                     tool_rounds=tool_rounds,
@@ -3449,6 +3464,7 @@ class ChatService:
                                     call_id=call_id,
                                     call_name=call_name,
                                     project=project,
+                                    user_id=user_id,
                                     overlay_pid=overlay_pid,
                                     seen_greps=seen_greps,
                                     tool_rounds=tool_rounds,
@@ -3460,6 +3476,7 @@ class ChatService:
                                     call_id=call_id,
                                     call_name=call_name,
                                     project=project,
+                                    user_id=user_id,
                                     overlay_pid=overlay_pid,
                                     seen_reads=seen_reads,
                                     tool_rounds=tool_rounds,

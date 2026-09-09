@@ -10,6 +10,7 @@ which source answered the call.
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from app.config import settings
 from app.intelligence.file_listing import ListingResult, build_listing
@@ -27,25 +28,47 @@ def _reject_unsafe(*values: str | None) -> None:
             continue
         if any(bad in value for bad in _INVALID_PATH_CHARS):
             raise ValueError(f"Unsafe path segment: {value!r}")
-        if value.startswith("/") or value.startswith("\\") or (len(value) > 1 and value[1] == ":"):
+        if value.startswith(("/", "\\")) or len(value) > 1 and value[1] == ":":
             raise ValueError(f"Absolute path not allowed: {value!r}")
 
 
-async def is_live_available(project: Any) -> bool:
+async def _resolve_device_id(project: Any, user_id: UUID | None, session: Any) -> UUID | None:
+    """project.device_id covers solo-owned projects; team projects link a
+    device per member via project_device_links instead, so fall back to that
+    table when the project itself carries no device_id."""
+    device_id = getattr(project, "device_id", None)
+    if device_id is not None or user_id is None or session is None:
+        return device_id
+    from app.repositories.project_device_link_repository import (
+        ProjectDeviceLinkRepository,
+    )
+
+    return await ProjectDeviceLinkRepository(session).get_device_id(
+        project_id=project.id, user_id=user_id
+    )
+
+
+async def is_live_available(project: Any, *, user_id: UUID | None = None, session: Any = None) -> bool:
     if not settings.agent_ws_enabled:
         return False
-    device_id = getattr(project, "device_id", None)
+    device_id = await _resolve_device_id(project, user_id, session)
     if device_id is None:
         return False
     return get_agent_registry().is_connected(device_id)
 
 
 async def live_list_files(
-    project: Any, *, path: str | None, pattern: str | None
+    project: Any,
+    *,
+    path: str | None,
+    pattern: str | None,
+    user_id: UUID | None = None,
+    session: Any = None,
 ) -> ListingResult:
     _reject_unsafe(path, pattern)
+    device_id = await _resolve_device_id(project, user_id, session)
     reply = await AgentRpcClient().request(
-        project.device_id,
+        device_id,
         "list_files",
         {"project_id": str(project.id), "path": path or "", "pattern": pattern or ""},
     )
@@ -60,10 +83,13 @@ async def live_read_file(
     symbol: str | None,
     start_line: int | None,
     end_line: int | None,
+    user_id: UUID | None = None,
+    session: Any = None,
 ) -> FileReadResult:
     _reject_unsafe(path)
+    device_id = await _resolve_device_id(project, user_id, session)
     reply = await AgentRpcClient().request(
-        project.device_id,
+        device_id,
         "read_file",
         {
             "project_id": str(project.id),
@@ -92,11 +118,18 @@ async def live_read_file(
 
 
 async def live_grep_files(
-    project: Any, *, pattern: str, path: str | None, case_sensitive: bool
+    project: Any,
+    *,
+    pattern: str,
+    path: str | None,
+    case_sensitive: bool,
+    user_id: UUID | None = None,
+    session: Any = None,
 ) -> GrepResult:
     _reject_unsafe(path)
+    device_id = await _resolve_device_id(project, user_id, session)
     reply = await AgentRpcClient().request(
-        project.device_id,
+        device_id,
         "grep_files",
         {
             "project_id": str(project.id),
