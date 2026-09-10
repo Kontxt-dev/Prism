@@ -9,7 +9,6 @@ from app.config import settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_db, init_db
 from app.index.enrichment_queue import (
-    ENRICH_CHUNK_CONTEXT_QUEUE,
     ENRICH_CHUNK_QUEUE,
     ENRICH_GRAPH_QUEUE,
     ENRICH_QUEUE,
@@ -23,14 +22,6 @@ from app.intelligence.dependencies import init_intelligence_store
 from app.observability.usage_recorder import start_usage_recorder, stop_usage_recorder
 
 logger = get_logger(__name__)
-
-
-def _context_worker_slots(concurrency: int) -> int:
-    explicit = getattr(settings, "enrich_context_worker_slots", None)
-    if explicit is not None and int(explicit) > 0:
-        return max(1, min(concurrency, int(explicit)))
-    ratio = float(getattr(settings, "enrich_context_worker_ratio", 0.67) or 0.67)
-    return max(1, round(concurrency * ratio))
 
 
 def _tail_queue_groups(tail_workers: int) -> list[list[str]]:
@@ -54,17 +45,11 @@ def _tail_queue_groups(tail_workers: int) -> list[list[str]]:
 def _queues_for_worker(worker_index: int, concurrency: int) -> list[str]:
     legacy = settings.enrichment_legacy_sequential_enabled
     drain_queue = [ENRICH_QUEUE] if legacy else []
-    context_slots = _context_worker_slots(concurrency)
-    if worker_index < context_slots:
-        queues = [ENRICH_CHUNK_CONTEXT_QUEUE]
-        if worker_index == 0 and drain_queue:
-            queues = [*drain_queue, *queues]
-        return queues
-
-    tail_index = worker_index - context_slots
-    tail_workers = max(1, concurrency - context_slots)
-    groups = _tail_queue_groups(tail_workers)
-    return groups[tail_index % len(groups)]
+    groups = _tail_queue_groups(concurrency)
+    queues = groups[worker_index % len(groups)]
+    if worker_index == 0 and drain_queue:
+        queues = [*drain_queue, *queues]
+    return queues
 
 
 async def _run() -> None:
@@ -75,11 +60,7 @@ async def _run() -> None:
     start_usage_recorder()
     init_vector_store()
     concurrency = max(1, settings.enrich_worker_concurrency)
-    logger.info(
-        "index.worker.started",
-        concurrency=concurrency,
-        context_slots=_context_worker_slots(concurrency),
-    )
+    logger.info("index.worker.started", concurrency=concurrency)
     try:
         async with asyncio.TaskGroup() as group:
             for worker_index in range(concurrency):

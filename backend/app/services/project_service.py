@@ -240,28 +240,6 @@ class ProjectService:
 
         return await self._project_response(project)
 
-    async def reenrich_context_for_user(
-        self,
-        user_id: UUID,
-        project_id: UUID,
-        *,
-        force: bool = False,
-    ) -> ProjectResponse:
-        from app.index.enrichment_queue import schedule_contextual_reenrichment
-
-        project = await self.get_for_user(user_id, project_id, min_role="admin")
-        reset_count = await schedule_contextual_reenrichment(
-            project.id,
-            int(project.index_generation or 1),
-            force=force,
-        )
-        if reset_count <= 0:
-            # Still refresh response — scheduling may have started for empty repos.
-            await self._projects.session.refresh(project)
-        else:
-            await self._projects.session.refresh(project)
-        return await self._project_response(project)
-
     async def cancel_indexing(
         self,
         *,

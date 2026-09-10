@@ -109,15 +109,6 @@ class Settings(BaseSettings):
     retrieval_adaptive_rrf_high_idf: float = 3.0
     retrieval_adaptive_rrf_low_idf: float = 2.0
 
-    contextual_enrichment_enabled: bool = False
-    contextual_enrichment_model: str = "gemini-2.5-flash"
-    contextual_enrichment_max_file_chars: int = 8000
-    contextual_enrichment_batch_chunks: int = 12
-    contextual_enrichment_tokens_per_chunk: int = 200
-    contextual_enrichment_file_batch: int = 4
-    contextual_enrichment_parallel_files: int = 1
-    # When true, next enrichment scheduling resets chunk contexts and re-embeds.
-    force_contextual_reenrich: bool = False
     enrichment_legacy_sequential_enabled: bool = False
 
     llm_service_account_file: str | None = None
@@ -185,9 +176,6 @@ class Settings(BaseSettings):
     enrich_embed_micro_batch: int = 16
     # Concurrent queue consumers in the dedicated index-worker process.
     enrich_worker_concurrency: int = 4
-    # Fraction of worker tasks dedicated to chunk-context LLM (rest: embed/summary/graph).
-    enrich_context_worker_ratio: float = 0.67
-    enrich_context_worker_slots: int | None = None
     embedding_cache_max_entries: int = 250_000
     summary_cache_max_entries: int = 100_000
 

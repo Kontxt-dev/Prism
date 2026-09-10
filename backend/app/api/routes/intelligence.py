@@ -221,20 +221,6 @@ async def reindex_project(
     )
 
 
-@router.post("/projects/{project_id}/reenrich-context", response_model=ProjectResponse)
-async def reenrich_project_context(
-    project_id: UUID,
-    force: bool = False,
-    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
-    current_user: User = Depends(get_current_user),
-    project_service: ProjectService = Depends(get_project_service),
-) -> ProjectResponse:
-    """Re-run chunk-context LLM enrichment + chunk re-embed without a full structural scan."""
-    return await project_service.reenrich_context_for_user(
-        current_user.id, project_id, force=force
-    )
-
-
 @router.post("/projects/{project_id}/cancel", response_model=ProjectResponse)
 async def cancel_project_index(
     project_id: UUID,

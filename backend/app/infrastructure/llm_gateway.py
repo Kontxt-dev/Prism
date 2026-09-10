@@ -27,75 +27,6 @@ logger = get_logger(__name__)
 
 _SUMMARY_MAX_WORDS = 25
 
-_CONTEXT_MAX_OUTPUT_TOKENS = 8192
-_CONTEXT_MIN_OUTPUT_TOKENS = 512
-_CONTEXT_MAX_SPLIT_DEPTH = 3
-
-_CHUNK_CONTEXT_SCHEMA: dict[str, Any] = {
-    "type": "OBJECT",
-    "properties": {
-        "contexts": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "i": {"type": "INTEGER"},
-                    "context": {"type": "STRING"},
-                },
-                "required": ["i", "context"],
-            },
-        }
-    },
-    "required": ["contexts"],
-}
-
-_CONTEXT_ROW_RE = re.compile(
-    r'\{\s*"i"\s*:\s*(\d+)\s*,\s*"context"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}'
-)
-
-
-def _context_batch_max_tokens(chunk_count: int) -> int:
-    per_chunk = int(getattr(settings, "contextual_enrichment_tokens_per_chunk", 200) or 200)
-    return min(
-        _CONTEXT_MAX_OUTPUT_TOKENS,
-        max(_CONTEXT_MIN_OUTPUT_TOKENS, per_chunk * max(1, chunk_count)),
-    )
-
-
-def _parse_context_payload(raw: str, chunk_count: int) -> tuple[dict[int, str], str | None]:
-    if not raw:
-        return {}, "empty"
-
-    cleaned = _strip_json_fence(raw)
-    out: dict[int, str] = {}
-
-    def _keep(idx: Any, ctx: Any) -> None:
-        try:
-            i = int(idx)
-        except (TypeError, ValueError):
-            return
-        text = str(ctx or "").strip()
-        if text and 1 <= i <= chunk_count:
-            out[i] = text[:400]
-
-    try:
-        data = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        for match in _CONTEXT_ROW_RE.finditer(cleaned):
-            try:
-                _keep(match.group(1), json.loads(f'"{match.group(2)}"'))
-            except json.JSONDecodeError:
-                continue
-        return out, f"truncated_json: {str(exc)[:80]}"
-
-    rows = data.get("contexts") if isinstance(data, dict) else None
-    if not isinstance(rows, list):
-        return out, "missing_contexts_array"
-    for row in rows:
-        if isinstance(row, dict):
-            _keep(row.get("i"), row.get("context"))
-    return out, None
-
 
 def _generation_config(
     max_tokens: int, temperature: float, response_format: dict[str, Any] | None
@@ -556,14 +487,10 @@ class LLMGateway:
         return (settings.llm_model or "").strip() or None
 
     def _enrich_model(self) -> str | None:
-        return (
-            (getattr(settings, "enrich_llm_model", None) or "").strip()
-            or (getattr(settings, "contextual_enrichment_model", None) or "").strip()
-            or self._retrieval_model()
-        )
+        return (getattr(settings, "enrich_llm_model", None) or "").strip() or self._retrieval_model()
 
     def _index_model(self) -> str | None:
-        """Model for index-time work (summaries, chunk contexts).
+        """Model for index-time work (summaries).
 
         Callers reach these through ``get_enrich_llm_gateway()``, so the enrich
         model is the right answer; the default pool keeps the primary model for
@@ -1021,133 +948,6 @@ class LLMGateway:
         for row in rows[:4]:
             if isinstance(row, dict):
                 out.append(row)
-        return out
-
-    def _contextual_enrichment_model(self) -> str | None:
-        if self._pool == "enrich":
-            return self._enrich_model()
-        model = (getattr(settings, "contextual_enrichment_model", None) or "").strip() or None
-        return model or self._retrieval_model()
-
-    @_labelled(uctx.OP_ENRICH_CHUNK_CONTEXT)
-    async def generate_chunk_contexts_batch(
-        self,
-        *,
-        file_path: str,
-        file_content: str,
-        chunks: list[dict[str, Any]],
-        _depth: int = 0,
-    ) -> dict[str, str]:
-        """Return chunk_id -> short retrieval context (one LLM call per batch)."""
-        if not chunks:
-            return {}
-        model = self._contextual_enrichment_model()
-        if not model or not _get_client():
-            return {}
-
-        max_file_chars = int(
-            getattr(settings, "contextual_enrichment_max_file_chars", 8000) or 8000
-        )
-        lines = []
-        for idx, chunk in enumerate(chunks, start=1):
-            lines.append(
-                f'{idx}. lines={chunk.get("start_line")}-{chunk.get("end_line")}\n'
-                f'```\n{(chunk.get("text") or "")[:1200]}\n```'
-            )
-        prompt = (
-            "For each numbered code chunk below, write 1-2 sentences explaining what "
-            "the chunk does in the context of the whole file. Focus on behavior, "
-            "callers/callees, and pipeline role. Do not invent APIs not visible in "
-            "the file.\n"
-            'Return one entry per chunk, where "i" is the chunk number shown below.\n'
-            f"File: {file_path}\n\n"
-            f"File excerpt:\n{file_content[:max_file_chars]}\n\n"
-            "Chunks:\n" + "\n\n".join(lines)
-        )
-
-        budget = _context_batch_max_tokens(len(chunks))
-        result = await self._complete_detailed(
-            model=model,
-            prompt=prompt,
-            max_tokens=budget,
-            response_format={"type": "json_schema", "schema": _CHUNK_CONTEXT_SCHEMA},
-        )
-        by_index, parse_error = _parse_context_payload(
-            result.text if result else "", len(chunks)
-        )
-        truncated = bool(result and result.truncated)
-
-        if (truncated or parse_error) and len(by_index) < len(chunks):
-            retry_budget = min(_CONTEXT_MAX_OUTPUT_TOKENS, budget * 2)
-            if retry_budget > budget:
-                logger.info(
-                    "llm.context_batch_retry",
-                    file_path=file_path,
-                    batch_size=len(chunks),
-                    budget=budget,
-                    retry_budget=retry_budget,
-                    finish_reason=result.finish_reason if result else None,
-                    parse_error=parse_error,
-                    salvaged=len(by_index),
-                )
-                retried = await self._complete_detailed(
-                    model=model,
-                    prompt=prompt,
-                    max_tokens=retry_budget,
-                    response_format={
-                        "type": "json_schema",
-                        "schema": _CHUNK_CONTEXT_SCHEMA,
-                    },
-                )
-                retry_map, retry_error = _parse_context_payload(
-                    retried.text if retried else "", len(chunks)
-                )
-                if len(retry_map) > len(by_index):
-                    by_index, parse_error = retry_map, retry_error
-                    result, truncated = retried, bool(retried and retried.truncated)
-
-        out: dict[str, str] = {}
-        for idx, ctx in by_index.items():
-            if 1 <= idx <= len(chunks):
-                out[str(chunks[idx - 1]["chunk_id"])] = ctx
-
-        if len(out) < len(chunks) and len(chunks) > 1 and _depth < _CONTEXT_MAX_SPLIT_DEPTH:
-            missing = [c for c in chunks if str(c["chunk_id"]) not in out]
-            mid = len(missing) // 2 or 1
-            halves = [missing[:mid], missing[mid:]]
-            logger.info(
-                "llm.context_batch_split",
-                file_path=file_path,
-                batch_size=len(chunks),
-                recovered=len(out),
-                missing=len(missing),
-                depth=_depth,
-            )
-            for half in halves:
-                if not half:
-                    continue
-                out.update(
-                    await self.generate_chunk_contexts_batch(
-                        file_path=file_path,
-                        file_content=file_content,
-                        chunks=half,
-                        _depth=_depth + 1,
-                    )
-                )
-
-        if _depth == 0:
-            logger.info(
-                "llm.context_batch_done",
-                file_path=file_path,
-                model=model,
-                requested=len(chunks),
-                matched=len(out),
-                budget=budget,
-                finish_reason=result.finish_reason if result else None,
-                truncated=truncated,
-                output_tokens=result.output_tokens if result else 0,
-                parse_error=parse_error,
-            )
         return out
 
     async def stream_chat(

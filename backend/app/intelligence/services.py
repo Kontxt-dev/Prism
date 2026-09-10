@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -69,23 +68,6 @@ from app.intelligence.zoekt_scope import (
 )
 
 logger = get_logger(__name__)
-
-_CONTEXT_SKIP_FILENAMES = frozenset(
-    {
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "poetry.lock",
-        "Cargo.lock",
-        "composer.lock",
-        "Gemfile.lock",
-        "go.sum",
-    }
-)
-
-
-def _is_context_enrichment_skippable(file_path: str) -> bool:
-    return Path(file_path).name in _CONTEXT_SKIP_FILENAMES
 
 _PARSE_CACHE_ROOT = Path("/data/parse-cache")
 _PARSER_WARNINGS: set[str] = set()
@@ -655,105 +637,6 @@ class IngestService:
             limit=len(pending),
             progress=progress,
         )
-
-    async def apply_chunk_contexts_batch(
-        self,
-        *,
-        project_id: UUID,
-        file_paths: list[str],
-        root_path: str | None = None,
-        file_cache: Any | None = None,
-    ) -> int:
-        """Generate and persist LLM chunk contexts for a batch of files."""
-        from app.config import settings
-        from app.intelligence.contextual_chunk import FileContentCache, chunk_embed_document
-
-        if not getattr(settings, "contextual_enrichment_enabled", True):
-            return 0
-        if not file_paths:
-            return 0
-
-        gateway = get_enrich_llm_gateway()
-        if gateway is None or not gateway.is_configured():
-            return 0
-
-        cache = file_cache if file_cache is not None else FileContentCache()
-        pid = str(project_id)
-        max_file_chars = int(getattr(settings, "contextual_enrichment_max_file_chars", 8000) or 8000)
-        batch_chunks = int(getattr(settings, "contextual_enrichment_batch_chunks", 12) or 12)
-
-        async def _one_file(file_path: str) -> int:
-            chunks = self._repo.list_chunks_for_file_path(pid, file_path)
-            if not chunks:
-                return 0
-            pending = [
-                c
-                for c in chunks
-                if (c.get("context_status") or "pending") in {"pending", "failed"}
-            ]
-            if not pending:
-                return 0
-            if _is_context_enrichment_skippable(file_path):
-                self._repo.mark_chunk_context_skipped(
-                    pid, [str(c["chunk_id"]) for c in pending]
-                )
-                return 0
-            content_hash = pending[0].get("content_hash") or ""
-            file_content = cache.get(
-                project_id=pid,
-                file_path=file_path,
-                content_hash=str(content_hash),
-                root_path=root_path,
-                chunks=chunks,
-                max_chars=max_file_chars,
-            )
-            updated = 0
-            for start in range(0, len(pending), batch_chunks):
-                batch = pending[start : start + batch_chunks]
-                contexts = await gateway.generate_chunk_contexts_batch(
-                    file_path=file_path,
-                    file_content=file_content,
-                    chunks=batch,
-                )
-                updates: list[tuple[str, str, str, str]] = []
-                for chunk in batch:
-                    cid = str(chunk["chunk_id"])
-                    ctx = contexts.get(cid)
-                    if not ctx:
-                        continue
-                    enriched = dict(chunk)
-                    enriched["model_context"] = ctx
-                    fts_text = chunk_embed_document(enriched)
-                    ctx_hash = sha256_text(f"{chunk.get('content_hash')}:{ctx}")
-                    updates.append((cid, ctx, ctx_hash, fts_text))
-                if updates:
-                    self._repo.update_chunk_context_batch(pid, updates)
-                    updated += len(updates)
-                missed = [
-                    str(c["chunk_id"])
-                    for c in batch
-                    if not contexts.get(str(c["chunk_id"]))
-                ]
-                if missed:
-                    self._repo.mark_chunk_context_failed(pid, missed)
-                    logger.info(
-                        "index.enrich.context_batch_partial",
-                        project_id=pid,
-                        file_path=file_path,
-                        batch=len(batch),
-                        stored=len(updates),
-                        failed=len(missed),
-                    )
-            return updated
-
-        parallel = max(1, int(getattr(settings, "contextual_enrichment_parallel_files", 1) or 1))
-        if parallel <= 1 or len(file_paths) <= 1:
-            total = 0
-            for file_path in file_paths:
-                total += await _one_file(file_path)
-            return total
-        results = await asyncio.gather(*[_one_file(fp) for fp in file_paths])
-        return sum(results)
 
     async def apply_embeddings_chunk(
         self,
