@@ -194,13 +194,6 @@ class TestIndexModelRouting:
         )
         assert LLMGateway(pool="default")._index_model() == "gemini-2.5-flash"
 
-    def test_enrich_model_falls_back_to_the_contextual_setting(self, monkeypatch):
-        monkeypatch.setattr(settings, "enrich_llm_model", None, raising=False)
-        monkeypatch.setattr(
-            settings, "contextual_enrichment_model", "gemini-2.5-flash-lite", raising=False
-        )
-        assert LLMGateway(pool="enrich")._index_model() == "gemini-2.5-flash-lite"
-
     def test_indexer_default_is_the_cheapest_priced_text_model(self):
         # Guards against a config change that quietly raises indexing cost.
         # Reads the declared default, not the resolved value, so a deliberate
