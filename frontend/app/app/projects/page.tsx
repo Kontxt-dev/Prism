@@ -85,6 +85,15 @@ function enrichmentLabel(stage: string | null | undefined): string {
   return ENRICHMENT_STAGE_LABELS[stage] ?? stage;
 }
 
+const TERMINAL_INDEX_STATUSES = new Set(["ready_semantic", "failed", "cancelled"]);
+
+function isProjectSettled(project: Project | undefined, overlay: OverlayStatus | null | undefined): boolean {
+  if (!project) return true;
+  if (!TERMINAL_INDEX_STATUSES.has(project.index_status)) return false;
+  if (overlay && !TERMINAL_INDEX_STATUSES.has(overlay.index_status ?? "")) return false;
+  return true;
+}
+
 function statusBadgeClass(status: string) {
   if (status === "ready_semantic") return "badge-emerald";
   if (status === "ready_structural") return "badge-cyan";
@@ -892,7 +901,7 @@ function ProjectsPageInner() {
 
   useEffect(() => {
     if (!accessToken) return;
-    const interval = setInterval(() => {
+    const poll = () => {
       void listAgentDevices(accessToken)
         .then((deviceData) => {
           setDevices(deviceData);
@@ -906,40 +915,51 @@ function ProjectsPageInner() {
           }
         })
         .catch(() => undefined);
-      if (selectedId) {
-        void getProjectStatus(accessToken, selectedId)
-          .then((status) =>
-            setProjects((prev) =>
-              prev.map((p) =>
-                p.id === selectedId
-                  ? {
-                      ...p,
-                      index_status: status.index_status,
-                      file_count: status.file_count,
-                      symbol_count: status.symbol_count,
-                      enrichment_total: status.enrichment_total,
-                      enrichment_completed: status.enrichment_completed,
-                      enrichment_stage: status.enrichment_stage,
-                      enrichment_heartbeat_at: status.enrichment_heartbeat_at,
-                      enrichment_offset: status.enrichment_offset,
-                      semantic_lag: status.semantic_lag,
-                      index_cancelled_at: status.index_cancelled_at,
-                      index_cancel_reason: status.index_cancel_reason,
-                    }
-                  : p,
-              ),
+    };
+    poll();
+    const interval = setInterval(poll, 15000);
+    return () => clearInterval(interval);
+  }, [accessToken]);
+
+  const selectedProject = projects.find((p) => p.id === selectedId);
+  const selectedOverlay = selectedId ? overlayByProject[selectedId] : null;
+  const selectedSettled = isProjectSettled(selectedProject, selectedOverlay);
+
+  useEffect(() => {
+    if (!accessToken || !selectedId || selectedSettled) return;
+    const interval = setInterval(() => {
+      void getProjectStatus(accessToken, selectedId)
+        .then((status) =>
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === selectedId
+                ? {
+                    ...p,
+                    index_status: status.index_status,
+                    file_count: status.file_count,
+                    symbol_count: status.symbol_count,
+                    enrichment_total: status.enrichment_total,
+                    enrichment_completed: status.enrichment_completed,
+                    enrichment_stage: status.enrichment_stage,
+                    enrichment_heartbeat_at: status.enrichment_heartbeat_at,
+                    enrichment_offset: status.enrichment_offset,
+                    semantic_lag: status.semantic_lag,
+                    index_cancelled_at: status.index_cancelled_at,
+                    index_cancel_reason: status.index_cancel_reason,
+                  }
+                : p,
             ),
-          )
-          .catch(() => undefined);
-        void getOverlayStatus(accessToken, selectedId)
-          .then((status) =>
-            setOverlayByProject((prev) => ({ ...prev, [selectedId]: status })),
-          )
-          .catch(() => undefined);
-      }
+          ),
+        )
+        .catch(() => undefined);
+      void getOverlayStatus(accessToken, selectedId)
+        .then((status) =>
+          setOverlayByProject((prev) => ({ ...prev, [selectedId]: status })),
+        )
+        .catch(() => undefined);
     }, 5000);
     return () => clearInterval(interval);
-  }, [accessToken, selectedId]);
+  }, [accessToken, selectedId, selectedSettled]);
 
   const handleIndexRepo = async (repo: DiscoveredRepo) => {
     if (!accessToken || !selectedDeviceId) return;
