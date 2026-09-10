@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.config import settings
 from app.intelligence.task_kind import EXPLAIN, MECHANICAL_EDIT, classify_task_kind
 from app.services.chat_grounding import (
     ASSEMBLE_FAIL_LOUD,
@@ -20,6 +21,11 @@ from app.services.chat_service import (
     _merge_user_constraints_into_query,
     _pick_force_prompt,
 )
+
+
+@pytest.fixture(autouse=True)
+def _prepack_enabled(monkeypatch):
+    monkeypatch.setattr(settings, "chat_prepack_enabled", True)
 
 
 def _content_symbol(path: str, name: str) -> dict:

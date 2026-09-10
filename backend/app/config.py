@@ -141,7 +141,7 @@ class Settings(BaseSettings):
     llm_tool_thinking_budget: int = 256
 
     # First-party chat/enhance backend-first pack.
-    chat_prepack_enabled: bool = True
+    chat_prepack_enabled: bool = False
     chat_auto_read_top_n: int = 6
     chat_auto_read_max_chars: int = 48000
     chat_scaffold_seam_reads: int = 3
