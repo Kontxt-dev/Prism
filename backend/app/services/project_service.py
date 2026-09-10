@@ -114,6 +114,16 @@ class ProjectService:
                     user_id=user_id,
                 )
                 return team_project
+            own_github_project = await self._projects.find_github_project_for_remote(
+                user_id, remote_url
+            )
+            if own_github_project is not None:
+                own_github_project.device_id = device_id
+                own_github_project.host_root_path = normalized_host
+                own_github_project.index_mode = ProjectMode.HYBRID.value
+                _touch_project(own_github_project)
+                await self._projects.session.flush()
+                return own_github_project
         existing = await self._projects.get_by_host_path(user_id, normalized_host)
         if existing is not None:
             from app.core.exceptions import ConflictError

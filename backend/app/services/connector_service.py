@@ -155,31 +155,6 @@ class ConnectorService:
 
         default_branch = branch or repo_meta["default_branch"]
 
-        if device_id is not None:
-            agent_projects = await self._projects.list_agent_projects_for_device(user_id, device_id)
-            for candidate in agent_projects:
-                if candidate.github_repo_full_name:
-                    continue
-                # Upgrade local agent project → hybrid github.
-                candidate.github_repo_full_name = repo_full_name
-                candidate.github_default_branch = default_branch
-                candidate.github_remote_url = repo_meta.get("clone_url")
-                candidate.source = ProjectSource.GITHUB.value
-                candidate.index_mode = ProjectMode.HYBRID.value
-                candidate.index_status = IndexStatus.INDEXING_STRUCTURAL.value
-                candidate.updated_at = datetime.now(UTC)
-                if org_id is not None and candidate.organization_id is None:
-                    candidate.organization_id = org_id
-                if not candidate.root_path or candidate.root_path == candidate.host_root_path:
-                    candidate.root_path = str(self._github.clone_path(user_id, candidate.id))
-                await self._projects.session.flush()
-                logger.info(
-                    "project.upgraded_to_hybrid",
-                    project_id=str(candidate.id),
-                    repo=repo_full_name,
-                )
-                return await self._loaded_project(candidate)
-
         project = Project(
             user_id=user_id,
             device_id=device_id,
