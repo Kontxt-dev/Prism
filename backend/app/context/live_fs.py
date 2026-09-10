@@ -107,10 +107,15 @@ async def live_read_file(
         "text": content,
         "kind": "file_read",
     }
+    from app.intelligence.dependencies import get_intelligence_repository
+
+    symbol_rows = get_intelligence_repository().list_symbols_in_file(
+        str(project.id), path, limit=200
+    )
     return build_file_read(
         path=path,
         chunks=[chunk] if content else [],
-        symbol_rows=[],
+        symbol_rows=symbol_rows,
         symbol=symbol,
         start_line=start_line,
         end_line=end_line,
