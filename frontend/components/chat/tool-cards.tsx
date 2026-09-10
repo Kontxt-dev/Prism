@@ -221,6 +221,21 @@ export function getGrepFileParts(message: UIMessage): GrepFileToolPart[] {
   ) as unknown as GrepFileToolPart[];
 }
 
+export type TraceToolPart = SearchToolPart | ReadFileToolPart | GrepFileToolPart;
+
+const TRACE_TOOL_NAMES = new Set(["search_codebase", "list_files", "read_file", "grep_files"]);
+
+/** All search/read/grep tool parts in the order the model actually called
+ * them, so the chat trace shows real chronology instead of grouping every
+ * search card before every read card. */
+export function getTraceParts(message: UIMessage): TraceToolPart[] {
+  return (message.parts ?? []).filter(
+    (p) =>
+      (p as { type?: string }).type === "dynamic-tool" &&
+      TRACE_TOOL_NAMES.has((p as { toolName?: string }).toolName ?? ""),
+  ) as unknown as TraceToolPart[];
+}
+
 export function grepFileLabel(part: GrepFileToolPart, state: "running" | "done" | "failed") {
   const pattern = part.input?.pattern ?? part.output?.pattern;
   const path = part.input?.path ?? part.output?.path;
