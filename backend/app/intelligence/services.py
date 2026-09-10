@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import time
@@ -1736,8 +1737,13 @@ class QueryService:
                 async def _zoekt_with_fallbacks(
                     search_coro_factory,
                 ) -> list[Any]:
-                    for repo_filter in repo_filters:
-                        matches = await search_coro_factory(repo_filter)
+                    results = await asyncio.gather(
+                        *(search_coro_factory(rf) for rf in repo_filters),
+                        return_exceptions=True,
+                    )
+                    for matches in results:
+                        if isinstance(matches, BaseException):
+                            continue
                         if matches:
                             return matches
                     return []
