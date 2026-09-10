@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import re
+import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -90,6 +93,68 @@ def _warn_unsupported_language(language: str, path: str) -> None:
 
 
 class ScanService:
+    def _parse_one_file(
+        self,
+        pid: str,
+        scanned,
+        provenance: str,
+        skip: set[str],
+        cache_base: Path,
+    ) -> dict[str, Any] | None:
+        if scanned.path in skip:
+            return None
+        file_entry = self._file_entry(scanned.path, scanned.content_hash, scanned.language, provenance)
+        try:
+            raw = scanned.absolute_path.read_bytes()
+            source = raw.decode("utf-8", errors="replace")
+        except OSError:
+            return {
+                "file_entry": file_entry,
+                "path": scanned.path,
+                "source": None,
+                "symbols": None,
+                "edges": None,
+                "imports": None,
+            }
+
+        # Document/config files: inventory + document chunks only (no tree-sitter).
+        if is_document_language(scanned.language):
+            return {
+                "file_entry": file_entry,
+                "path": scanned.path,
+                "source": source,
+                "symbols": None,
+                "edges": None,
+                "imports": None,
+            }
+
+        content_hash = file_content_hash(raw)
+        cached = load_cached(cache_base, content_hash)
+        if cached is not None:
+            parsed = parsed_from_cache_dict(scanned.path, scanned.language or "python", cached)
+        else:
+            parsed = parse_file(scanned.path, scanned.language or "python", source)
+            save_cached(cache_base, content_hash, parsed_to_cache_dict(parsed))
+        if not parsed.symbols and scanned.language not in {
+            "python",
+            "javascript",
+            "typescript",
+            "go",
+        }:
+            _warn_unsupported_language(scanned.language or "unknown", scanned.path)
+
+        file_syms, file_edges, _ = build_file_payload(
+            project_id=pid, path=scanned.path, parsed=parsed
+        )
+        return {
+            "file_entry": file_entry,
+            "path": scanned.path,
+            "source": source,
+            "symbols": file_syms,
+            "edges": file_edges,
+            "imports": parsed.imports,
+        }
+
     def build_index_payload(
         self,
         *,
@@ -124,44 +189,33 @@ class ScanService:
             allowed = set(parsed_files)
             target_files = [f for f in scan.files if f.path in allowed]
 
-        for scanned in target_files:
-            if scanned.path in skip:
-                continue
-            file_entry = self._file_entry(scanned.path, scanned.content_hash, scanned.language, provenance)
-            files.append(file_entry)
-            try:
-                raw = scanned.absolute_path.read_bytes()
-                source = raw.decode("utf-8", errors="replace")
-            except OSError:
-                continue
-            file_sources[scanned.path] = source
-
-            # Document/config files: inventory + document chunks only (no tree-sitter).
-            if is_document_language(scanned.language):
-                continue
-
-            content_hash = file_content_hash(raw)
-            cached = load_cached(cache_base, content_hash)
-            if cached is not None:
-                parsed = parsed_from_cache_dict(scanned.path, scanned.language or "python", cached)
-            else:
-                parsed = parse_file(scanned.path, scanned.language or "python", source)
-                save_cached(cache_base, content_hash, parsed_to_cache_dict(parsed))
-            if not parsed.symbols and scanned.language not in {
-                "python",
-                "javascript",
-                "typescript",
-                "go",
-            }:
-                _warn_unsupported_language(scanned.language or "unknown", scanned.path)
-
-            file_syms, file_edges, _ = build_file_payload(
-                project_id=pid, path=scanned.path, parsed=parsed
+        total = len(target_files)
+        workers = min(8, (os.cpu_count() or 1) * 2)
+        started_at = time.monotonic()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            parsed_results = pool.map(
+                lambda scanned: self._parse_one_file(pid, scanned, provenance, skip, cache_base),
+                target_files,
             )
-            symbols.extend(file_syms)
-            edges.extend(file_edges)
-            symbols_by_file[scanned.path] = file_syms
-            imports_by_file[scanned.path] = parsed.imports
+            for i, result in enumerate(parsed_results, start=1):
+                if i % 200 == 0 or i == total:
+                    logger.info(
+                        "index.scan.progress",
+                        project_id=pid,
+                        files_parsed=i,
+                        files_total=total,
+                        elapsed_sec=round(time.monotonic() - started_at, 1),
+                    )
+                if result is None:
+                    continue
+                files.append(result["file_entry"])
+                if result["source"] is not None:
+                    file_sources[result["path"]] = result["source"]
+                if result["symbols"] is not None:
+                    symbols.extend(result["symbols"])
+                    edges.extend(result["edges"])
+                    symbols_by_file[result["path"]] = result["symbols"]
+                    imports_by_file[result["path"]] = result["imports"]
 
         cross_edges = build_cross_file_edges(
             project_id=pid,
