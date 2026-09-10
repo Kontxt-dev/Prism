@@ -491,18 +491,6 @@ export async function reindexProject(accessToken: string, projectId: string): Pr
   return parseResponse<Project>(res);
 }
 
-/** Re-run chunk-context LLM enrichment + re-embed without a full structural rescan. */
-export async function reenrichProjectContext(
-  accessToken: string,
-  projectId: string,
-): Promise<Project> {
-  const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/reenrich-context`), {
-    method: "POST",
-    headers: authHeaders(accessToken),
-  });
-  return parseResponse<Project>(res);
-}
-
 export async function cancelProjectIndex(accessToken: string, projectId: string): Promise<Project> {
   const res = await fetch(apiUrl(`/api/v1/registry/projects/${projectId}/cancel`), {
     method: "POST",
