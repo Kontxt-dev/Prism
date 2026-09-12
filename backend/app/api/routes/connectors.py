@@ -3,7 +3,13 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
 from fastapi.responses import RedirectResponse
 
-from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
+from app.api.dependencies import (
+    enforce_auth_read_rate_limit,
+    enforce_auth_write_rate_limit,
+    get_current_user,
+    get_db,
+    require_org_admin,
+)
 from app.api.intelligence_dependencies import (
     get_agent_device_service,
     get_connector_service,
@@ -58,6 +64,7 @@ async def list_connectors(
 @router.get("/github/authorize", response_model=GitHubAuthorizeResponse)
 async def github_authorize(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     github_service: GitHubService = Depends(get_github_service),
 ) -> GitHubAuthorizeResponse:
@@ -79,6 +86,7 @@ async def github_callback(
 @router.delete("/github", status_code=status.HTTP_204_NO_CONTENT)
 async def github_disconnect(
     _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     github_service: GitHubService = Depends(get_github_service),
 ) -> None:
@@ -90,6 +98,7 @@ async def github_list_repos(
     page: int = Query(default=1, ge=1),
     per_page: int = Query(default=50, ge=1, le=100),
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     github_service: GitHubService = Depends(get_github_service),
 ) -> list[GitHubRepoItem]:
@@ -102,6 +111,7 @@ async def create_github_project(
     body: GitHubConnectRequest,
     background_tasks: BackgroundTasks,
     _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     connector_service: ConnectorService = Depends(get_connector_service),
     session: AsyncSession = Depends(get_db),
@@ -153,6 +163,7 @@ async def link_agent_to_project(
 @router.get("/jira/authorize", response_model=JiraAuthorizeResponse)
 async def jira_authorize(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     jira_service: JiraService = Depends(get_jira_service),
 ) -> JiraAuthorizeResponse:
@@ -175,6 +186,7 @@ async def jira_callback(
 @router.delete("/jira", status_code=status.HTTP_204_NO_CONTENT)
 async def jira_disconnect(
     _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     jira_service: JiraService = Depends(get_jira_service),
 ) -> None:
@@ -184,6 +196,7 @@ async def jira_disconnect(
 @router.get("/jira/sites", response_model=list[JiraSiteItem])
 async def jira_list_sites(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     jira_service: JiraService = Depends(get_jira_service),
 ) -> list[JiraSiteItem]:
@@ -195,6 +208,7 @@ async def jira_list_sites(
 async def jira_list_projects(
     cloud_id: str = Query(..., min_length=1),
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     jira_service: JiraService = Depends(get_jira_service),
 ) -> list[JiraProjectItem]:
@@ -205,6 +219,7 @@ async def jira_list_projects(
 @router.get("/notion/authorize", response_model=NotionAuthorizeResponse)
 async def notion_authorize(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     notion_service: NotionService = Depends(get_notion_service),
 ) -> NotionAuthorizeResponse:
@@ -227,6 +242,7 @@ async def notion_callback(
 @router.delete("/notion", status_code=status.HTTP_204_NO_CONTENT)
 async def notion_disconnect(
     _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     notion_service: NotionService = Depends(get_notion_service),
 ) -> None:
@@ -236,6 +252,7 @@ async def notion_disconnect(
 @router.get("/notion/workspaces", response_model=list[NotionWorkspaceItem])
 async def notion_list_workspaces(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     notion_service: NotionService = Depends(get_notion_service),
 ) -> list[NotionWorkspaceItem]:
@@ -246,6 +263,7 @@ async def notion_list_workspaces(
 @router.get("/notion/pages", response_model=list[NotionPageItem])
 async def notion_list_pages(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     notion_service: NotionService = Depends(get_notion_service),
 ) -> list[NotionPageItem]:
@@ -256,6 +274,7 @@ async def notion_list_pages(
 @router.get("/notion/databases", response_model=list[NotionDatabaseItem])
 async def notion_list_databases(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     notion_service: NotionService = Depends(get_notion_service),
 ) -> list[NotionDatabaseItem]:
@@ -266,6 +285,7 @@ async def notion_list_databases(
 @router.get("/linear/authorize")
 async def linear_authorize(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     linear_service=Depends(get_linear_service),
 ) -> dict:
@@ -287,6 +307,7 @@ async def linear_callback(
 @router.delete("/linear", status_code=status.HTTP_204_NO_CONTENT)
 async def linear_disconnect(
     _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     linear_service=Depends(get_linear_service),
 ) -> None:
@@ -296,6 +317,7 @@ async def linear_disconnect(
 @router.get("/linear/teams")
 async def linear_list_teams(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     linear_service=Depends(get_linear_service),
 ) -> list[dict]:

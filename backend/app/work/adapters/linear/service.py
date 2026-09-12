@@ -111,17 +111,19 @@ class LinearService:
             external_login=viewer_data.get("email") or viewer_data.get("name"),
             external_user_id=viewer_data.get("id"),
             is_active=True,
+            connected_by_user_id=user_id,
         )
+        await self._oauth.attach_organization(connection, user_id)
         return await self._oauth.upsert_connection(connection)
 
     async def _access_token(self, user_id: UUID) -> str:
-        conn = await self._oauth.get_by_provider(user_id, "linear")
+        conn = await self.get_connection(user_id)
         if conn is None or not conn.is_active:
             raise ValidationError("Linear is not connected")
         return decrypt_secret(conn.access_token_enc)
 
     async def get_connection(self, user_id: UUID) -> OAuthConnection | None:
-        return await self._oauth.get_by_provider(user_id, "linear")
+        return await self._oauth.get_for_user_or_org(user_id, "linear")
 
     async def disconnect(self, user_id: UUID) -> None:
         await self._oauth.deactivate(user_id, "linear")

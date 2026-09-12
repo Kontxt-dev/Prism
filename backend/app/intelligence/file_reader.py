@@ -188,21 +188,53 @@ _SKIP_CHUNK_KINDS = {"file_overview"}
 
 
 def strip_chunk_header(text: str) -> str:
+    """Drop the ``Key: value`` preamble, including multi-line field values.
+
+    ``Docstring:`` and ``Signature:`` values wrap onto indented continuation
+    lines. Stopping at the first line that is not itself a ``Key:`` line left
+    those continuations in the body, and because :func:`_lines_from_chunks`
+    maps the first body line onto ``start_line``, every line number in that
+    chunk shifted by the number of leftover lines.
+    """
     lines = text.split("\n")
     cut = 0
+    in_field = False
     for line in lines:
         if line.startswith(_CHUNK_HEADER_KEYS):
             cut += 1
+            in_field = True
+            continue
+        # A wrapped field value: indented, or blank between header lines.
+        if in_field and (line.startswith((" ", "\t")) or not line.strip()):
+            cut += 1
             continue
         break
+    # A blank separator line between header and body belongs to the header.
+    while cut < len(lines) and cut and not lines[cut - 1].strip() and not lines[cut].strip():
+        cut += 1
     return "\n".join(lines[cut:])
+
+
+def _chunk_span(chunk: dict[str, Any]) -> tuple[int, int]:
+    start = int(chunk.get("start_line") or 1) or 1
+    end = int(chunk.get("end_line") or start) or start
+    if end < start:
+        start, end = end, start
+    return start, end
 
 
 def _lines_from_chunks(chunks: list[dict[str, Any]]) -> dict[int, str]:
     numbered: dict[int, str] = {}
+    # Narrowest chunk first. Chunks overlap — a precise symbol body and a wide
+    # ``symbol_body_part`` slice can both cover a line — and the first writer
+    # wins below. The tighter span is the more trustworthy line mapping.
     ordered = sorted(
         chunks,
-        key=lambda c: (int(c.get("start_line") or 0), int(c.get("chunk_index") or 0)),
+        key=lambda c: (
+            _chunk_span(c)[1] - _chunk_span(c)[0],
+            _chunk_span(c)[0],
+            int(c.get("chunk_index") or 0),
+        ),
     )
     for chunk in ordered:
         if str(chunk.get("kind") or "").lower() in _SKIP_CHUNK_KINDS:
@@ -210,12 +242,14 @@ def _lines_from_chunks(chunks: list[dict[str, Any]]) -> dict[int, str]:
         body = strip_chunk_header(str(chunk.get("text") or ""))
         if not body.strip():
             continue
-        start = int(chunk.get("start_line") or 1) or 1
-        end = int(chunk.get("end_line") or start) or start
+        start, end = _chunk_span(chunk)
         body_lines = body.split("\n")
         span = end - start + 1
         if len(body_lines) > span:
-            body_lines = body_lines[:span]
+            # Anything the header stripper missed sits in front of the code, so
+            # the code is the tail. Trimming the head kept the leftovers and
+            # pushed every real line forward.
+            body_lines = body_lines[-span:]
         for offset, line in enumerate(body_lines):
             numbered.setdefault(start + offset, line)
     return numbered

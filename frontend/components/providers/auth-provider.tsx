@@ -1,6 +1,6 @@
 "use client";
 
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   createContext,
   useCallback,
@@ -34,9 +34,12 @@ import {
 interface AuthContextValue {
   user: User | null;
   loading: boolean;
+  teamRole: string | null;
   login: (email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   register: (payload: RegisterPayload) => Promise<AuthResponse>;
+  applySession: (response: AuthResponse) => void;
+  refreshUser: () => Promise<User | null>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -45,6 +48,7 @@ const REFRESH_BUFFER_MS = 60_000;
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -100,6 +104,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     },
     [clearRefreshTimer, persistSession],
   );
+
+  const applySession = useCallback(
+    (response: AuthResponse) => {
+      const session = persistSession(response);
+      scheduleRefresh(session);
+    },
+    [persistSession, scheduleRefresh],
+  );
+
+  const refreshUser = useCallback(async (): Promise<User | null> => {
+    const session = sessionRef.current ?? getStoredSession();
+    if (!session) return null;
+    const profile = await getCurrentUser(session.accessToken);
+    setUser(profile);
+    return profile;
+  }, []);
 
   const resolveActiveSession = useCallback(async (): Promise<StoredSession | null> => {
     const stored = getStoredSession();
@@ -175,6 +195,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [bootstrap, clearRefreshTimer, pathname]);
 
+  useEffect(() => {
+    if (loading || !user) return;
+    if (user.must_change_password && pathname !== "/set-password") {
+      router.replace("/set-password");
+      return;
+    }
+    if (
+      !user.must_change_password &&
+      !user.team &&
+      !pathname.startsWith("/app/setup-team")
+    ) {
+      router.replace("/app/setup-team");
+    }
+  }, [user, loading, router, pathname]);
+
   const login = useCallback(
     async (email: string, password: string) => {
       const trimmedEmail = email.trim();
@@ -215,8 +250,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const value = useMemo(
-    () => ({ user, loading, login, logout, register }),
-    [user, loading, login, logout, register],
+    () => ({
+      user,
+      loading,
+      teamRole: user?.team?.role ?? null,
+      login,
+      logout,
+      register,
+      applySession,
+      refreshUser,
+    }),
+    [user, loading, login, logout, register, applySession, refreshUser],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

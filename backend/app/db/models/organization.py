@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import ForeignKey, String, text
+from sqlalchemy import ForeignKey, String, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -13,10 +13,23 @@ class Organization(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     __tablename__ = "organizations"
 
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    slug: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
 
 class OrganizationMembership(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "organization_memberships"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id",
+            "user_id",
+            name="uq_org_memberships_org_user",
+        ),
+    )
 
     organization_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),

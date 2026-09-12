@@ -173,7 +173,9 @@ class JiraService:
             external_user_id=primary.get("id"),
             provider_account_id=provider_account_id,
             token_expires_at=expires_at,
+            connected_by_user_id=user_id,
         )
+        await self._oauth.attach_organization(connection, user_id)
         saved = await self._oauth.upsert_connection(connection)
         logger.info("jira.connected", user_id=str(user_id), site=primary.get("name"))
         return saved
@@ -182,7 +184,7 @@ class JiraService:
         await self._oauth.deactivate(user_id, "jira")
 
     async def get_connection(self, user_id: UUID) -> OAuthConnection | None:
-        return await self._oauth.get_by_provider(user_id, "jira")
+        return await self._oauth.get_for_user_or_org(user_id, "jira")
 
     async def _ensure_token(self, user_id: UUID) -> str:
         conn = await self.get_connection(user_id)
@@ -209,15 +211,15 @@ class JiraService:
                 },
             )
             if resp.status_code >= 300:
-                logger.warning("jira.token_refresh_failed", user_id=str(conn.user_id))
-                return
+                logger.warning("jira.token_refresh_failed", user_id=str(conn.user_id), error=resp.text)
+                raise ValidationError("Jira authentication expired or revoked. Please reconnect your Atlassian account in settings.")
             data = resp.json()
             conn.access_token_enc = encrypt_secret(data["access_token"])
             if data.get("refresh_token"):
                 conn.refresh_token_enc = encrypt_secret(data["refresh_token"])
             if data.get("expires_in"):
                 conn.token_expires_at = datetime.now(UTC) + timedelta(seconds=int(data["expires_in"]))
-            await self._oauth.session.flush()
+            await self._oauth.session.commit()
 
     async def list_sites(self, user_id: UUID) -> list[dict[str, Any]]:
         token = await self._ensure_token(user_id)
@@ -337,18 +339,26 @@ class JiraService:
                 if not issues:
                     break
 
-                for issue in issues:
-                    entities = await self._normalize_issue_bundle(
-                        client,
-                        token=token,
-                        issue=issue,
-                        cloud_id=cloud_id,
-                        project_key=project_key,
-                        site_url=site_url,
-                        sprint_field_id=sprint_field_id,
-                    )
-                    all_entities.extend(entities)
+                import asyncio
+                sem = asyncio.Semaphore(10)
 
+                async def process_issue(issue_to_process: dict[str, Any]) -> list[Any]:
+                    async with sem:
+                        return await self._normalize_issue_bundle(
+                            client,
+                            token=token,
+                            issue=issue_to_process,
+                            cloud_id=cloud_id,
+                            project_key=project_key,
+                            site_url=site_url,
+                            sprint_field_id=sprint_field_id,
+                        )
+
+                tasks = [process_issue(issue) for issue in issues]
+                results = await asyncio.gather(*tasks)
+
+                for issue, entities in zip(issues, results):
+                    all_entities.extend(entities)
                     fields = issue.get("fields") or {}
                     updated = fields.get("updated")
                     if updated:
@@ -410,9 +420,13 @@ class JiraService:
         issue_key = issue.get("key") or ""
         fields = issue.get("fields") or {}
         description = _adf_to_text(fields.get("description"))
-        changelog = await self._fetch_changelog(client, token, cloud_id, issue_key)
+
+        import asyncio
+        changelog_task = self._fetch_changelog(client, token, cloud_id, issue_key)
+        comments_task = self._fetch_all_comments(client, token, cloud_id, issue_key)
+        changelog, comments = await asyncio.gather(changelog_task, comments_task)
+
         status_history = self._normalizer.parse_status_history(changelog)
-        comments = await self._fetch_all_comments(client, token, cloud_id, issue_key)
         comment_bodies = [_adf_to_text(c.get("body")) for c in comments if c.get("body")]
 
         confluence_urls = extract_confluence_links(description, *comment_bodies)
@@ -486,7 +500,9 @@ class JiraService:
         max_results = 50
         all_comments: list[dict[str, Any]] = []
         while True:
-            resp = await client.get(
+            resp = await _jira_request(
+                client,
+                "GET",
                 url,
                 params={"startAt": start_at, "maxResults": max_results},
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
@@ -498,7 +514,15 @@ class JiraService:
             all_comments.extend(batch)
             if len(batch) < max_results:
                 break
+            
+            # Check if total is provided and we've fetched everything
+            total = data.get("total")
+            if total is not None and len(all_comments) >= total:
+                break
+                
             start_at += max_results
+            if start_at > 2000:
+                break
         return all_comments
 
     def _format_jql_cursor(self, cursor: str) -> str:

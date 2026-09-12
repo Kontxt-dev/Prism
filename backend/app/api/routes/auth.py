@@ -7,6 +7,7 @@ from app.api.dependencies import (
     enforce_auth_write_rate_limit,
     enforce_register_rate_limit,
     get_current_user,
+    get_current_user_allow_pw_change,
     get_session_service,
     get_user_service,
 )
@@ -17,6 +18,7 @@ from app.db.models.user import User
 from app.schemas.user import (
     ApiKeyIssueResponse,
     AuthResponse,
+    ChangePasswordRequest,
     LogoutRequest,
     RefreshRequest,
     SessionInfoResponse,
@@ -30,13 +32,13 @@ from app.services.user_service import UserService
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-def _auth_response(user: User, tokens: AuthTokens) -> AuthResponse:
+async def _auth_response(user: User, tokens: AuthTokens, user_service: UserService) -> AuthResponse:
     return AuthResponse(
         access_token=tokens.access_token,
         refresh_token=tokens.refresh_token,
         expires_in=tokens.expires_in,
         refresh_expires_at=tokens.refresh_expires_at,
-        user=UserResponse.model_validate(user),
+        user=await user_service.to_user_response_with_team(user),
     )
 
 
@@ -55,8 +57,10 @@ async def register(
         job_title=body.job_title,
         terms_version=body.terms_version,
     )
-    tokens = await session_service.create_session(user_id=user.id, email=user.email)
-    return _auth_response(user, tokens)
+    tokens = await session_service.create_session(
+        user_id=user.id, email=user.email, must_change_password=user.must_change_password
+    )
+    return await _auth_response(user, tokens, user_service)
 
 
 @router.post("/login", response_model=AuthResponse)
@@ -67,8 +71,10 @@ async def login(
     session_service: SessionService = Depends(get_session_service),
 ) -> AuthResponse:
     user = await user_service.login(email=body.email, password=body.password)
-    tokens = await session_service.create_session(user_id=user.id, email=user.email)
-    return _auth_response(user, tokens)
+    tokens = await session_service.create_session(
+        user_id=user.id, email=user.email, must_change_password=user.must_change_password
+    )
+    return await _auth_response(user, tokens, user_service)
 
 
 @router.post("/refresh", response_model=AuthResponse)
@@ -86,8 +92,12 @@ async def refresh_session(
     if user is None or not user.is_active:
         raise UnauthorizedError("Session expired or invalid. Please sign in again.")
 
-    tokens = await session_service.refresh_session(body.refresh_token, email=user.email)
-    return _auth_response(user, tokens)
+    tokens = await session_service.refresh_session(
+        body.refresh_token,
+        email=user.email,
+        must_change_password=user.must_change_password,
+    )
+    return await _auth_response(user, tokens, user_service)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -108,6 +118,35 @@ async def logout(
             session_id = None
 
     await session_service.logout(session_id=session_id, refresh_token=body.refresh_token)
+
+
+@router.post("/change-password", response_model=AuthResponse)
+async def change_password(
+    body: ChangePasswordRequest,
+    request: Request,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user_allow_pw_change),
+    user_service: UserService = Depends(get_user_service),
+    session_service: SessionService = Depends(get_session_service),
+) -> AuthResponse:
+    user = await user_service.change_password(
+        current_user.id, body.current_password, body.new_password
+    )
+    session_id: str | None = None
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        try:
+            payload = decode_access_token(token)
+            session_id = payload.get("sid")
+        except Exception:
+            session_id = None
+    if session_id:
+        await session_service.logout(session_id=session_id, refresh_token=None)
+    tokens = await session_service.create_session(
+        user_id=user.id, email=user.email, must_change_password=user.must_change_password
+    )
+    return await _auth_response(user, tokens, user_service)
 
 
 @router.get("/session", response_model=SessionInfoResponse)
@@ -139,8 +178,9 @@ users_router = APIRouter(prefix="/users", tags=["users"])
 async def get_current_user_profile(
     _rate_limit: None = Depends(enforce_auth_read_rate_limit),
     current_user: User = Depends(get_current_user),
+    user_service: UserService = Depends(get_user_service),
 ) -> UserResponse:
-    return UserResponse.model_validate(current_user)
+    return await user_service.to_user_response_with_team(current_user)
 
 
 @users_router.get("/{user_id}", response_model=UserResponse)
@@ -154,7 +194,7 @@ async def get_user(
     user = await user_service.get_by_id_for_user(str(user_id), current_user.id)
     if user is None:
         raise NotFoundError("User", str(user_id))
-    return UserResponse.model_validate(user)
+    return await user_service.to_user_response_with_team(user)
 
 
 @users_router.post(

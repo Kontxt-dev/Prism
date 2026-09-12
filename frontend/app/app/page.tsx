@@ -15,11 +15,14 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/components/providers/auth-provider";
 import { DashboardGreeting } from "@/components/app/dashboard-greeting";
+import { Sparkline, formatTokens, formatUsd } from "@/components/app/usage/usage-charts";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import {
   formatApiError,
   getOpsHealth,
+  getUsageSeries,
+  getUsageSummary,
   listAgentDevices,
   listConnectors,
   listProjectBindings,
@@ -30,6 +33,8 @@ import {
   type ConnectorStatus,
   type OpsHealth,
   type Project,
+  type UsageSeries,
+  type UsageSummary,
   type ProjectBinding,
 } from "@/lib/api";
 import { getStoredSession } from "@/lib/auth-storage";
@@ -92,6 +97,8 @@ export default function DashboardPage() {
   const [connectors, setConnectors] = useState<ConnectorStatus[]>([]);
   const [bindings, setBindings] = useState<ProjectBinding[]>([]);
   const [ops, setOps] = useState<OpsHealth | null>(null);
+  const [spend, setSpend] = useState<UsageSummary | null>(null);
+  const [spendSeries, setSpendSeries] = useState<UsageSeries | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -101,16 +108,20 @@ export default function DashboardPage() {
     if (!accessToken) return;
     setError(null);
     try {
-      const [p, d, c, health] = await Promise.all([
+      const [p, d, c, health, usage, usageSeries] = await Promise.all([
         listProjects(accessToken),
         listAgentDevices(accessToken),
         listConnectors(accessToken).catch(() => [] as ConnectorStatus[]),
         getOpsHealth(accessToken).catch(() => null),
+        getUsageSummary(accessToken).catch(() => null),
+        getUsageSeries(accessToken).catch(() => null),
       ]);
       setProjects(p);
       setDevices(d);
       setConnectors(c);
       setOps(health);
+      setSpend(usage);
+      setSpendSeries(usageSeries);
 
       if (p[0]) {
         const b = await listProjectBindings(accessToken, p[0].id).catch(() => []);
@@ -149,6 +160,8 @@ export default function DashboardPage() {
   }, [accessToken]);
 
   const firstName = user?.full_name?.split(" ")[0] ?? null;
+  const isAdminOrOwner = user?.team?.role === "owner" || user?.team?.role === "admin";
+  const teamHasReadyProject = projects.some((p) => p.index_status === "ready_semantic");
   const onlineDevices = devices.filter((d) => d.is_online);
   const agentOnline = onlineDevices.length > 0;
   const github = connectors.find((c) => c.provider === "github");
@@ -169,15 +182,24 @@ export default function DashboardPage() {
 
   const requiredSteps: SetupStep[] = useMemo(
     () => [
-      {
-        id: "source",
-        title: "Connect a code source",
-        blurb:
-          "Pair the Desktop Agent for local folders, connect GitHub for remotes, or both — Kontxt needs at least one way to reach your code.",
-        done: codeSourceReady,
-        href: "/app/connections",
-        cta: codeSourceReady ? "Manage sources" : "Connect source",
-      },
+      !isAdminOrOwner && teamHasReadyProject
+        ? {
+            id: "source",
+            title: "Team code index ready",
+            blurb: "Your team already indexed the shared repository. Pair the Desktop Agent if you want chat to include your local changes.",
+            done: true,
+            href: "/app/projects",
+            cta: "View projects",
+          }
+        : {
+            id: "source",
+            title: "Connect a code source",
+            blurb:
+              "Pair the Desktop Agent for local folders, connect GitHub for remotes, or both — Kontxt needs at least one way to reach your code.",
+            done: codeSourceReady,
+            href: "/app/connections",
+            cta: codeSourceReady ? "Manage sources" : "Connect source",
+          },
       {
         id: "index",
         title: "Index a project",
@@ -187,7 +209,7 @@ export default function DashboardPage() {
         cta: codeReady ? "View projects" : "Index a repo",
       },
     ],
-    [codeSourceReady, codeReady],
+    [codeSourceReady, codeReady, isAdminOrOwner, teamHasReadyProject],
   );
 
   const requiredDone = requiredSteps.filter((s) => s.done).length;
@@ -590,6 +612,53 @@ export default function DashboardPage() {
               </ul>
             )}
           </div>
+        </section>
+
+        <section className="overflow-hidden rounded-xl border border-line bg-surface shadow-card light-edge lg:col-span-5">
+          <div className="flex items-center justify-between gap-2 border-b border-line px-5 py-5 sm:px-6">
+            <div>
+              <h2 className="text-[17px] font-semibold tracking-[-0.03em] text-ink">
+                Gemini spend
+              </h2>
+              <p className="mt-1 text-[13px] text-ink-muted">Last 30 days, LLM calls only</p>
+            </div>
+            <Link
+              href="/app/usage"
+              className="text-[12px] font-medium text-brand hover:text-brand-hover"
+            >
+              Breakdown
+            </Link>
+          </div>
+
+          <div className="flex items-end justify-between gap-4 px-5 py-5 sm:px-6">
+            <div>
+              <p className="text-[26px] font-semibold tabular-nums tracking-[-0.03em] text-ink">
+                {formatUsd(spend?.totals.cost_usd ?? 0)}
+              </p>
+              <p className="mt-1 text-[11px] text-ink-faint">
+                {formatTokens(spend?.totals.total_tokens ?? 0)} tokens ·{" "}
+                {(spend?.totals.requests ?? 0).toLocaleString()} calls
+              </p>
+            </div>
+            <Sparkline
+              className="text-brand"
+              values={(spendSeries?.series ?? []).map((row) => row.cost_usd)}
+            />
+          </div>
+
+          {spend && spend.by_operation.length > 0 && (
+            <ul className="border-t border-line px-5 py-3 sm:px-6">
+              {spend.by_operation.slice(0, 3).map((row) => (
+                <li
+                  key={row.key}
+                  className="flex items-center justify-between gap-3 py-1.5 text-[12px]"
+                >
+                  <span className="truncate text-ink-muted">{row.key}</span>
+                  <span className="shrink-0 tabular-nums text-ink">{formatUsd(row.cost_usd)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
 
         <section className="overflow-hidden rounded-xl border border-line bg-surface shadow-card light-edge lg:col-span-5">

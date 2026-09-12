@@ -1,7 +1,6 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { AuthFormMotion } from "@/components/auth/auth-brand-panel";
@@ -20,7 +19,6 @@ export default function LoginPage() {
 
 function LoginForm() {
   const { login } = useAuth();
-  const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPw, setShowPw] = useState(false);
@@ -34,7 +32,6 @@ function LoginForm() {
     setSubmitting(true);
     try {
       await login(email, password);
-      router.push("/app");
     } catch (err) {
       setError(formatApiError(err, "Invalid email or password"));
     } finally {

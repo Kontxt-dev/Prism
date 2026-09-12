@@ -11,6 +11,12 @@ from uuid import UUID
 
 from app.config import settings
 from app.context.assembler import ContextAssembler
+from app.context.live_fs import (
+    is_live_available,
+    live_grep_files,
+    live_list_files,
+    live_read_file,
+)
 from app.context.pin_parser import extract_pins
 from app.context.prompt_block import format_context_block
 from app.core.exceptions import AnchorAmbiguousError, NotFoundError, ValidationError
@@ -21,12 +27,46 @@ from app.infrastructure.llm_gateway import get_llm_gateway
 from app.intelligence.file_listing import listing_summary
 from app.intelligence.file_reader import read_evidence_symbols, read_summary
 from app.intelligence.generation_quality import looks_truncated
+from app.intelligence.grep_search import grep_summary
 from app.intelligence.query_parser import parse_query_constraints
+from app.intelligence.task_kind import (
+    CHANGE_EXISTING,
+    DEBUG,
+    EXPLAIN,
+    IMPLEMENT_NEW,
+    classify_task_kind,
+    content_span_count,
+    looks_like_stack_setup,
+    prefer_scaffold_for_kind,
+    refine_task_kind,
+    should_skip_drill,
+    should_skip_verification,
+)
+from app.observability.usage_context import (
+    OP_CHAT_CANVAS,
+    OP_CHAT_TITLE,
+    set_usage_context,
+    usage_scope,
+)
 from app.repositories.chat_repository import (
     ChatConversationRepository,
     ChatMessageRepository,
 )
 from app.repositories.project_repository import ProjectRepository
+from app.services.agent_rpc_client import (
+    AgentOfflineError,
+    AgentRpcError,
+    AgentRpcTimeoutError,
+)
+from app.services.chat_grounding import (
+    attach_ledger,
+    compact_ledger_message,
+    make_grep_cache_key,
+    make_listing_cache_key,
+    make_read_cache_key,
+    pinned_work_key_from_conversation,
+    run_prepack,
+)
 from app.services.work_formatter import format_work_search_results, format_work_snapshot
 
 logger = get_logger(__name__)
@@ -61,29 +101,55 @@ def _parse_symbol_lines(lines: Any) -> tuple[int, int]:
     except ValueError:
         return 1, 1
 
-_FORCE_ANSWER_PROMPT = (
+_FORCE_ANSWER_GROUNDED_PROMPT = (
     "Write your reply to the user's latest message now. "
-    "Rules: (1) Do not call tools — you have already finished investigating. "
+    "Rules: (1) Do not call tools. "
     "(2) Never output tool_call / function XML or JSON. "
-    "(3) Cite only files present in the tool evidence above. If no tools were called (small "
-    "talk, general knowledge, a question about your own capabilities), just reply normally "
-    "and cite nothing. "
+    "(3) Cite only files present in the tool evidence above, using `path:start-end` and a "
+    "short verbatim quote from the retrieved span. "
     "(4) If code evidence is missing, weak, or only demos, say that clearly — "
     "do not invent implementations or file associations. "
     "(5) Respect any user exclusions (e.g. do not use demos). "
     "(6) Every definitive behavioral claim (what code does, does not do, blocks, races, "
-    "buffers, guarantees) must be traceable to code you actually saw in the tool evidence "
-    "above — not to how similar frameworks typically behave. A vague evidence disclaimer "
+    "buffers, guarantees) must be traceable to read_file content or search spans you actually "
+    "saw — not to how similar frameworks typically behave. A vague evidence disclaimer "
     "earlier in your answer does not license a confident claim later in it: if you did not "
     "see the specific implementing code for a claim, mark that claim itself as inferred or "
     "unverified at the point you make it, rather than stating it as fact. "
+    "Do not say a contract, key, or refresh path is missing or 'likely' unless you searched "
+    "or read it; if a relative import of a file you read was not opened, say that hop is unread. "
     "(7) Complete the full answer — do not stop mid-sentence or mid-list. "
-    "For pipeline questions, cover the end-to-end path with citations. "
     "(8) If the request was genuinely ambiguous and you decided to ask the user a clarifying "
     "question instead of answering, ask it — do not guess just to fill the turn. "
     "(9) Where it helps, close with one or two specific follow-ups you could investigate next, "
     "grounded in what you actually saw."
 )
+
+_FORCE_ANSWER_ABSTAIN_PROMPT = (
+    "Write your reply now. Indexed retrieval did not return implementing file contents "
+    "for this question. Do NOT invent pipelines, file paths, APIs, or code behavior. "
+    "Say that Prism could not ground an answer in retrieved code and what the user can "
+    "retry (a path, symbol, or ticket key). Do not claim investigation is finished."
+)
+
+_FORCE_ANSWER_IMPLEMENT_NEW_PROMPT = (
+    "Write a scaffold answer for adding something that may not exist in this repo yet. "
+    "Rules: (1) Do not call tools. (2) Never output tool_call XML/JSON. "
+    "(3) Label analog code as analog — do not claim the requested feature already exists. "
+    "(4) Proposed new files must sit next to a listed analog directory from the evidence. "
+    "(5) Unknown product decisions → questions, not invented APIs. "
+    "(6) Cite analog, registration seam, and manifest spans from the tool evidence as "
+    "`path:start-end` with a short verbatim quote. Listings and outlines are not citable."
+)
+
+_FORCE_ANSWER_IMPLEMENT_NEW_EMPTY_PROMPT = (
+    "Search failed or returned no usable analog/seam evidence. Write only a short Task "
+    "restating the request and Open Questions. Do not invent existing APIs, modules, or "
+    "file paths. Do not claim investigation finished."
+)
+
+# Default used by generate_final_answer when the caller does not pick a contract.
+_FORCE_ANSWER_PROMPT = _FORCE_ANSWER_GROUNDED_PROMPT
 
 _CONTINUE_ANSWER_PROMPT = (
     "Continue from the last complete sentence. Do not restart. "
@@ -91,27 +157,46 @@ _CONTINUE_ANSWER_PROMPT = (
 )
 
 _CANVAS_INVESTIGATE_PROMPT = (
-    "Before composing the prompt, investigate like an engineer reading an unfamiliar repo: "
-    "call list_files to orient, search_codebase to retrieve the relevant code, architecture, "
-    "or conventions, and read_file when a snippet is too thin to be sure. Keep investigating "
-    "across multiple rounds — vary your queries, follow threads a result surfaces — until you "
-    "can ground every Context and Files Likely Touched claim in real evidence. Only once you "
-    "have that evidence should you stop calling tools and write the final prompt.\n\n"
+    "A first evidence pack is already in this thread. "
+    "Continue calling tools until you can cite the specific functions or classes "
+    "that implement the requested behavior in their actual code bodies — not just "
+    "their imports, re-exports, or route registrations. A file that only imports "
+    "or routes to the implementation is not sufficient evidence. "
+    "Only stop calling tools and write the composed prompt when you have "
+    "retrieved at least one code body (function, class, or method definition) "
+    "that directly performs the described behavior.\n\n"
     "If the request describes a bug: finding code that looks related is not the same as "
     "proving it causes the symptom. Before concluding, try to actually trace the mechanism — "
     "does this code run on the path that produces the symptom, and does its actual behavior "
     "(not just its presence near other relevant-looking code) explain it? If two rounds of "
     "investigation still leave that link unproven, stop trying to force a confident cause and "
     "plan to surface it as an open question instead.\n\n"
-    "If the request could plausibly be satisfied by something already available rather than "
-    "new code: read_file the project's dependency manifest (package.json, requirements.txt, "
-    "go.mod, Cargo.toml, or equivalent) to check what's already installed before assuming "
-    "custom code is needed."
+    "Library or prebuilt-option claims require a retrieved manifest span."
+)
+
+_CANVAS_REPAIR_PROMPT = (
+    "The composed prompt failed verification:\n{violations}\n"
+    "Rewrite the full prompt and fix every violation. Do not claim the feature already "
+    "exists. Do not invent paths. Output only the prompt."
+)
+
+_CANVAS_IMPLEMENT_NEW_ADDENDUM = (
+    "NEW-FEATURE CONTRACT (this request is additive; the feature may be absent):\n"
+    "- Omit ## Root Cause entirely.\n"
+    "- ## Context = labeled analog / convention / manifest from retrieved evidence, not a "
+    "claim that the feature already exists.\n"
+    "- ## Files Likely Touched: split into Existing to extend vs New to create (proposed; "
+    "parent listed or analog dir).\n"
+    "- ## Prebuilt Options Considered only if a dependency manifest was actually read.\n"
+    "- Do not claim the feature is currently implemented."
 )
 
 _CANVAS_WRITE_NOW_PROMPT = (
     "Write the final composed prompt now, following the structure and output contract "
-    "given earlier. Output only the prompt itself — no preamble, no tool calls."
+    "given earlier. Output only the prompt itself — no preamble, no tool calls. "
+    "Do not say a contract, key, or refresh path is missing or 'likely' unless you "
+    "searched or read it; if a relative import of a file you read was not opened, "
+    "say that hop is unread."
 )
 
 _MAX_STALLED_ROUNDS = 3
@@ -152,17 +237,20 @@ _TOOL_SYSTEM_PROMPT = (
     "shell, you cannot edit files, and you cannot browse the internet — everything you know "
     "about this project comes from the tools below.\n\n"
     "**Your tools**\n"
-    "- **search_codebase**: Semantic + keyword search over the indexed code. Returns code spans "
-    "with file paths and line ranges. This is the only tool that returns citable code.\n"
+    "- **search_codebase**: Semantic + keyword search over the indexed code. Returns ranked "
+    "snippets with file paths and line ranges (citable but often thin).\n"
     "- **list_files**: Lists indexed folders/files, or globs for files by name. Returns paths "
-    "only, no code. Use it to find files search ranks poorly — entrypoints, manifests, config, "
-    "routing — and to check whether a file exists before saying it doesn't.\n"
-    "- **read_file**: Reads one indexed file directly by path. With no line range it returns "
-    "a small file whole, or a structure outline (symbol names, kinds, line ranges) for a large "
-    "one; pass `symbol` or `start_line`/`end_line` to drill into the outline. Use it to follow "
-    "an import, read a config end to end, or see what a function really does when a ranked "
-    "snippet is not enough. It never dumps a thousand lines at you, and what it returns is "
-    "citable.\n"
+    "only, no code — not citable. Use it to find files search ranks poorly — entrypoints, "
+    "manifests, config, routing — and to check whether a file exists before saying it doesn't.\n"
+    "- **read_file**: Reads one indexed file directly by path. Content with real line numbers "
+    "is citable. A structure outline (symbol names and ranges, no code) is NOT citable — pass "
+    "`symbol` or `start_line`/`end_line` to get content. Use it to follow an import, read a "
+    "config end to end, or see what a function really does when a ranked snippet is not enough.\n"
+    "- **grep_files**: Regex/exact search over file contents, like grep. Returns every matching "
+    "file:line, not a ranked top-K — use it when you already know the identifier or string "
+    "(a function name, a variable, an error message, a symbol you saw elsewhere) and need every "
+    "place it appears: all call sites, all definitions, all references. Not citable — it shows a "
+    "bare line with no verified context, so read_file the hits that matter before citing them.\n"
     "- **get_work_item**: Fetch a specific Jira ticket or Notion page by key (e.g. KAN-115) or "
     "URL. Returns requirements, description, status, and linked code files.\n"
     "- **search_work**: Search Jira tickets and Notion pages by natural language, for "
@@ -202,6 +290,10 @@ _TOOL_SYSTEM_PROMPT = (
     "- User names a specific file, or you need the whole of one → read_file. Prefer it over "
     "repeated searches against the same file: one read of the right range beats three "
     "searches that each return a different fragment.\n"
+    "- You need EVERY occurrence of a known function/method/variable/class name, or an exact "
+    "string, across the project (all callers, all definitions, all references) → grep_files. "
+    "search_codebase ranks and truncates; grep_files does not miss or drop a hit. Prefer "
+    "search_codebase when you're describing behavior you don't have a name for yet.\n"
     "- User asks to enumerate actual routes/endpoints/URLs (not just files) → a folder listing "
     "gives you filenames, not the URL paths the app actually serves. Frameworks routinely nest, "
     "rewrite, or wrap routes (React Router/Next.js/Express/FastAPI routers), so a file per route "
@@ -209,11 +301,11 @@ _TOOL_SYSTEM_PROMPT = (
     "these files up — App.tsx, main.py, routes/index.ts, urls.py — and read the actual path "
     "strings there before answering.\n\n"
     "**When to skip tools entirely**\n"
-    "Answer directly, with no tool call, for greetings and small talk, general programming "
-    "knowledge that is not about this repo, reformatting or translating text already in the "
-    "conversation, and questions about what you yourself can do. For anything that asserts "
-    "something about THIS project, you must retrieve first — codebases diverge from textbook "
-    "behavior in ways only the index reveals.\n\n"
+    "Answer directly, with no tool call, only for greetings and small talk, reformatting or "
+    "translating text already in the conversation, and questions about what you yourself can "
+    "do. Do not skip tools for questions about THIS project's code, files, tickets, or "
+    "behavior — even if they resemble general programming questions. Codebases diverge from "
+    "textbook behavior in ways only the index reveals.\n\n"
     "**Asking the user**\n"
     "You may ask a clarifying question instead of answering when the request is genuinely "
     "ambiguous in a way that changes what you would go look for — two different subsystems "
@@ -233,10 +325,11 @@ _TOOL_SYSTEM_PROMPT = (
     "**What counts as citable**\n"
     "Two things are citable: search_codebase results, and read_file content. read_file "
     "returns exact lines with their real numbers, so cite it exactly like a search hit — "
-    "`path:start-end` plus a verbatim quote. Two things are NOT citable: list_files, which "
-    "only proves a path exists, and a read_file outline, which lists symbol names and line "
-    "ranges but shows you no code. To cite something you saw in an outline, read that symbol "
-    "or line range first.\n\n"
+    "`path:start-end` plus a verbatim quote. NOT citable: list_files, which only proves a path "
+    "exists; a read_file outline, which lists symbol names and line ranges but shows you no "
+    "code; and grep_files, which shows a bare matching line with no verified surrounding "
+    "context. To cite something you found via list_files/grep_files or saw in an outline, "
+    "read_file that path (or symbol/line range) first.\n\n"
     "**Citation contract**\n"
     "Every factual claim about this repo MUST cite evidence as `path:start-end` (for example "
     "`services/rtmp/rtmp.go:62-87`) and include a short verbatim quote from the retrieved span. "
@@ -283,16 +376,19 @@ _TARGET_AGENT_NOTES: dict[str, str] = {
 }
 
 
-def _build_canvas_system_prompt(target_agent: str | None) -> str:
+def _build_canvas_system_prompt(target_agent: str | None, *, task_kind: str | None = None) -> str:
     key = (target_agent or "generic").strip().lower()
     if key not in _TARGET_AGENT_LABELS:
         key = "generic"
     agent_label = _TARGET_AGENT_LABELS[key]
     agent_note = _TARGET_AGENT_NOTES[key]
+    extra = ""
+    if task_kind == IMPLEMENT_NEW:
+        extra = f"\n\n{_CANVAS_IMPLEMENT_NEW_ADDENDUM}"
     return (
         f"You are Prism's prompt composer. Rewrite the user's draft into a clear, complete, "
         f"evidence-grounded prompt for {agent_label} to execute.\n\n"
-        f"{agent_note}\n\n"
+        f"{agent_note}{extra}\n\n"
         "OUTPUT CONTRACT (strict):\n"
         "1. Output ONLY the final composed prompt — no preamble, no meta-commentary, no tool dumps.\n"
         "2. NEVER paste raw tool call JSON, function arguments, XML tool tags, or search result blobs.\n"
@@ -693,6 +789,48 @@ _READ_FILE_TOOL = {
     },
 }
 
+_GREP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "grep_files",
+        "description": (
+            "Search file contents for a regex, like grep. Use it to find every occurrence of "
+            "a function, method, variable, or exact string across the project — "
+            "definitions, call sites, imports — things search_codebase's ranked/semantic "
+            "results can miss or truncate to a top few. Returns file:line leads with the "
+            "matching line's text, NOT full context, and is NOT citable on its own — "
+            "read_file the interesting hits before citing them. Prefer this over search_codebase "
+            "when you already know the exact identifier or string you're chasing; prefer "
+            "search_codebase when you're describing behavior instead of naming a symbol."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": (
+                        "Regular expression to search for, e.g. 'func handleLogin' or "
+                        "'\\bUserRepository\\b'. Plain text also works as a literal substring "
+                        "match. Matched per line, not across lines."
+                    ),
+                },
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Optional directory to scope the search to, relative to the repo root "
+                        "(e.g. 'backend/app/services'). Omit to search the whole project."
+                    ),
+                },
+                "case_sensitive": {
+                    "type": "boolean",
+                    "description": "Defaults to true. Set false for a case-insensitive search.",
+                },
+            },
+            "required": ["pattern"],
+        },
+    },
+}
+
 _GET_WORK_TOOL = {
     "type": "function",
     "function": {
@@ -886,6 +1024,10 @@ def _build_project_preamble(
     if root_text:
         lines.append(f"Files at the repo root: {root_text}.")
     lines.append(
+        "This map is orientation only — not citable evidence. Cite search_codebase snippets "
+        "and read_file content, never this preamble."
+    )
+    lines.append(
         "Work tracker connected \u2014 get_work_item/search_work/inspect_context are live."
         if work_tools_available
         else "No Jira/Notion connected \u2014 do not call get_work_item, search_work, or "
@@ -996,6 +1138,7 @@ class _TitleEmitter:
 def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     if not base:
         return new
+    original_query = base.get("query")
     merged = dict(new)
     symbols = list(base.get("symbols") or [])
     seen = {(s.get("qualified_name"), s.get("file_path")) for s in symbols}
@@ -1008,7 +1151,172 @@ def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[
     merged["warnings"] = list(
         dict.fromkeys((base.get("warnings") or []) + (new.get("warnings") or []))
     )
+    for key in ("auto_read_paths", "seam_paths", "manifest_paths", "import_follow_paths"):
+        merged[key] = list(dict.fromkeys((base.get(key) or []) + (new.get(key) or [])))
+    if base.get("hop_pending") and not merged.get("hop_pending"):
+        merged["hop_pending"] = list(base.get("hop_pending") or [])
+    if new.get("hop_pending"):
+        merged["hop_pending"] = list(
+            dict.fromkeys((base.get("hop_pending") or []) + list(new.get("hop_pending") or []))
+        )
+    if base.get("task_kind") and not merged.get("task_kind"):
+        merged["task_kind"] = base["task_kind"]
+    if base.get("evidence_ledger") and not merged.get("evidence_ledger"):
+        merged["evidence_ledger"] = base["evidence_ledger"]
+    if base.get("mode") and not merged.get("mode"):
+        merged["mode"] = base["mode"]
+    # Drill rounds produce a fresh context dict that lacks mandatory_open_questions;
+    # preserve the field from the first grounding pass so the canvas write prompt
+    # always sees the CONTRACT GAPS block even after iterative retrieval rounds.
+    if base.get("mandatory_open_questions") and not merged.get("mandatory_open_questions"):
+        merged["mandatory_open_questions"] = base["mandatory_open_questions"]
+    # Drill searches must not replace the user's original question used for grounding.
+    if original_query:
+        merged["query"] = original_query
     return merged
+
+
+def _pick_force_prompt(
+    task_kind: str,
+    *,
+    content_spans: int,
+    assemble_failed: bool,
+) -> str:
+    if assemble_failed and task_kind == IMPLEMENT_NEW:
+        return _FORCE_ANSWER_IMPLEMENT_NEW_EMPTY_PROMPT
+    if assemble_failed or (
+        task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING} and content_spans < 1
+    ):
+        return _FORCE_ANSWER_ABSTAIN_PROMPT
+    if task_kind == IMPLEMENT_NEW:
+        return _FORCE_ANSWER_IMPLEMENT_NEW_PROMPT
+    return _FORCE_ANSWER_GROUNDED_PROMPT
+
+
+def _content_evidence_rows(context_data: dict[str, Any]) -> list[dict[str, Any]]:
+    from app.intelligence.evidence_span import normalize_hit
+
+    rows: list[dict[str, Any]] = []
+    for sym in context_data.get("symbols") or []:
+        channels = sym.get("match_channels") or []
+        if "read_file" not in channels and sym.get("kind") != "file_read":
+            continue
+        start_line, end_line = _parse_symbol_lines(sym.get("lines"))
+        rows.append(
+            normalize_hit(
+                {
+                    "file_path": sym.get("file_path"),
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "text": (
+                        sym.get("code")
+                        or sym.get("chunk_text")
+                        or sym.get("body_snippet")
+                        or sym.get("text")
+                        or ""
+                    ),
+                    "chunk_text": sym.get("chunk_text") or sym.get("code") or "",
+                    "preview": sym.get("summary") or "",
+                    "authorized": True,
+                }
+            )
+        )
+    return rows
+
+
+def _all_evidence_rows(context_data: dict[str, Any]) -> list[dict[str, Any]]:
+    from app.intelligence.evidence_span import normalize_hit
+
+    rows: list[dict[str, Any]] = []
+    for sym in context_data.get("symbols") or []:
+        start_line, end_line = _parse_symbol_lines(sym.get("lines"))
+        rows.append(
+            normalize_hit(
+                {
+                    "file_path": sym.get("file_path"),
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "text": (
+                        sym.get("code")
+                        or sym.get("chunk_text")
+                        or sym.get("body_snippet")
+                        or sym.get("text")
+                        or ""
+                    ),
+                    "chunk_text": sym.get("chunk_text") or sym.get("code") or "",
+                    "preview": sym.get("summary") or "",
+                    "authorized": True,
+                }
+            )
+        )
+    return rows
+
+
+def _repair_prompt_for(report: Any) -> str:
+    id_to_text = {c.claim_id: c.text for c in (getattr(report, "claims", None) or [])}
+    lines = []
+    for cid in (getattr(report, "unsupported_claims", None) or [])[:8]:
+        text = (id_to_text.get(cid) or "").strip().replace("\n", " ")[:400]
+        lines.append(f"- {cid}: {text}" if text else f"- {cid}")
+    blob = "\n".join(lines) if lines else ", ".join(
+        getattr(report, "unsupported_claims", None) or []
+    )
+    return (
+        "Repair pass: keep only claims supported by the evidence below. "
+        "Drop unsupported claims. Cite as path:start-end with a verbatim quote.\n"
+        f"Unsupported claims:\n{blob}\n"
+        "Rewrite the answer."
+    )
+
+
+def _post_prepack_max_rounds(did_prepack: bool) -> int:
+    if not did_prepack:
+        return _MAX_TOOL_ROUNDS
+    return int(getattr(settings, "chat_post_prepack_max_tool_rounds", 8) or 8)
+
+
+def _should_emit_checkpoint(*, did_prepack: bool, tool_rounds: int, prepack_base: int) -> bool:
+    if not did_prepack:
+        return True
+    drill_rounds = tool_rounds - prepack_base
+    return drill_rounds >= 2
+
+
+def _missing_obligations(context_data: dict[str, Any] | None) -> bool:
+    ans = (context_data or {}).get("answerability") or {}
+    return bool(ans.get("uncovered_obligations") or ans.get("missing_entities"))
+
+
+def _force_tool_use(
+    context_data: dict[str, Any] | None, *, continuation: bool = False
+) -> bool:
+    """Require a tool call when distinctive tokens are still ungrounded.
+
+    Continuation rounds use the same predicate so the loop can stop once
+    bodies contain the query tokens, instead of always ``auto`` (early stop)
+    or always ``required`` (stranded at max rounds).
+    """
+    from app.intelligence.subject_grounding import subject_grounded
+
+    data = context_data or {}
+    if _missing_obligations(data):
+        return True
+    if data.get("hop_pending"):
+        return True
+    query = str(data.get("query") or "")
+    symbols = list(data.get("symbols") or [])
+    if query and not subject_grounded(query, symbols):
+        return True
+    if not continuation and str(data.get("mode") or "") == "scaffold":
+        return True
+    return False
+
+
+def _extract_canvas_task(text: str, fallback: str) -> str:
+    match = re.search(r"(?im)^##\s+Task\s*\n+(.+?)(?=\n##\s|\Z)", text or "", re.S)
+    if match:
+        return " ".join(match.group(1).split())[:400]
+    return (fallback or "").strip()[:400]
 
 
 class ChatService:
@@ -1032,9 +1340,7 @@ class ChatService:
     ) -> ChatConversation:
         if mode not in ("chat", "enhance"):
             raise ValidationError("mode must be 'chat' or 'enhance'")
-        project = await self._projects.get_by_id_for_user(project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(project_id))
+        await self._require_project(user_id, project_id)
         return await self._conversations.add(
             ChatConversation(user_id=user_id, project_id=project_id, mode=mode)
         )
@@ -1069,6 +1375,27 @@ class ChatService:
             raise NotFoundError("ChatConversation", str(conversation_id))
         return conversation
 
+    async def _require_project(self, user_id: UUID, project_id: UUID):
+        from app.core.access import require_project_access
+
+        project = await self._projects.get_by_id(project_id)
+        if project is None:
+            raise NotFoundError("Project", str(project_id))
+        await require_project_access(user_id, project, self._projects.session)
+        return project
+
+    async def _active_overlay_id(self, user_id: UUID, parent_project_id: UUID):
+        if self._db is None:
+            return None
+        from app.repositories.project_overlays_repository import ProjectOverlaysRepository
+
+        ov = await ProjectOverlaysRepository(self._db).get_for_user(
+            user_id, parent_project_id
+        )
+        if ov is not None and ov.status not in ("idle", "failed"):
+            return ov.overlay_project_id
+        return None
+
     async def _persist_assistant_turn(
         self, conversation: ChatConversation, text: str, context_data: dict[str, Any]
     ) -> None:
@@ -1082,12 +1409,606 @@ class ChatService:
         )
         await self._conversations.touch(conversation)
 
+    async def _emit_work_tool(
+        self,
+        *,
+        call_name: str,
+        args: dict[str, Any],
+        call_id: str,
+        project: Any,
+        user_id: UUID,
+        context_data: dict[str, Any],
+        result_box: dict[str, str],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared Jira/Notion tool execution for chat and canvas loops."""
+        tool_result = ""
+        if call_name == "get_work_item":
+            work_key = (args.get("work_key") or "").strip()
+            live = args.get("live", False)
+            yield {
+                "type": "tool-input-available",
+                "toolCallId": call_id,
+                "toolName": "get_work_item",
+                "input": {"work_key": work_key, "live": live},
+                "dynamic": True,
+            }
+            if not work_key:
+                tool_result = "Error: work_key is required."
+                yield {
+                    "type": "tool-output-error",
+                    "toolCallId": call_id,
+                    "errorText": tool_result,
+                    "dynamic": True,
+                }
+            else:
+                yield _status("fetching work item" + (" (live)" if live else ""))
+                try:
+                    recall = self._assembler._work_recall_factory(self._db)
+                    snapshot = await recall.build_snapshot(
+                        project.id,
+                        user_id=str(user_id),
+                        work_key=work_key,
+                        live=live,
+                    )
+                    tool_result = format_work_snapshot(snapshot, mode="compact")
+                    context_data.setdefault("work_items", []).append(
+                        {
+                            "work_key": snapshot.get("work_key"),
+                            "title": snapshot.get("title"),
+                            "status": snapshot.get("status"),
+                            "url": snapshot.get("url"),
+                            "provider": snapshot.get("provider"),
+                        }
+                    )
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": call_id,
+                        "output": {
+                            "work_key": snapshot.get("work_key"),
+                            "title": snapshot.get("title"),
+                            "status": snapshot.get("status"),
+                        },
+                        "dynamic": True,
+                    }
+                except AnchorAmbiguousError as exc:
+                    candidates_text = "\n".join(
+                        f"- {c['work_key']}: {c['title']}" for c in exc.candidates
+                    )
+                    tool_result = f"{exc.message}\n\nDid you mean:\n{candidates_text}"
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": call_id,
+                        "output": {"ambiguous": True, "candidates": exc.candidates},
+                        "dynamic": True,
+                    }
+                except NotFoundError as exc:
+                    tool_result = f"Work item '{work_key}' not found. {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+                except Exception as exc:
+                    logger.warning("chat.get_work_item_failed", error=str(exc))
+                    tool_result = f"Failed to fetch work item: {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+        elif call_name == "search_work":
+            search_query = (args.get("query") or "").strip()
+            limit = args.get("limit", 5)
+            yield {
+                "type": "tool-input-available",
+                "toolCallId": call_id,
+                "toolName": "search_work",
+                "input": {"query": search_query, "limit": limit},
+                "dynamic": True,
+            }
+            if not search_query:
+                tool_result = "Error: query is required."
+                yield {
+                    "type": "tool-output-error",
+                    "toolCallId": call_id,
+                    "errorText": tool_result,
+                    "dynamic": True,
+                }
+            else:
+                yield _status("searching work items")
+                try:
+                    from app.work.recall.anchor import AnchorResolver
+
+                    resolver = AnchorResolver(self._db)
+                    entity, score, candidates = await resolver._resolve_from_message(
+                        project.id,
+                        search_query,
+                        viewer_jira_account_id=None,
+                        return_candidates=True,
+                    )
+                    results = []
+                    for ent, sc in (candidates or [])[:limit]:
+                        meta = ent.metadata_json or {}
+                        results.append(
+                            {
+                                "work_key": meta.get("issue_key") or ent.external_id,
+                                "title": ent.title,
+                                "status": ent.status,
+                                "score": sc,
+                            }
+                        )
+                    if not results and entity is not None:
+                        meta = entity.metadata_json or {}
+                        results.append(
+                            {
+                                "work_key": meta.get("issue_key") or entity.external_id,
+                                "title": entity.title,
+                                "status": entity.status,
+                                "score": score,
+                            }
+                        )
+                    tool_result = format_work_search_results(results)
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": call_id,
+                        "output": {
+                            "query": search_query,
+                            "result_count": len(results),
+                            "top_result": results[0] if results else None,
+                        },
+                        "dynamic": True,
+                    }
+                except Exception as exc:
+                    logger.warning("chat.search_work_failed", error=str(exc))
+                    tool_result = f"Failed to search work items: {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+        else:
+            work_key = (args.get("work_key") or "").strip()
+            yield {
+                "type": "tool-input-available",
+                "toolCallId": call_id,
+                "toolName": "inspect_context",
+                "input": {"work_key": work_key},
+                "dynamic": True,
+            }
+            if not work_key:
+                tool_result = "Error: work_key is required."
+                yield {
+                    "type": "tool-output-error",
+                    "toolCallId": call_id,
+                    "errorText": tool_result,
+                    "dynamic": True,
+                }
+            else:
+                yield _status("inspecting context")
+                try:
+                    recall = self._assembler._work_recall_factory(self._db)
+                    snapshot = await recall.build_snapshot(
+                        project.id,
+                        user_id=str(user_id),
+                        work_key=work_key,
+                    )
+                    tool_result = format_work_snapshot(snapshot, mode="full")
+                    context_data.setdefault("work_items", []).append(
+                        {
+                            "work_key": snapshot.get("work_key"),
+                            "title": snapshot.get("title"),
+                            "status": snapshot.get("status"),
+                            "url": snapshot.get("url"),
+                            "provider": snapshot.get("provider"),
+                            "code_targets": snapshot.get("code_targets", []),
+                        }
+                    )
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": call_id,
+                        "output": {
+                            "work_key": snapshot.get("work_key"),
+                            "title": snapshot.get("title"),
+                            "requirements_count": len(snapshot.get("requirements", [])),
+                            "code_files_count": len(snapshot.get("code_targets", [])),
+                        },
+                        "dynamic": True,
+                    }
+                except NotFoundError as exc:
+                    tool_result = f"Work item '{work_key}' not found. {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+                except Exception as exc:
+                    logger.warning("chat.inspect_context_failed", error=str(exc))
+                    tool_result = f"Failed to inspect context: {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+        result_box["text"] = tool_result
+
+    async def _emit_list_files_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        call_name: str,
+        project: Any,
+        user_id: UUID,
+        overlay_pid: UUID | None,
+        seen_listings: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared list_files execution for chat and canvas loops.
+
+        Prefers a live directory listing from a connected desktop Agent when
+        one is paired; falls back to the index-based listing otherwise, or on
+        any live error. ``result_box["cache_hit"]`` tells the caller whether
+        to bump its round cache-hit counter.
+        """
+        tool_result = ""
+        list_path = (args.get("path") or "").strip() or None
+        list_pattern = (args.get("pattern") or "").strip() or None
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": call_name,
+            "input": {"path": list_path, "pattern": list_pattern},
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        listing_key = make_listing_cache_key(list_path, list_pattern)
+        cached = seen_listings.get(listing_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "list_files", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        else:
+            source = "index"
+            try:
+                if await is_live_available(project, user_id=user_id, session=self._projects.session):
+                    try:
+                        listing = await live_list_files(
+                            project,
+                            path=list_path,
+                            pattern=list_pattern,
+                            user_id=user_id,
+                            session=self._projects.session,
+                        )
+                        source = "agent"
+                    except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
+                        logger.info("chat.live_list_files_fallback", error=str(exc))
+                        listing = self._assembler.list_files(
+                            project.id,
+                            path=list_path,
+                            pattern=list_pattern,
+                            overlay_project_id=overlay_pid,
+                        )
+                else:
+                    listing = self._assembler.list_files(
+                        project.id,
+                        path=list_path,
+                        pattern=list_pattern,
+                        overlay_project_id=overlay_pid,
+                    )
+                tool_result = listing.render()
+                listing_output = {**listing_summary(listing), "source": source}
+                seen_listings[listing_key] = {
+                    "result": tool_result,
+                    "output": listing_output,
+                    "round": tool_rounds,
+                }
+                yield {
+                    "type": "tool-output-available",
+                    "toolCallId": call_id,
+                    "output": listing_output,
+                    "dynamic": True,
+                }
+                await asyncio.sleep(0)
+            except Exception as exc:
+                logger.warning(
+                    "chat.list_files_failed", error=str(exc), path=list_path, pattern=list_pattern
+                )
+                tool_result = (
+                    "Listing the file index failed. Do NOT invent file "
+                    "paths — use search_codebase, or say Prism could not "
+                    "read the index."
+                )
+                yield {
+                    "type": "tool-output-error",
+                    "toolCallId": call_id,
+                    "errorText": str(exc) or "Listing failed",
+                    "dynamic": True,
+                }
+                await asyncio.sleep(0)
+        result_box["text"] = tool_result
+
+    async def _emit_read_file_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        call_name: str,
+        project: Any,
+        user_id: UUID,
+        overlay_pid: UUID | None,
+        seen_reads: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        context_data: dict[str, Any],
+        reading_status: str,
+        emit_grounding_status: bool = False,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared read_file execution for chat and canvas loops.
+
+        Prefers a live read from a connected desktop Agent when one is
+        paired; falls back to the index-based read otherwise, or on any live
+        error. ``result_box["cache_hit"]`` tells the caller whether to bump
+        its round cache-hit counter.
+        """
+        tool_result = ""
+        read_path = (args.get("path") or "").strip()
+        read_symbol = (args.get("symbol") or "").strip() or None
+        read_start = _as_line_number(args.get("start_line"))
+        read_end = _as_line_number(args.get("end_line"))
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": call_name,
+            "input": {
+                "path": read_path,
+                "symbol": read_symbol,
+                "start_line": read_start,
+                "end_line": read_end,
+            },
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        if not read_path:
+            tool_result = "Error: path is required. Use list_files to find the path first."
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": tool_result,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        read_key = make_read_cache_key(read_path, read_symbol, read_start, read_end)
+        cached = seen_reads.get(read_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "read_file", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        yield _status(reading_status)
+        await asyncio.sleep(0)
+        source = "index"
+        try:
+            if await is_live_available(project, user_id=user_id, session=self._projects.session):
+                try:
+                    read_result = await live_read_file(
+                        project,
+                        path=read_path,
+                        symbol=read_symbol,
+                        start_line=read_start,
+                        end_line=read_end,
+                        user_id=user_id,
+                        session=self._projects.session,
+                    )
+                    source = "agent"
+                except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
+                    logger.info("chat.live_read_file_fallback", error=str(exc))
+                    read_result = self._assembler.read_file(
+                        project.id,
+                        path=read_path,
+                        symbol=read_symbol,
+                        start_line=read_start,
+                        end_line=read_end,
+                        overlay_project_id=overlay_pid,
+                    )
+            else:
+                read_result = self._assembler.read_file(
+                    project.id,
+                    path=read_path,
+                    symbol=read_symbol,
+                    start_line=read_start,
+                    end_line=read_end,
+                    overlay_project_id=overlay_pid,
+                )
+            tool_result = read_result.render()
+            cited = _absorb_read_evidence(
+                context_data, read_evidence_symbols(read_result), project.name
+            )
+            read_output = {**read_summary(read_result), "source": source, "cited_spans": cited}
+            seen_reads[read_key] = {
+                "result": tool_result,
+                "output": read_output,
+                "round": tool_rounds,
+            }
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": read_output,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            if cited and emit_grounding_status:
+                yield _status("grounding", sources=len(context_data.get("symbols") or []))
+                await asyncio.sleep(0)
+        except Exception as exc:
+            logger.warning("chat.read_file_failed", error=str(exc), path=read_path)
+            tool_result = (
+                "Reading that file failed. Do NOT invent its "
+                "contents — use search_codebase, or say Prism "
+                "could not read the file."
+            )
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": str(exc) or "Read failed",
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        result_box["text"] = tool_result
+
+    async def _emit_grep_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        call_name: str,
+        project: Any,
+        user_id: UUID,
+        overlay_pid: UUID | None,
+        seen_greps: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared grep_files execution for chat and canvas loops.
+
+        Prefers a live regex search over a connected desktop Agent's real disk
+        when one is paired; falls back to a regex scan over indexed chunk
+        content otherwise, or on any live error. ``result_box["cache_hit"]``
+        tells the caller whether to bump its round cache-hit counter.
+        """
+        tool_result = ""
+        grep_pattern = (args.get("pattern") or "").strip()
+        grep_path = (args.get("path") or "").strip() or None
+        case_sensitive = args.get("case_sensitive")
+        case_sensitive = True if case_sensitive is None else bool(case_sensitive)
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": call_name,
+            "input": {"pattern": grep_pattern, "path": grep_path, "case_sensitive": case_sensitive},
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        if not grep_pattern:
+            tool_result = "Error: pattern is required."
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": tool_result,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        grep_key = make_grep_cache_key(grep_pattern, grep_path, case_sensitive)
+        cached = seen_greps.get(grep_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "grep_files", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        source = "index"
+        try:
+            if await is_live_available(project, user_id=user_id, session=self._projects.session):
+                try:
+                    grep_result = await live_grep_files(
+                        project,
+                        pattern=grep_pattern,
+                        path=grep_path,
+                        case_sensitive=case_sensitive,
+                        user_id=user_id,
+                        session=self._projects.session,
+                    )
+                    source = "agent"
+                except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
+                    logger.info("chat.live_grep_fallback", error=str(exc))
+                    grep_result = self._assembler.grep_files(
+                        project.id,
+                        pattern=grep_pattern,
+                        path=grep_path,
+                        case_sensitive=case_sensitive,
+                        overlay_project_id=overlay_pid,
+                    )
+            else:
+                grep_result = self._assembler.grep_files(
+                    project.id,
+                    pattern=grep_pattern,
+                    path=grep_path,
+                    case_sensitive=case_sensitive,
+                    overlay_project_id=overlay_pid,
+                )
+            tool_result = grep_result.render()
+            grep_output = {**grep_summary(grep_result), "source": source}
+            seen_greps[grep_key] = {
+                "result": tool_result,
+                "output": grep_output,
+                "round": tool_rounds,
+            }
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": grep_output,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        except Exception as exc:
+            logger.warning(
+                "chat.grep_failed", error=str(exc), pattern=grep_pattern, path=grep_path
+            )
+            tool_result = (
+                "Searching file contents failed. Do NOT invent matches — use "
+                "search_codebase, or say Prism could not search the project."
+            )
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": str(exc) or "Grep failed",
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        result_box["text"] = tool_result
+
     async def _generate_title(self, text: str, *, fallback: str) -> str:
         gateway = get_llm_gateway()
         if not gateway.is_configured():
             return fallback
         try:
-            raw = await gateway.complete(_TITLE_PROMPT.format(text=text[:2000]))
+            with usage_scope(operation=OP_CHAT_TITLE):
+                raw = await gateway.complete(_TITLE_PROMPT.format(text=text[:2000]))
         except Exception as exc:
             logger.warning("chat.title_generation_failed", error=str(exc))
             return fallback
@@ -1098,9 +2019,16 @@ class ChatService:
         self, user_id: UUID, conversation_id: UUID, user_text: str
     ) -> AsyncIterator[dict[str, Any]]:
         conversation = await self._require_conversation(user_id, conversation_id)
-        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(conversation.project_id))
+        project = await self._require_project(user_id, conversation.project_id)
+        overlay_pid = await self._active_overlay_id(user_id, project.id)
+        # Not usage_scope(): this is an async generator, so a scope spanning a
+        # yield would reset inside the caller's context. The request task owns
+        # this context and discards it when the turn ends.
+        set_usage_context(
+            user_id=str(user_id),
+            project_id=str(project.id),
+            conversation_id=str(conversation_id),
+        )
 
         prior = await self._messages.list_for_conversation(conversation_id)
 
@@ -1116,7 +2044,7 @@ class ChatService:
                 user_text = cleaned_text or user_text
 
         # Add work tools if work recall factory is available
-        tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL]
+        tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL, _GREP_TOOL]
         work_tools_available = (
             self._assembler._work_recall_factory is not None and self._db is not None
         )
@@ -1124,7 +2052,9 @@ class ChatService:
             tools.extend([_GET_WORK_TOOL, _SEARCH_WORK_TOOL, _INSPECT_CONTEXT_TOOL])
         
         try:
-            overview = self._assembler.project_overview(project.id)
+            overview = self._assembler.project_overview(
+                project.id, overlay_project_id=overlay_pid
+            )
         except Exception as exc:
             logger.warning("chat.project_overview_failed", error=str(exc))
             overview = {"total_files": 0}
@@ -1136,9 +2066,9 @@ class ChatService:
             tools.append(_CANVAS_EDIT_TOOL)
             system_prompt = (
                 f"{_TOOL_SYSTEM_PROMPT}\n\n{project_preamble}\n\nThe user is reviewing this "
-                "generated prompt (the "
-                f"'canvas'):\n\n{conversation.canvas_content}\n\nThree kinds of messages, "
-                "handled differently:\n"
+                f"generated prompt (the 'canvas'):\n\n{conversation.canvas_content}\n\n"
+                "The canvas text is a draft, not retrieved evidence — do not cite it as code.\n\n"
+                "Three kinds of messages, handled differently:\n"
                 "1. MECHANICAL EDIT — translate, shorten, reformat, fix wording, reorder, or "
                 "any change using text you already have. No search needed: call "
                 "propose_canvas_edit directly, quoting the exact text to replace.\n"
@@ -1165,7 +2095,21 @@ class ChatService:
         chat_messages_payload: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for m in _select_history(prior):
             chat_messages_payload.append({"role": m.role, "content": m.content})
+        ledger = compact_ledger_message(prior)
+        if ledger:
+            chat_messages_payload.append(ledger)
         chat_messages_payload.append({"role": "user", "content": user_text})
+        mode = conversation.mode or "chat"
+        task_kind = classify_task_kind(
+            user_text, mode=mode, canvas_content=conversation.canvas_content
+        )
+        pin_key = pinned_work_key_from_conversation(conversation)
+        prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode=mode)
+        did_prepack = False
+        assemble_failed = False
+        skip_drill = False
+        content_spans = 0
+        prepack_base = 0
 
         await self._messages.add(
             ChatMessage(conversation_id=conversation_id, role="user", content=user_text)
@@ -1207,18 +2151,79 @@ class ChatService:
                 seen_search_queries: dict[str, dict[str, Any]] = {}
                 seen_listings: dict[str, dict[str, Any]] = {}
                 seen_reads: dict[str, dict[str, Any]] = {}
-                yield _status("thinking")
-                await asyncio.sleep(0)
-                decision = _coerce_tool_decision(
-                    await gateway.chat_with_tools(
-                        chat_messages_payload, tools=tools, tool_choice="auto"
-                    )
+                seen_greps: dict[str, dict[str, Any]] = {}
+                prepack_query = _merge_user_constraints_into_query(user_text, user_text)
+                grounding = await run_prepack(
+                    assembler=self._assembler,
+                    user_id=user_id,
+                    project_id=project.id,
+                    query=prepack_query,
+                    task_kind=task_kind,
+                    payload=chat_messages_payload,
+                    db_session=self._db,
+                    overlay_project_id=overlay_pid,
+                    prefer_scaffold=prefer_scaffold,
+                    pinned_work_key=pin_key,
+                    include_work=True,
+                    project_name=project.name,
+                    enhance_open_questions=(
+                        mode == "enhance"
+                        and bool(conversation.canvas_content)
+                        and "## Open Questions" in (conversation.canvas_content or "")
+                    ),
                 )
+                did_prepack = grounding.did_prepack
+                assemble_failed = grounding.assemble_failed
+                for event in grounding.events:
+                    yield event
+                    await asyncio.sleep(0)
+                seen_search_queries.update(grounding.seen_search_queries)
+                seen_reads.update(grounding.seen_reads)
+                seen_listings.update(grounding.seen_listings)
+                if grounding.context_data:
+                    context_data = _merge_retrieved_context(
+                        context_data, grounding.context_data
+                    )
+                task_kind = refine_task_kind(task_kind, context_data, mode=mode)
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode=mode)
+                context_data["task_kind"] = task_kind
+                context_data.setdefault("query", user_text)
+                content_spans = content_span_count(context_data.get("symbols"))
+                if grounding.assemble_failed:
+                    skip_drill = True
+                elif should_skip_drill(
+                    task_kind,
+                    content_spans=content_spans,
+                    query=context_data.get("query") or user_text,
+                    symbols=context_data.get("symbols") or [],
+                    missing_obligations=_missing_obligations(context_data),
+                    hop_pending=bool(context_data.get("hop_pending")),
+                ):
+                    skip_drill = True
+                else:
+                    skip_drill = False
+                if did_prepack:
+                    tool_rounds = 1
+                    prepack_base = 1
+                max_tool_rounds = tool_rounds + _post_prepack_max_rounds(did_prepack)
+                decision = None
+                if not skip_drill:
+                    yield _status("thinking")
+                    await asyncio.sleep(0)
+                    decision = _coerce_tool_decision(
+                        await gateway.chat_with_tools(
+                            chat_messages_payload,
+                            tools=tools,
+                            tool_choice=(
+                                "required" if _force_tool_use(context_data) else "auto"
+                            ),
+                        )
+                    )
 
                 while (
                     decision
                     and (decision.get("tool_calls") or [])
-                    and tool_rounds < _MAX_TOOL_ROUNDS
+                    and tool_rounds < max_tool_rounds
                 ):
                     tool_rounds += 1
                     round_calls = 0
@@ -1264,6 +2269,40 @@ class ChatService:
 
                             error = _validate_canvas_edits(conversation.canvas_content or "", edits)
                             if error is None:
+                                from app.intelligence.canvas_verifier import (
+                                    apply_canvas_edits,
+                                    listing_dirs_from_context,
+                                    strip_canvas,
+                                    verify_canvas,
+                                )
+
+                                preview = apply_canvas_edits(
+                                    conversation.canvas_content or "", edits
+                                )
+                                canvas_kind = context_data.get("task_kind") or task_kind
+                                canvas_report = verify_canvas(
+                                    text=preview,
+                                    task_kind=canvas_kind,
+                                    symbols=context_data.get("symbols") or [],
+                                    listing_dirs=listing_dirs_from_context(context_data),
+                                    seam_paths=list(context_data.get("seam_paths") or []),
+                                    query=user_text,
+                                )
+                                if not canvas_report.ok:
+                                    stripped = strip_canvas(
+                                        preview,
+                                        _extract_canvas_task(preview, user_text),
+                                        canvas_report.violations,
+                                    )
+                                    edits = [
+                                        {
+                                            "find": conversation.canvas_content or "",
+                                            "replace": stripped,
+                                            "label": "stripped_after_verify",
+                                        }
+                                    ]
+                                    context_data["canvas_stripped"] = True
+                                context_data["canvas_verification"] = canvas_report.to_dict()
                                 yield {"type": "finish-step"}
                                 await asyncio.sleep(0)
                                 pending_text = decision.get("content")
@@ -1587,7 +2626,13 @@ class ChatService:
                                         db_session=self._db,
                                         limit=_TOOL_SEARCH_LIMIT,
                                         self_correct=True,
-                                        about_project_setup=bool(about_project_setup),
+                                        about_project_setup=bool(about_project_setup)
+                                        or looks_like_stack_setup(search_query),
+                                        overlay_project_id=overlay_pid,
+                                        prefer_scaffold=prefer_scaffold,
+                                        pinned_work_key=pin_key,
+                                        include_memory=False,
+                                        auto_read=True,
                                     )
                                     round_context = assembled.to_retrieved_context()
                                     round_context["project_name"] = project.name
@@ -1658,172 +2703,52 @@ class ChatService:
                                         "dynamic": True,
                                     }
                                     await asyncio.sleep(0)
-                        elif call_name == "list_files":
-                            list_path = (args.get("path") or "").strip() or None
-                            list_pattern = (args.get("pattern") or "").strip() or None
-                            yield {
-                                "type": "tool-input-available",
-                                "toolCallId": call_id,
-                                "toolName": "list_files",
-                                "input": {"path": list_path, "pattern": list_pattern},
-                                "dynamic": True,
-                            }
-                            await asyncio.sleep(0)
-
-                            listing_key = f"{(list_path or '').lower()}|{(list_pattern or '').lower()}"
-                            cached = seen_listings.get(listing_key)
-                            if cached is not None:
+                        elif call_name in {"list_files", "read_file", "grep_files"}:
+                            result_box: dict[str, Any] = {"text": ""}
+                            if call_name == "list_files":
+                                emitter = self._emit_list_files_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_listings=seen_listings,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            elif call_name == "grep_files":
+                                emitter = self._emit_grep_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_greps=seen_greps,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            else:
+                                emitter = self._emit_read_file_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_reads=seen_reads,
+                                    tool_rounds=tool_rounds,
+                                    context_data=context_data,
+                                    reading_status="reading file",
+                                    result_box=result_box,
+                                )
+                            async for event in emitter:
+                                yield event
+                                await asyncio.sleep(0)
+                            if result_box.get("cache_hit"):
                                 round_cache_hits += 1
-                                tool_result = _cached_tool_result(
-                                    cached, "list_files", tool_rounds
-                                )
-                                yield {
-                                    "type": "tool-output-available",
-                                    "toolCallId": call_id,
-                                    "output": {**cached["output"], "cached": True},
-                                    "dynamic": True,
-                                }
-                                await asyncio.sleep(0)
-                            else:
-                                try:
-                                    listing = self._assembler.list_files(
-                                        project.id, path=list_path, pattern=list_pattern
-                                    )
-                                    tool_result = listing.render()
-                                    listing_output = listing_summary(listing)
-                                    seen_listings[listing_key] = {
-                                        "result": tool_result,
-                                        "output": listing_output,
-                                        "round": tool_rounds,
-                                    }
-                                    yield {
-                                        "type": "tool-output-available",
-                                        "toolCallId": call_id,
-                                        "output": listing_output,
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except Exception as exc:
-                                    logger.warning(
-                                        "chat.list_files_failed",
-                                        error=str(exc),
-                                        path=list_path,
-                                        pattern=list_pattern,
-                                    )
-                                    tool_result = (
-                                        "Listing the file index failed. Do NOT invent file "
-                                        "paths — use search_codebase, or say Prism could not "
-                                        "read the index."
-                                    )
-                                    yield {
-                                        "type": "tool-output-error",
-                                        "toolCallId": call_id,
-                                        "errorText": str(exc) or "Listing failed",
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                        elif call_name == "read_file":
-                            read_path = (args.get("path") or "").strip()
-                            read_symbol = (args.get("symbol") or "").strip() or None
-                            read_start = _as_line_number(args.get("start_line"))
-                            read_end = _as_line_number(args.get("end_line"))
-                            yield {
-                                "type": "tool-input-available",
-                                "toolCallId": call_id,
-                                "toolName": "read_file",
-                                "input": {
-                                    "path": read_path,
-                                    "symbol": read_symbol,
-                                    "start_line": read_start,
-                                    "end_line": read_end,
-                                },
-                                "dynamic": True,
-                            }
-                            await asyncio.sleep(0)
-
-                            if not read_path:
-                                tool_result = (
-                                    "Error: path is required. Use list_files to find the "
-                                    "path first."
-                                )
-                                yield {
-                                    "type": "tool-output-error",
-                                    "toolCallId": call_id,
-                                    "errorText": tool_result,
-                                    "dynamic": True,
-                                }
-                                await asyncio.sleep(0)
-                            else:
-                                read_key = "|".join(
-                                    [
-                                        read_path.lower(),
-                                        (read_symbol or "").lower(),
-                                        str(read_start or ""),
-                                        str(read_end or ""),
-                                    ]
-                                )
-                                cached = seen_reads.get(read_key)
-                                if cached is not None:
-                                    round_cache_hits += 1
-                                    tool_result = _cached_tool_result(
-                                        cached, "read_file", tool_rounds
-                                    )
-                                    yield {
-                                        "type": "tool-output-available",
-                                        "toolCallId": call_id,
-                                        "output": {**cached["output"], "cached": True},
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                else:
-                                    yield _status("reading file")
-                                    await asyncio.sleep(0)
-                                    try:
-                                        read_result = self._assembler.read_file(
-                                            project.id,
-                                            path=read_path,
-                                            symbol=read_symbol,
-                                            start_line=read_start,
-                                            end_line=read_end,
-                                        )
-                                        tool_result = read_result.render()
-                                        read_output = read_summary(read_result)
-                                        cited = _absorb_read_evidence(
-                                            context_data,
-                                            read_evidence_symbols(read_result),
-                                            project.name,
-                                        )
-                                        read_output["cited_spans"] = cited
-                                        seen_reads[read_key] = {
-                                            "result": tool_result,
-                                            "output": read_output,
-                                            "round": tool_rounds,
-                                        }
-                                        yield {
-                                            "type": "tool-output-available",
-                                            "toolCallId": call_id,
-                                            "output": read_output,
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
-                                    except Exception as exc:
-                                        logger.warning(
-                                            "chat.read_file_failed",
-                                            error=str(exc),
-                                            path=read_path,
-                                        )
-                                        tool_result = (
-                                            "Reading that file failed. Do NOT invent its "
-                                            "contents \u2014 use search_codebase, or say Prism "
-                                            "could not read the file."
-                                        )
-                                        yield {
-                                            "type": "tool-output-error",
-                                            "toolCallId": call_id,
-                                            "errorText": str(exc) or "Read failed",
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
+                            tool_result = result_box.get("text") or ""
                         else:
                             tool_result = (
                                 f"Unknown tool '{call_name}'. Answer with what you already have; "
@@ -1894,17 +2819,30 @@ class ChatService:
                         decision = None
                         break
 
-                    checkpoint_msg = {
-                        "role": "user",
-                        "content": _ROUND_CHECKPOINT_PROMPT.format(rounds=tool_rounds),
-                    }
-                    chat_messages_payload.append(checkpoint_msg)
+                    if _should_emit_checkpoint(
+                        did_prepack=did_prepack,
+                        tool_rounds=tool_rounds,
+                        prepack_base=prepack_base,
+                    ):
+                        checkpoint_msg = {
+                            "role": "user",
+                            "content": _ROUND_CHECKPOINT_PROMPT.format(rounds=tool_rounds),
+                        }
+                        chat_messages_payload.append(checkpoint_msg)
+                    else:
+                        checkpoint_msg = None
 
                     yield _status("thinking")
                     await asyncio.sleep(0)
                     decision = _coerce_tool_decision(
                         await gateway.chat_with_tools(
-                            chat_messages_payload, tools=tools, tool_choice="auto"
+                            chat_messages_payload,
+                            tools=tools,
+                            tool_choice=(
+                                "required"
+                                if _force_tool_use(context_data, continuation=True)
+                                else "auto"
+                            ),
                         )
                     )
 
@@ -1939,10 +2877,20 @@ class ChatService:
                             "content": tool_turn_content,
                         }
 
+                task_kind = refine_task_kind(task_kind, context_data, mode=mode)
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode=mode)
+                content_spans = content_span_count(context_data.get("symbols"))
+                context_data = attach_ledger(context_data, task_kind=task_kind)
+
                 answer, gen_meta = await generate_final_answer(
                     gateway,
                     chat_messages_payload,
                     tool_turn_content=tool_turn_content,
+                    force_prompt=_pick_force_prompt(
+                        task_kind,
+                        content_spans=content_spans,
+                        assemble_failed=assemble_failed,
+                    ),
                 )
                 if not answer:
                     answer = (
@@ -1952,7 +2900,7 @@ class ChatService:
                     )
 
                 try:
-                    if tool_rounds == 0 or not context_data.get("symbols"):
+                    if should_skip_verification(task_kind):
                         raise _SkipVerification
                     from app.intelligence.answer_verifier import verify_answer
                     from app.intelligence.obligation_planner import (
@@ -1960,31 +2908,27 @@ class ChatService:
                         plan_obligations,
                     )
 
-                    evidence_rows: list[dict[str, Any]] = []
-                    from app.intelligence.evidence_span import normalize_hit
-
-                    for sym in context_data.get("symbols") or []:
-                        start_line, end_line = _parse_symbol_lines(sym.get("lines"))
-                        evidence_rows.append(
-                            normalize_hit(
-                                {
-                                    "file_path": sym.get("file_path"),
-                                    "start_line": start_line,
-                                    "end_line": end_line,
-                                    "text": (
-                                        sym.get("code")
-                                        or sym.get("chunk_text")
-                                        or sym.get("body_snippet")
-                                        or sym.get("text")
-                                        or ""
-                                    ),
-                                    "chunk_text": sym.get("chunk_text") or sym.get("code") or "",
-                                    "preview": sym.get("summary") or "",
-                                    "project_id": str(conversation.project_id),
-                                    "authorized": True,
-                                }
-                            )
+                    content_rows = _content_evidence_rows(context_data)
+                    if task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING} and not content_rows:
+                        answer = (
+                            "Insufficient evidence in the indexed codebase to answer "
+                            "this question reliably. Prism is abstaining rather than "
+                            "inventing code facts."
                         )
+                        context_data["verification"] = {
+                            "ok": False,
+                            "abstain": True,
+                            "status": "insufficient_evidence",
+                            "unsupported_claims": [],
+                            "missing_obligations": [],
+                            "warnings": ["No read_file content spans in the evidence pack"],
+                        }
+                        context_data["task_kind"] = task_kind
+                        raise _SkipVerification
+                    evidence_rows = (
+                        content_rows if task_kind != IMPLEMENT_NEW else _all_evidence_rows(context_data)
+                    )
+                    require_quotes = task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING}
                     obl_plan = plan_obligations(user_text)
                     coverage = obligation_coverage(obl_plan, evidence_rows)
                     missing = [
@@ -1996,6 +2940,7 @@ class ChatService:
                         answer=answer,
                         evidence_rows=evidence_rows,
                         missing_obligations=missing,
+                        require_quotes=require_quotes,
                     )
                     # Verifier flagged incomplete generation — one more continue after the
                     # length/truncation continue (at most one incomplete pass).
@@ -2021,6 +2966,7 @@ class ChatService:
                                     answer=answer,
                                     evidence_rows=evidence_rows,
                                     missing_obligations=missing,
+                                    require_quotes=require_quotes,
                                 )
                         except Exception as cont_exc:
                             logger.warning(
@@ -2029,12 +2975,7 @@ class ChatService:
                     if report.unsupported_claims and not report.abstain and report.status != (
                         "incomplete_generation"
                     ):
-                        repair_prompt = (
-                            "Repair pass: keep only claims supported by the evidence below. "
-                            "Drop unsupported claims. Cite as path:start-end with a verbatim quote.\n"
-                            f"Unsupported: {', '.join(report.unsupported_claims[:8])}\n"
-                            "Rewrite the answer."
-                        )
+                        repair_prompt = _repair_prompt_for(report)
                         chat_messages_payload.append({"role": "user", "content": repair_prompt})
                         repaired_text, _repair_meta = await _stream_completion(
                             gateway, chat_messages_payload
@@ -2045,6 +2986,7 @@ class ChatService:
                                 answer=answer,
                                 evidence_rows=evidence_rows,
                                 missing_obligations=missing,
+                                require_quotes=require_quotes,
                             )
                     status = getattr(report, "status", None) or (
                         "insufficient_evidence" if report.abstain else "verified_complete"
@@ -2069,6 +3011,7 @@ class ChatService:
                         )
                         if not answer.lower().startswith("partial answer"):
                             answer = note + answer
+                    context_data["task_kind"] = task_kind
                     context_data["verification"] = {
                         **report.to_dict(),
                         "obligation_coverage": coverage,
@@ -2163,9 +3106,14 @@ class ChatService:
         conversation = await self._require_conversation(user_id, conversation_id)
         if conversation.mode != "enhance":
             raise ValidationError("Canvas generation is only available for 'enhance' conversations")
-        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(conversation.project_id))
+        project = await self._require_project(user_id, conversation.project_id)
+        overlay_pid = await self._active_overlay_id(user_id, project.id)
+        set_usage_context(
+            user_id=str(user_id),
+            project_id=str(project.id),
+            conversation_id=str(conversation_id),
+            operation=OP_CHAT_CANVAS,
+        )
 
         pins, cleaned_draft = extract_pins(draft_text)
         if pins:
@@ -2174,6 +3122,8 @@ class ChatService:
             }
             await self._conversations.touch(conversation)
             draft_text = cleaned_draft or draft_text
+
+        prior = await self._messages.list_for_conversation(conversation_id)
 
         await self._messages.add(
             ChatMessage(conversation_id=conversation_id, role="user", content=draft_text)
@@ -2209,23 +3159,38 @@ class ChatService:
             await asyncio.sleep(0)
         else:
             try:
-                tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL]
+                tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL, _GREP_TOOL]
+                work_tools_available = (
+                    self._assembler._work_recall_factory is not None and self._db is not None
+                )
+                if work_tools_available:
+                    tools.extend([_GET_WORK_TOOL, _SEARCH_WORK_TOOL, _INSPECT_CONTEXT_TOOL])
                 try:
-                    overview = self._assembler.project_overview(project.id)
+                    overview = self._assembler.project_overview(
+                project.id, overlay_project_id=overlay_pid
+            )
                 except Exception as exc:
                     logger.warning("chat.project_overview_failed", error=str(exc))
                     overview = {"total_files": 0}
                 project_preamble = _build_project_preamble(
-                    project.name, overview, work_tools_available=False
+                    project.name, overview, work_tools_available=work_tools_available
                 )
-                canvas_system_prompt = _build_canvas_system_prompt(target_agent)
+                task_kind = classify_task_kind(draft_text, mode="enhance")
+                pin_key = pinned_work_key_from_conversation(conversation)
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode="enhance")
+                canvas_system_prompt = _build_canvas_system_prompt(
+                    target_agent, task_kind=task_kind
+                )
                 system_prompt = (
                     f"{canvas_system_prompt}\n\n{project_preamble}\n\n{_CANVAS_INVESTIGATE_PROMPT}"
                 )
                 canvas_messages: list[dict[str, Any]] = [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": draft_text},
                 ]
+                ledger = compact_ledger_message(prior)
+                if ledger:
+                    canvas_messages.append(ledger)
+                canvas_messages.append({"role": "user", "content": draft_text})
 
                 tool_rounds = 0
                 stalled_rounds = 0
@@ -2233,19 +3198,91 @@ class ChatService:
                 seen_search_queries: dict[str, dict[str, Any]] = {}
                 seen_listings: dict[str, dict[str, Any]] = {}
                 seen_reads: dict[str, dict[str, Any]] = {}
-
-                yield _status("searching")
-                await asyncio.sleep(0)
-                decision = _coerce_tool_decision(
-                    await gateway.chat_with_tools(
-                        canvas_messages, tools=tools, tool_choice="auto", include_reasoning=True
-                    )
+                seen_greps: dict[str, dict[str, Any]] = {}
+                did_prepack = False
+                assemble_failed = False
+                skip_drill = False
+                prepack_base = 0
+                content_spans = 0
+                prepack_query = _merge_user_constraints_into_query(draft_text, draft_text)
+                grounding = await run_prepack(
+                    assembler=self._assembler,
+                    user_id=user_id,
+                    project_id=project.id,
+                    query=prepack_query,
+                    task_kind=task_kind,
+                    payload=canvas_messages,
+                    db_session=self._db,
+                    overlay_project_id=overlay_pid,
+                    prefer_scaffold=prefer_scaffold,
+                    pinned_work_key=pin_key,
+                    include_work=True,
+                    project_name=project.name,
+                    enhance_open_questions=bool(
+                        conversation.canvas_content
+                        and "## Open Questions" in (conversation.canvas_content or "")
+                    ),
                 )
+                did_prepack = grounding.did_prepack
+                assemble_failed = grounding.assemble_failed
+                for event in grounding.events:
+                    yield event
+                    await asyncio.sleep(0)
+                seen_search_queries.update(grounding.seen_search_queries)
+                seen_reads.update(grounding.seen_reads)
+                seen_listings.update(grounding.seen_listings)
+                if grounding.context_data:
+                    context_data = _merge_retrieved_context(
+                        context_data, grounding.context_data
+                    )
+                task_kind = refine_task_kind(task_kind, context_data, mode="enhance")
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode="enhance")
+                context_data["task_kind"] = task_kind
+                context_data.setdefault("query", draft_text)
+                content_spans = content_span_count(context_data.get("symbols"))
+                canvas_system_prompt = _build_canvas_system_prompt(
+                    target_agent, task_kind=task_kind
+                )
+                if canvas_messages and canvas_messages[0].get("role") == "system":
+                    canvas_messages[0]["content"] = (
+                        f"{canvas_system_prompt}\n\n{project_preamble}\n\n{_CANVAS_INVESTIGATE_PROMPT}"
+                    )
+                if grounding.assemble_failed:
+                    skip_drill = True
+                elif should_skip_drill(
+                    task_kind,
+                    content_spans=content_spans,
+                    query=context_data.get("query") or draft_text,
+                    symbols=context_data.get("symbols") or [],
+                    missing_obligations=_missing_obligations(context_data),
+                    hop_pending=bool(context_data.get("hop_pending")),
+                ):
+                    skip_drill = True
+                else:
+                    skip_drill = False
+                if did_prepack:
+                    tool_rounds = 1
+                    prepack_base = 1
+                max_tool_rounds = tool_rounds + _post_prepack_max_rounds(did_prepack)
+                decision = None
+                if not skip_drill:
+                    yield _status("searching")
+                    await asyncio.sleep(0)
+                    decision = _coerce_tool_decision(
+                        await gateway.chat_with_tools(
+                            canvas_messages,
+                            tools=tools,
+                            tool_choice=(
+                                "required" if _force_tool_use(context_data) else "auto"
+                            ),
+                            include_reasoning=True,
+                        )
+                    )
 
                 while (
                     decision
                     and (decision.get("tool_calls") or [])
-                    and tool_rounds < _MAX_TOOL_ROUNDS
+                    and tool_rounds < max_tool_rounds
                 ):
                     tool_rounds += 1
                     round_calls = 0
@@ -2283,7 +3320,21 @@ class ChatService:
                         }
                         await asyncio.sleep(0)
 
-                        if call_name == "search_codebase":
+                        if call_name in {"get_work_item", "search_work", "inspect_context"}:
+                            result_box: dict[str, str] = {"text": ""}
+                            async for event in self._emit_work_tool(
+                                call_name=call_name,
+                                args=args,
+                                call_id=call_id,
+                                project=project,
+                                user_id=user_id,
+                                context_data=context_data,
+                                result_box=result_box,
+                            ):
+                                yield event
+                                await asyncio.sleep(0)
+                            tool_result = result_box.get("text") or ""
+                        elif call_name == "search_codebase":
                             search_query = (args.get("query") or "").strip() or draft_text
                             search_query = _merge_user_constraints_into_query(
                                 draft_text, search_query
@@ -2324,7 +3375,13 @@ class ChatService:
                                         db_session=self._db,
                                         limit=_TOOL_SEARCH_LIMIT,
                                         self_correct=True,
-                                        about_project_setup=about_project_setup,
+                                        about_project_setup=bool(about_project_setup)
+                                        or looks_like_stack_setup(search_query),
+                                        overlay_project_id=overlay_pid,
+                                        prefer_scaffold=prefer_scaffold,
+                                        pinned_work_key=pin_key,
+                                        include_memory=False,
+                                        auto_read=True,
                                     )
                                     round_context = assembled.to_retrieved_context()
                                     round_context["project_name"] = project.name
@@ -2387,178 +3444,53 @@ class ChatService:
                                         "dynamic": True,
                                     }
                                     await asyncio.sleep(0)
-                        elif call_name == "list_files":
-                            list_path = (args.get("path") or "").strip() or None
-                            list_pattern = (args.get("pattern") or "").strip() or None
-                            yield {
-                                "type": "tool-input-available",
-                                "toolCallId": call_id,
-                                "toolName": call_name,
-                                "input": {"path": list_path, "pattern": list_pattern},
-                                "dynamic": True,
-                            }
-                            await asyncio.sleep(0)
-                            listing_key = (
-                                f"{(list_path or '').lower()}|{(list_pattern or '').lower()}"
-                            )
-                            cached = seen_listings.get(listing_key)
-                            if cached is not None:
+                        elif call_name in {"list_files", "read_file", "grep_files"}:
+                            result_box: dict[str, Any] = {"text": ""}
+                            if call_name == "list_files":
+                                emitter = self._emit_list_files_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_listings=seen_listings,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            elif call_name == "grep_files":
+                                emitter = self._emit_grep_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_greps=seen_greps,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            else:
+                                emitter = self._emit_read_file_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_reads=seen_reads,
+                                    tool_rounds=tool_rounds,
+                                    context_data=context_data,
+                                    reading_status="searching",
+                                    emit_grounding_status=True,
+                                    result_box=result_box,
+                                )
+                            async for event in emitter:
+                                yield event
+                                await asyncio.sleep(0)
+                            if result_box.get("cache_hit"):
                                 round_cache_hits += 1
-                                tool_result = _cached_tool_result(
-                                    cached, "list_files", tool_rounds
-                                )
-                                yield {
-                                    "type": "tool-output-available",
-                                    "toolCallId": call_id,
-                                    "output": {**cached["output"], "cached": True},
-                                    "dynamic": True,
-                                }
-                                await asyncio.sleep(0)
-                            else:
-                                try:
-                                    listing = self._assembler.list_files(
-                                        project.id, path=list_path, pattern=list_pattern
-                                    )
-                                    tool_result = listing.render()
-                                    listing_output = listing_summary(listing)
-                                    seen_listings[listing_key] = {
-                                        "result": tool_result,
-                                        "output": listing_output,
-                                        "round": tool_rounds,
-                                    }
-                                    yield {
-                                        "type": "tool-output-available",
-                                        "toolCallId": call_id,
-                                        "output": listing_output,
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except Exception as exc:
-                                    logger.warning(
-                                        "chat.canvas_list_files_failed",
-                                        error=str(exc),
-                                        path=list_path,
-                                        pattern=list_pattern,
-                                    )
-                                    tool_result = (
-                                        "Listing the file index failed. Do NOT invent file "
-                                        "paths — use search_codebase, or say Prism could not "
-                                        "read the index."
-                                    )
-                                    yield {
-                                        "type": "tool-output-error",
-                                        "toolCallId": call_id,
-                                        "errorText": str(exc) or "Listing failed",
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                        elif call_name == "read_file":
-                            read_path = (args.get("path") or "").strip()
-                            read_symbol = (args.get("symbol") or "").strip() or None
-                            read_start = _as_line_number(args.get("start_line"))
-                            read_end = _as_line_number(args.get("end_line"))
-                            yield {
-                                "type": "tool-input-available",
-                                "toolCallId": call_id,
-                                "toolName": call_name,
-                                "input": {
-                                    "path": read_path,
-                                    "symbol": read_symbol,
-                                    "start_line": read_start,
-                                    "end_line": read_end,
-                                },
-                                "dynamic": True,
-                            }
-                            await asyncio.sleep(0)
-                            if not read_path:
-                                tool_result = (
-                                    "Error: path is required. Use list_files to find the "
-                                    "path first."
-                                )
-                                yield {
-                                    "type": "tool-output-error",
-                                    "toolCallId": call_id,
-                                    "errorText": tool_result,
-                                    "dynamic": True,
-                                }
-                                await asyncio.sleep(0)
-                            else:
-                                read_key = "|".join(
-                                    [
-                                        read_path.lower(),
-                                        (read_symbol or "").lower(),
-                                        str(read_start or ""),
-                                        str(read_end or ""),
-                                    ]
-                                )
-                                cached = seen_reads.get(read_key)
-                                if cached is not None:
-                                    round_cache_hits += 1
-                                    tool_result = _cached_tool_result(
-                                        cached, "read_file", tool_rounds
-                                    )
-                                    yield {
-                                        "type": "tool-output-available",
-                                        "toolCallId": call_id,
-                                        "output": {**cached["output"], "cached": True},
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                else:
-                                    yield _status("searching")
-                                    await asyncio.sleep(0)
-                                    try:
-                                        read_result = self._assembler.read_file(
-                                            project.id,
-                                            path=read_path,
-                                            symbol=read_symbol,
-                                            start_line=read_start,
-                                            end_line=read_end,
-                                        )
-                                        tool_result = read_result.render()
-                                        cited = _absorb_read_evidence(
-                                            context_data,
-                                            read_evidence_symbols(read_result),
-                                            project.name,
-                                        )
-                                        read_output = read_summary(read_result)
-                                        read_output["cited_spans"] = cited
-                                        seen_reads[read_key] = {
-                                            "result": tool_result,
-                                            "output": read_output,
-                                            "round": tool_rounds,
-                                        }
-                                        yield {
-                                            "type": "tool-output-available",
-                                            "toolCallId": call_id,
-                                            "output": read_output,
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
-                                        if cited:
-                                            yield _status(
-                                                "grounding",
-                                                sources=len(context_data.get("symbols") or []),
-                                            )
-                                            await asyncio.sleep(0)
-                                    except Exception as exc:
-                                        logger.warning(
-                                            "chat.canvas_read_file_failed",
-                                            error=str(exc),
-                                            path=read_path,
-                                        )
-                                        tool_result = (
-                                            "Reading that file failed. Do NOT invent its "
-                                            "contents — use search_codebase, or say Prism "
-                                            "could not read the file."
-                                        )
-                                        yield {
-                                            "type": "tool-output-error",
-                                            "toolCallId": call_id,
-                                            "errorText": str(exc) or "Read failed",
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
+                            tool_result = result_box.get("text") or ""
                         else:
                             tool_result = (
                                 f"Unknown tool '{call_name}'. Answer with what you already "
@@ -2629,15 +3561,29 @@ class ChatService:
                         decision = None
                         break
 
-                    checkpoint_msg = {
-                        "role": "user",
-                        "content": _ROUND_CHECKPOINT_PROMPT.format(rounds=tool_rounds),
-                    }
-                    canvas_messages.append(checkpoint_msg)
+                    if _should_emit_checkpoint(
+                        did_prepack=did_prepack,
+                        tool_rounds=tool_rounds,
+                        prepack_base=prepack_base,
+                    ):
+                        checkpoint_msg = {
+                            "role": "user",
+                            "content": _ROUND_CHECKPOINT_PROMPT.format(rounds=tool_rounds),
+                        }
+                        canvas_messages.append(checkpoint_msg)
+                    else:
+                        checkpoint_msg = None
 
                     decision = _coerce_tool_decision(
                         await gateway.chat_with_tools(
-                            canvas_messages, tools=tools, tool_choice="auto", include_reasoning=True
+                            canvas_messages,
+                            tools=tools,
+                            tool_choice=(
+                                "required"
+                                if _force_tool_use(context_data, continuation=True)
+                                else "auto"
+                            ),
+                            include_reasoning=True,
                         )
                     )
 
@@ -2648,6 +3594,18 @@ class ChatService:
                         pass
                     checkpoint_msg = None
 
+                task_kind = refine_task_kind(task_kind, context_data, mode="enhance")
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode="enhance")
+                content_spans = content_span_count(context_data.get("symbols"))
+                context_data = attach_ledger(context_data, task_kind=task_kind)
+                canvas_system_prompt = _build_canvas_system_prompt(
+                    target_agent, task_kind=task_kind
+                )
+                if canvas_messages and canvas_messages[0].get("role") == "system":
+                    canvas_messages[0]["content"] = (
+                        f"{canvas_system_prompt}\n\n{project_preamble}\n\n{_CANVAS_INVESTIGATE_PROMPT}"
+                    )
+
                 if decision and decision.get("tool_calls"):
                     canvas_messages.append(
                         {
@@ -2656,7 +3614,21 @@ class ChatService:
                             or None,
                         }
                     )
-                canvas_messages.append({"role": "user", "content": _CANVAS_WRITE_NOW_PROMPT})
+                write_now = _CANVAS_WRITE_NOW_PROMPT
+                if assemble_failed:
+                    write_now = (
+                        "Search failed. Output only ## Task (restating the draft) and "
+                        "## Open Questions. Do not invent existing APIs, modules, or file paths."
+                    )
+                mandatory_oqs = context_data.get("mandatory_open_questions") or []
+                if mandatory_oqs:
+                    write_now += (
+                        "\n\nCONTRACT GAPS — these were NOT found in the indexed codebase:\n"
+                        + "\n".join(f"- {q}" for q in mandatory_oqs)
+                        + "\nEach gap MUST appear as a bullet under ## Open Questions. "
+                        "Do NOT invent their implementation details."
+                    )
+                canvas_messages.append({"role": "user", "content": write_now})
 
                 yield _status("streaming")
                 await asyncio.sleep(0)
@@ -2726,7 +3698,11 @@ class ChatService:
             except (asyncio.CancelledError, GeneratorExit):
                 logger.info("chat.canvas_generate_cancelled")
                 titles.settle()
-                if full_text_parts:
+                from app.intelligence.canvas_verifier import should_persist_canvas_partial
+
+                if full_text_parts and should_persist_canvas_partial(
+                    cancelled=True, verified_ok=False
+                ):
                     partial_text = "".join(full_text_parts)
                     await self._conversations.update_canvas_content(conversation, partial_text)
                     await self._messages.add(
@@ -2760,7 +3736,87 @@ class ChatService:
             await asyncio.sleep(0)
 
         canvas_text = _sanitize_canvas_output("".join(full_text_parts) or "(no response)")
-        await self._conversations.update_canvas_content(conversation, canvas_text)
+        from app.intelligence.canvas_verifier import (
+            CanvasVerification,
+            listing_dirs_from_context,
+            should_persist_canvas_partial,
+            strip_canvas,
+            verify_canvas,
+        )
+
+        skip_verify = "No LLM is configured" in canvas_text
+        canvas_kind = context_data.get("task_kind") or classify_task_kind(
+            draft_text, mode="enhance"
+        )
+        canvas_report = CanvasVerification(ok=True)
+        analog_dirs = listing_dirs_from_context(context_data)
+        if not skip_verify:
+            canvas_report = verify_canvas(
+                text=canvas_text,
+                task_kind=canvas_kind,
+                symbols=context_data.get("symbols") or [],
+                listing_dirs=analog_dirs,
+                seam_paths=list(context_data.get("seam_paths") or []),
+                query=draft_text,
+            )
+        if not canvas_report.ok and gateway.is_configured():
+            repair = _CANVAS_REPAIR_PROMPT.format(
+                violations="\n".join(f"- {v}" for v in canvas_report.violations[:8])
+            )
+            try:
+                repaired, _meta = await _stream_completion(
+                    gateway,
+                    [
+                        {"role": "system", "content": "Rewrite the enhance prompt."},
+                        {"role": "assistant", "content": canvas_text},
+                        {"role": "user", "content": repair},
+                    ],
+                )
+                if repaired:
+                    repaired_text = _sanitize_canvas_output(repaired)
+                    repaired_report = verify_canvas(
+                        text=repaired_text,
+                        task_kind=canvas_kind,
+                        symbols=context_data.get("symbols") or [],
+                        listing_dirs=analog_dirs,
+                        seam_paths=list(context_data.get("seam_paths") or []),
+                        query=draft_text,
+                    )
+                    if repaired_report.ok:
+                        canvas_text = repaired_text
+                        canvas_report = repaired_report
+                    else:
+                        canvas_text = strip_canvas(
+                            repaired_text,
+                            _extract_canvas_task(repaired_text, draft_text),
+                            repaired_report.violations,
+                        )
+                        canvas_report = repaired_report
+                        canvas_report.stripped = True
+                        context_data["canvas_stripped"] = True
+            except Exception as repair_exc:
+                logger.warning("chat.canvas_verify_repair_failed", error=str(repair_exc))
+                canvas_text = strip_canvas(
+                    canvas_text,
+                    _extract_canvas_task(canvas_text, draft_text),
+                    canvas_report.violations,
+                )
+                canvas_report.stripped = True
+                context_data["canvas_stripped"] = True
+        elif not canvas_report.ok:
+            canvas_text = strip_canvas(
+                canvas_text,
+                _extract_canvas_task(canvas_text, draft_text),
+                canvas_report.violations,
+            )
+            canvas_report.stripped = True
+            context_data["canvas_stripped"] = True
+        context_data["task_kind"] = canvas_kind
+        context_data["verification"] = canvas_report.to_dict()
+        if should_persist_canvas_partial(
+            cancelled=False, verified_ok=canvas_report.ok or canvas_report.stripped
+        ):
+            await self._conversations.update_canvas_content(conversation, canvas_text)
         await self._messages.add(
             ChatMessage(
                 conversation_id=conversation_id,

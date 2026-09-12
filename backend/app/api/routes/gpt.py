@@ -30,7 +30,7 @@ async def list_my_projects(
     current_user: User = Depends(get_current_user),
     project_repository: ProjectRepository = Depends(get_project_repository),
 ) -> list[GPTProjectSummary]:
-    projects = await project_repository.list_for_user(current_user.id, limit=200)
+    projects = await project_repository.list_for_user_or_member(current_user.id, limit=200)
     return [GPTProjectSummary.model_validate(p) for p in projects]
 
 

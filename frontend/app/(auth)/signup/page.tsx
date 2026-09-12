@@ -1,7 +1,6 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Check, Eye, EyeOff } from "lucide-react";
 import { AuthFormMotion } from "@/components/auth/auth-brand-panel";
@@ -31,7 +30,6 @@ export default function SignupPage() {
 
 function SignupForm() {
   const { register } = useAuth();
-  const router = useRouter();
   const [step, setStep] = useState<Step>("credentials");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -105,7 +103,6 @@ function SignupForm() {
         terms_accepted: true,
         terms_version: authContent.termsVersion,
       });
-      router.push("/app");
     } catch (err) {
       setError(formatApiError(err, "Registration failed"));
     } finally {

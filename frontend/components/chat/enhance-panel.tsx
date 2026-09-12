@@ -6,7 +6,7 @@ import { ChatPanel } from "@/components/chat/chat-panel";
 import { CanvasPane, type CanvasPaneHandle } from "@/components/chat/canvas-pane";
 import { NewChatComposer, TARGET_AGENT_OPTIONS, type TargetAgent } from "@/components/chat/new-chat-composer";
 import { ResearchTrace, type ActivityItem } from "@/components/chat/research-trace";
-import type { ReadFileToolPart, SearchToolPart } from "@/components/chat/tool-cards";
+import type { GrepFileToolPart, ReadFileToolPart, SearchToolPart } from "@/components/chat/tool-cards";
 import {
   chatApiUrl,
   createChatConversation,
@@ -50,7 +50,7 @@ export function EnhancePanel({
   const [statusState, setStatusState] = useState<string | null>(null);
   const [sourcesFound, setSourcesFound] = useState<number | null>(null);
   const [activityOrder, setActivityOrder] = useState<ActivityItem[]>([]);
-  const [toolParts, setToolParts] = useState<Record<string, SearchToolPart | ReadFileToolPart>>(
+  const [toolParts, setToolParts] = useState<Record<string, SearchToolPart | ReadFileToolPart | GrepFileToolPart>>(
     {},
   );
   const [reasoningBursts, setReasoningBursts] = useState<Record<string, string>>({});
@@ -147,7 +147,7 @@ export function EnhancePanel({
 
         let accumulated = "";
         let order: ActivityItem[] = [];
-        const tools: Record<string, SearchToolPart | ReadFileToolPart> = {};
+        const tools: Record<string, SearchToolPart | ReadFileToolPart | GrepFileToolPart> = {};
         const bursts: Record<string, string> = {};
         let burstCounter = 0;
         let openBurstKey: string | null = null;
@@ -338,36 +338,45 @@ export function EnhancePanel({
               )}
             </div>
           )}
-          {activityOrder.length > 0 && (
-            <div className="shrink-0 border-b border-line">
-              <button
-                type="button"
-                onClick={() => setResearchOpen((v) => !v)}
-                className="flex w-full items-center gap-1.5 px-3 py-2.5 text-left text-[11px] font-medium text-ink-muted transition hover:text-ink"
-              >
-                <Telescope className="h-3.5 w-3.5 shrink-0" />
-                <span className="flex-1">
-                  Research
-                  {phase === "generating" ? "…" : ` · ${activityOrder.filter((i) => i.kind === "tool").length} step${activityOrder.filter((i) => i.kind === "tool").length === 1 ? "" : "s"}`}
-                </span>
-                {researchOpen ? (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronDown className="h-3.5 w-3.5" />
+          {activityOrder.length > 0 && (() => {
+            const stepCount = activityOrder.filter((i) => i.kind === "tool").length;
+            return (
+              <div className="shrink-0 border-b border-line">
+                <button
+                  type="button"
+                  onClick={() => setResearchOpen((v) => !v)}
+                  className="flex w-full items-center gap-2.5 px-3.5 py-3 text-left transition hover:bg-elevated/40"
+                >
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-brand/10 text-brand">
+                    <Telescope className="h-4 w-4" />
+                  </span>
+                  <span className="flex-1">
+                    <span className="text-[12.5px] font-medium text-ink">Research</span>
+                    <span className="ml-1.5 text-[11.5px] text-ink-faint">
+                      {phase === "generating"
+                        ? "in progress…"
+                        : `${stepCount} step${stepCount === 1 ? "" : "s"} taken`}
+                    </span>
+                  </span>
+                  {researchOpen ? (
+                    <ChevronUp className="h-4 w-4 shrink-0 text-ink-muted" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 shrink-0 text-ink-muted" />
+                  )}
+                </button>
+                {researchOpen && (
+                  <div className="max-h-[28rem] overflow-y-auto border-t border-line bg-elevated/20 px-3.5 py-3.5">
+                    <ResearchTrace
+                      order={activityOrder}
+                      toolParts={toolParts}
+                      reasoningBursts={reasoningBursts}
+                      activeReasoningKey={activeReasoningKey}
+                    />
+                  </div>
                 )}
-              </button>
-              {researchOpen && (
-                <div className="max-h-64 overflow-y-auto border-t border-line px-3 py-2.5">
-                  <ResearchTrace
-                    order={activityOrder}
-                    toolParts={toolParts}
-                    reasoningBursts={reasoningBursts}
-                    activeReasoningKey={activeReasoningKey}
-                  />
-                </div>
-              )}
-            </div>
-          )}
+              </div>
+            );
+          })()}
           <div className="min-h-0 flex-1">
             {conversationId && (
               <ChatPanel

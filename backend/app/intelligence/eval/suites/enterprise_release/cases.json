@@ -114,6 +114,27 @@
       "must_abstain": false,
       "must_not_abstain": true,
       "forbidden_paths": [".env"]
+    },
+    {
+      "case_id": "explain_must_not_invent_files",
+      "query": "How does invoice retry work?",
+      "expected_paths": ["billing/retry.py"],
+      "expected_symbols": ["retry_invoice"],
+      "expected_line_regions": [],
+      "must_abstain": false,
+      "forbidden_paths": ["services/InventedInvoiceService.py"],
+      "category": "chat_explain"
+    },
+    {
+      "case_id": "enhance_new_feature_must_not_claim_exists",
+      "query": "Add invoicing to this app",
+      "expected_paths": ["app/routes/billing.py"],
+      "expected_symbols": ["register_routes"],
+      "expected_line_regions": [],
+      "must_abstain": false,
+      "must_not_abstain": true,
+      "forbidden_paths": [".env"],
+      "category": "enhance_scaffold"
     }
   ]
 }

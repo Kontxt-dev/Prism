@@ -78,6 +78,17 @@ export function IconSessions({ className, strokeWidth }: IconProps) {
   );
 }
 
+export function IconUsage({ className, strokeWidth }: IconProps) {
+  return (
+    <SidebarSvg className={className} strokeWidth={strokeWidth}>
+      <path d="M3.5 20.5h17" />
+      <rect x="5" y="12" width="3.5" height="8.5" rx="1" />
+      <rect x="10.25" y="7.5" width="3.5" height="13" rx="1" />
+      <rect x="15.5" y="3.5" width="3.5" height="17" rx="1" />
+    </SidebarSvg>
+  );
+}
+
 export function IconSettings({ className, strokeWidth }: IconProps) {
   return (
     <SidebarSvg className={className} strokeWidth={strokeWidth}>

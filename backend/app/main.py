@@ -29,6 +29,7 @@ from app.infrastructure.qdrant_client import (
 )
 from app.infrastructure.redis_client import close_redis, init_redis
 from app.intelligence.dependencies import init_intelligence_store
+from app.observability.usage_recorder import start_usage_recorder, stop_usage_recorder
 from app.services.rate_limit_service import (
     init_rate_limit_service,
     refresh_rate_limit_policies,
@@ -75,6 +76,7 @@ async def lifespan(app: FastAPI):
     init_vector_store()
     init_chat_memory_vector_store()
     init_connector_vector_store()
+    start_usage_recorder()
     from app.work.queue_worker import start_work_sync_worker
     from app.work.reconcile import start_reconcile_worker
 
@@ -91,6 +93,7 @@ async def lifespan(app: FastAPI):
     await stop_reconcile_worker()
     if settings.run_enrichment_worker:
         await stop_enrichment_worker()
+    await stop_usage_recorder()
     close_vector_store()
     close_chat_memory_vector_store()
     close_connector_vector_store()

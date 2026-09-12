@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     zoekt_timeout_sec: int = 5
     zoekt_num_context_lines: int = 2
 
+    agent_ws_enabled: bool = True
+    agent_rpc_timeout_sec: float = 4.0
+
     # Retrieval hardening (Layers 1–5)
     retrieval_gen_limit: int = 320
     retrieval_dense_gen_limit: int = 120
@@ -106,15 +109,6 @@ class Settings(BaseSettings):
     retrieval_adaptive_rrf_high_idf: float = 3.0
     retrieval_adaptive_rrf_low_idf: float = 2.0
 
-    contextual_enrichment_enabled: bool = True
-    contextual_enrichment_model: str = "gemini-2.5-flash"
-    contextual_enrichment_max_file_chars: int = 8000
-    contextual_enrichment_batch_chunks: int = 12
-    contextual_enrichment_tokens_per_chunk: int = 200
-    contextual_enrichment_file_batch: int = 4
-    contextual_enrichment_parallel_files: int = 1
-    # When true, next enrichment scheduling resets chunk contexts and re-embeds.
-    force_contextual_reenrich: bool = False
     enrichment_legacy_sequential_enabled: bool = False
 
     llm_service_account_file: str | None = None
@@ -127,13 +121,38 @@ class Settings(BaseSettings):
     llm_timeout_sec: int = 90
     llm_summary_batch_size: int = 8
     # Tool rounds stay short; final answers use a larger budget.
-    llm_tool_max_tokens: int = 1024
+    llm_tool_max_tokens: int = 4096
     llm_answer_max_tokens: int = 8192
 
     retrieval_llm_model: str | None = None
 
+    # -- Gemini token metering / costing -------------------------------
+    llm_usage_enabled: bool = True
+    llm_usage_flush_interval_sec: float = 2.0
+    llm_usage_flush_batch: int = 200
+    llm_usage_queue_max: int = 10_000
+    llm_usage_retention_days: int = 90
+    # JSON object of {model: {input, output, cached_input, ...}} in USD per 1M
+    # tokens. Overrides app.infrastructure.llm_pricing defaults at runtime.
+    llm_pricing_json: str | None = None
+    # Thought tokens bill at the output rate. -1 keeps Gemini's dynamic
+    # thinking (current behaviour); >= 0 caps the budget per call.
+    llm_answer_thinking_budget: int = -1
+    llm_tool_thinking_budget: int = 256
+
+    # First-party chat/enhance backend-first pack.
+    chat_prepack_enabled: bool = False
+    chat_auto_read_top_n: int = 6
+    chat_auto_read_max_chars: int = 48000
+    chat_scaffold_seam_reads: int = 3
+    chat_post_prepack_max_tool_rounds: int = 8
+
     # Index-time enrichment LLM pool (isolated semaphore/RPM from chat).
-    enrich_llm_model: str | None = None
+    # Enrichment writes one or two flat descriptive sentences per chunk/symbol
+    # with thinking disabled, so it runs on the cheapest text model rather than
+    # the chat model: Flash-Lite is 3x cheaper on input and 6.25x on output.
+    enrich_llm_model: str | None = "gemini-2.5-flash-lite"
+
     enrich_llm_max_concurrent: int = 24
     enrich_llm_max_rpm: int = 200
     enrich_llm_rpm_wait_max_sec: float = 30.0
@@ -157,9 +176,6 @@ class Settings(BaseSettings):
     enrich_embed_micro_batch: int = 16
     # Concurrent queue consumers in the dedicated index-worker process.
     enrich_worker_concurrency: int = 4
-    # Fraction of worker tasks dedicated to chunk-context LLM (rest: embed/summary/graph).
-    enrich_context_worker_ratio: float = 0.67
-    enrich_context_worker_slots: int | None = None
     embedding_cache_max_entries: int = 250_000
     summary_cache_max_entries: int = 100_000
 

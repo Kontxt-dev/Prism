@@ -88,11 +88,18 @@ def _deserialize_session(session_id: str, payload: str) -> SessionRecord:
     )
 
 
-def _build_tokens(record: SessionRecord, refresh_token: str, email: str) -> AuthTokens:
+def _build_tokens(
+    record: SessionRecord,
+    refresh_token: str,
+    email: str,
+    *,
+    must_change_password: bool = False,
+) -> AuthTokens:
     access_token = create_access_token(
         user_id=record.user_id,
         email=email,
         session_id=record.session_id,
+        must_change_password=must_change_password,
     )
     expires_in = settings.jwt_access_expire_minutes * 60
     return AuthTokens(
@@ -231,19 +238,27 @@ class SessionService:
     def __init__(self, store: SessionStore) -> None:
         self._store = store
 
-    async def create_session(self, *, user_id: UUID, email: str) -> AuthTokens:
+    async def create_session(
+        self, *, user_id: UUID, email: str, must_change_password: bool = False
+    ) -> AuthTokens:
         record, refresh_token = await self._store.create(user_id)
-        tokens = _build_tokens(record, refresh_token, email)
+        tokens = _build_tokens(
+            record, refresh_token, email, must_change_password=must_change_password
+        )
         logger.info("session.created", session_id=record.session_id, user_id=str(user_id))
         return tokens
 
-    async def refresh_session(self, refresh_token: str, *, email: str) -> AuthTokens:
+    async def refresh_session(
+        self, refresh_token: str, *, email: str, must_change_password: bool = False
+    ) -> AuthTokens:
         rotated = await self._store.rotate(refresh_token.strip())
         if rotated is None:
             raise UnauthorizedError("Session expired or invalid. Please sign in again.")
 
         record, new_refresh_token = rotated
-        tokens = _build_tokens(record, new_refresh_token, email)
+        tokens = _build_tokens(
+            record, new_refresh_token, email, must_change_password=must_change_password
+        )
         logger.info("session.refreshed", session_id=record.session_id, user_id=str(record.user_id))
         return tokens
 

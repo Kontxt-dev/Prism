@@ -25,12 +25,13 @@ def extract_confluence_page_id(url: str) -> str | None:
     return match.group(1) if match else None
 
 
-def extract_confluence_links(text: str) -> list[str]:
+def extract_confluence_links(*texts: str) -> list[str]:
     pattern = re.compile(
         r"https?://[a-zA-Z0-9.-]+\.atlassian\.net/wiki/[^\s\])\"']+",
         re.IGNORECASE,
     )
-    return list(dict.fromkeys(pattern.findall(text or "")))
+    combined = " ".join(t for t in texts if t)
+    return list(dict.fromkeys(pattern.findall(combined)))
 
 
 def _storage_to_text(body: dict[str, Any] | None) -> str:

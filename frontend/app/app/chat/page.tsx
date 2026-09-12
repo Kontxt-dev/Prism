@@ -11,19 +11,23 @@ import {
   deleteChatConversation,
   formatApiError,
   getChatConversation,
+  getOverlayStatus,
   listChatConversations,
   listProjects,
   type ChatConversation,
   type ChatConversationDetail,
   type ChatMode,
+  type OverlayStatus,
   type Project,
 } from "@/lib/api";
 import { getStoredSession } from "@/lib/auth-storage";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/components/providers/auth-provider";
 
 const PROJECT_STORAGE_KEY = "prism_chat_project_id";
 
 export default function ChatPage() {
+  const { user } = useAuth();
   const accessToken = getStoredSession()?.accessToken ?? null;
 
   const [mode, setMode] = useState<ChatMode>("chat");
@@ -38,6 +42,17 @@ export default function ChatPage() {
   const [error, setError] = useState<string | null>(null);
   const [pendingDraft, setPendingDraft] = useState<string | null>(null);
   const [enhanceResetKey, setEnhanceResetKey] = useState(0);
+  const [overlayStatus, setOverlayStatus] = useState<OverlayStatus | null>(null);
+
+  useEffect(() => {
+    if (!accessToken || !projectId) {
+      setOverlayStatus(null);
+      return;
+    }
+    getOverlayStatus(accessToken, projectId)
+      .then(setOverlayStatus)
+      .catch(() => setOverlayStatus(null));
+  }, [accessToken, projectId]);
 
   useEffect(() => {
     if (!accessToken) {
@@ -225,6 +240,12 @@ export default function ChatPage() {
                   </option>
                 ))}
               </select>
+              {user?.team &&
+                overlayStatus &&
+                overlayStatus.status !== "idle" &&
+                overlayStatus.status !== "failed" && (
+                <p className="px-0.5 text-[11px] font-medium text-brand">Main + your local index</p>
+              )}
               <button
                 type="button"
                 onClick={handleNewClick}

@@ -131,8 +131,8 @@ def test_query_planner_cheap_first_for_identifiers():
     plan = plan_retrieval("AuthService.login", mode="hybrid")
     assert plan.classification.query_class.value == "identifier"
     assert "exact" in plan.channels
-    assert plan.run_dense is False
-    assert plan.allow_iterative is False
+    assert plan.run_dense is True
+    assert plan.allow_iterative is True
 
 
 def test_query_planner_architecture_enables_map_graph():

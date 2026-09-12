@@ -10,7 +10,6 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user, get_db
-from app.db.models.project import Project
 from app.db.models.project_binding import ProjectBinding
 from app.db.models.sync_job import SyncJob
 from app.db.models.user import User
@@ -30,9 +29,9 @@ async def ops_health(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Aggregate health for the signed-in user's projects."""
-    projects = (
-        await db.execute(select(Project).where(Project.user_id == current_user.id))
-    ).scalars().all()
+    from app.repositories.project_repository import ProjectRepository
+
+    projects = await ProjectRepository(db).list_for_user_or_member(current_user.id)
     project_ids = [p.id for p in projects]
 
     bindings = []

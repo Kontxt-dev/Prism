@@ -86,11 +86,44 @@ class ProjectService:
         device_id: UUID,
         name: str,
         host_root_path: str,
+        remote_url: str | None = None,
     ):
         from app.core.enums import ProjectMode, ProjectSource
         from app.db.models.project import Project
 
         normalized_host = normalize_agent_host_path(host_root_path)
+        if remote_url:
+            team_project = await self._projects.find_team_github_project_for_member(
+                user_id, remote_url
+            )
+            if team_project is not None:
+                from app.core.access import require_project_access
+                from app.repositories.project_device_link_repository import (
+                    ProjectDeviceLinkRepository,
+                )
+
+                await require_project_access(
+                    user_id,
+                    team_project,
+                    self._projects.session,
+                    min_role="member",
+                )
+                await ProjectDeviceLinkRepository(self._projects.session).upsert(
+                    project_id=team_project.id,
+                    device_id=device_id,
+                    user_id=user_id,
+                )
+                return team_project
+            own_github_project = await self._projects.find_github_project_for_remote(
+                user_id, remote_url
+            )
+            if own_github_project is not None:
+                own_github_project.device_id = device_id
+                own_github_project.host_root_path = normalized_host
+                own_github_project.index_mode = ProjectMode.HYBRID.value
+                _touch_project(own_github_project)
+                await self._projects.session.flush()
+                return own_github_project
         existing = await self._projects.get_by_host_path(user_id, normalized_host)
         if existing is not None:
             from app.core.exceptions import ConflictError
@@ -118,21 +151,25 @@ class ProjectService:
         )
         return project
 
-    async def get_for_user(self, user_id: UUID, project_id: UUID):
-        project = await self._projects.get_by_id_for_user(project_id, user_id)
-        if project is None:
-            from app.core.exceptions import NotFoundError
+    async def get_for_user(self, user_id: UUID, project_id: UUID, *, min_role: str = "member"):
+        from app.core.access import require_project_access
+        from app.core.exceptions import NotFoundError
 
+        project = await self._projects.get_by_id(project_id)
+        if project is None:
             raise NotFoundError("Project", str(project_id))
+        await require_project_access(
+            user_id, project, self._projects.session, min_role=min_role
+        )
         return project
 
     async def list_for_user(self, user_id: UUID):
-        return await self._projects.list_for_user(user_id)
+        return await self._projects.list_for_user_or_member(user_id)
 
     async def trigger_reindex(self, user_id: UUID, project_id: UUID):
         from app.core.enums import ProjectSource
 
-        project = await self.get_for_user(user_id, project_id)
+        project = await self.get_for_user(user_id, project_id, min_role="admin")
         project.index_status = "indexing_structural"
         project.index_error = None
         project.index_cancelled_at = None
@@ -160,7 +197,7 @@ class ProjectService:
         from app.tasks.github_tasks import schedule_github_index, spawn_github_index
         from app.tasks.index_tasks import schedule_initial_scan, spawn_initial_scan
 
-        project = await self.get_for_user(user_id, project_id)
+        project = await self.get_for_user(user_id, project_id, min_role="admin")
         project.index_status = "indexing_structural"
         project.index_error = None
         project.index_cancelled_at = None
@@ -213,28 +250,6 @@ class ProjectService:
 
         return await self._project_response(project)
 
-    async def reenrich_context_for_user(
-        self,
-        user_id: UUID,
-        project_id: UUID,
-        *,
-        force: bool = False,
-    ) -> ProjectResponse:
-        from app.index.enrichment_queue import schedule_contextual_reenrichment
-
-        project = await self.get_for_user(user_id, project_id)
-        reset_count = await schedule_contextual_reenrichment(
-            project.id,
-            int(project.index_generation or 1),
-            force=force,
-        )
-        if reset_count <= 0:
-            # Still refresh response — scheduling may have started for empty repos.
-            await self._projects.session.refresh(project)
-        else:
-            await self._projects.session.refresh(project)
-        return await self._project_response(project)
-
     async def cancel_indexing(
         self,
         *,
@@ -242,7 +257,7 @@ class ProjectService:
         project_id: UUID,
         device_service,
     ) -> ProjectResponse:
-        project = await self.get_for_user(user_id, project_id)
+        project = await self.get_for_user(user_id, project_id, min_role="admin")
         project.index_status = IndexStatus.CANCELLED.value
         project.index_cancelled_at = datetime.now(UTC)
         project.index_cancel_reason = "Cancelled by user"
@@ -490,26 +505,35 @@ class ProjectService:
         return project
 
     async def delete_project(self, user_id: UUID, project_id: UUID) -> None:
+        project = await self.get_for_user(user_id, project_id, min_role="admin")
+        if not getattr(project, "is_overlay", False):
+            overlays = await self._overlays().list_for_parent(project.id)
+            for ov in overlays:
+                await self._purge_index(ov.overlay_project_id, user_id=ov.user_id)
+                overlay_row = await self._projects.get_by_id(ov.overlay_project_id)
+                if overlay_row is not None:
+                    await self._projects.delete(overlay_row)
+
+        await self._purge_index(project.id, user_id=project.user_id)
+        await self._projects.delete(project)
+        logger.info("project.deleted", project_id=str(project.id), user_id=str(user_id))
+
+    async def _purge_index(self, project_id, *, user_id) -> None:
         from app.infrastructure.qdrant_client import get_vector_store
 
-        project = await self.get_for_user(user_id, project_id)
-        pid = str(project.id)
-
+        pid = str(project_id)
         repo = get_intelligence_repository()
         repo.delete_project_data(pid)
         repo.hard_delete_tombstones(pid, older_than_days=0)
 
         vector_store = get_vector_store()
         if vector_store is not None:
-            vector_store.delete_project(project.id)
+            vector_store.delete_project(project_id)
 
         import asyncio
         from app.intelligence.agent_mirror import delete_agent_mirror
 
         await asyncio.to_thread(delete_agent_mirror, str(user_id), pid)
-
-        await self._projects.delete(project)
-        logger.info("project.deleted", project_id=pid, user_id=str(user_id))
 
     async def update_stack_from_index(self, project, file_paths: list[str]) -> None:
         from app.intelligence.stack import detect_stack_from_paths
@@ -535,6 +559,35 @@ class ProjectService:
         for repo in repos:
             remote = repo.get("remote_url") or ""
             project = await self._projects.find_github_project_for_remote(user_id, remote)
+            if project is None:
+                project = await self._projects.find_team_github_project_for_member(
+                    user_id, remote
+                )
+                if project is not None:
+                    from app.core.access import get_membership_role
+                    from app.core.roles import role_gte
+                    from app.repositories.project_device_link_repository import (
+                        ProjectDeviceLinkRepository,
+                    )
+
+                    if project.organization_id:
+                        role = await get_membership_role(
+                            user_id,
+                            project.organization_id,
+                            self._projects.session,
+                        )
+                        if not role or not role_gte(role, "member"):
+                            continue
+                    _, triggered = await ProjectDeviceLinkRepository(
+                        self._projects.session
+                    ).upsert(
+                        project_id=project.id,
+                        device_id=device_id,
+                        user_id=user_id,
+                    )
+                    if triggered:
+                        return project.id
+                    continue
             if project is None:
                 continue
             repo_path = repo.get("path") or host_root_path
@@ -564,3 +617,51 @@ class ProjectService:
             )
             return project.id
         return None
+
+    def _overlays(self):
+        from app.repositories.project_overlays_repository import ProjectOverlaysRepository
+
+        return ProjectOverlaysRepository(self._projects.session)
+
+    async def ensure_overlay(self, user_id: UUID, parent_project_id: UUID):
+        parent = await self.get_for_user(user_id, parent_project_id)
+        return await self._overlays().find_or_create(
+            user_id=user_id,
+            parent_project_id=parent.id,
+            org_id=parent.organization_id,
+            parent_name=parent.name,
+            parent_root=parent.root_path or parent.host_root_path or "overlay",
+        )
+
+    async def get_overlay(self, user_id: UUID, parent_project_id: UUID):
+        await self.get_for_user(user_id, parent_project_id)
+        return await self._overlays().get_for_user(user_id, parent_project_id)
+
+    async def active_overlay_id(self, user_id: UUID, parent_project_id: UUID):
+        overlay = await self._overlays().get_for_user(user_id, parent_project_id)
+        if overlay is not None and overlay.status not in ("idle", "failed"):
+            return overlay.overlay_project_id
+        return None
+
+    async def resolve_agent_index_project_id(self, user_id: UUID, project_id: UUID) -> UUID:
+        project = await self.get_for_user(user_id, project_id)
+        if getattr(project, "is_overlay", False) or project.user_id == user_id:
+            return project.id
+        overlay = await self.ensure_overlay(user_id, project.id)
+        await self._overlays().update_status(overlay.id, status="indexing")
+        return overlay.overlay_project_id
+
+    async def mark_overlay_row_status(self, overlay_project_id: UUID, *, status: str) -> None:
+        ov = await self._overlays().get_by_overlay_project(overlay_project_id)
+        if ov is None:
+            return
+        await self._overlays().update_status(ov.id, status=status)
+
+    async def remote_hashes_for_agent(self, user_id: UUID, project_id: UUID) -> dict[str, str]:
+        project = await self.get_for_user(user_id, project_id)
+        target_id = project.id
+        if getattr(project, "is_overlay", False):
+            ov = await self._overlays().get_by_overlay_project(project.id)
+            if ov is not None:
+                target_id = ov.parent_project_id
+        return self.get_remote_hashes(target_id)

@@ -95,7 +95,7 @@ async def list_extension_projects(
     device: ExtensionDevice = Depends(get_current_extension_device),
     project_repository: ProjectRepository = Depends(get_project_repository),
 ) -> list[GPTProjectSummary]:
-    projects = await project_repository.list_for_user(device.user_id, limit=200)
+    projects = await project_repository.list_for_user_or_member(device.user_id, limit=200)
     return [GPTProjectSummary.model_validate(p) for p in projects]
 
 

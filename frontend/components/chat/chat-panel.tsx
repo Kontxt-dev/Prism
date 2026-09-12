@@ -16,10 +16,13 @@ import { chatApiUrl, getApiBaseUrl, type ChatMessageRecord, type WorkPin } from 
 import { cn } from "@/lib/utils";
 import { CitationsPanel, type RetrievedContext } from "@/components/chat/citations-panel";
 import {
-  getReadFileParts,
-  getToolParts,
+  getTraceParts,
+  GrepFileCard,
   ReadFileCard,
   ToolCallCard,
+  type GrepFileToolPart,
+  type ReadFileToolPart,
+  type SearchToolPart,
 } from "@/components/chat/tool-cards";
 
 function toUIMessages(records: ChatMessageRecord[]): UIMessage[] {
@@ -437,19 +440,21 @@ export function ChatPanel({
           {messages.map((message) => {
             const context = getContextFromParts(message);
             const text = getTextFromParts(message);
-            const toolParts = getToolParts(message);
-            const readFileParts = getReadFileParts(message);
+            const traceParts = getTraceParts(message);
             const editParts = getEditProposalParts(message);
             const isLast = message.id === messages[messages.length - 1]?.id;
             return (
               <Message key={message.id} from={message.role}>
                 <MessageContent>
-                  {toolParts.map((part) => (
-                    <ToolCallCard key={part.toolCallId} part={part} />
-                  ))}
-                  {readFileParts.map((part) => (
-                    <ReadFileCard key={part.toolCallId} part={part} />
-                  ))}
+                  {traceParts.map((part) => {
+                    if (part.toolName === "read_file") {
+                      return <ReadFileCard key={part.toolCallId} part={part as ReadFileToolPart} />;
+                    }
+                    if (part.toolName === "grep_files") {
+                      return <GrepFileCard key={part.toolCallId} part={part as GrepFileToolPart} />;
+                    }
+                    return <ToolCallCard key={part.toolCallId} part={part as SearchToolPart} />;
+                  })}
                   {editParts.map((part) => (
                     <EditProposalCard
                       key={part.toolCallId}

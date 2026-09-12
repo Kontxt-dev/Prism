@@ -1,7 +1,20 @@
 "use client";
 
-import { FileText, FolderTree, Search } from "lucide-react";
+import { FileText, FolderTree, Regex, Search } from "lucide-react";
 import type { UIMessage } from "ai";
+import { cn } from "@/lib/utils";
+
+/** Shared wrapper styling: `spacious` is the roomier card look used by the
+ * Enhance tab's Research trace; the default is the tight left-border strip
+ * used inline in the main chat message trace. */
+function cardWrapperClass(spacious: boolean) {
+  return cn(
+    "w-full",
+    spacious
+      ? "rounded-xl bg-elevated/40 px-3.5 py-3 text-[12.5px] leading-relaxed text-ink-soft"
+      : "mb-2 border-l-2 border-line pl-2.5 text-[11px] text-ink-muted",
+  );
+}
 
 export interface SearchToolOutput {
   query?: string;
@@ -14,6 +27,7 @@ export interface SearchToolOutput {
   directory_count?: number;
   file_count?: number;
   cached?: boolean;
+  source?: "agent" | "index";
 }
 
 export interface SearchToolPart {
@@ -48,6 +62,7 @@ export interface ReadFileToolOutput {
   truncated?: boolean;
   cited_spans?: number;
   cached?: boolean;
+  source?: "agent" | "index";
 }
 
 export interface ReadFileToolPart {
@@ -86,27 +101,26 @@ export function readFileLabel(part: ReadFileToolPart, state: "running" | "done" 
   const range = out.start_line && out.end_line ? `:${out.start_line}-${out.end_line}` : "";
   const suffix = out.symbol ? ` — ${out.symbol}` : "";
   const cachedTag = out.cached ? " (cached)" : "";
-  return `Read ${path}${range}${suffix}${cachedTag}`;
+  const liveTag = out.source === "agent" ? " (live)" : "";
+  return `Read ${path}${range}${suffix}${cachedTag}${liveTag}`;
 }
 
-export function ReadFileCard({ part }: { part: ReadFileToolPart }) {
+export function ReadFileCard({ part, spacious = false }: { part: ReadFileToolPart; spacious?: boolean }) {
   const running = part.state === "input-streaming" || part.state === "input-available";
   const failed = part.state === "output-error";
   const done = part.state === "output-available";
-  const notFound = done && part.output?.kind === "not_found";
 
   return (
-    <div className="mb-2 w-full border-l-2 border-line pl-2.5 text-[11px] text-ink-muted">
+    <div className={cardWrapperClass(spacious)}>
       <div className="flex items-center gap-2">
-        <FileText className={`h-3.5 w-3.5 shrink-0 ${running ? "animate-pulse" : ""}`} />
+        <FileText
+          className={cn(spacious ? "h-4 w-4" : "h-3.5 w-3.5", "shrink-0", running && "animate-pulse")}
+        />
         <span>
           {running && readFileLabel(part, "running")}
           {done && readFileLabel(part, "done")}
           {failed && readFileLabel(part, "failed")}
         </span>
-        {done && typeof part.output?.total_lines === "number" && !notFound && (
-          <span className="text-[10px] text-ink-faint">{part.output.total_lines} lines total</span>
-        )}
       </div>
       {failed && part.errorText && <p className="mt-1 text-red-600">{part.errorText}</p>}
     </div>
@@ -124,12 +138,13 @@ export function listingLabel(part: SearchToolPart, state: "running" | "done" | "
 
   const count = part.output?.file_count ?? 0;
   const plural = count === 1 ? "" : "s";
-  if (part.output?.kind === "glob") return `Found ${count} file${plural} matching ${target}`;
+  const liveTag = part.output?.source === "agent" ? " (live)" : "";
+  if (part.output?.kind === "glob") return `Found ${count} file${plural} matching ${target}${liveTag}`;
   const dirs = part.output?.directory_count ?? 0;
-  return `Listed ${target} — ${dirs} folder${dirs === 1 ? "" : "s"}, ${count} file${plural}`;
+  return `Listed ${target} — ${dirs} folder${dirs === 1 ? "" : "s"}, ${count} file${plural}${liveTag}`;
 }
 
-export function ToolCallCard({ part }: { part: SearchToolPart }) {
+export function ToolCallCard({ part, spacious = false }: { part: SearchToolPart; spacious?: boolean }) {
   const query = part.input?.query ?? part.output?.query;
   const running = part.state === "input-streaming" || part.state === "input-available";
   const failed = part.state === "output-error";
@@ -139,9 +154,11 @@ export function ToolCallCard({ part }: { part: SearchToolPart }) {
   const Icon = isListing ? FolderTree : Search;
 
   return (
-    <div className="mb-2 w-full border-l-2 border-line pl-2.5 text-[11px] text-ink-muted">
+    <div className={cardWrapperClass(spacious)}>
       <div className="flex items-center gap-2">
-        <Icon className={`h-3.5 w-3.5 shrink-0 ${running ? "animate-pulse" : ""}`} />
+        <Icon
+          className={cn(spacious ? "h-4 w-4" : "h-3.5 w-3.5", "shrink-0", running && "animate-pulse")}
+        />
         <span>
           {isListing
             ? listingLabel(part, running ? "running" : failed ? "failed" : "done")
@@ -159,7 +176,111 @@ export function ToolCallCard({ part }: { part: SearchToolPart }) {
         )}
       </div>
       {done && files.length > 0 && (
-        <ul className="mt-1 list-disc space-y-0.5 pl-5 text-[10.5px] text-ink-faint">
+        <ul
+          className={cn(
+            "mt-1.5 list-disc pl-5 text-ink-faint",
+            spacious ? "space-y-1 text-[11.5px]" : "space-y-0.5 text-[10.5px]",
+          )}
+        >
+          {files.map((f, i) => (
+            <li key={i}>{f}</li>
+          ))}
+        </ul>
+      )}
+      {failed && part.errorText && <p className="mt-1 text-red-600">{part.errorText}</p>}
+    </div>
+  );
+}
+
+export interface GrepFileToolOutput {
+  kind?: "matches" | "empty" | "invalid_pattern";
+  pattern?: string;
+  path?: string;
+  match_count?: number;
+  truncated?: boolean;
+  files?: string[];
+  cached?: boolean;
+  source?: "agent" | "index";
+}
+
+export interface GrepFileToolPart {
+  type: "dynamic-tool";
+  toolName: "grep_files";
+  toolCallId: string;
+  state: "input-streaming" | "input-available" | "output-available" | "output-error";
+  input?: { pattern?: string; path?: string | null; case_sensitive?: boolean };
+  output?: GrepFileToolOutput;
+  errorText?: string;
+}
+
+export function getGrepFileParts(message: UIMessage): GrepFileToolPart[] {
+  return (message.parts ?? []).filter(
+    (p) =>
+      (p as { type?: string }).type === "dynamic-tool" &&
+      (p as { toolName?: string }).toolName === "grep_files",
+  ) as unknown as GrepFileToolPart[];
+}
+
+export type TraceToolPart = SearchToolPart | ReadFileToolPart | GrepFileToolPart;
+
+const TRACE_TOOL_NAMES = new Set(["search_codebase", "list_files", "read_file", "grep_files"]);
+
+/** All search/read/grep tool parts in the order the model actually called
+ * them, so the chat trace shows real chronology instead of grouping every
+ * search card before every read card. */
+export function getTraceParts(message: UIMessage): TraceToolPart[] {
+  return (message.parts ?? []).filter(
+    (p) =>
+      (p as { type?: string }).type === "dynamic-tool" &&
+      TRACE_TOOL_NAMES.has((p as { toolName?: string }).toolName ?? ""),
+  ) as unknown as TraceToolPart[];
+}
+
+export function grepFileLabel(part: GrepFileToolPart, state: "running" | "done" | "failed") {
+  const pattern = part.input?.pattern ?? part.output?.pattern;
+  const path = part.input?.path ?? part.output?.path;
+  const target = pattern ? `"${pattern}"${path ? ` in ${path}/` : ""}` : "the codebase";
+
+  if (state === "running") return `Grepping for ${target}`;
+  if (state === "failed") return `Grep failed for ${target}`;
+
+  const out = part.output;
+  if (out?.kind === "invalid_pattern") return `Invalid pattern: ${target}`;
+  if (out?.kind === "empty") return `No matches for ${target}`;
+
+  const count = out?.match_count ?? 0;
+  const plural = count === 1 ? "" : "es";
+  const liveTag = out?.source === "agent" ? " (live)" : "";
+  const cachedTag = out?.cached ? " (cached)" : "";
+  const truncatedTag = out?.truncated ? "+" : "";
+  return `Grepped ${target} — ${count}${truncatedTag} match${plural}${liveTag}${cachedTag}`;
+}
+
+export function GrepFileCard({ part, spacious = false }: { part: GrepFileToolPart; spacious?: boolean }) {
+  const running = part.state === "input-streaming" || part.state === "input-available";
+  const failed = part.state === "output-error";
+  const done = part.state === "output-available";
+  const files = part.output?.files ?? [];
+
+  return (
+    <div className={cardWrapperClass(spacious)}>
+      <div className="flex items-center gap-2">
+        <Regex
+          className={cn(spacious ? "h-4 w-4" : "h-3.5 w-3.5", "shrink-0", running && "animate-pulse")}
+        />
+        <span>
+          {running && grepFileLabel(part, "running")}
+          {done && grepFileLabel(part, "done")}
+          {failed && grepFileLabel(part, "failed")}
+        </span>
+      </div>
+      {done && files.length > 0 && (
+        <ul
+          className={cn(
+            "mt-1.5 list-disc pl-5 text-ink-faint",
+            spacious ? "space-y-1 text-[11.5px]" : "space-y-0.5 text-[10.5px]",
+          )}
+        >
           {files.map((f, i) => (
             <li key={i}>{f}</li>
           ))}

@@ -22,7 +22,8 @@ from app.context.obligations import (
 from app.core.logging import get_logger
 from app.infrastructure.llm_gateway import get_llm_gateway
 from app.intelligence.file_listing import ListingResult
-from app.intelligence.file_reader import FileReadResult
+from app.intelligence.file_reader import FileReadResult, read_evidence_symbols
+from app.intelligence.grep_search import GrepResult
 from app.intelligence.iterative_retrieval import (
     build_expansion_queries,
     heuristic_answerability,
@@ -56,12 +57,17 @@ _FAIL_LOUD_INSTRUCTIONS = (
 )
 
 _SCAFFOLD_INSTRUCTIONS = (
-    "No existing implementation of this was found — you are building something new. "
-    "Use the evidence below (analogous existing features, architecture entry points, "
-    "shared utilities/types, and project conventions) as the pattern to follow. Reuse "
-    "existing utilities/types and match the codebase's conventions rather than inventing "
-    "new patterns. Cite the analogous files you're basing the design on. Do not claim "
-    "this feature already exists."
+    "The first retrieval pass did not surface a direct implementation of this — treat "
+    "that as the starting point of your search, NOT as a finding. Before concluding "
+    "anything is absent, search for the closest analogous feature and read it; a "
+    "sibling implementation almost always exists even when the exact name does not. "
+    "Never write that a pattern 'was not found' or 'has no precedent' on the strength "
+    "of this note alone — say it only after your own searches came back empty, and say "
+    "which searches you ran. Use the evidence below (analogous existing features, "
+    "architecture entry points, shared utilities/types, and project conventions) as the "
+    "pattern to follow. Reuse existing utilities/types and match the codebase's "
+    "conventions rather than inventing new patterns. Cite the analogous files you're "
+    "basing the design on. Do not claim this feature already exists."
 )
 
 _MAX_MEMORIES = 5
@@ -91,6 +97,12 @@ class AssembledContext:
     answerability: dict[str, Any] | None = None
     retrieval_trace: dict[str, Any] = field(default_factory=dict)
     mode: str = "grounded"
+    auto_read_paths: list[str] = field(default_factory=list)
+    seam_paths: list[str] = field(default_factory=list)
+    manifest_paths: list[str] = field(default_factory=list)
+    import_follow_paths: list[str] = field(default_factory=list)
+    hop_pending: list[str] = field(default_factory=list)
+    composition_open_question: str | None = None
 
     def to_retrieved_context(self) -> dict[str, Any]:
         # Compute confidence breakdown
@@ -147,6 +159,13 @@ class AssembledContext:
             "answerability": self.answerability,
             "retrieval_trace": self.retrieval_trace,
             "mode": self.mode,
+            "query": self.query,
+            "auto_read_paths": self.auto_read_paths,
+            "seam_paths": self.seam_paths,
+            "manifest_paths": self.manifest_paths,
+            "import_follow_paths": self.import_follow_paths,
+            "hop_pending": self.hop_pending,
+            "composition_open_question": self.composition_open_question,
         }
 
 
@@ -170,13 +189,36 @@ class ContextAssembler:
         *,
         path: str | None = None,
         pattern: str | None = None,
+        overlay_project_id: UUID | None = None,
     ) -> ListingResult:
         """Structural lookup over the file index — no retrieval, no ranking."""
-        return self._query.list_project_files(project_id, path=path, pattern=pattern)
+        return self._query.list_project_files(
+            project_id, path=path, pattern=pattern, overlay_project_id=overlay_project_id
+        )
 
-    def project_overview(self, project_id: UUID) -> dict[str, Any]:
+    def grep_files(
+        self,
+        project_id: UUID,
+        *,
+        pattern: str,
+        path: str | None = None,
+        case_sensitive: bool = True,
+        overlay_project_id: UUID | None = None,
+    ) -> GrepResult:
+        """Regex line search over the indexed file inventory — no retrieval, no ranking."""
+        return self._query.grep_project_files(
+            project_id,
+            pattern=pattern,
+            path=path,
+            case_sensitive=case_sensitive,
+            overlay_project_id=overlay_project_id,
+        )
+
+    def project_overview(
+        self, project_id: UUID, *, overlay_project_id: UUID | None = None
+    ) -> dict[str, Any]:
         """Cheap project shape summary for the chat system prompt."""
-        return self._query.project_overview(project_id)
+        return self._query.project_overview(project_id, overlay_project_id=overlay_project_id)
 
     def read_file(
         self,
@@ -186,6 +228,7 @@ class ContextAssembler:
         symbol: str | None = None,
         start_line: int | None = None,
         end_line: int | None = None,
+        overlay_project_id: UUID | None = None,
     ) -> FileReadResult:
         """Direct file read from the index — no retrieval, no ranking."""
         return self._query.read_project_file(
@@ -194,6 +237,7 @@ class ContextAssembler:
             symbol=symbol,
             start_line=start_line,
             end_line=end_line,
+            overlay_project_id=overlay_project_id,
         )
 
     async def assemble(
@@ -208,8 +252,24 @@ class ContextAssembler:
         db_session: Any | None = None,
         self_correct: bool = True,
         about_project_setup: bool = False,
+        overlay_project_id: UUID | None = None,
+        prefer_scaffold: bool = False,
+        pinned_work_key: str | None = None,
+        auto_read: bool = False,
     ) -> AssembledContext:
         started = time.perf_counter()
+        _overlay_pid = overlay_project_id
+        if _overlay_pid is None and user_id and db_session is not None:
+            try:
+                from app.repositories.project_overlays_repository import ProjectOverlaysRepository
+
+                ov = await ProjectOverlaysRepository(db_session).get_for_user(
+                    user_id, project_id
+                )
+                if ov is not None and ov.status not in ("idle", "failed"):
+                    _overlay_pid = ov.overlay_project_id
+            except Exception as exc:
+                logger.warning("assembler.overlay_lookup_failed", error=str(exc))
 
         # If the query references a work item (ticket key, or looks like a
         # work-related question), resolve it *before* building the search
@@ -220,8 +280,14 @@ class ContextAssembler:
         should_resolve_work = (
             include_work and self._work_recall_factory is not None and db_session is not None
         )
-        work_key_in_query = _extract_work_key(query) if should_resolve_work else None
-        if should_resolve_work and (work_key_in_query or _looks_like_work_query(query)):
+        work_key_in_query = (
+            (_extract_work_key(query) or (pinned_work_key or "").strip() or None)
+            if should_resolve_work
+            else None
+        )
+        if should_resolve_work and (
+            work_key_in_query or _looks_like_work_query(query) or pinned_work_key
+        ):
             try:
                 recall = self._work_recall_factory(db_session)
                 resolved_work_snapshot = await recall.build_snapshot(
@@ -235,8 +301,8 @@ class ContextAssembler:
 
         plan = plan_retrieval(query)
         query_class = plan.classification.query_class.value
-        expanded = expand_query_concepts(query)
-        search_query = expanded if expanded != query.strip() else query
+        concept_expanded = expand_query_concepts(query)
+        search_query = query
         ticket_context_text = _ticket_context_text(resolved_work_snapshot)
         if ticket_context_text:
             search_query = f"{search_query} {ticket_context_text}".strip()
@@ -248,6 +314,9 @@ class ContextAssembler:
             "version": 2,
             "query": query,
             "search_query": search_query,
+            "concept_expansion": (
+                concept_expanded if concept_expanded != (query or "").strip() else None
+            ),
             "query_class": query_class,
             "obligations": [
                 {
@@ -278,6 +347,11 @@ class ContextAssembler:
         reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
         obligation_hits: list[dict[str, Any]] = []
 
+        async def _overlay_search(pid, q, **kw):
+            if _overlay_pid is not None:
+                kw.setdefault("overlay_project_id", _overlay_pid)
+            return await self._query.search(pid, q, **kw)
+
         if getattr(settings, "retrieval_orchestrator_enabled", True):
             from app.intelligence.retrieval_orchestrator import (
                 RetrievalBudget,
@@ -294,9 +368,14 @@ class ContextAssembler:
 
                 rows: list[dict] = []
                 try:
-                    neighbor_map = self._query._repo.list_neighbor_symbols(  # noqa: SLF001
-                        str(pid), seed_ids, limit_per=4
-                    )
+                    if _overlay_pid is not None:
+                        neighbor_map = self._query._repo.list_neighbor_symbols_union(  # noqa: SLF001
+                            [str(pid), str(_overlay_pid)], seed_ids, limit_per=4
+                        )
+                    else:
+                        neighbor_map = self._query._repo.list_neighbor_symbols(  # noqa: SLF001
+                            str(pid), seed_ids, limit_per=4
+                        )
                     seed_rows = [{"symbol_id": sid} for sid in seed_ids]
                     rows.extend(
                         expand_graph_neighbors(seed_rows, neighbor_map=neighbor_map or {})
@@ -324,7 +403,7 @@ class ContextAssembler:
             from app.infrastructure.llm_gateway import get_llm_gateway
 
             orch = RetrievalOrchestrator(
-                search_fn=self._query.search,
+                search_fn=_overlay_search if _overlay_pid is not None else self._query.search,
                 voyage_rerank=voyage_rerank_fn,
                 gateway=get_llm_gateway(),
                 neighbor_fn=_obligation_neighbors,
@@ -398,7 +477,11 @@ class ContextAssembler:
             trace["obligation_intent"] = getattr(orch_plan, "intent", "impl")
         else:
             raw_hits = await self._query.search(
-                project_id, search_query, limit=max(limit, 12), mode="hybrid"
+                project_id,
+                search_query,
+                limit=max(limit, 12),
+                mode="hybrid",
+                overlay_project_id=_overlay_pid,
             )
             # Per-obligation retrieval: coverage-first (1 term/obligation), then deepen.
             if settings.retrieval_obligation_loop_enabled and obl_plan.obligations:
@@ -412,7 +495,11 @@ class ContextAssembler:
                     if time.perf_counter() - started > (settings.retrieval_llm_budget_ms / 1000.0) * 0.55:
                         break
                     more = await self._query.search(
-                        project_id, oq, limit=max(8, limit // 2), mode="hybrid"
+                        project_id,
+                        oq,
+                        limit=max(8, limit // 2),
+                        mode="hybrid",
+                        overlay_project_id=_overlay_pid,
                     )
                     for hit in more:
                         channels = set(hit.get("match_channels") or [])
@@ -430,9 +517,11 @@ class ContextAssembler:
             # can only ever be grounded here, never by code search results.
             raw_hits = [ticket_hit] + raw_hits
 
-        if about_project_setup:
+        if about_project_setup or prefer_scaffold:
             try:
-                manifests = self._query.fetch_manifests(project_id, query=query, limit=6)
+                manifests = self._query.fetch_manifests(
+                    project_id, query=query, limit=6, overlay_project_id=_overlay_pid
+                )
             except Exception as exc:
                 logger.warning("assembler.manifest_fetch_failed", error=str(exc))
                 manifests = []
@@ -448,6 +537,10 @@ class ContextAssembler:
                     if str(m.get("hit_id") or m.get("symbol_id") or m.get("chunk_id"))
                     not in known
                 ] + raw_hits
+                for m in manifests:
+                    channels = set(m.get("match_channels") or [])
+                    channels.add("scaffold_manifest")
+                    m["match_channels"] = sorted(channels)
 
         if obligation_hits:
             raw_hits = merge_iterative_hits(
@@ -474,7 +567,7 @@ class ContextAssembler:
         )
         pack = self._apply_coverage(pack, answer)
 
-        scaffold_mode = looks_like_new_feature(query, query_class, answer)
+        scaffold_mode = prefer_scaffold or looks_like_new_feature(query, query_class, answer)
         if scaffold_mode:
             primary_hits, definition_hits, pack = await self._gather_scaffold_evidence(
                 project_id,
@@ -485,7 +578,9 @@ class ContextAssembler:
                 plan=plan,
                 limit=limit,
                 reserve=reserve,
+                overlay_project_id=_overlay_pid,
             )
+            trace["seam_files"] = list((pack or {}).get("seam_files") or [])
 
         confidence, conf_warnings = score_pack_confidence(
             primary_hits,
@@ -499,18 +594,19 @@ class ContextAssembler:
         llm_budget_ms = settings.retrieval_llm_budget_ms
         deadline = started + (llm_budget_ms / 1000.0)
 
+        from app.intelligence.subject_grounding import subject_grounded
+
         max_rounds = (
-            0
-            if scaffold_mode
-            else (
-                settings.retrieval_answerability_max_rounds
-                if settings.retrieval_answerability_enabled and self_correct
-                else 0
-            )
+            settings.retrieval_answerability_max_rounds
+            if settings.retrieval_answerability_enabled and self_correct
+            else 0
         )
         while (
             rounds_used < max_rounds
-            and not answer.get("answerable")
+            and not (
+                answer.get("answerable")
+                and subject_grounded(query, primary_hits + definition_hits)
+            )
             and time.perf_counter() < deadline
         ):
             rounds_used += 1
@@ -532,7 +628,11 @@ class ContextAssembler:
                 if time.perf_counter() >= deadline:
                     break
                 more = await self._query.search(
-                    project_id, expansion, limit=max(limit, 12), mode="hybrid"
+                    project_id,
+                    expansion,
+                    limit=max(limit, 12),
+                    mode="hybrid",
+                    overlay_project_id=_overlay_pid,
                 )
                 secondary.extend(more)
 
@@ -608,7 +708,11 @@ class ContextAssembler:
                     ][:6],
                 }
             )
-            if answer.get("answerable") and not is_low_confidence(confidence):
+            if (
+                answer.get("answerable")
+                and subject_grounded(query, primary_hits + definition_hits)
+                and not is_low_confidence(confidence)
+            ):
                 break
 
         # Legacy soft retry when answerability disabled / still low confidence.
@@ -622,11 +726,15 @@ class ContextAssembler:
             retry_q = (
                 f"{query} {' '.join(terms)}".strip()
                 if terms
-                else expand_query_concepts(query, max_extra_terms=12)
+                else query
             )
             if retry_q.lower() != search_query.lower():
                 retry_hits = await self._query.search(
-                    project_id, retry_q, limit=max(limit, 12), mode="hybrid"
+                    project_id,
+                    retry_q,
+                    limit=max(limit, 12),
+                    mode="hybrid",
+                    overlay_project_id=_overlay_pid,
                 )
                 if retry_hits:
                     merged = merge_iterative_hits(
@@ -700,6 +808,72 @@ class ContextAssembler:
             definition_hits, user_id=user_id, project_id=project_id
         )
 
+        auto_read_paths: list[str] = []
+        import_follow_paths: list[str] = []
+        hop_pending: list[str] = []
+        composition_open_question: str | None = None
+        if auto_read:
+            primary_hits, auto_read_paths = self._auto_read_top_spans(
+                project_id,
+                primary_hits,
+                overlay_project_id=_overlay_pid,
+                query=query,
+            )
+            primary_hits, import_follow_paths, hop_pending = await self._follow_question_hops(
+                project_id,
+                primary_hits,
+                auto_read_paths,
+                query=query,
+                overlay_project_id=_overlay_pid,
+            )
+            primary_hits = await self._sweep_shared_state_keys(
+                project_id,
+                primary_hits,
+                auto_read_paths + import_follow_paths,
+                overlay_project_id=_overlay_pid,
+            )
+            from app.intelligence.question_hops import (
+                COMPOSITION_GAP_TEXT,
+                composition_score as _composition_score,
+                composition_threshold,
+                split_query_conjuncts,
+            )
+
+            conjuncts = split_query_conjuncts(query)
+            if prefer_scaffold and conjuncts:
+                analog_pool = [
+                    h
+                    for h in primary_hits
+                    if "scaffold_analog" in (h.get("match_channels") or [])
+                ] or primary_hits
+                best = max((_composition_score(h, conjuncts) for h in analog_pool), default=0)
+                if best < composition_threshold(len(conjuncts)):
+                    composition_open_question = COMPOSITION_GAP_TEXT
+            if obl_plan.obligations:
+                answer = await self._judge(
+                    query,
+                    primary_hits + definition_hits,
+                    pack,
+                    obl_plan=obl_plan,
+                    use_llm_judge=False,
+                )
+                pack = self._apply_coverage(pack, answer)
+            read_files = {
+                str(p).replace("\\", "/")
+                for p in (*auto_read_paths, *import_follow_paths)
+                if p
+            }
+            owner_only = bool(auto_read_paths) and len(read_files) <= 1
+            confidence, conf_warnings = score_pack_confidence(
+                primary_hits,
+                pack=pack,
+                query=query,
+                answerability=answer,
+                scaffold_mode=scaffold_mode,
+                hop_pending=hop_pending,
+                owner_only_read=owner_only and not scaffold_mode,
+            )
+
         symbols = [_compact_symbol(h) for h in primary_hits[: max(limit, 8)]]
         memories: list[dict[str, Any]] = []
         if include_memory and self._memory is not None:
@@ -728,9 +902,18 @@ class ContextAssembler:
             warnings.append("Iteratively expanded retrieval based on answerability/coverage")
         if scaffold_mode:
             warnings.append(
-                "No existing implementation found — evidence below is analogous/scaffolding "
-                "context to build from, not a direct match."
+                "First pass found no direct match — evidence below is analogous/scaffolding "
+                "context to build from. Search for the nearest sibling before stating that "
+                "anything is missing."
             )
+            if not (trace.get("seam_files") or pack.get("seam_files")):
+                warnings.append(
+                    "No registration seam was read — do not invent routers; list Open Questions."
+                )
+            if not trace.get("manifest_files"):
+                warnings.append(
+                    "No dependency manifest was read — do not claim libraries are installed."
+                )
         elif obl_plan.obligations and answer.get("uncovered_obligations"):
             warnings.append(
                 "Uncovered obligations: "
@@ -845,6 +1028,14 @@ class ContextAssembler:
             answerability=answer,
             retrieval_trace=trace,
             mode="scaffold" if scaffold_mode else "grounded",
+            auto_read_paths=auto_read_paths,
+            seam_paths=list(trace.get("seam_files") or []),
+            manifest_paths=[
+                str(p) for p in (trace.get("manifest_files") or []) if p
+            ],
+            import_follow_paths=import_follow_paths,
+            hop_pending=hop_pending,
+            composition_open_question=composition_open_question,
         )
 
     async def _recall_memories(
@@ -945,17 +1136,67 @@ class ContextAssembler:
         plan: Any,
         limit: int,
         reserve: int,
+        overlay_project_id: UUID | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
         """Supplement retrieval for "build something new" queries with
         project conventions/docs and shared utilities/types.
         """
         extra_hits: list[dict[str, Any]] = []
+        seam_paths: list[str] = []
+        analog_rows: list[dict[str, Any]] = []
+
+        # The sibling implementation, searched literally. Scaffold mode used to
+        # treat `primary_hits` as its own analogs and then spend its extra
+        # searches on docs and shared utils — so a query like "add a new HTTP
+        # method shortcut" pulled in READMEs and manifests while the file that
+        # defines every existing shortcut never entered the pool, even though
+        # lexical search ranks it second for those exact words.
+        try:
+            analog_search = await self._query.search(
+                project_id,
+                query,
+                limit=8,
+                mode="lexical",
+                overlay_project_id=overlay_project_id,
+            )
+            from app.intelligence.question_hops import composition_score, split_query_conjuncts
+            from app.intelligence.subject_grounding import distinctive_tokens, grounding_score
+
+            conjuncts = split_query_conjuncts(query)
+            analog_rows: list[dict[str, Any]] = []
+            for hit in analog_search:
+                if self._looks_like_doc(str(hit.get("file_path") or "")):
+                    continue
+                hit = dict(hit)
+                channels = set(hit.get("match_channels") or [])
+                channels.add("scaffold_analog")
+                hit["match_channels"] = sorted(channels)
+                analog_rows.append(hit)
+            if conjuncts:
+                tokens = distinctive_tokens(query)
+                analog_rows.sort(
+                    key=lambda h: (
+                        composition_score(h, conjuncts),
+                        grounding_score(h, tokens) if tokens else 0,
+                    ),
+                    reverse=True,
+                )
+                for hit in analog_rows:
+                    hit["score"] = float(hit.get("score") or 0.0) + 0.15 * composition_score(
+                        hit, conjuncts
+                    )
+            extra_hits.extend(analog_rows)
+        except Exception as exc:
+            logger.warning("assembler.scaffold_analog_failed", error=str(exc))
+            analog_rows = []
+
         try:
             docs_hits = await self._query.search(
                 project_id,
                 f"CLAUDE.md README docs conventions {search_query}",
                 limit=6,
                 mode="lexical",
+                overlay_project_id=overlay_project_id,
             )
             for hit in docs_hits:
                 if not self._looks_like_doc(hit.get("file_path") or ""):
@@ -974,6 +1215,7 @@ class ContextAssembler:
                 f"{search_query} types schema base shared common utils",
                 limit=8,
                 mode="hybrid",
+                overlay_project_id=overlay_project_id,
             )
             for hit in shared_hits:
                 hit = dict(hit)
@@ -985,14 +1227,31 @@ class ContextAssembler:
         except Exception as exc:
             logger.warning("assembler.scaffold_shared_failed", error=str(exc))
 
+        analog_hits = analog_rows or list(primary_hits)
+        seam_hits, seam_paths = self._scaffold_seam_hits(
+            project_id,
+            analog_hits,
+            overlay_project_id=overlay_project_id,
+        )
+        extra_hits.extend(seam_hits)
+
         if not extra_hits:
-            return primary_hits, definition_hits, self._query.pack_context(
+            pack = self._query.pack_context(
                 project_id,
                 query,
                 primary_hits,
                 token_budget=plan.pack_token_budget,
                 definition_hits=definition_hits,
             )
+            pack = dict(pack)
+            pack["seam_files"] = seam_paths
+            if not seam_paths:
+                warnings = list(pack.get("warnings") or [])
+                warnings.append(
+                    "No registration seam or analog folder was listed — do not invent routers."
+                )
+                pack["warnings"] = warnings
+            return primary_hits, definition_hits, pack
 
         merged = merge_iterative_hits(
             primary_hits + definition_hits,
@@ -1012,7 +1271,516 @@ class ContextAssembler:
             token_budget=plan.pack_token_budget,
             definition_hits=new_definitions,
         )
+        pack = dict(pack)
+        pack["seam_files"] = seam_paths
+        if not seam_paths:
+            warnings = list(pack.get("warnings") or [])
+            warnings.append(
+                "No registration seam or analog folder was listed — do not invent routers."
+            )
+            pack["warnings"] = warnings
         return new_primary, new_definitions, pack
+
+    _SEAM_BASENAMES = (
+        "App.tsx",
+        "main.py",
+        "urls.py",
+        "router.ts",
+        "router.py",
+        "app.ts",
+        "server.ts",
+        "server.go",
+        "main.go",
+        "main.ts",
+        "routes.ts",
+        "index.ts",
+    )
+
+    def _scaffold_seam_hits(
+        self,
+        project_id: UUID,
+        analog_hits: list[dict[str, Any]],
+        *,
+        overlay_project_id: UUID | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        extra: list[dict[str, Any]] = []
+        seam_paths: list[str] = []
+        max_reads = max(1, int(getattr(settings, "chat_scaffold_seam_reads", 3) or 3))
+
+        analog_path = ""
+        for hit in analog_hits:
+            path = str(hit.get("file_path") or "").replace("\\", "/")
+            if path and not _hit_is_non_code(hit) and not _path_is_noise(path):
+                analog_path = path
+                break
+        if analog_path and "/" in analog_path:
+            parent = analog_path.rsplit("/", 1)[0]
+            try:
+                listing = self.list_files(
+                    project_id, path=parent, overlay_project_id=overlay_project_id
+                )
+                listing_hit = {
+                    "hit_id": f"scaffold-listing:{parent}",
+                    "file_path": parent,
+                    "qualified_name": parent,
+                    "chunk_text": listing.render()[:2000],
+                    "kind": "listing",
+                    "match_channels": ["scaffold_listing"],
+                }
+                extra.append(listing_hit)
+            except Exception as exc:
+                logger.warning("assembler.scaffold_listing_failed", error=str(exc), path=parent)
+
+        found: list[str] = []
+        for name in self._SEAM_BASENAMES:
+            if len(found) >= max_reads:
+                break
+            try:
+                listing = self.list_files(
+                    project_id, pattern=name, overlay_project_id=overlay_project_id
+                )
+            except Exception as exc:
+                logger.warning("assembler.scaffold_seam_list_failed", error=str(exc), pattern=name)
+                continue
+            for path in (listing.files or [])[:2]:
+                if path in found:
+                    continue
+                found.append(path)
+                if len(found) >= max_reads:
+                    break
+
+        for path in found:
+            try:
+                read_result = self.read_file(
+                    project_id, path=path, overlay_project_id=overlay_project_id
+                )
+                if read_result.kind == "outline" and read_result.symbols:
+                    read_result = self.read_file(
+                        project_id,
+                        path=path,
+                        symbol=read_result.symbols[0].name,
+                        overlay_project_id=overlay_project_id,
+                    )
+                rows = read_evidence_symbols(read_result)
+                if not rows:
+                    continue
+                for row in rows:
+                    row = dict(row)
+                    channels = set(row.get("match_channels") or [])
+                    channels.add("scaffold_seam")
+                    row["match_channels"] = sorted(channels)
+                    extra.append(row)
+                seam_paths.append(path)
+            except Exception as exc:
+                logger.warning("assembler.scaffold_seam_read_failed", error=str(exc), path=path)
+
+        if analog_hits and not seam_paths:
+            logger.info("assembler.scaffold_seams_empty", analog=analog_path)
+        return extra, seam_paths
+
+    def _read_path_rows(
+        self,
+        project_id: UUID,
+        path: str,
+        *,
+        overlay_project_id: UUID | None = None,
+        used_chars: int = 0,
+        max_chars: int = 48000,
+    ) -> tuple[list[dict[str, Any]], int]:
+        try:
+            result = self.read_file(
+                project_id, path=path, overlay_project_id=overlay_project_id
+            )
+            if result.kind == "outline" and result.symbols:
+                result = self.read_file(
+                    project_id,
+                    path=path,
+                    symbol=result.symbols[0].name,
+                    overlay_project_id=overlay_project_id,
+                )
+            rows = read_evidence_symbols(result)
+            if not rows:
+                return [], used_chars
+            body_len = sum(len(str(r.get("code") or r.get("chunk_text") or "")) for r in rows)
+            if used_chars and used_chars + body_len > max_chars:
+                return [], used_chars
+            for row in rows:
+                channels = set(row.get("match_channels") or [])
+                channels.add("import_follow")
+                row["match_channels"] = sorted(channels)
+                row["_hop_symbols"] = list(result.symbols or [])
+            return rows, used_chars + body_len
+        except Exception as exc:
+            logger.warning("assembler.hop_read_failed", error=str(exc), path=path)
+            return [], used_chars
+
+    async def _follow_question_hops(
+        self,
+        project_id: UUID,
+        primary_hits: list[dict[str, Any]],
+        auto_read_paths: list[str],
+        *,
+        query: str = "",
+        overlay_project_id: UUID | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+        from collections import deque
+
+        from app.intelligence.question_hops import (
+            MAX_HOP_DEPTH,
+            MAX_HOP_READS,
+            alias_stem,
+            extract_import_specs,
+            hop_rank_key,
+            inbound_search_terms,
+            is_skip_hop_path,
+            match_stem_paths,
+            resolve_relative_candidates,
+        )
+        from app.intelligence.subject_grounding import distinctive_tokens, grounding_score
+
+        if not auto_read_paths:
+            return primary_hits, [], []
+
+        max_chars = max(4000, int(getattr(settings, "chat_auto_read_max_chars", 48000) or 48000))
+        used_chars = 0
+        for hit in primary_hits:
+            if "read_file" in (hit.get("match_channels") or []):
+                used_chars += len(str(hit.get("code") or hit.get("chunk_text") or ""))
+
+        query_tokens = distinctive_tokens(query) if query else []
+        seen = {p.replace("\\", "/") for p in auto_read_paths if p}
+        follow_paths: list[str] = []
+        pending: list[str] = []
+        extra_reads = 0
+        prepend: list[dict[str, Any]] = []
+        bodies: dict[str, str] = {}
+        symbols_by_path: dict[str, list[Any]] = {}
+        for hit in primary_hits:
+            path = str(hit.get("file_path") or "").replace("\\", "/")
+            if path not in seen:
+                continue
+            bodies[path] = bodies.get(path, "") + "\n" + str(
+                hit.get("code") or hit.get("chunk_text") or ""
+            )
+            extra_syms = hit.get("_hop_symbols") or []
+            if extra_syms:
+                symbols_by_path.setdefault(path, []).extend(extra_syms)
+
+        frontier: deque[tuple[str, int]] = deque((p, 0) for p in auto_read_paths)
+
+        def _stem_matches(stem: str) -> list[str]:
+            try:
+                listing = self.list_files(
+                    project_id,
+                    pattern=f"*{stem}*",
+                    overlay_project_id=overlay_project_id,
+                )
+                return match_stem_paths(list(listing.files or []), stem)
+            except Exception:
+                return []
+
+        while frontier and extra_reads < MAX_HOP_READS and used_chars < max_chars:
+            owner, depth = frontier.popleft()
+            if depth >= MAX_HOP_DEPTH:
+                continue
+            body = bodies.get(owner, "")
+            candidates: list[tuple[tuple[int, int, int, int], str, list[str], str]] = []
+
+            for spec, names, is_relative in extract_import_specs(body):
+                if is_relative:
+                    rel_paths = [
+                        c
+                        for c in resolve_relative_candidates(owner, spec)
+                        if not is_skip_hop_path(c)
+                    ]
+                    if not rel_paths:
+                        pending.append(spec)
+                        continue
+                    if any(c in seen for c in rel_paths):
+                        continue
+                    rank = hop_rank_key(
+                        path=rel_paths[0],
+                        is_relative=True,
+                        imported_names=names,
+                        query_tokens=query_tokens,
+                        is_inbound=False,
+                    )
+                    candidates.append((rank, spec, names, "relative"))
+                else:
+                    stem = alias_stem(spec)
+                    if not stem:
+                        continue
+                    matches = _stem_matches(stem)
+                    if len(matches) != 1:
+                        pending.append(spec)
+                        continue
+                    target = matches[0]
+                    if is_skip_hop_path(target) or target in seen:
+                        continue
+                    rank = hop_rank_key(
+                        path=target,
+                        is_relative=False,
+                        imported_names=names,
+                        query_tokens=query_tokens,
+                        is_inbound=False,
+                    )
+                    candidates.append((rank, target, names, "alias"))
+
+            for name in inbound_search_terms(
+                owner, symbols_by_path.get(owner) or [], limit=2
+            ):
+                rank = hop_rank_key(
+                    path=name,
+                    is_relative=False,
+                    imported_names=[name],
+                    query_tokens=query_tokens,
+                    is_inbound=True,
+                )
+                candidates.append((rank, name, [name], "search"))
+
+            candidates.sort(key=lambda row: row[0], reverse=True)
+            for _rank, target, _names, kind in candidates:
+                if extra_reads >= MAX_HOP_READS or used_chars >= max_chars:
+                    break
+                rows: list[dict[str, Any]] = []
+                if kind == "search":
+                    if self._query is None:
+                        continue
+                    try:
+                        hits = await self._query.search(
+                            project_id,
+                            target,
+                            limit=6,
+                            mode="lexical",
+                            overlay_project_id=overlay_project_id,
+                        )
+                    except Exception as exc:
+                        logger.warning("assembler.hop_inbound_failed", error=str(exc), term=target)
+                        pending.append(target)
+                        continue
+                    others = [
+                        h
+                        for h in hits
+                        if str(h.get("file_path") or "").replace("\\", "/") not in seen
+                        and not is_skip_hop_path(str(h.get("file_path") or ""))
+                    ]
+                    if not others:
+                        pending.append(target)
+                        continue
+                    if query_tokens:
+                        others.sort(key=lambda h: grounding_score(h, query_tokens), reverse=True)
+                    pick = str(others[0].get("file_path") or "").replace("\\", "/")
+                    if not pick or pick in seen:
+                        continue
+                    target = pick
+                elif kind == "relative":
+                    spec = target
+                    picked = ""
+                    for cand in resolve_relative_candidates(owner, spec):
+                        if cand in seen or is_skip_hop_path(cand):
+                            if cand in seen:
+                                picked = ""
+                                break
+                            continue
+                        rows, used_chars = self._read_path_rows(
+                            project_id,
+                            cand,
+                            overlay_project_id=overlay_project_id,
+                            used_chars=used_chars,
+                            max_chars=max_chars,
+                        )
+                        if rows:
+                            picked = cand
+                            break
+                    if not picked:
+                        pending.append(spec)
+                        continue
+                    target = picked
+                if target in seen or is_skip_hop_path(target):
+                    continue
+                if not rows:
+                    rows, used_chars = self._read_path_rows(
+                        project_id,
+                        target,
+                        overlay_project_id=overlay_project_id,
+                        used_chars=used_chars,
+                        max_chars=max_chars,
+                    )
+                if not rows:
+                    pending.append(target)
+                    continue
+                seen.add(target)
+                extra_reads += 1
+                follow_paths.append(target)
+                prepend.extend(rows)
+                bodies[target] = "\n".join(
+                    str(r.get("code") or r.get("chunk_text") or "") for r in rows
+                )
+                for row in rows:
+                    if row.get("_hop_symbols"):
+                        symbols_by_path.setdefault(target, []).extend(row["_hop_symbols"])
+                frontier.append((target, depth + 1))
+
+        if not prepend:
+            return primary_hits, follow_paths, list(dict.fromkeys(pending))
+        merged = prepend + [
+            h
+            for h in primary_hits
+            if (h.get("file_path"), h.get("qualified_name"))
+            not in {(r.get("file_path"), r.get("qualified_name")) for r in prepend}
+        ]
+        return merged, follow_paths, list(dict.fromkeys(pending))
+
+    async def _sweep_shared_state_keys(
+        self,
+        project_id: UUID,
+        primary_hits: list[dict[str, Any]],
+        read_paths: list[str],
+        *,
+        overlay_project_id: UUID | None = None,
+    ) -> list[dict[str, Any]]:
+        from app.intelligence.question_hops import extract_shared_state_keys
+
+        if self._query is None or not read_paths:
+            return primary_hits
+        pathset = {p.replace("\\", "/") for p in read_paths if p}
+        keys: list[str] = []
+        seen_keys: set[str] = set()
+        for hit in primary_hits:
+            path = str(hit.get("file_path") or "").replace("\\", "/")
+            if path not in pathset:
+                continue
+            for key in extract_shared_state_keys(
+                str(hit.get("code") or hit.get("chunk_text") or "")
+            ):
+                low = key.lower()
+                if low in seen_keys:
+                    continue
+                seen_keys.add(low)
+                keys.append(key)
+                if len(keys) >= 3:
+                    break
+            if len(keys) >= 3:
+                break
+        if not keys:
+            return primary_hits
+        extra: list[dict[str, Any]] = []
+        for key in keys:
+            try:
+                hits = await self._query.search(
+                    project_id,
+                    key,
+                    limit=4,
+                    mode="lexical",
+                    overlay_project_id=overlay_project_id,
+                )
+                extra.extend(hits or [])
+            except Exception as exc:
+                logger.warning("assembler.shared_state_search_failed", error=str(exc), key=key)
+        if not extra:
+            return primary_hits
+        from app.intelligence.iterative_retrieval import merge_iterative_hits
+
+        return merge_iterative_hits(primary_hits, extra, limit=max(len(primary_hits), 24))
+
+    def _auto_read_top_spans(
+        self,
+        project_id: UUID,
+        primary_hits: list[dict[str, Any]],
+        *,
+        overlay_project_id: UUID | None = None,
+        query: str = "",
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        from app.intelligence.subject_grounding import distinctive_tokens, grounding_score
+
+        top_n = max(1, int(getattr(settings, "chat_auto_read_top_n", 4) or 4))
+        max_chars = max(4000, int(getattr(settings, "chat_auto_read_max_chars", 48000) or 48000))
+        used_chars = 0
+        seen_paths: set[str] = set()
+        read_paths: list[str] = []
+        prepend: list[dict[str, Any]] = []
+        hits = list(primary_hits)
+        query_tokens = distinctive_tokens(query) if query else []
+        from app.intelligence.question_hops import composition_score, split_query_conjuncts
+
+        conjuncts = split_query_conjuncts(query) if query else []
+        if conjuncts and len(conjuncts) >= 2:
+            hits = sorted(
+                hits,
+                key=lambda h: (
+                    composition_score(h, conjuncts),
+                    grounding_score(h, query_tokens) if query_tokens else 0,
+                ),
+                reverse=True,
+            )
+        elif query_tokens:
+            hits = sorted(
+                hits,
+                key=lambda h: grounding_score(h, query_tokens),
+                reverse=True,
+            )
+
+        for hit in hits:
+            if len(read_paths) >= top_n or used_chars >= max_chars:
+                break
+            if _hit_is_non_code(hit):
+                continue
+            path = str(hit.get("file_path") or "").replace("\\", "/")
+            if not path or path in seen_paths or _path_is_noise(path):
+                continue
+            seen_paths.add(path)
+            symbol, start_line, end_line = _hit_read_args(hit)
+            try:
+                result = self.read_file(
+                    project_id,
+                    path=path,
+                    symbol=symbol,
+                    start_line=start_line,
+                    end_line=end_line,
+                    overlay_project_id=overlay_project_id,
+                )
+                if result.kind == "outline":
+                    retry_symbol = symbol
+                    if result.symbols:
+                        if symbol:
+                            match = next(
+                                (s for s in result.symbols if s.name == symbol or symbol in s.name),
+                                result.symbols[0],
+                            )
+                            retry_symbol = match.name
+                        else:
+                            retry_symbol = result.symbols[0].name
+                    result = self.read_file(
+                        project_id,
+                        path=path,
+                        symbol=retry_symbol,
+                        start_line=start_line if not retry_symbol else None,
+                        end_line=end_line if not retry_symbol else None,
+                        overlay_project_id=overlay_project_id,
+                    )
+                rows = read_evidence_symbols(result)
+                if not rows:
+                    continue
+                body_len = sum(len(str(r.get("code") or r.get("chunk_text") or "")) for r in rows)
+                if used_chars and used_chars + body_len > max_chars:
+                    break
+                used_chars += body_len
+                for row in rows:
+                    row["_hop_symbols"] = list(result.symbols or [])
+                prepend.extend(rows)
+                read_paths.append(path)
+            except Exception as exc:
+                logger.warning("assembler.auto_read_failed", error=str(exc), path=path)
+
+        if not prepend:
+            return primary_hits, read_paths
+        merged = prepend + [
+            h
+            for h in primary_hits
+            if (h.get("file_path"), h.get("qualified_name"))
+            not in {(r.get("file_path"), r.get("qualified_name")) for r in prepend}
+        ]
+        return merged, read_paths
 
     async def _judge(
         self,
@@ -1139,13 +1907,6 @@ class ContextAssembler:
                     judged["missing_entities"] = sanitize_search_terms(
                         list(judged.get("missing_entities") or []), limit=12
                     ) or list(judged.get("missing_entities") or [])
-                    # Timeout must not paint insufficient when evidence is already strong.
-                    if judged.get("reason") in _ANSWERABILITY_TIMEOUT_REASONS:
-                        if judged.get("answerable") is False and len(hits) >= 8:
-                            judged = dict(judged)
-                            judged["answerable"] = True
-                            judged["reason"] = "judge_timeout_degraded"
-                            judged["followup_searches"] = []
                     return judged
         except Exception as exc:
             logger.warning("assembler.answerability_failed", error=str(exc))
@@ -1322,7 +2083,6 @@ def _split_zones(
                 "/marketing/",
                 "next.config",
                 "/apps/admin",
-                "howitworks",
             )
         )
 
@@ -1405,15 +2165,68 @@ def _fact_is_usable(text: str | None, *, file_path: str | None = None) -> bool:
     return True
 
 
+# Paths that reliably contain marketing/config content rather than
+# application logic, across the majority of web project structures.
+_NOISE_PATH_NEEDLES = (
+    "/landing/",
+    "/marketing/",
+    "next.config",
+    "/apps/admin",
+)
+
+
+def _path_is_noise(path: str) -> bool:
+    p = (path or "").replace("\\", "/").lower()
+    return any(n in p for n in _NOISE_PATH_NEEDLES)
+
+
+def _hit_is_non_code(hit: dict[str, Any]) -> bool:
+    if str(hit.get("kind") or "").lower() == "ticket":
+        return True
+    path = str(hit.get("file_path") or "").replace("\\", "/").strip().lower()
+    if not path:
+        return True
+    if path in {"jira-ticket", "notion-page"}:
+        return True
+    if path.startswith("jira-") or path.startswith("notion:"):
+        return True
+    return False
+
+
+def _hit_read_args(hit: dict[str, Any]) -> tuple[str | None, int | None, int | None]:
+    name = str(hit.get("name") or "").strip()
+    qualified = str(hit.get("qualified_name") or "").strip()
+    symbol = name or qualified
+    if not symbol or "/" in symbol or "\\" in symbol or symbol.endswith(
+        (".py", ".ts", ".tsx", ".js", ".go", ".rs")
+    ):
+        symbol = name if name and "/" not in name else None
+    start = hit.get("chunk_start_line") or hit.get("start_line")
+    end = hit.get("chunk_end_line") or hit.get("end_line")
+    try:
+        start_line = int(start) if start is not None else None
+    except (TypeError, ValueError):
+        start_line = None
+    try:
+        end_line = int(end) if end is not None else None
+    except (TypeError, ValueError):
+        end_line = None
+    return symbol or None, start_line, end_line
+
+
 def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
     qualified_name = hit.get("qualified_name") or hit.get("file_path") or "unknown"
     start_line = hit.get("chunk_start_line") or hit.get("start_line")
     end_line = hit.get("chunk_end_line") or hit.get("end_line")
     lines = f"{start_line}-{end_line}" if start_line is not None and end_line is not None else "?"
-    code = hit.get("chunk_text") or hit.get("body_snippet")
-    if code:
+    code = hit.get("chunk_text") or hit.get("body_snippet") or hit.get("code")
+    channels = hit.get("match_channels") or []
+    is_read = "read_file" in channels or hit.get("kind") == "file_read"
+    if code and not is_read:
         limit = _MAX_TICKET_CODE_CHARS if hit.get("kind") == "ticket" else _MAX_CODE_CHARS
         code = code[:limit]
+    elif code and is_read:
+        code = str(code)
     return {
         "qualified_name": qualified_name,
         "file_path": hit.get("file_path") or "unknown",
@@ -1423,9 +2236,10 @@ def _compact_symbol(hit: dict[str, Any]) -> dict[str, Any]:
         "code": code,
         "score": hit.get("score"),
         "rerank_score": hit.get("rerank_score"),
-        "match_channels": hit.get("match_channels"),
+        "match_channels": channels,
         "channel_scores": hit.get("channel_scores"),
         "kind": hit.get("kind"),
+        "chunk_text": code if is_read else None,
     }
 
 

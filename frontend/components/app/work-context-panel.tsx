@@ -229,7 +229,18 @@ export function WorkContextPanel({
     );
     try {
       await triggerBindingSync(accessToken, projectId, bindingId, cold);
-      await load();
+      
+      // Optimistically update the status so that the soft-polling useEffect triggers
+      setBindings((prev) =>
+        prev.map((b) =>
+          b.id === bindingId ? { ...b, sync_status: "syncing", last_error: null } : b
+        )
+      );
+      
+      // Delay the first load slightly to give the background worker a chance to pick up the job
+      setTimeout(() => {
+        void load();
+      }, 1000);
     } catch (err) {
       setError(formatApiError(err, "Sync failed"));
       setSyncNote(null);
@@ -389,12 +400,16 @@ export function WorkContextPanel({
                 ? "Not connected"
                 : ticketsReady
                   ? "Ready for grounded answers"
-                  : "Waiting for first sync"}
+                  : primary?.sync_status === "syncing"
+                    ? "Syncing right now…"
+                    : "Waiting for first sync"}
             </p>
             <p className="mt-1 text-[12px] text-ink-muted">
-              {primary?.last_error
-                ? `Last error: ${primary.last_error.slice(0, 80)}`
-                : "Descriptions, status, and links feed chat"}
+              {primary?.sync_status === "syncing"
+                ? "Fetching issues and comments"
+                : primary?.last_error
+                  ? `Last error: ${primary.last_error.slice(0, 80)}`
+                  : "Descriptions, status, and links feed chat"}
             </p>
           </div>
         </div>

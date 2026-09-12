@@ -7,6 +7,7 @@ from typing import Any
 
 from app.core.logging import get_logger
 from app.infrastructure.llm_gateway import get_llm_gateway
+from app.observability.usage_context import OP_WORK_LINK_RERANK, usage_scope
 
 logger = get_logger(__name__)
 
@@ -77,7 +78,10 @@ Task: Return ONLY the numbers of the top {min(limit, len(candidates))} most rele
 Response:"""
         
         try:
-            response = await gateway.complete(prompt, max_tokens=100, temperature=0.1)
+            with usage_scope(operation=OP_WORK_LINK_RERANK):
+                response = await gateway.complete(
+                    prompt, max_tokens=100, temperature=0.1
+                )
             response_text = response.strip()
             
             # Parse response: "3,1,7,2" -> [3, 1, 7, 2]

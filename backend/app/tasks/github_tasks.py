@@ -80,6 +80,58 @@ async def _is_cancelled(project_id: UUID) -> bool:
         return project.index_status == IndexStatus.CANCELLED.value
 
 
+def collect_matching_overlay_paths(
+    intel_repo,
+    parent_project_id: str,
+    overlay_project_id: str,
+) -> list[str]:
+    parent_hash_by_path: dict[str, str] = {}
+    for row in intel_repo.list_file_provenance(parent_project_id):
+        digest = row.get("remote_hash") or row.get("content_hash")
+        path = row.get("path")
+        if path and digest:
+            parent_hash_by_path[path] = digest
+    if not parent_hash_by_path:
+        return []
+    gc_paths: list[str] = []
+    for row in intel_repo.list_file_provenance(overlay_project_id):
+        path = row.get("path")
+        overlay_hash = row.get("local_hash") or row.get("content_hash") or row.get("remote_hash")
+        if path and overlay_hash and parent_hash_by_path.get(path) == overlay_hash:
+            gc_paths.append(path)
+    return gc_paths
+
+
+async def gc_merged_overlay_files(project_id: UUID) -> None:
+    from app.intelligence.services import IngestService
+    from app.repositories.project_overlays_repository import ProjectOverlaysRepository
+
+    intel_repo = get_intelligence_repository()
+    ingest = IngestService(intel_repo)
+    async with async_session_factory() as session:
+        overlays = await ProjectOverlaysRepository(session).list_for_parent(project_id)
+        for ov in overlays:
+            gc_paths = collect_matching_overlay_paths(
+                intel_repo, str(project_id), str(ov.overlay_project_id)
+            )
+            if not gc_paths:
+                continue
+            symbol_ids = intel_repo.tombstone_paths(str(ov.overlay_project_id), gc_paths)
+            await ingest.delete_vectors_for_paths(
+                project_id=ov.overlay_project_id,
+                deleted_paths=gc_paths,
+                deleted_symbol_ids=symbol_ids,
+            )
+            await ProjectOverlaysRepository(session).decrement_ahead(ov.id, len(gc_paths))
+            logger.info(
+                "github.overlay_gc",
+                parent_project_id=str(project_id),
+                overlay_project_id=str(ov.overlay_project_id),
+                paths=len(gc_paths),
+            )
+        await session.commit()
+
+
 async def run_github_index(
     project_id: UUID,
     user_id: UUID,
@@ -128,6 +180,7 @@ async def run_github_index(
                 user_id=user_id,
                 repo_full_name=repo_full_name,
                 branch=branch,
+                project=project,
             )
             prior_sha = project.remote_head_sha
             has_index = int(project.symbol_count or 0) > 0 or int(project.file_count or 0) > 0
@@ -148,6 +201,14 @@ async def run_github_index(
                 )
                 if job_id is not None:
                     await mark_job_skipped(job_id, f"HEAD unchanged at {remote_sha}")
+                try:
+                    await gc_merged_overlay_files(project_id)
+                except Exception as exc:
+                    logger.warning(
+                        "github.overlay_gc_failed",
+                        project_id=str(project_id),
+                        error=str(exc),
+                    )
                 return "skipped"
 
             clone_root, head_sha = await github.clone_or_pull(
@@ -155,6 +216,7 @@ async def run_github_index(
                 project_id=project_id,
                 repo_full_name=repo_full_name,
                 branch=branch,
+                project=project,
             )
             project.root_path = str(clone_root)
             project.index_status = IndexStatus.INDEXING_STRUCTURAL.value
@@ -215,6 +277,14 @@ async def run_github_index(
             )
             if job_id is not None:
                 await mark_job_skipped(job_id, f"No file changes at {head_sha}")
+            try:
+                await gc_merged_overlay_files(project_id)
+            except Exception as exc:
+                logger.warning(
+                    "github.overlay_gc_failed",
+                    project_id=str(project_id),
+                    error=str(exc),
+                )
             return "skipped"
         index_generation, batch_seq = intel_repo.allocate_next_index(
             str(project_id), source_stream="github"
@@ -288,6 +358,14 @@ async def run_github_index(
             file_count=file_count,
             symbol_count=symbol_count,
         )
+        try:
+            await gc_merged_overlay_files(project_id)
+        except Exception as exc:
+            logger.warning(
+                "github.overlay_gc_failed",
+                project_id=str(project_id),
+                error=str(exc),
+            )
         return "completed"
     except Exception as exc:
         logger.exception("github.index_failed", project_id=str(project_id))

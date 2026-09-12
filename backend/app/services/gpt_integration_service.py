@@ -53,15 +53,18 @@ class GPTIntegrationService:
         project_name: str | None,
     ) -> Project:
         if project_id is not None:
-            project = await self._projects.get_by_id_for_user(project_id, user_id)
+            from app.core.access import require_project_access
+
+            project = await self._projects.get_by_id(project_id)
             if project is None:
                 raise NotFoundError("Project", str(project_id))
+            await require_project_access(user_id, project, self._projects.session)
             return project
 
         if not project_name:
             raise ValidationError("project_id or project_name is required")
 
-        projects = await self._projects.list_for_user(user_id, limit=200)
+        projects = await self._projects.list_for_user_or_member(user_id, limit=200)
         match = _best_name_match(project_name, projects)
         if match is None:
             raise NotFoundError("Project", project_name)
@@ -230,9 +233,7 @@ class GPTIntegrationService:
 
         if body.project_id is None:
             raise ValidationError("session_id or project_id is required")
-        project = await self._projects.get_by_id_for_user(body.project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(body.project_id))
+        project = await self.resolve_project(user_id, project_id=body.project_id, project_name=None)
 
         now = datetime.now(UTC)
         session = await self._sessions.add(
@@ -286,9 +287,7 @@ class GPTIntegrationService:
         """Explicit memory write used by MCP remember tool."""
         if not self._memory or not hasattr(self._memory, "remember_fact"):
             raise ValidationError("Memory service unavailable")
-        project = await self._projects.get_by_id_for_user(project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(project_id))
+        await self.resolve_project(user_id, project_id=project_id, project_name=None)
         return await self._memory.remember_fact(
             user_id=user_id,
             project_id=project_id,

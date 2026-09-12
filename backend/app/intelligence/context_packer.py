@@ -164,7 +164,14 @@ def pack_evidence_context(
             if path:
                 path_counts[path] = path_counts.get(path, 0) + 1
         else:
-            break
+            # A hit too large for the remaining budget must not end packing for
+            # the smaller, better-ranked hits behind it. Chunking can emit spans
+            # of 1500+ lines, and one of those arriving early used to truncate
+            # the whole evidence pack — the precise 10-line hit that answered
+            # the question never got considered.
+            if len(primary) >= max_primary and len(related) >= max_related:
+                break
+            continue
 
     def_budget = min(int(budget * 0.25), max(200, budget - used))
     def_used = 0

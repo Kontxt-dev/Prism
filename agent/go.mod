@@ -5,6 +5,7 @@ go 1.22
 require (
 	github.com/bmatcuk/doublestar/v4 v4.6.1
 	github.com/fsnotify/fsnotify v1.7.0
+	github.com/gorilla/websocket v1.5.3
 	github.com/wailsapp/wails/v2 v2.9.2
 	golang.org/x/sys v0.26.0
 	modernc.org/sqlite v1.34.5
