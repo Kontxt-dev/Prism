@@ -1,0 +1,20 @@
+{
+    "released_at":  "2026-09-08",
+    "api_base":  "http://localhost:8000",
+    "version":  "0.1.0",
+    "artifacts":  [
+                      {
+                          "size_bytes":  22783,
+                          "provider":  "chatgpt",
+                          "sha256":  "c2fb870943a309094ea34f6d0b56222605bb2f7894e2bfe78e3f64b72447f087",
+                          "filename":  "Kontxt-for-ChatGPT-0.1.0.zip"
+                      },
+                      {
+                          "size_bytes":  24471,
+                          "provider":  "claude",
+                          "sha256":  "52b6628b802f76c62457a2d51efe321ad058237e1445ba43a00b2f707f9decd6",
+                          "filename":  "Kontxt-for-Claude-0.1.0.zip"
+                      }
+                  ],
+    "notes":  "Browser extensions for ChatGPT and Claude. Prefer Chrome Web Store when listed; ZIP is for Load unpacked."
+}

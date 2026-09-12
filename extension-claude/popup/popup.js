@@ -55,7 +55,7 @@ async function loadProjects() {
   const projects = res.data || [];
   projectSelect.innerHTML = "";
   if (projects.length === 0) {
-    projectHint.textContent = "No projects connected yet — connect one in Prism first.";
+    projectHint.textContent = "No projects connected yet — connect one in Kontxt first.";
     return;
   }
 

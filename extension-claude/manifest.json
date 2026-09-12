@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Prism for Claude",
+  "name": "Kontxt for Claude",
   "version": "0.1.0",
-  "description": "Inject Prism project context into Claude and log Q&A back to Prism automatically.",
+  "description": "Inject Kontxt project context into Claude and log Q&A back automatically.",
   "permissions": ["storage"],
   "host_permissions": [
     "https://claude.ai/*",

@@ -928,6 +928,31 @@ export async function getAgentReleases(): Promise<AgentReleaseResponse> {
   return parseResponse<AgentReleaseResponse>(res);
 }
 
+export type ExtensionProvider = "chatgpt" | "claude";
+
+export interface ExtensionReleaseArtifact {
+  provider: ExtensionProvider | string;
+  filename: string;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  download_url?: string | null;
+  available: boolean;
+  chrome_web_store_url?: string | null;
+}
+
+export interface ExtensionReleaseResponse {
+  version: string;
+  released_at?: string | null;
+  notes?: string | null;
+  api_base?: string | null;
+  artifacts: ExtensionReleaseArtifact[];
+}
+
+export async function getExtensionReleases(): Promise<ExtensionReleaseResponse> {
+  const res = await fetch(apiUrl("/api/v1/extension/releases"), { cache: "no-store" });
+  return parseResponse<ExtensionReleaseResponse>(res);
+}
+
 export interface GptSessionItem {
   id: string;
   project_id: string;

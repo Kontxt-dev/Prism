@@ -7,6 +7,9 @@ export const siteConfig = {
   url: "http://localhost:3001",
   contactEmail: "contact@kontxt.co.in",
   marketingUrl: "https://www.kontxt.co.in",
+  /** Optional Chrome Web Store listing URLs. Empty = show ZIP download instead. */
+  chatgptExtensionStoreUrl: process.env.NEXT_PUBLIC_CHATGPT_EXTENSION_STORE_URL ?? "",
+  claudeExtensionStoreUrl: process.env.NEXT_PUBLIC_CLAUDE_EXTENSION_STORE_URL ?? "",
 } as const;
 
 export const authContent = {

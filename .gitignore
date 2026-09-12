@@ -58,6 +58,7 @@ bridge/dist/
 releases/agent/*.zip
 releases/agent/*.exe
 releases/agent/*.app
+releases/extensions/*.zip
 agent/build/
 agent/prism-agent*.exe
 

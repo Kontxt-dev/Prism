@@ -1,26 +1,37 @@
-# Prism for Claude (browser extension)
+# Kontxt for Claude (browser extension)
 
-Lets Claude pull project context from Prism and logs Q&A back automatically. Same pairing/auth mechanism as the ChatGPT extension — this is a separate, independent extension install for claude.ai.
+Lets Claude pull project context from Kontxt and logs Q&A back automatically. Same Install → Pair flow as the ChatGPT extension; this is a separate install for claude.ai.
 
-## Load it (development)
+## End users (recommended)
+
+1. In Kontxt, open **Connections → Claude**
+2. **Step 1 — Install:** **Add to Chrome** (when listed) or **Download ZIP**
+3. If using ZIP: unzip → `chrome://extensions` → Developer mode → **Load unpacked**
+4. **Step 2 — Pair:** generate a code in Connections, paste it in this extension’s popup
+
+Each extension pairs as its own device — revoke ChatGPT and Claude independently from Connections.
+
+## Load unpacked (development)
 
 1. Open `chrome://extensions`
-2. Enable **Developer mode** (top right)
-3. Click **Load unpacked**, select this `extension-claude/` folder
-4. The Prism icon appears in your toolbar (you can pin it separately from the ChatGPT extension's icon)
+2. Enable **Developer mode**
+3. **Load unpacked** → select this `extension-claude/` folder
+4. Pair from **Connections → Claude**
 
-## Pair it
+## Packaging for distribution
 
-Same flow as the ChatGPT extension — get a pairing code from Prism's Connections page, enter it in this extension's popup. Each extension gets its own paired device, so you can revoke one independently of the other from Prism's Connections page.
+Same script as ChatGPT — builds both zips:
+
+```powershell
+.\scripts\package-extensions.ps1 -ApiBase "https://api.example.com" -Version "0.1.0"
+```
+
+Store URL env vars: `CLAUDE_EXTENSION_STORE_URL` / `NEXT_PUBLIC_CLAUDE_EXTENSION_STORE_URL`.
 
 ## Using it
 
-Just type your question in Claude's compose box and hit Enter/Send — context attaches automatically. Click the Prism pill (bottom-right of the page) to toggle auto-attach on/off.
+Type in Claude’s compose box and send — context attaches automatically. Use the Kontxt pill to toggle auto-attach. Manual “Sync last answer” remains available if DOM detection misses a reply.
 
-## Known limitation: DOM-dependent, lower confidence than the ChatGPT version
+## Known limitation: DOM-dependent
 
-The compose-box, send-button, and especially the response-completion selectors in `content/claude-content.js` are best-effort guesses at Claude.ai's current DOM structure — they haven't been verified against the live site the way the ChatGPT selectors were (iterated live during testing). If the Prism pill doesn't appear, or auto-sync-back never fires, check `SELECTORS` at the top of `claude-content.js` first — inspect the actual compose box / send button / completed message in Chrome DevTools and update the selectors there. The manual "Sync last answer to Prism" button is a deliberate fallback that should keep working even if auto-detection is off.
-
-## Important: `API_BASE` is hardcoded for local dev
-
-Same as the ChatGPT extension — `background/background.js` points at `http://localhost:8000` by default. Change this before distributing to real users.
+Selectors in `content/claude-content.js` (`SELECTORS`) may need updates when Claude.ai changes markup.

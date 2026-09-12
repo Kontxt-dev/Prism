@@ -98,6 +98,7 @@ services:
       GITHUB_CLONE_ROOT: /data/github-clones
       AGENT_MIRROR_ROOT: /data/agent-mirrors
       AGENT_RELEASES_PATH: /data/agent-releases
+      EXTENSION_RELEASES_PATH: /data/extension-releases
       AGENT_VERSION: "1.0.0"
       RUN_ENRICHMENT_WORKER: "false"
     volumes:
@@ -106,6 +107,7 @@ services:
       - intelligence_data:/data
       - github_clones:/data/github-clones
       - ./releases/agent:/data/agent-releases:ro
+      - ./releases/extensions:/data/extension-releases:ro
       - ./credentials:/app/credentials:ro
       - .:/workspace:ro
     healthcheck:

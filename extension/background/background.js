@@ -1,8 +1,8 @@
 // Background service worker — the only part of this extension that talks to
-// Prism's backend. MV3 service workers aren't subject to page-context CORS,
+// Kontxt's backend. MV3 service workers aren't subject to page-context CORS,
 // so this avoids needing chrome-extension:// added to the server's allowlist.
 
-const API_BASE = "http://localhost:8000"; // dev default — swap for a real deployed URL in production builds
+import { API_BASE } from "../config.js";
 
 async function getDeviceToken() {
   const { deviceToken } = await chrome.storage.local.get("deviceToken");

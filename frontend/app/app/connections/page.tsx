@@ -12,6 +12,7 @@ import {
   disconnectJira,
   disconnectNotion,
   formatApiError,
+  getExtensionReleases,
   getGitHubAuthorizeUrl,
   getJiraAuthorizeUrl,
   getNotionAuthorizeUrl,
@@ -23,8 +24,10 @@ import {
   type AgentDeviceDetail,
   type ConnectorStatus,
   type ExtensionDeviceDetail,
+  type ExtensionReleaseArtifact,
 } from "@/lib/api";
 import { getStoredSession } from "@/lib/auth-storage";
+import { siteConfig } from "@/config/site";
 import { cn } from "@/lib/utils";
 
 type TileId = "agent" | string;
@@ -301,8 +304,14 @@ function ExtensionDetail({
   const [code, setCode] = useState<string | null>(null);
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const [devices, setDevices] = useState<ExtensionDeviceDetail[]>([]);
+  const [release, setRelease] = useState<ExtensionReleaseArtifact | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const configuredStoreUrl =
+    provider === "chatgpt"
+      ? siteConfig.chatgptExtensionStoreUrl
+      : siteConfig.claudeExtensionStoreUrl;
 
   const refreshDevices = useCallback(async () => {
     try {
@@ -316,6 +325,22 @@ function ExtensionDetail({
   useEffect(() => {
     void refreshDevices();
   }, [refreshDevices]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getExtensionReleases()
+      .then((data) => {
+        if (cancelled) return;
+        const match = data.artifacts.find((a) => a.provider === provider) ?? null;
+        setRelease(match);
+      })
+      .catch(() => {
+        if (!cancelled) setRelease(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [provider]);
 
   const generateCode = async () => {
     setBusy(true);
@@ -346,10 +371,14 @@ function ExtensionDetail({
   };
 
   const paired = devices.length > 0;
+  const storeUrl = (configuredStoreUrl || release?.chrome_web_store_url || "").trim();
+  const zipUrl = release?.available ? release.download_url : null;
+  const hostLabel = provider === "chatgpt" ? "chatgpt.com" : "claude.ai";
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       {error && <p className="text-xs text-red-700">{error}</p>}
+
       {paired ? (
         <>
           <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3 py-2.5">
@@ -362,21 +391,91 @@ function ExtensionDetail({
             Disconnect
           </Button>
         </>
-      ) : code ? (
-        <>
-          <p className="text-[12px] text-ink-muted">Enter this code in the Kontxt extension:</p>
-          <div className="rounded-xl border border-line bg-elevated px-3 py-3 text-center font-mono text-xl tracking-[0.2em] text-brand shadow-card">
-            {code}
-          </div>
-          <p className="text-[11px] text-ink-faint">Expires at {expiresAt}</p>
-          <Button variant="ghost" size="sm" onClick={() => void refreshDevices()}>
-            Refresh status
-          </Button>
-        </>
       ) : (
-        <Button variant="primary" size="sm" onClick={() => void generateCode()} disabled={busy}>
-          {busy ? "Generating…" : `Connect ${label}`}
-        </Button>
+        <>
+          <div className="space-y-3 rounded-xl border border-line bg-elevated/40 p-4">
+            <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-ink-faint">
+              Step 1 — Install
+            </p>
+            <p className="text-[13px] leading-relaxed text-ink-soft">
+              Add <span className="font-medium text-ink">Kontxt for {label}</span> to Chrome, then
+              come back here to pair your account.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {storeUrl ? (
+                <a
+                  href={storeUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                >
+                  Add to Chrome
+                </a>
+              ) : null}
+              {zipUrl ? (
+                <a
+                  href={zipUrl}
+                  className={cn(
+                    "inline-flex h-9 items-center rounded-lg px-4 text-[13px] font-medium shadow-card",
+                    storeUrl
+                      ? "border border-line bg-surface text-ink"
+                      : "bg-brand text-white shadow-btn",
+                  )}
+                >
+                  {storeUrl ? "Download ZIP" : `Download Kontxt for ${label}`}
+                </a>
+              ) : null}
+            </div>
+            {!storeUrl && (
+              <ol className="list-decimal space-y-1 pl-4 text-[12px] leading-relaxed text-ink-muted">
+                <li>
+                  {zipUrl
+                    ? "Download the ZIP and unzip it."
+                    : "Ask an admin to run scripts/package-extensions.ps1, then refresh this page."}
+                </li>
+                <li>
+                  Open <code className="font-mono text-[11px]">chrome://extensions</code>
+                </li>
+                <li>Enable Developer mode → Load unpacked → select the unzipped folder</li>
+                <li>Open {hostLabel} — the Kontxt pill appears when paired</li>
+              </ol>
+            )}
+            {storeUrl && (
+              <p className="text-[12px] text-ink-muted">
+                Prefer the Web Store button. ZIP is only for developers / IT-managed installs.
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-3 rounded-xl border border-line bg-elevated/40 p-4">
+            <p className="text-[11px] font-medium uppercase tracking-[0.06em] text-ink-faint">
+              Step 2 — Pair
+            </p>
+            {code ? (
+              <>
+                <p className="text-[13px] text-ink-soft">
+                  Open the Kontxt extension popup and paste this code:
+                </p>
+                <div className="rounded-xl border border-line bg-surface px-3 py-3 text-center font-mono text-xl tracking-[0.2em] text-brand shadow-card">
+                  {code}
+                </div>
+                <p className="text-[11px] text-ink-faint">Expires at {expiresAt}</p>
+                <Button variant="ghost" size="sm" onClick={() => void refreshDevices()}>
+                  Refresh status
+                </Button>
+              </>
+            ) : (
+              <>
+                <p className="text-[13px] text-ink-soft">
+                  After install, generate a one-time code and enter it in the extension.
+                </p>
+                <Button variant="primary" size="sm" onClick={() => void generateCode()} disabled={busy}>
+                  {busy ? "Generating…" : "Generate pairing code"}
+                </Button>
+              </>
+            )}
+          </div>
+        </>
       )}
     </div>
   );

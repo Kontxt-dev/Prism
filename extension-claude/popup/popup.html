@@ -2,14 +2,14 @@
 <html>
   <head>
     <meta charset="utf-8" />
-    <title>Prism for ChatGPT</title>
+    <title>Kontxt for Claude</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
     <div class="wrap">
       <div class="header">
         <span class="dot"></span>
-        <h1>Prism</h1>
+        <h1>Kontxt</h1>
       </div>
 
       <div id="loading" class="state">
@@ -28,13 +28,14 @@
           <span>Auto-attach context to every message</span>
         </label>
 
-        <p class="muted">On chatgpt.com, just type and send as normal — context attaches automatically. Click the Prism pill to toggle this on/off anytime.</p>
+        <p class="muted">On claude.ai, type and send as normal — context attaches automatically. Click the Kontxt pill to toggle this anytime.</p>
         <button id="unpairBtn" class="secondary">Disconnect</button>
       </div>
 
       <div id="unpaired" class="state hidden">
         <p class="muted">
-          Get a pairing code from Prism's Connections page, then enter it below.
+          1. Install this extension from Kontxt → Connections<br />
+          2. Generate a pairing code there, then enter it below.
         </p>
         <input id="codeInput" type="text" placeholder="XXX-XXX" maxlength="7" autocomplete="off" />
         <button id="claimBtn">Connect</button>

@@ -211,6 +211,10 @@ class Settings(BaseSettings):
 
     agent_version: str = "1.0.0"
     agent_releases_path: str = "/data/agent-releases"
+    extension_releases_path: str = "/data/extension-releases"
+    # Optional Chrome Web Store listing URLs (shown as primary install CTA when set).
+    chatgpt_extension_store_url: str = ""
+    claude_extension_store_url: str = ""
 
     @field_validator("api_base_url", "frontend_url", "qdrant_url", "redis_url", mode="before")
     @classmethod
