@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -266,6 +267,7 @@ class IntelligenceRepository:
         source_stream: str = "default",
         chunks: list[dict[str, Any]] | None = None,
         replace_snapshot: bool = False,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[int, int]:
         if self.is_batch_applied(project_id, batch_seq, source_stream=source_stream):
             existing = self.get_project_index(project_id)
@@ -398,7 +400,8 @@ class IntelligenceRepository:
                     (RecordStatus.TOMBSTONED, sid, sid),
                 )
 
-            for file_row in files:
+            files_total = len(files)
+            for file_idx, file_row in enumerate(files, start=1):
                 fid = file_id(project_id, file_row["path"])
                 stream = file_row.get("source_stream", "remote")
                 remote_hash = file_row.get("remote_hash")
@@ -456,8 +459,11 @@ class IntelligenceRepository:
                         _now_iso(),
                     ),
                 )
+                if on_progress and (file_idx % 500 == 0 or file_idx == files_total):
+                    on_progress(file_idx, 0)
 
-            for sym in symbols:
+            symbols_total = len(symbols)
+            for symbol_idx, sym in enumerate(symbols, start=1):
                 fid = file_id(project_id, sym["file_path"])
                 sid = sym.get("symbol_id") or symbol_id(
                     project_id,
@@ -589,6 +595,8 @@ class IntelligenceRepository:
                         (stored_summary[0] if stored_summary else None) or "",
                     ),
                 )
+                if on_progress and (symbol_idx % 500 == 0 or symbol_idx == symbols_total):
+                    on_progress(files_total, symbol_idx)
 
             for chunk in chunk_rows:
                 cid = chunk.get("chunk_id") or chunk_id(

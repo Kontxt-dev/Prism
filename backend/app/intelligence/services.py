@@ -507,6 +507,7 @@ class IngestService:
         replace_snapshot: bool = False,
         precise_symbols: list[dict[str, Any]] | None = None,
         precise_occurrences: list[dict[str, Any]] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[int, int]:
         pid = str(project_id)
         self._repo.ensure_project(pid)
@@ -553,6 +554,7 @@ class IngestService:
             source_stream=source_stream,
             chunks=chunk_rows,
             replace_snapshot=replace_snapshot,
+            on_progress=on_progress,
         )
 
         if precise_symbols is not None or precise_occurrences is not None:
