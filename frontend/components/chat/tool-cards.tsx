@@ -1,6 +1,6 @@
 "use client";
 
-import { FileText, FolderTree, Regex, Search } from "lucide-react";
+import { FileText, FolderTree, Regex, Search, Ticket } from "lucide-react";
 import type { UIMessage } from "ai";
 import { cn } from "@/lib/utils";
 
@@ -221,9 +221,88 @@ export function getGrepFileParts(message: UIMessage): GrepFileToolPart[] {
   ) as unknown as GrepFileToolPart[];
 }
 
-export type TraceToolPart = SearchToolPart | ReadFileToolPart | GrepFileToolPart;
+export interface WorkItemToolOutput {
+  work_key?: string;
+  title?: string;
+  status?: string;
+  query?: string;
+  result_count?: number;
+  top_result?: { work_key?: string; title?: string; status?: string; score?: number } | null;
+  requirements_count?: number;
+  code_files_count?: number;
+  ambiguous?: boolean;
+  candidates?: Array<{ work_key: string; title: string }>;
+}
 
-const TRACE_TOOL_NAMES = new Set(["search_codebase", "list_files", "read_file", "grep_files"]);
+export interface WorkItemToolPart {
+  type: "dynamic-tool";
+  toolName: "get_work_item" | "search_work" | "inspect_context";
+  toolCallId: string;
+  state: "input-streaming" | "input-available" | "output-available" | "output-error";
+  input?: { work_key?: string; query?: string; live?: boolean; limit?: number };
+  output?: WorkItemToolOutput;
+  errorText?: string;
+}
+
+export function workItemLabel(part: WorkItemToolPart, state: "running" | "done" | "failed") {
+  const name = part.toolName;
+  if (name === "search_work") {
+    const q = part.input?.query ?? part.output?.query;
+    if (state === "running") return `Searching tickets${q ? ` for "${q}"` : "…"}`;
+    if (state === "failed") return `Ticket search failed${q ? ` for "${q}"` : ""}`;
+    const count = part.output?.result_count ?? 0;
+    return `Searched tickets${q ? ` for "${q}"` : ""} — ${count} result${count === 1 ? "" : "s"}`;
+  }
+  const key = part.input?.work_key ?? part.output?.work_key ?? "ticket";
+  const verb = name === "inspect_context" ? "Inspect" : "Fetch";
+  if (state === "running") return `${verb}ing ${key}…`;
+  if (state === "failed") return `Failed to fetch ${key}`;
+  const title = part.output?.title ? `: ${part.output.title}` : "";
+  return `${verb}ed ${key}${title}`;
+}
+
+export function WorkItemCard({ part, spacious = false }: { part: WorkItemToolPart; spacious?: boolean }) {
+  const running = part.state === "input-streaming" || part.state === "input-available";
+  const failed = part.state === "output-error";
+  const done = part.state === "output-available";
+  const topResult = part.output?.top_result;
+
+  return (
+    <div className={cardWrapperClass(spacious)}>
+      <div className="flex items-center gap-2">
+        <Ticket
+          className={cn(spacious ? "h-4 w-4" : "h-3.5 w-3.5", "shrink-0", running && "animate-pulse")}
+        />
+        <span>
+          {running && workItemLabel(part, "running")}
+          {done && workItemLabel(part, "done")}
+          {failed && workItemLabel(part, "failed")}
+        </span>
+        {done && part.output?.status && (
+          <span className="text-[10px] text-ink-faint">{part.output.status}</span>
+        )}
+      </div>
+      {done && topResult && (
+        <p className={cn("mt-1 text-ink-faint", spacious ? "text-[11.5px]" : "text-[10.5px]")}>
+          {topResult.work_key}: {topResult.title}
+        </p>
+      )}
+      {failed && part.errorText && <p className="mt-1 text-red-600">{part.errorText}</p>}
+    </div>
+  );
+}
+
+export type TraceToolPart = SearchToolPart | ReadFileToolPart | GrepFileToolPart | WorkItemToolPart;
+
+const TRACE_TOOL_NAMES = new Set([
+  "search_codebase",
+  "list_files",
+  "read_file",
+  "grep_files",
+  "get_work_item",
+  "search_work",
+  "inspect_context",
+]);
 
 /** All search/read/grep tool parts in the order the model actually called
  * them, so the chat trace shows real chronology instead of grouping every

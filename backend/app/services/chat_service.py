@@ -39,7 +39,6 @@ from app.intelligence.task_kind import (
     looks_like_stack_setup,
     prefer_scaffold_for_kind,
     refine_task_kind,
-    should_skip_drill,
     should_skip_verification,
 )
 from app.observability.usage_context import (
@@ -65,7 +64,6 @@ from app.services.chat_grounding import (
     make_listing_cache_key,
     make_read_cache_key,
     pinned_work_key_from_conversation,
-    run_prepack,
 )
 from app.services.work_formatter import format_work_search_results, format_work_snapshot
 
@@ -1148,6 +1146,15 @@ def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[
             symbols.append(s)
             seen.add(key)
     merged["symbols"] = symbols
+    work_items = list(base.get("work_items") or [])
+    seen_work = {(w.get("work_key") or w.get("key"), w.get("title")) for w in work_items}
+    for w in new.get("work_items") or []:
+        wkey = (w.get("work_key") or w.get("key"), w.get("title"))
+        if wkey not in seen_work:
+            work_items.append(w)
+            seen_work.add(wkey)
+    if work_items:
+        merged["work_items"] = work_items
     merged["warnings"] = list(
         dict.fromkeys((base.get("warnings") or []) + (new.get("warnings") or []))
     )
@@ -2152,59 +2159,8 @@ class ChatService:
                 seen_listings: dict[str, dict[str, Any]] = {}
                 seen_reads: dict[str, dict[str, Any]] = {}
                 seen_greps: dict[str, dict[str, Any]] = {}
-                prepack_query = _merge_user_constraints_into_query(user_text, user_text)
-                grounding = await run_prepack(
-                    assembler=self._assembler,
-                    user_id=user_id,
-                    project_id=project.id,
-                    query=prepack_query,
-                    task_kind=task_kind,
-                    payload=chat_messages_payload,
-                    db_session=self._db,
-                    overlay_project_id=overlay_pid,
-                    prefer_scaffold=prefer_scaffold,
-                    pinned_work_key=pin_key,
-                    include_work=True,
-                    project_name=project.name,
-                    enhance_open_questions=(
-                        mode == "enhance"
-                        and bool(conversation.canvas_content)
-                        and "## Open Questions" in (conversation.canvas_content or "")
-                    ),
-                )
-                did_prepack = grounding.did_prepack
-                assemble_failed = grounding.assemble_failed
-                for event in grounding.events:
-                    yield event
-                    await asyncio.sleep(0)
-                seen_search_queries.update(grounding.seen_search_queries)
-                seen_reads.update(grounding.seen_reads)
-                seen_listings.update(grounding.seen_listings)
-                if grounding.context_data:
-                    context_data = _merge_retrieved_context(
-                        context_data, grounding.context_data
-                    )
-                task_kind = refine_task_kind(task_kind, context_data, mode=mode)
-                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode=mode)
                 context_data["task_kind"] = task_kind
                 context_data.setdefault("query", user_text)
-                content_spans = content_span_count(context_data.get("symbols"))
-                if grounding.assemble_failed:
-                    skip_drill = True
-                elif should_skip_drill(
-                    task_kind,
-                    content_spans=content_spans,
-                    query=context_data.get("query") or user_text,
-                    symbols=context_data.get("symbols") or [],
-                    missing_obligations=_missing_obligations(context_data),
-                    hop_pending=bool(context_data.get("hop_pending")),
-                ):
-                    skip_drill = True
-                else:
-                    skip_drill = False
-                if did_prepack:
-                    tool_rounds = 1
-                    prepack_base = 1
                 max_tool_rounds = tool_rounds + _post_prepack_max_rounds(did_prepack)
                 decision = None
                 if not skip_drill:
@@ -3204,65 +3160,8 @@ class ChatService:
                 skip_drill = False
                 prepack_base = 0
                 content_spans = 0
-                prepack_query = _merge_user_constraints_into_query(draft_text, draft_text)
-                grounding = await run_prepack(
-                    assembler=self._assembler,
-                    user_id=user_id,
-                    project_id=project.id,
-                    query=prepack_query,
-                    task_kind=task_kind,
-                    payload=canvas_messages,
-                    db_session=self._db,
-                    overlay_project_id=overlay_pid,
-                    prefer_scaffold=prefer_scaffold,
-                    pinned_work_key=pin_key,
-                    include_work=True,
-                    project_name=project.name,
-                    enhance_open_questions=bool(
-                        conversation.canvas_content
-                        and "## Open Questions" in (conversation.canvas_content or "")
-                    ),
-                )
-                did_prepack = grounding.did_prepack
-                assemble_failed = grounding.assemble_failed
-                for event in grounding.events:
-                    yield event
-                    await asyncio.sleep(0)
-                seen_search_queries.update(grounding.seen_search_queries)
-                seen_reads.update(grounding.seen_reads)
-                seen_listings.update(grounding.seen_listings)
-                if grounding.context_data:
-                    context_data = _merge_retrieved_context(
-                        context_data, grounding.context_data
-                    )
-                task_kind = refine_task_kind(task_kind, context_data, mode="enhance")
-                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode="enhance")
                 context_data["task_kind"] = task_kind
                 context_data.setdefault("query", draft_text)
-                content_spans = content_span_count(context_data.get("symbols"))
-                canvas_system_prompt = _build_canvas_system_prompt(
-                    target_agent, task_kind=task_kind
-                )
-                if canvas_messages and canvas_messages[0].get("role") == "system":
-                    canvas_messages[0]["content"] = (
-                        f"{canvas_system_prompt}\n\n{project_preamble}\n\n{_CANVAS_INVESTIGATE_PROMPT}"
-                    )
-                if grounding.assemble_failed:
-                    skip_drill = True
-                elif should_skip_drill(
-                    task_kind,
-                    content_spans=content_spans,
-                    query=context_data.get("query") or draft_text,
-                    symbols=context_data.get("symbols") or [],
-                    missing_obligations=_missing_obligations(context_data),
-                    hop_pending=bool(context_data.get("hop_pending")),
-                ):
-                    skip_drill = True
-                else:
-                    skip_drill = False
-                if did_prepack:
-                    tool_rounds = 1
-                    prepack_base = 1
                 max_tool_rounds = tool_rounds + _post_prepack_max_rounds(did_prepack)
                 decision = None
                 if not skip_drill:
