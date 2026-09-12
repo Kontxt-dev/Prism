@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from uuid import UUID
 
@@ -81,7 +82,7 @@ class WorkRecallService:
         source_multipliers = await self._calibration.get_source_multipliers(project_id)
         rejection_penalties = await self._calibration.get_rejection_penalties(project_id)
 
-        local_ahead = self._local_ahead_paths(str(project_id))
+        local_ahead = await asyncio.to_thread(self._local_ahead_paths, str(project_id))
         merged_targets = (thin_context.get("pattern_matches") or []) + (
             code_context.get("code_targets") or []
         )
