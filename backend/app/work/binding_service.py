@@ -107,7 +107,8 @@ class BindingService:
 
         await self._sync_jobs.mark_running(job_id)
         binding.sync_status = SyncStatus.SYNCING.value
-        await self._session.flush()
+        binding.last_error = None
+        await self._session.commit()
 
         try:
             if binding.provider == WorkProvider.JIRA.value:
