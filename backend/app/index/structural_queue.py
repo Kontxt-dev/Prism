@@ -121,7 +121,28 @@ async def maybe_schedule_enrichment_after_structural(
     upload_done = bool(await redis.exists(_upload_done_key(project_id, index_generation)))
     if not (last_batch or upload_done):
         return
+    await _finalize_agent_mirror_if_ready(project_id)
     await ensure_project_enrichment(project_id, index_generation, batch_seq=batch_seq)
+
+
+async def _finalize_agent_mirror_if_ready(project_id: UUID) -> None:
+    """After structural ingest drains, prepare agent mirror for Zoekt indexing."""
+    from app.core.enums import ProjectSource
+    from app.intelligence.agent_mirror import finalize_agent_mirror
+
+    async with async_session_factory() as session:
+        repo = ProjectRepository(session)
+        project = await repo.get_by_id(project_id)
+        if project is None or project.source != ProjectSource.AGENT.value:
+            return
+        if getattr(project, "is_overlay", False):
+            return
+        await asyncio.to_thread(
+            finalize_agent_mirror,
+            user_id=str(project.user_id),
+            project_id=str(project.id),
+            display_name=project.name,
+        )
 
 
 async def enqueue_structural_batch(

@@ -16,12 +16,14 @@ from app.api.dependencies import enforce_gpt_rate_limit, get_current_user
 from app.api.intelligence_dependencies import (
     get_gpt_integration_service,
     get_project_repository,
+    get_project_service,
     get_query_service,
 )
 from app.db.models.user import User
 from app.repositories.project_repository import ProjectRepository
 from app.schemas.gpt import GPTContextSymbol
 from app.services.gpt_integration_service import GPTIntegrationService
+from app.services.project_service import ProjectService
 from app.intelligence.services import QueryService
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
@@ -121,13 +123,14 @@ async def call_tool(
     current_user: User = Depends(get_current_user),
     gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
     project_repository: ProjectRepository = Depends(get_project_repository),
+    project_service: ProjectService = Depends(get_project_service),
     query_service: QueryService = Depends(get_query_service),
 ) -> dict[str, Any]:
     name = body.name.strip().lower()
     args = body.arguments or {}
 
     if name == "list_projects":
-        projects = await project_repository.list_for_user(current_user.id, limit=200)
+        projects = await project_repository.list_for_user_or_member(current_user.id, limit=200)
         return {
             "ok": True,
             "result": [
@@ -176,7 +179,16 @@ async def call_tool(
             query=args.get("query"),
         )
         if req.symbol_id:
-            ctx = query_service.get_context(req.project_id, req.symbol_id, hops=2)
+            await project_service.get_for_user(current_user.id, req.project_id)
+            overlay_id = await project_service.active_overlay_id(
+                current_user.id, req.project_id
+            )
+            ctx = query_service.get_context(
+                req.project_id,
+                req.symbol_id,
+                hops=2,
+                overlay_project_id=overlay_id,
+            )
             return {"ok": True, "result": ctx}
         q = req.query or req.file_path or ""
         if not q:

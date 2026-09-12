@@ -222,6 +222,92 @@ def _corpus_df(rows: list[dict[str, Any]], tokens: list[str]) -> dict[str, int]:
     return dict(df)
 
 
+_ENTRYPOINT_STEMS = frozenset(
+    {
+        "main",
+        "__main__",
+        "app",
+        "server",
+        "cli",
+        "wsgi",
+        "asgi",
+        "manage",
+        "program",
+        "application",
+        "bootstrap",
+        "entrypoint",
+        "routes",
+        "router",
+        "routing",
+        "urls",
+    }
+)
+
+_WEAK_ENTRYPOINT_STEMS = frozenset({"index"})
+
+_ENTRYPOINT_SUFFIXES = (
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".mts",
+    ".cts",
+    ".go",
+    ".rs",
+    ".java",
+    ".rb",
+    ".php",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cs",
+    ".kt",
+    ".scala",
+    ".vue",
+    ".svelte",
+)
+
+_ENTRYPOINT_QUERY_CLASSES = frozenset(
+    {"behavioral", "multi_hop", "feature", "architecture", "general"}
+)
+
+_NON_ENTRYPOINT_SEGMENTS = frozenset(
+    {
+        "example",
+        "examples",
+        "demo",
+        "demos",
+        "sample",
+        "samples",
+        "fixture",
+        "fixtures",
+        "testdata",
+        "vendor",
+        "node_modules",
+        "third_party",
+    }
+)
+
+
+def _entrypoint_score(path: str) -> float:
+    """Rank wiring files by name: cheap to find structurally, invisible to similarity."""
+    normalized = (path or "").replace("\\", "/").lower()
+    if not normalized.endswith(_ENTRYPOINT_SUFFIXES):
+        return 0.0
+    segments = normalized.split("/")
+    if set(segments[:-1]) & _NON_ENTRYPOINT_SEGMENTS:
+        return 0.0
+    stem = segments[-1].rsplit(".", 1)[0]
+    if stem in _ENTRYPOINT_STEMS:
+        return 1.0
+    if stem in _WEAK_ENTRYPOINT_STEMS:
+        return 0.6
+    return 0.0
+
+
 def _role_features(path: str, kind: str, name: str, query_idents: set[str]) -> dict[str, float]:
     p = path.lower()
     k = (kind or "").lower()
@@ -241,7 +327,6 @@ def _role_features(path: str, kind: str, name: str, query_idents: set[str]) -> d
             "/marketing/",
             "/website/",
             "/apps/admin",
-            "howitworks",
             "next.config",
         )
     )
@@ -253,6 +338,9 @@ def _role_features(path: str, kind: str, name: str, query_idents: set[str]) -> d
     name_only_usage = 0.0
     if name and name.lower() in query_idents and (is_test or is_example or is_landing):
         name_only_usage = 1.0
+    is_entrypoint = 0.0
+    if not is_test and not is_example and not is_landing:
+        is_entrypoint = _entrypoint_score(p)
     return {
         "is_test": 1.0 if is_test else 0.0,
         "is_example": 1.0 if is_example else 0.0,
@@ -260,6 +348,7 @@ def _role_features(path: str, kind: str, name: str, query_idents: set[str]) -> d
         "is_impl": 1.0 if is_impl else 0.0,
         "is_definition": 1.0 if is_definition else 0.0,
         "is_constant": 1.0 if k == "constant" else 0.0,
+        "is_entrypoint": is_entrypoint,
         "name_only_usage": name_only_usage,
     }
 
@@ -407,7 +496,6 @@ def feature_rerank(
                 "/demo/",
                 "/demos/",
                 "/apps/admin",
-                "howitworks",
                 "next.config",
                 "readme",
                 "testing_guide",
@@ -460,6 +548,15 @@ def feature_rerank(
             - 0.10 * roles["is_test"]
             - 0.25 * roles["name_only_usage"]
         )
+        entrypoint_boost = 0.0
+        has_literals = bool(pin_terms or ident_set)
+        if (
+            classification.query_class.value in _ENTRYPOINT_QUERY_CLASSES
+            and not has_literals
+        ):
+            entrypoint_boost = 0.20 * roles.get("is_entrypoint", 0.0)
+        role_boost += entrypoint_boost
+
         code_role = _code_role_boost(
             name,
             kind,
@@ -491,6 +588,7 @@ def feature_rerank(
             "literal_cooccur": literal_cooccur,
             "role_boost": round(role_boost, 3),
             "code_role_boost": round(code_role, 3),
+            "entrypoint_boost": round(entrypoint_boost, 3),
             **{k: v for k, v in roles.items()},
         }
         reranked.append(hit)

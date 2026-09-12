@@ -75,6 +75,8 @@ def select_coverage_pack(
         selected.append(row)
         used += cost
 
+    selected.sort(key=lambda r: float(r.get("score") or r.get("rerank_score") or 0.0), reverse=True)
+
     coverage = obligation_coverage(plan, selected)
     return PackedEvidence(
         items=selected,
@@ -106,6 +108,8 @@ def _best_for_obligation(
     rows: list[dict[str, Any]],
     seen: set[str],
 ) -> dict[str, Any] | None:
+    from app.intelligence.subject_grounding import hit_text_blob
+
     best: dict[str, Any] | None = None
     best_score = -1.0
     terms = [t.lower() for t in obl.search_terms]
@@ -113,28 +117,11 @@ def _best_for_obligation(
         eid = _evidence_key(row)
         if eid in seen:
             continue
-        blob = " ".join(
-            str(row.get(k) or "")
-            for k in (
-                "text",
-                "preview",
-                "chunk_text",
-                "body_snippet",
-                "code",
-                "summary",
-                "qualified_name",
-                "name",
-                "signature",
-                "file_path",
-                "path",
-            )
-        ).lower()
+        blob = hit_text_blob(row).lower()
         term_hits = sum(1 for t in terms if t and t in blob)
+        if term_hits == 0:
+            continue
         score = float(row.get("score") or row.get("rerank_score") or 0.0) + 0.35 * term_hits
-        if term_hits == 0 and obl.path_hints:
-            path = str(row.get("file_path") or row.get("path") or "")
-            if any(h in path for h in obl.path_hints):
-                score += 0.2
         if score > best_score:
             best_score = score
             best = row

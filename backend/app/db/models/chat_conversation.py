@@ -31,4 +31,5 @@ class ChatConversation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     title: Mapped[str | None] = mapped_column(String(200), nullable=True)
     canvas_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    canvas_history: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
     pinned_work_keys: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

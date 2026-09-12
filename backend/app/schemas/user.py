@@ -37,18 +37,33 @@ class UserLoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
 
 
+class TeamSummary(BaseModel):
+    id: UUID
+    name: str
+    role: str
+
+
 class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     email: str
     full_name: str | None = None
+    first_name: str | None = None
+    last_name: str | None = None
     company: str | None = None
     job_title: str | None = None
     is_active: bool
     created_at: datetime
     terms_accepted_at: datetime | None = None
     terms_version: str | None = None
+    must_change_password: bool = False
+    team: TeamSummary | None = None
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(default="", max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
 
 class AuthResponse(BaseModel):

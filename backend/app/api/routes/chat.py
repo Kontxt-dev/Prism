@@ -37,10 +37,13 @@ class RenameConversationRequest(BaseModel):
 
 class GenerateCanvasRequest(BaseModel):
     draft_text: str = Field(min_length=1, max_length=8000)
+    target_agent: str | None = Field(default=None, max_length=32)
 
 
 class UpdateCanvasRequest(BaseModel):
     content: str = Field(max_length=40000)
+    checkpoint: bool = Field(default=False)
+    label: str | None = Field(default=None, max_length=120)
 
 
 def _conversation_payload(conversation: ChatConversation) -> dict[str, Any]:
@@ -193,7 +196,12 @@ async def generate_canvas(
     chat_service: ChatService = Depends(get_chat_service),
 ) -> StreamingResponse:
     return _ai_sdk_stream(
-        chat_service.generate_canvas(current_user.id, conversation_id, body.draft_text)
+        chat_service.generate_canvas(
+            current_user.id,
+            conversation_id,
+            body.draft_text,
+            target_agent=body.target_agent,
+        )
     )
 
 
@@ -205,5 +213,35 @@ async def update_canvas(
     current_user: User = Depends(get_current_user),
     chat_service: ChatService = Depends(get_chat_service),
 ) -> dict[str, Any]:
-    conversation = await chat_service.update_canvas(current_user.id, conversation_id, body.content)
+    conversation = await chat_service.update_canvas(
+        current_user.id,
+        conversation_id,
+        body.content,
+        checkpoint=body.checkpoint,
+        label=body.label,
+    )
+    return _conversation_payload(conversation)
+
+
+@router.get("/conversations/{conversation_id}/canvas/revisions")
+async def list_canvas_revisions(
+    conversation_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> list[dict[str, Any]]:
+    return await chat_service.list_canvas_revisions(current_user.id, conversation_id)
+
+
+@router.post("/conversations/{conversation_id}/canvas/revisions/{revision_id}/restore")
+async def restore_canvas_revision(
+    conversation_id: UUID,
+    revision_id: str,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    chat_service: ChatService = Depends(get_chat_service),
+) -> dict[str, Any]:
+    conversation = await chat_service.restore_canvas_revision(
+        current_user.id, conversation_id, revision_id
+    )
     return _conversation_payload(conversation)

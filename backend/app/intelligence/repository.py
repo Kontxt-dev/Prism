@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import json
 import re
 import uuid
@@ -1180,6 +1179,86 @@ class IntelligenceRepository:
         )
         return dict(row) if row else None
 
+    def get_symbol_any(
+        self, project_ids: list[str], symbol_id_value: str
+    ) -> dict[str, Any] | None:
+        for pid in project_ids:
+            row = self.get_symbol(pid, symbol_id_value)
+            if row:
+                return row
+        return None
+
+    def list_neighbor_symbols_union(
+        self,
+        project_ids: list[str],
+        symbol_ids: list[str],
+        *,
+        limit_per: int = 4,
+    ) -> dict[str, list[dict[str, Any]]]:
+        if not symbol_ids or not project_ids:
+            return {}
+        result: dict[str, list[dict[str, Any]]] = {sid: [] for sid in symbol_ids}
+        placeholders = ",".join("?" for _ in project_ids)
+        for sid in symbol_ids:
+            edges = self._store.fetchall(
+                f"""
+                SELECT e.from_symbol_id, e.to_symbol_id, e.edge_type, e.confidence
+                FROM symbol_edges e
+                WHERE e.project_id IN ({placeholders}) AND e.status = 'active'
+                  AND (e.from_symbol_id = ? OR e.to_symbol_id = ?)
+                ORDER BY e.confidence DESC
+                LIMIT ?
+                """,
+                (*project_ids, sid, sid, limit_per * 2),
+            )
+            seen: set[str] = set()
+            for edge in edges:
+                other = (
+                    edge["to_symbol_id"]
+                    if edge["from_symbol_id"] == sid
+                    else edge["from_symbol_id"]
+                )
+                if not other or other in seen or other == sid:
+                    continue
+                symbol = self.get_symbol_any(project_ids, other)
+                if not symbol:
+                    continue
+                seen.add(other)
+                row = dict(symbol)
+                row["edge_type"] = edge["edge_type"]
+                result[sid].append(row)
+                if len(result[sid]) >= limit_per:
+                    break
+        return result
+
+    def tombstone_paths(self, project_id: str, paths: list[str]) -> list[str]:
+        if not paths:
+            return []
+        symbol_ids = self.list_symbol_ids_for_paths(project_id, paths)
+        placeholders = ",".join("?" for _ in paths)
+        with self._store.connection() as conn:
+            conn.execute(
+                f"""
+                UPDATE files SET status = 'tombstoned', last_seen_at = ?
+                WHERE project_id = ? AND path IN ({placeholders}) AND status = 'active'
+                """,
+                (_now_iso(), project_id, *paths),
+            )
+            conn.execute(
+                f"""
+                UPDATE symbols SET status = 'tombstoned', last_seen_at = ?
+                WHERE project_id = ? AND file_path IN ({placeholders}) AND status = 'active'
+                """,
+                (_now_iso(), project_id, *paths),
+            )
+            conn.execute(
+                "DELETE FROM symbols_fts WHERE symbol_id IN ("
+                "SELECT symbol_id FROM symbols WHERE project_id = ? AND status = 'tombstoned'"
+                " AND file_path IN (" + placeholders + "))",
+                (project_id, *paths),
+            )
+        return symbol_ids
+
     def search_fts(self, project_id: str, query: str, limit: int = 20) -> list[dict[str, Any]]:
         from app.intelligence.fts import normalize_fts_query
 
@@ -1989,114 +2068,18 @@ class IntelligenceRepository:
                 result["evidence_json"] = None
         return result
 
-    def list_chunk_context_file_paths(self, project_id: str) -> list[str]:
-        rows = self._store.fetchall(
-            """
-            SELECT DISTINCT file_path
-            FROM code_chunks
-            WHERE project_id = ? AND status = 'active'
-              AND COALESCE(context_status, 'pending') IN ('pending', 'failed')
-            ORDER BY file_path
-            """,
-            (project_id,),
-        )
-        return [str(r["file_path"]) for r in rows]
-
-    def list_chunks_for_file_path(self, project_id: str, file_path: str) -> list[dict[str, Any]]:
-        rows = self._store.fetchall(
-            """
-            SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
-                   start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status, model_context, context_status, context_hash
-            FROM code_chunks
-            WHERE project_id = ? AND status = 'active' AND file_path = ?
-            ORDER BY chunk_index, start_line
-            """,
-            (project_id, file_path),
-        )
-        return [dict(r) for r in rows]
-
-    def update_chunk_context_batch(
-        self,
-        project_id: str,
-        updates: list[tuple[str, str, str, str]],
-    ) -> None:
-        """Update model_context; each row is (chunk_id, model_context, context_hash, fts_text)."""
-        if not updates:
+    def mark_symbol_summaries_skipped(self, project_id: str, symbol_ids: list[str]) -> None:
+        if not symbol_ids:
             return
-        with self._store.connection() as conn:
-            for chunk_id, model_context, context_hash, fts_text in updates:
-                conn.execute(
-                    """
-                    UPDATE code_chunks
-                    SET model_context = ?, context_status = 'ready', context_hash = ?,
-                        vector_status = 'pending', embed_text_hash = NULL
-                    WHERE project_id = ? AND chunk_id = ?
-                    """,
-                    (model_context, context_hash, project_id, chunk_id),
-                )
-                conn.execute("DELETE FROM code_chunks_fts WHERE chunk_id = ?", (chunk_id,))
-                conn.execute(
-                    """
-                    INSERT INTO code_chunks_fts (chunk_id, file_path, text)
-                    SELECT chunk_id, file_path, ?
-                    FROM code_chunks WHERE project_id = ? AND chunk_id = ?
-                    """,
-                    (fts_text, project_id, chunk_id),
-                )
-
-    def mark_chunk_context_skipped(self, project_id: str, chunk_ids: list[str]) -> None:
-        if not chunk_ids:
-            return
-        placeholders = ",".join("?" for _ in chunk_ids)
+        placeholders = ",".join("?" for _ in symbol_ids)
         self._store.execute(
             f"""
-            UPDATE code_chunks
-            SET context_status = 'skipped'
-            WHERE project_id = ? AND chunk_id IN ({placeholders})
+            UPDATE symbols
+            SET summary_status = 'skipped'
+            WHERE project_id = ? AND symbol_id IN ({placeholders})
             """,
-            (project_id, *chunk_ids),
+            (project_id, *symbol_ids),
         )
-
-    def reset_chunk_contexts_for_reenrich(self, project_id: str) -> int:
-        """Mark all active chunks for contextual re-enrichment + vector re-embed."""
-        with self._store.connection() as conn:
-            cur = conn.execute(
-                """
-                UPDATE code_chunks
-                SET context_status = 'pending',
-                    model_context = NULL,
-                    context_hash = NULL,
-                    vector_status = 'pending',
-                    embed_text_hash = NULL
-                WHERE project_id = ? AND status = 'active'
-                """,
-                (project_id,),
-            )
-            return int(cur.rowcount or 0)
-
-    def reset_chunk_contexts_for_files(
-        self, project_id: str, file_paths: list[str]
-    ) -> int:
-        """Reset context + embed state only for chunks in the given files."""
-        if not file_paths:
-            return 0
-        placeholders = ",".join("?" for _ in file_paths)
-        with self._store.connection() as conn:
-            cur = conn.execute(
-                f"""
-                UPDATE code_chunks
-                SET context_status = 'pending',
-                    model_context = NULL,
-                    context_hash = NULL,
-                    vector_status = 'pending',
-                    embed_text_hash = NULL
-                WHERE project_id = ? AND status = 'active'
-                  AND file_path IN ({placeholders})
-                """,
-                (project_id, *file_paths),
-            )
-            return int(cur.rowcount or 0)
 
     def count_semantic_lag(self, project_id: str) -> int:
         with self._store.connection() as conn:
@@ -2112,10 +2095,7 @@ class IntelligenceRepository:
                 """
                 SELECT COUNT(*) FROM code_chunks
                 WHERE project_id = ? AND status = 'active'
-                  AND (
-                    vector_status != 'ready'
-                    OR COALESCE(context_status, 'pending') IN ('pending', 'failed')
-                  )
+                  AND vector_status != 'ready'
                 """,
                 (project_id,),
             ).fetchone()[0]

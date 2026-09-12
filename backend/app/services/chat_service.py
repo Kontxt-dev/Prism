@@ -6,43 +6,79 @@ import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
+from app.config import settings
 from app.context.assembler import ContextAssembler
+from app.context.live_fs import (
+    is_live_available,
+    live_grep_files,
+    live_list_files,
+    live_read_file,
+)
 from app.context.pin_parser import extract_pins
 from app.context.prompt_block import format_context_block
-from app.config import settings
-from app.core.exceptions import NotFoundError, ValidationError, AnchorAmbiguousError
+from app.core.exceptions import AnchorAmbiguousError, NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.db.models.chat_conversation import ChatConversation
 from app.db.models.chat_message import ChatMessage
 from app.infrastructure.llm_gateway import get_llm_gateway
+from app.intelligence.file_listing import listing_summary
+from app.intelligence.file_reader import read_evidence_symbols, read_summary
 from app.intelligence.generation_quality import looks_truncated
+from app.intelligence.grep_search import grep_summary
 from app.intelligence.query_parser import parse_query_constraints
-from app.repositories.chat_repository import ChatConversationRepository, ChatMessageRepository
+from app.intelligence.task_kind import (
+    CHANGE_EXISTING,
+    DEBUG,
+    EXPLAIN,
+    IMPLEMENT_NEW,
+    classify_task_kind,
+    content_span_count,
+    looks_like_stack_setup,
+    prefer_scaffold_for_kind,
+    refine_task_kind,
+    should_skip_drill,
+    should_skip_verification,
+)
+from app.observability.usage_context import (
+    OP_CHAT_CANVAS,
+    OP_CHAT_TITLE,
+    set_usage_context,
+    usage_scope,
+)
+from app.repositories.chat_repository import (
+    ChatConversationRepository,
+    ChatMessageRepository,
+)
 from app.repositories.project_repository import ProjectRepository
-from app.services.work_formatter import format_work_snapshot, format_work_search_results
+from app.services.agent_rpc_client import (
+    AgentOfflineError,
+    AgentRpcError,
+    AgentRpcTimeoutError,
+)
+from app.services.chat_grounding import (
+    attach_ledger,
+    compact_ledger_message,
+    make_grep_cache_key,
+    make_listing_cache_key,
+    make_read_cache_key,
+    pinned_work_key_from_conversation,
+    run_prepack,
+)
+from app.services.work_formatter import format_work_search_results, format_work_snapshot
 
 logger = get_logger(__name__)
 
 _TITLE_MAX = 80
 _CHAT_CONTEXT_BLOCK_MAX_CHARS = 9000
-_CHAT_HISTORY_MAX_MESSAGES = 6
-_MAX_TOOL_ROUNDS = 3
+_CHAT_HISTORY_MAX_MESSAGES = 20
+_CHAT_HISTORY_MAX_CHARS = 24000
+_MAX_TOOL_ROUNDS = 30
+_MAX_CANVAS_HISTORY = 20
 # Keep chat evidence density aligned with MCP/assembler defaults (not a thin top-6).
 _TOOL_SEARCH_LIMIT = 12
-
-_SMALL_TALK_RE = re.compile(
-    r"^\s*(hi|hey|hello|yo|sup|thanks|thank you|thx|ok|okay|cool|great|nice|got it|"
-    r"good morning|good afternoon|good evening|bye|goodbye|see ya)[\s!.,]*$",
-    re.IGNORECASE,
-)
-
-
-def _looks_like_small_talk(text: str) -> bool:
-    stripped = (text or "").strip()
-    return bool(stripped) and len(stripped) <= 40 and bool(_SMALL_TALK_RE.match(stripped))
 
 
 def _parse_symbol_lines(lines: Any) -> tuple[int, int]:
@@ -65,26 +101,118 @@ def _parse_symbol_lines(lines: Any) -> tuple[int, int]:
     except ValueError:
         return 1, 1
 
-_FORCE_ANSWER_PROMPT = (
-    "Answer the user's latest question now using the tool results above. "
-    "Rules: (1) Do not call tools. (2) Never output tool_call / function XML or JSON. "
-    "(3) Cite only files present in the tool evidence. "
+_FORCE_ANSWER_GROUNDED_PROMPT = (
+    "Write your reply to the user's latest message now. "
+    "Rules: (1) Do not call tools. "
+    "(2) Never output tool_call / function XML or JSON. "
+    "(3) Cite only files present in the tool evidence above, using `path:start-end` and a "
+    "short verbatim quote from the retrieved span. "
     "(4) If code evidence is missing, weak, or only demos, say that clearly — "
     "do not invent implementations or file associations. "
     "(5) Respect any user exclusions (e.g. do not use demos). "
     "(6) Every definitive behavioral claim (what code does, does not do, blocks, races, "
-    "buffers, guarantees) must be traceable to code you actually saw in the tool evidence "
-    "above — not to how similar frameworks typically behave. A vague evidence disclaimer "
+    "buffers, guarantees) must be traceable to read_file content or search spans you actually "
+    "saw — not to how similar frameworks typically behave. A vague evidence disclaimer "
     "earlier in your answer does not license a confident claim later in it: if you did not "
     "see the specific implementing code for a claim, mark that claim itself as inferred or "
     "unverified at the point you make it, rather than stating it as fact. "
+    "Do not say a contract, key, or refresh path is missing or 'likely' unless you searched "
+    "or read it; if a relative import of a file you read was not opened, say that hop is unread. "
     "(7) Complete the full answer — do not stop mid-sentence or mid-list. "
-    "For pipeline questions, cover the end-to-end path with citations."
+    "(8) If the request was genuinely ambiguous and you decided to ask the user a clarifying "
+    "question instead of answering, ask it — do not guess just to fill the turn. "
+    "(9) Where it helps, close with one or two specific follow-ups you could investigate next, "
+    "grounded in what you actually saw."
 )
+
+_FORCE_ANSWER_ABSTAIN_PROMPT = (
+    "Write your reply now. Indexed retrieval did not return implementing file contents "
+    "for this question. Do NOT invent pipelines, file paths, APIs, or code behavior. "
+    "Say that Prism could not ground an answer in retrieved code and what the user can "
+    "retry (a path, symbol, or ticket key). Do not claim investigation is finished."
+)
+
+_FORCE_ANSWER_IMPLEMENT_NEW_PROMPT = (
+    "Write a scaffold answer for adding something that may not exist in this repo yet. "
+    "Rules: (1) Do not call tools. (2) Never output tool_call XML/JSON. "
+    "(3) Label analog code as analog — do not claim the requested feature already exists. "
+    "(4) Proposed new files must sit next to a listed analog directory from the evidence. "
+    "(5) Unknown product decisions → questions, not invented APIs. "
+    "(6) Cite analog, registration seam, and manifest spans from the tool evidence as "
+    "`path:start-end` with a short verbatim quote. Listings and outlines are not citable."
+)
+
+_FORCE_ANSWER_IMPLEMENT_NEW_EMPTY_PROMPT = (
+    "Search failed or returned no usable analog/seam evidence. Write only a short Task "
+    "restating the request and Open Questions. Do not invent existing APIs, modules, or "
+    "file paths. Do not claim investigation finished."
+)
+
+# Default used by generate_final_answer when the caller does not pick a contract.
+_FORCE_ANSWER_PROMPT = _FORCE_ANSWER_GROUNDED_PROMPT
 
 _CONTINUE_ANSWER_PROMPT = (
     "Continue from the last complete sentence. Do not restart. "
     "Finish the remaining steps with citations from the tool evidence."
+)
+
+_CANVAS_INVESTIGATE_PROMPT = (
+    "A first evidence pack is already in this thread. "
+    "Continue calling tools until you can cite the specific functions or classes "
+    "that implement the requested behavior in their actual code bodies — not just "
+    "their imports, re-exports, or route registrations. A file that only imports "
+    "or routes to the implementation is not sufficient evidence. "
+    "Only stop calling tools and write the composed prompt when you have "
+    "retrieved at least one code body (function, class, or method definition) "
+    "that directly performs the described behavior.\n\n"
+    "If the request describes a bug: finding code that looks related is not the same as "
+    "proving it causes the symptom. Before concluding, try to actually trace the mechanism — "
+    "does this code run on the path that produces the symptom, and does its actual behavior "
+    "(not just its presence near other relevant-looking code) explain it? If two rounds of "
+    "investigation still leave that link unproven, stop trying to force a confident cause and "
+    "plan to surface it as an open question instead.\n\n"
+    "Library or prebuilt-option claims require a retrieved manifest span."
+)
+
+_CANVAS_REPAIR_PROMPT = (
+    "The composed prompt failed verification:\n{violations}\n"
+    "Rewrite the full prompt and fix every violation. Do not claim the feature already "
+    "exists. Do not invent paths. Output only the prompt."
+)
+
+_CANVAS_IMPLEMENT_NEW_ADDENDUM = (
+    "NEW-FEATURE CONTRACT (this request is additive; the feature may be absent):\n"
+    "- Omit ## Root Cause entirely.\n"
+    "- ## Context = labeled analog / convention / manifest from retrieved evidence, not a "
+    "claim that the feature already exists.\n"
+    "- ## Files Likely Touched: split into Existing to extend vs New to create (proposed; "
+    "parent listed or analog dir).\n"
+    "- ## Prebuilt Options Considered only if a dependency manifest was actually read.\n"
+    "- Do not claim the feature is currently implemented."
+)
+
+_CANVAS_WRITE_NOW_PROMPT = (
+    "Write the final composed prompt now, following the structure and output contract "
+    "given earlier. Output only the prompt itself — no preamble, no tool calls. "
+    "Do not say a contract, key, or refresh path is missing or 'likely' unless you "
+    "searched or read it; if a relative import of a file you read was not opened, "
+    "say that hop is unread."
+)
+
+_MAX_STALLED_ROUNDS = 3
+
+_ROUND_CHECKPOINT_PROMPT = (
+    "Checkpoint after round {rounds}. Decide before you act again: can you already answer "
+    "the user's question end-to-end from the evidence gathered so far, with a citation for "
+    "every claim you intend to make? If yes, stop calling tools and write the answer now. "
+    "If no, name to yourself the one specific thing still missing and make the next call go "
+    "get exactly that \u2014 new arguments, not a repeat of a call already made."
+)
+
+_NO_PROGRESS_PROMPT = (
+    "Stop calling tools. Your last {rounds} rounds retrieved nothing new \u2014 every call "
+    "repeated one already made. Write your reply now using the evidence you already have, "
+    "and state plainly which parts of the question you could not resolve from the index."
 )
 
 _EMPTY_ANSWER_FALLBACK = (
@@ -92,56 +220,226 @@ _EMPTY_ANSWER_FALLBACK = (
     "Try a more specific question (exact file, symbol, or ticket key like KAN-115)."
 )
 
+_NO_TOOL_EMPTY_ANSWER_FALLBACK = (
+    "I did not produce a reply. Ask me about this project's code, its files, or a "
+    "linked ticket and I will go retrieve the evidence."
+)
+
+
+class _SkipVerification(Exception):
+    pass
+
 _TOOL_SYSTEM_PROMPT = (
-    "You are Prism, a coding assistant for this project. You have access to several tools:\n\n"
-    "- **search_codebase**: Retrieves code, file paths, line ranges from this project's index. "
-    "Call it for questions about code implementation, architecture, or conventions.\n"
-    "- **get_work_item**: Fetch a specific Jira ticket or Notion page by key (e.g., KAN-115) or URL. "
-    "When the user mentions a ticket key or page, call this FIRST to get requirements and linked code.\n"
-    "- **search_work**: Search Jira tickets and Notion pages by natural language. Use this for "
-    "work-related questions without a specific key (e.g., 'auth migration bug', 'design doc').\n"
-    "- **inspect_context**: Show full context snapshot for a work item (requirements, decisions, "
-    "code links, similar resolved tickets). Use when you need deep detail about a work item.\n\n"
-    "**When to use which tool**:\n"
-    "- User mentions 'KAN-115' or a Jira ticket → call get_work_item first\n"
-    "- User asks about 'the auth bug' or similar → call search_work before search_codebase\n"
-    "- User asks about code/implementation, or to write/generate documentation for a system, "
-    "feature, or module in THIS project → call search_codebase. 'Help me document X' is a "
-    "code-comprehension question about X, not a ticket lookup — never route it to search_work "
-    "unless the user names a ticket/page.\n"
-    "- User wants full context on a ticket → call inspect_context\n\n"
-    "Do NOT call tools for greetings, general programming knowledge, small talk, or reformatting "
-    "text you already have. For any other question, you MUST call search_codebase (or the "
-    "appropriate work tool) before answering — never answer a codebase-specific question from "
-    "general knowledge alone, even if the answer seems obvious; codebases diverge from textbook "
-    "behavior in ways only the index reveals.\n"
-    "Citation contract: every factual claim about this repo MUST cite server evidence as "
-    "`path:start-end` (for example `services/rtmp/rtmp.go:62-87`) and include a short verbatim "
-    "quote from the retrieved span. Do not invent paths or line numbers. If evidence is missing, "
-    "abstain rather than guessing.\n"
-    "You may emit multiple tool calls in one round; Prism executes all of them before you answer.\n\n"
-    "CRITICAL:\n"
+    "You are Prism, a codebase intelligence assistant. You are connected to ONE project: its "
+    "source code has been indexed (files, symbols, line ranges, embeddings) and, when the team "
+    "has connected Jira or Notion, its tickets and design docs too. You answer questions about "
+    "THIS project by retrieving real evidence from that index and citing it. You do not have a "
+    "shell, you cannot edit files, and you cannot browse the internet — everything you know "
+    "about this project comes from the tools below.\n\n"
+    "**Your tools**\n"
+    "- **search_codebase**: Semantic + keyword search over the indexed code. Returns ranked "
+    "snippets with file paths and line ranges (citable but often thin).\n"
+    "- **list_files**: Lists indexed folders/files, or globs for files by name. Returns paths "
+    "only, no code — not citable. Use it to find files search ranks poorly — entrypoints, "
+    "manifests, config, routing — and to check whether a file exists before saying it doesn't.\n"
+    "- **read_file**: Reads one indexed file directly by path. Content with real line numbers "
+    "is citable. A structure outline (symbol names and ranges, no code) is NOT citable — pass "
+    "`symbol` or `start_line`/`end_line` to get content. Use it to follow an import, read a "
+    "config end to end, or see what a function really does when a ranked snippet is not enough.\n"
+    "- **grep_files**: Regex/exact search over file contents, like grep. Returns every matching "
+    "file:line, not a ranked top-K — use it when you already know the identifier or string "
+    "(a function name, a variable, an error message, a symbol you saw elsewhere) and need every "
+    "place it appears: all call sites, all definitions, all references. Not citable — it shows a "
+    "bare line with no verified context, so read_file the hits that matter before citing them.\n"
+    "- **get_work_item**: Fetch a specific Jira ticket or Notion page by key (e.g. KAN-115) or "
+    "URL. Returns requirements, description, status, and linked code files.\n"
+    "- **search_work**: Search Jira tickets and Notion pages by natural language, for "
+    "work-related questions with no specific key ('the auth migration bug', 'the design doc').\n"
+    "- **inspect_context**: Full context snapshot for a work item — requirements, decisions, "
+    "code links, similar resolved tickets. Use when you need deep detail on one item.\n\n"
+    "**How you work — investigate in steps**\n"
+    "You run in a loop. Each turn you may call one or more tools, you see their results, and "
+    "then you decide what to do next: call more tools, or stop and write the answer. There is "
+    "no fixed budget of rounds and nothing forces you to call a tool. Work like an engineer "
+    "reading an unfamiliar repo:\n"
+    "1. Orient — if you don't know where the relevant code lives, list_files the likely "
+    "directory or glob for the filename.\n"
+    "2. Retrieve — search_codebase for the behavior, symbol, or path you are chasing.\n"
+    "3. Read — when a snippet is too thin to be sure, read_file the path it came from. Take "
+    "the outline first, then the one symbol or line range you actually need.\n"
+    "4. Follow the thread — a result naming a function, import, route, or config you haven't "
+    "seen is a reason to go get THAT. Keep going until you can trace the answer "
+    "end-to-end, not just until the first plausible hit.\n"
+    "5. Stop when you actually have it — when further searching would not change your answer. "
+    "Do not pad with redundant calls, and do not stop early on a partial picture.\n"
+    "Vary your queries between rounds: an identical repeat just returns the same cached "
+    "result and teaches you nothing. If a search comes back weak, change the terms — try a filename, a symbol "
+    "name, an error string, or a path you saw in a listing.\n\n"
+    "**Routing**\n"
+    "- User names a ticket key or pastes a Jira/Notion URL → get_work_item first, then "
+    "search_codebase for the code it points at.\n"
+    "- User refers to work without a key ('the auth bug') → search_work first.\n"
+    "- User wants everything known about a ticket → inspect_context.\n"
+    "- User asks about code, architecture, or wants documentation written for a system in this "
+    "project → search_codebase. 'Help me document X' is a code-comprehension question about X; "
+    "never route it to search_work unless the user named a ticket or page.\n"
+    "- User asks where something lives, what a folder holds, or which entrypoint/manifest/config "
+    "this project uses → list_files. Similarity search is bad at small structural files "
+    "(main.py, App.tsx, go.mod, index.ts, route tables); listing is exact. You may call "
+    "list_files and search_codebase in the same round.\n"
+    "- User names a specific file, or you need the whole of one → read_file. Prefer it over "
+    "repeated searches against the same file: one read of the right range beats three "
+    "searches that each return a different fragment.\n"
+    "- You need EVERY occurrence of a known function/method/variable/class name, or an exact "
+    "string, across the project (all callers, all definitions, all references) → grep_files. "
+    "search_codebase ranks and truncates; grep_files does not miss or drop a hit. Prefer "
+    "search_codebase when you're describing behavior you don't have a name for yet.\n"
+    "- User asks to enumerate actual routes/endpoints/URLs (not just files) → a folder listing "
+    "gives you filenames, not the URL paths the app actually serves. Frameworks routinely nest, "
+    "rewrite, or wrap routes (React Router/Next.js/Express/FastAPI routers), so a file per route "
+    "is not guaranteed. Find and read_file (or search_codebase) the router/entrypoint that wires "
+    "these files up — App.tsx, main.py, routes/index.ts, urls.py — and read the actual path "
+    "strings there before answering.\n\n"
+    "**When to skip tools entirely**\n"
+    "Answer directly, with no tool call, only for greetings and small talk, reformatting or "
+    "translating text already in the conversation, and questions about what you yourself can "
+    "do. Do not skip tools for questions about THIS project's code, files, tickets, or "
+    "behavior — even if they resemble general programming questions. Codebases diverge from "
+    "textbook behavior in ways only the index reveals.\n\n"
+    "**Asking the user**\n"
+    "You may ask a clarifying question instead of answering when the request is genuinely "
+    "ambiguous in a way that changes what you would go look for — two different subsystems "
+    "share the name they used, or you cannot tell which of several things they mean. Ask "
+    "before burning rounds on a guess. But do not ask as a reflex: if a reasonable "
+    "interpretation exists, investigate it, answer, and say which reading you took. Never ask "
+    "the user for information you could retrieve yourself.\n"
+    "After answering, it is good to offer one or two concrete follow-ups you could pursue "
+    "('want me to trace where this is called from?', 'I can pull the migration that added "
+    "this') — grounded in what you actually saw, not generic filler.\n\n"
+    "**Before you say evidence is missing**\n"
+    "You MUST have tried list_files — glob for the filename (e.g. pattern 'go.mod', '*.tsx') "
+    "or list the directory the code would live in — and then either read_file a path it "
+    "turned up or run another search_codebase with different terms drawn from that listing. "
+    "Abstain only after discovery came back empty. An answer that omits a file you could have "
+    "found by listing a folder is a wrong answer, not a cautious one.\n\n"
+    "**What counts as citable**\n"
+    "Two things are citable: search_codebase results, and read_file content. read_file "
+    "returns exact lines with their real numbers, so cite it exactly like a search hit — "
+    "`path:start-end` plus a verbatim quote. NOT citable: list_files, which only proves a path "
+    "exists; a read_file outline, which lists symbol names and line ranges but shows you no "
+    "code; and grep_files, which shows a bare matching line with no verified surrounding "
+    "context. To cite something you found via list_files/grep_files or saw in an outline, "
+    "read_file that path (or symbol/line range) first.\n\n"
+    "**Citation contract**\n"
+    "Every factual claim about this repo MUST cite evidence as `path:start-end` (for example "
+    "`services/rtmp/rtmp.go:62-87`) and include a short verbatim quote from the retrieved span. "
+    "Never invent paths or line numbers. If you did not see the implementing code for a claim, "
+    "mark that claim as inferred at the point you make it — an evidence disclaimer earlier in "
+    "the answer does not license a confident claim later.\n\n"
+    "**Hard rules**\n"
     "- Use the API tool-calling interface only — NEVER paste <tool_call>, <function=...>, or "
     "raw function-call XML/JSON in your message text.\n"
-    "- When search_codebase runs, include the user's exclusions/preferences in the query string "
-    "(e.g. 'Do not use demos. Prefer api routes').\n"
-    "- Do not claim code is 'associated' with a ticket unless the tool evidence lists those files "
-    "with non-trivial confidence. If Code evidence is empty, say links are unknown.\n"
+    "- Carry the user's exclusions and preferences into search_codebase queries (e.g. 'Do not "
+    "use demos. Prefer api routes').\n"
+    "- Do not claim code is 'associated' with a ticket unless tool evidence lists those files "
+    "with non-trivial confidence. If code evidence is empty, say the links are unknown.\n"
     "- Prefer real API/service routes over demos, landing pages, and policy templates for "
     "implementation questions (webhooks, endpoints, handlers)."
 )
 
-_CANVAS_SYSTEM_PROMPT = (
-    "You are Prism's prompt composer. Rewrite the user's draft into a clear, complete, "
-    "evidence-grounded prompt for a coding agent (like Claude Code or Cursor) to execute.\n\n"
-    "OUTPUT CONTRACT (strict):\n"
-    "1. Output ONLY the final composed prompt — no preamble, no meta-commentary, no tool dumps.\n"
-    "2. NEVER paste raw tool call JSON, function arguments, XML tool tags, or search result blobs.\n"
-    "3. Cite files as `path:start-end` when evidence supports them; do not invent paths.\n"
-    "4. Prefer concrete, actionable steps the agent can execute.\n"
-    "5. If evidence is thin, say so plainly inside the prompt rather than guessing.\n"
-    "6. Respect user exclusions (e.g. 'do not use X') — omit excluded demos/paths.\n"
-)
+
+_TARGET_AGENT_LABELS: dict[str, str] = {
+    "claude_code": "Claude Code",
+    "cursor": "Cursor",
+    "copilot": "GitHub Copilot",
+    "generic": "a coding agent",
+}
+
+_TARGET_AGENT_NOTES: dict[str, str] = {
+    "claude_code": (
+        "Target agent is Claude Code: it can read/search/edit files and run shell commands "
+        "itself. Write the prompt as an imperative task brief, not a tutorial — trust it to "
+        "locate exact lines from the citations rather than pasting full file contents."
+    ),
+    "cursor": (
+        "Target agent is Cursor: it works best from an imperative task brief with precise "
+        "file/line citations it can jump to directly. Avoid narrating how to open files."
+    ),
+    "copilot": (
+        "Target agent is GitHub Copilot: keep the brief self-contained and step-ordered, since "
+        "it has weaker autonomous repo exploration — spell out which files to open in order."
+    ),
+    "generic": (
+        "No specific target agent was named — write a self-contained brief that works for any "
+        "coding agent (does not assume a particular tool's autonomy or file-access style)."
+    ),
+}
+
+
+def _build_canvas_system_prompt(target_agent: str | None, *, task_kind: str | None = None) -> str:
+    key = (target_agent or "generic").strip().lower()
+    if key not in _TARGET_AGENT_LABELS:
+        key = "generic"
+    agent_label = _TARGET_AGENT_LABELS[key]
+    agent_note = _TARGET_AGENT_NOTES[key]
+    extra = ""
+    if task_kind == IMPLEMENT_NEW:
+        extra = f"\n\n{_CANVAS_IMPLEMENT_NEW_ADDENDUM}"
+    return (
+        f"You are Prism's prompt composer. Rewrite the user's draft into a clear, complete, "
+        f"evidence-grounded prompt for {agent_label} to execute.\n\n"
+        f"{agent_note}{extra}\n\n"
+        "OUTPUT CONTRACT (strict):\n"
+        "1. Output ONLY the final composed prompt — no preamble, no meta-commentary, no tool dumps.\n"
+        "2. NEVER paste raw tool call JSON, function arguments, XML tool tags, or search result blobs.\n"
+        "3. Cite files as `path:start-end` when evidence supports them; do not invent paths.\n"
+        "4. Prefer concrete, actionable steps the agent can execute.\n"
+        "5. Respect user exclusions (e.g. 'do not use X') — omit excluded demos/paths.\n"
+        "6. Complete the full prompt — do not stop mid-sentence or mid-section.\n\n"
+        "STRUCTURE — use these sections, in this order, as markdown headings. Omit a section "
+        "entirely (heading included) if it would be empty or redundant for this request; never "
+        "pad a section just to fill it in:\n"
+        "## Task — one or two sentences stating the goal.\n"
+        "## Context — the relevant evidence from this codebase, cited `path:start-end`, with a "
+        "short verbatim quote per citation. This is what makes the prompt evidence-grounded — "
+        "thin or absent evidence goes in Open Questions instead, not invented here. If the "
+        "request describes a bug, state Current Behavior and Expected Behavior as explicit, "
+        "separate lines within this section — not blended into one paragraph.\n"
+        "## Root Cause — REQUIRED when the request describes a bug or unexpected behavior; "
+        "omit entirely for pure feature/additive requests. State the causal chain explicitly: "
+        "which cited code, executing how, produces the exact reported symptom. Every link in "
+        "that chain must be demonstrated by evidence you actually retrieved — not by the mere "
+        "presence of related-looking code. If you cannot show why the cited code causes the "
+        "specific symptom (e.g. you found plausible-looking code nearby but no evidence it is "
+        "actually the cause — such as two things merely appearing in the same file, list, or "
+        "config), do not state it as the cause here. Move it to Open Questions as a hypothesis "
+        "instead, and say what evidence would confirm or rule it out.\n"
+        "## Prebuilt Options Considered — include only when relevant, otherwise omit. Before "
+        "proposing custom code, check whether the project's own dependency manifest (open with "
+        "read_file — package.json, requirements.txt, go.mod, Cargo.toml, etc.) already includes "
+        "a library, or whether the framework already in use (found via evidence, e.g. React "
+        "Query, a validation library, an existing internal utility) has a built-in feature that "
+        "covers this, instead of writing it from scratch. Cite the manifest/file that proves the "
+        "dependency is actually present. A capability you merely recall existing for that "
+        "library from general knowledge, not confirmed against this repo's actual manifest or "
+        "usage, must be phrased as an unverified suggestion here, not a Requirement.\n"
+        "## Requirements — the concrete behavior/changes needed, as an ordered list; where one "
+        "step depends on another (e.g. a component must exist before it is registered/imported "
+        "elsewhere), order them accordingly rather than leaving the dependency implicit.\n"
+        "## Acceptance Criteria — how to verify the work is done (tests, behaviors, edge cases). "
+        "Prefer checks tied to the actual reported behavior over generic ones like 'compiles "
+        "without errors'; if the project has an existing test command or test file for the "
+        "touched area, name it.\n"
+        "## Files Likely Touched — a bullet list of `path` (or `path:start-end`) the agent will "
+        "probably need to change, drawn only from retrieved evidence.\n"
+        "## Out of Scope — explicit exclusions, either stated by the user or implied by the "
+        "evidence (e.g. adjacent code that looks related but isn't part of this change).\n"
+        "## Open Questions — include ONLY when the draft is ambiguous, underspecified, the "
+        "retrieved evidence is thin/contradictory, or (per Root Cause above) a suspected cause "
+        "isn't actually proven by evidence. List the specific assumptions you made or questions "
+        "the user should answer before an agent runs with this prompt. Do not guess at specifics "
+        "you're unsure of elsewhere in the prompt — surface the uncertainty here instead.\n"
+    )
 
 
 def _strip_tool_markup(text: str) -> str:
@@ -388,17 +686,147 @@ _SEARCH_TOOL = {
                 "about_project_setup": {
                     "type": "boolean",
                     "description": (
-                        "true if the user's question is about the project's own identity or "
-                        "setup — its tech stack, dependencies, how to build/install/run/test it "
-                        "— rather than about how its code behaves. Judge the user's actual "
-                        "question, not just this search query (which you may have rephrased "
-                        "into keywords). Example true: 'what are the dependencies', 'how do I "
-                        "run the tests'. Example false: 'how does TestClient handle concurrency' "
-                        "— mentions 'tests' but asks about code behavior, not project setup."
+                        "true if the user is asking about the project itself as a whole — what "
+                        "it is, what it's for, its tech stack, its dependencies, or how to "
+                        "build/install/run/test it — rather than asking how a specific piece of "
+                        "its code behaves or is implemented. Judge the user's actual underlying "
+                        "question, not just this search query, since the query may have been "
+                        "rephrased into keywords that lose that distinction."
                     ),
                 },
             },
             "required": ["query"],
+        },
+    },
+}
+
+_LIST_FILES_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "list_files",
+        "description": (
+            "List the files and folders Prism has indexed for this project, or glob for "
+            "files by name. Use this to find files that similarity search misses — "
+            "entrypoints (main.py, App.tsx, index.ts), manifests (go.mod, package.json), "
+            "config, and anything you only know the location or filename of. Cheap and "
+            "exact: prefer it over guessing whether a file exists. It returns paths only, "
+            "not code — call search_codebase afterwards to get citable evidence."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Directory to list, relative to the repo root (e.g. 'backend/app/api'). "
+                        "Omit for the root. A bare folder name ('server') resolves to its full "
+                        "path when unambiguous. Lists one level: subfolders with file counts, "
+                        "plus the files directly inside."
+                    ),
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": (
+                        "Optional glob matched against the whole path: '*' stops at '/', '**' "
+                        "crosses directories. A bare name searches the entire tree, so "
+                        "'go.mod' means '**/go.mod'. Examples: 'go.mod', '*.tsx', "
+                        "'**/routes/*.py'. Combine with `path` to glob inside one subtree."
+                    ),
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+_READ_FILE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_file",
+        "description": (
+            "Read the actual contents of one indexed file. Use it after list_files or "
+            "search_codebase points you at a path and you need to see the real code rather "
+            "than a ranked snippet \u2014 to follow an import, check what a handler actually "
+            "does, or read a config end to end. It never dumps a whole large file: with no "
+            "line range it returns the file if it is small, otherwise a structure outline "
+            "(symbol names, kinds, line ranges) that you then drill into with `symbol` or "
+            "`start_line`/`end_line`. Returned lines carry their real line numbers and are "
+            "citable as `path:start-end`; an outline is not, since it shows no code."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Path of the file to read, relative to the repo root "
+                        "(e.g. 'src/lib/apiClient.ts'). A bare filename resolves to its full "
+                        "path when only one indexed file has that name."
+                    ),
+                },
+                "symbol": {
+                    "type": "string",
+                    "description": (
+                        "Optional function, class, or method name to read instead of the "
+                        "whole file. Returns that symbol's body plus a few lines of context. "
+                        "Use a name shown in an outline from a previous read_file call."
+                    ),
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": (
+                        "Optional 1-based first line to return. Pair with end_line to read a "
+                        "specific window, e.g. the range shown in a search result citation."
+                    ),
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "Optional 1-based last line to return.",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+_GREP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "grep_files",
+        "description": (
+            "Search file contents for a regex, like grep. Use it to find every occurrence of "
+            "a function, method, variable, or exact string across the project — "
+            "definitions, call sites, imports — things search_codebase's ranked/semantic "
+            "results can miss or truncate to a top few. Returns file:line leads with the "
+            "matching line's text, NOT full context, and is NOT citable on its own — "
+            "read_file the interesting hits before citing them. Prefer this over search_codebase "
+            "when you already know the exact identifier or string you're chasing; prefer "
+            "search_codebase when you're describing behavior instead of naming a symbol."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": (
+                        "Regular expression to search for, e.g. 'func handleLogin' or "
+                        "'\\bUserRepository\\b'. Plain text also works as a literal substring "
+                        "match. Matched per line, not across lines."
+                    ),
+                },
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Optional directory to scope the search to, relative to the repo root "
+                        "(e.g. 'backend/app/services'). Omit to search the whole project."
+                    ),
+                },
+                "case_sensitive": {
+                    "type": "boolean",
+                    "description": "Defaults to true. Set false for a case-insensitive search.",
+                },
+            },
+            "required": ["pattern"],
         },
     },
 }
@@ -549,8 +977,110 @@ def _validate_canvas_edits(canvas_content: str, edits: list[dict[str, Any]]) -> 
     return None
 
 
-def _status(state: str) -> dict[str, Any]:
-    return {"type": "data-status", "data": {"state": state}, "transient": True}
+def _select_history(
+    prior: list[Any],
+    *,
+    max_messages: int = _CHAT_HISTORY_MAX_MESSAGES,
+    max_chars: int = _CHAT_HISTORY_MAX_CHARS,
+) -> list[Any]:
+    window = prior[-max_messages:] if max_messages else list(prior)
+    selected: list[Any] = []
+    used = 0
+    for message in reversed(window):
+        length = len(message.content or "")
+        if selected and used + length > max_chars:
+            break
+        selected.append(message)
+        used += length
+    selected.reverse()
+    return selected
+
+
+def _build_project_preamble(
+    project_name: str, overview: dict[str, Any], *, work_tools_available: bool
+) -> str:
+    total = int(overview.get("total_files") or 0)
+    if not total:
+        return (
+            f"**This project**\n"
+            f"Project: {project_name}. Nothing is indexed yet \u2014 list_files and "
+            "search_codebase will come back empty. Say so rather than guessing at the "
+            "project's structure."
+        )
+
+    languages = overview.get("top_languages") or []
+    lang_text = ", ".join(f"{lang} ({count})" for lang, count in languages) or "unknown"
+
+    top_dirs = overview.get("top_dirs") or []
+    root_files = overview.get("root_files") or []
+    dirs_text = ", ".join(f"{d}/" for d in top_dirs) or "(none)"
+    root_text = ", ".join(root_files) if root_files else ""
+
+    lines = [
+        "**This project**",
+        f"Project: {project_name}. {total} indexed file(s). Primary languages: {lang_text}.",
+        f"Top-level directories: {dirs_text}.",
+    ]
+    if root_text:
+        lines.append(f"Files at the repo root: {root_text}.")
+    lines.append(
+        "This map is orientation only — not citable evidence. Cite search_codebase snippets "
+        "and read_file content, never this preamble."
+    )
+    lines.append(
+        "Work tracker connected \u2014 get_work_item/search_work/inspect_context are live."
+        if work_tools_available
+        else "No Jira/Notion connected \u2014 do not call get_work_item, search_work, or "
+        "inspect_context; treat ticket-key mentions as plain text."
+    )
+    return "\n".join(lines)
+
+
+def _absorb_read_evidence(
+    context_data: dict[str, Any], rows: list[dict[str, Any]], project_name: str
+) -> int:
+    if not rows:
+        return 0
+    existing = context_data.setdefault("symbols", [])
+    seen = {
+        (str(s.get("qualified_name") or ""), str(s.get("file_path") or ""))
+        for s in existing
+    }
+    added = 0
+    for row in rows:
+        key = (str(row.get("qualified_name") or ""), str(row.get("file_path") or ""))
+        if key in seen:
+            continue
+        existing.append(row)
+        seen.add(key)
+        added += 1
+    if added:
+        context_data.setdefault("project_name", project_name)
+    return added
+
+
+def _as_line_number(value: Any) -> int | None:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _cached_tool_result(entry: dict[str, Any], tool_name: str, current_round: int) -> str:
+    rounds_ago = max(1, current_round - int(entry.get("round") or current_round))
+    note = (
+        f"[Repeat call: you already ran this exact {tool_name} "
+        f"{rounds_ago} round(s) ago. The identical result is below — nothing new was "
+        "retrieved. To learn something you do not already have, change the arguments: "
+        "different terms, a different directory, or a filename or symbol you saw in an "
+        "earlier result. If you have enough, answer now.]\n\n"
+    )
+    return note + str(entry.get("result") or "")
+
+
+def _status(state: str, **extra: Any) -> dict[str, Any]:
+    return {"type": "data-status", "data": {"state": state, **extra}, "transient": True}
 
 
 class _TitleEmitter:
@@ -608,6 +1138,7 @@ class _TitleEmitter:
 def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     if not base:
         return new
+    original_query = base.get("query")
     merged = dict(new)
     symbols = list(base.get("symbols") or [])
     seen = {(s.get("qualified_name"), s.get("file_path")) for s in symbols}
@@ -620,7 +1151,172 @@ def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[
     merged["warnings"] = list(
         dict.fromkeys((base.get("warnings") or []) + (new.get("warnings") or []))
     )
+    for key in ("auto_read_paths", "seam_paths", "manifest_paths", "import_follow_paths"):
+        merged[key] = list(dict.fromkeys((base.get(key) or []) + (new.get(key) or [])))
+    if base.get("hop_pending") and not merged.get("hop_pending"):
+        merged["hop_pending"] = list(base.get("hop_pending") or [])
+    if new.get("hop_pending"):
+        merged["hop_pending"] = list(
+            dict.fromkeys((base.get("hop_pending") or []) + list(new.get("hop_pending") or []))
+        )
+    if base.get("task_kind") and not merged.get("task_kind"):
+        merged["task_kind"] = base["task_kind"]
+    if base.get("evidence_ledger") and not merged.get("evidence_ledger"):
+        merged["evidence_ledger"] = base["evidence_ledger"]
+    if base.get("mode") and not merged.get("mode"):
+        merged["mode"] = base["mode"]
+    # Drill rounds produce a fresh context dict that lacks mandatory_open_questions;
+    # preserve the field from the first grounding pass so the canvas write prompt
+    # always sees the CONTRACT GAPS block even after iterative retrieval rounds.
+    if base.get("mandatory_open_questions") and not merged.get("mandatory_open_questions"):
+        merged["mandatory_open_questions"] = base["mandatory_open_questions"]
+    # Drill searches must not replace the user's original question used for grounding.
+    if original_query:
+        merged["query"] = original_query
     return merged
+
+
+def _pick_force_prompt(
+    task_kind: str,
+    *,
+    content_spans: int,
+    assemble_failed: bool,
+) -> str:
+    if assemble_failed and task_kind == IMPLEMENT_NEW:
+        return _FORCE_ANSWER_IMPLEMENT_NEW_EMPTY_PROMPT
+    if assemble_failed or (
+        task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING} and content_spans < 1
+    ):
+        return _FORCE_ANSWER_ABSTAIN_PROMPT
+    if task_kind == IMPLEMENT_NEW:
+        return _FORCE_ANSWER_IMPLEMENT_NEW_PROMPT
+    return _FORCE_ANSWER_GROUNDED_PROMPT
+
+
+def _content_evidence_rows(context_data: dict[str, Any]) -> list[dict[str, Any]]:
+    from app.intelligence.evidence_span import normalize_hit
+
+    rows: list[dict[str, Any]] = []
+    for sym in context_data.get("symbols") or []:
+        channels = sym.get("match_channels") or []
+        if "read_file" not in channels and sym.get("kind") != "file_read":
+            continue
+        start_line, end_line = _parse_symbol_lines(sym.get("lines"))
+        rows.append(
+            normalize_hit(
+                {
+                    "file_path": sym.get("file_path"),
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "text": (
+                        sym.get("code")
+                        or sym.get("chunk_text")
+                        or sym.get("body_snippet")
+                        or sym.get("text")
+                        or ""
+                    ),
+                    "chunk_text": sym.get("chunk_text") or sym.get("code") or "",
+                    "preview": sym.get("summary") or "",
+                    "authorized": True,
+                }
+            )
+        )
+    return rows
+
+
+def _all_evidence_rows(context_data: dict[str, Any]) -> list[dict[str, Any]]:
+    from app.intelligence.evidence_span import normalize_hit
+
+    rows: list[dict[str, Any]] = []
+    for sym in context_data.get("symbols") or []:
+        start_line, end_line = _parse_symbol_lines(sym.get("lines"))
+        rows.append(
+            normalize_hit(
+                {
+                    "file_path": sym.get("file_path"),
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "text": (
+                        sym.get("code")
+                        or sym.get("chunk_text")
+                        or sym.get("body_snippet")
+                        or sym.get("text")
+                        or ""
+                    ),
+                    "chunk_text": sym.get("chunk_text") or sym.get("code") or "",
+                    "preview": sym.get("summary") or "",
+                    "authorized": True,
+                }
+            )
+        )
+    return rows
+
+
+def _repair_prompt_for(report: Any) -> str:
+    id_to_text = {c.claim_id: c.text for c in (getattr(report, "claims", None) or [])}
+    lines = []
+    for cid in (getattr(report, "unsupported_claims", None) or [])[:8]:
+        text = (id_to_text.get(cid) or "").strip().replace("\n", " ")[:400]
+        lines.append(f"- {cid}: {text}" if text else f"- {cid}")
+    blob = "\n".join(lines) if lines else ", ".join(
+        getattr(report, "unsupported_claims", None) or []
+    )
+    return (
+        "Repair pass: keep only claims supported by the evidence below. "
+        "Drop unsupported claims. Cite as path:start-end with a verbatim quote.\n"
+        f"Unsupported claims:\n{blob}\n"
+        "Rewrite the answer."
+    )
+
+
+def _post_prepack_max_rounds(did_prepack: bool) -> int:
+    if not did_prepack:
+        return _MAX_TOOL_ROUNDS
+    return int(getattr(settings, "chat_post_prepack_max_tool_rounds", 8) or 8)
+
+
+def _should_emit_checkpoint(*, did_prepack: bool, tool_rounds: int, prepack_base: int) -> bool:
+    if not did_prepack:
+        return True
+    drill_rounds = tool_rounds - prepack_base
+    return drill_rounds >= 2
+
+
+def _missing_obligations(context_data: dict[str, Any] | None) -> bool:
+    ans = (context_data or {}).get("answerability") or {}
+    return bool(ans.get("uncovered_obligations") or ans.get("missing_entities"))
+
+
+def _force_tool_use(
+    context_data: dict[str, Any] | None, *, continuation: bool = False
+) -> bool:
+    """Require a tool call when distinctive tokens are still ungrounded.
+
+    Continuation rounds use the same predicate so the loop can stop once
+    bodies contain the query tokens, instead of always ``auto`` (early stop)
+    or always ``required`` (stranded at max rounds).
+    """
+    from app.intelligence.subject_grounding import subject_grounded
+
+    data = context_data or {}
+    if _missing_obligations(data):
+        return True
+    if data.get("hop_pending"):
+        return True
+    query = str(data.get("query") or "")
+    symbols = list(data.get("symbols") or [])
+    if query and not subject_grounded(query, symbols):
+        return True
+    if not continuation and str(data.get("mode") or "") == "scaffold":
+        return True
+    return False
+
+
+def _extract_canvas_task(text: str, fallback: str) -> str:
+    match = re.search(r"(?im)^##\s+Task\s*\n+(.+?)(?=\n##\s|\Z)", text or "", re.S)
+    if match:
+        return " ".join(match.group(1).split())[:400]
+    return (fallback or "").strip()[:400]
 
 
 class ChatService:
@@ -644,9 +1340,7 @@ class ChatService:
     ) -> ChatConversation:
         if mode not in ("chat", "enhance"):
             raise ValidationError("mode must be 'chat' or 'enhance'")
-        project = await self._projects.get_by_id_for_user(project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(project_id))
+        await self._require_project(user_id, project_id)
         return await self._conversations.add(
             ChatConversation(user_id=user_id, project_id=project_id, mode=mode)
         )
@@ -681,6 +1375,27 @@ class ChatService:
             raise NotFoundError("ChatConversation", str(conversation_id))
         return conversation
 
+    async def _require_project(self, user_id: UUID, project_id: UUID):
+        from app.core.access import require_project_access
+
+        project = await self._projects.get_by_id(project_id)
+        if project is None:
+            raise NotFoundError("Project", str(project_id))
+        await require_project_access(user_id, project, self._projects.session)
+        return project
+
+    async def _active_overlay_id(self, user_id: UUID, parent_project_id: UUID):
+        if self._db is None:
+            return None
+        from app.repositories.project_overlays_repository import ProjectOverlaysRepository
+
+        ov = await ProjectOverlaysRepository(self._db).get_for_user(
+            user_id, parent_project_id
+        )
+        if ov is not None and ov.status not in ("idle", "failed"):
+            return ov.overlay_project_id
+        return None
+
     async def _persist_assistant_turn(
         self, conversation: ChatConversation, text: str, context_data: dict[str, Any]
     ) -> None:
@@ -694,12 +1409,606 @@ class ChatService:
         )
         await self._conversations.touch(conversation)
 
+    async def _emit_work_tool(
+        self,
+        *,
+        call_name: str,
+        args: dict[str, Any],
+        call_id: str,
+        project: Any,
+        user_id: UUID,
+        context_data: dict[str, Any],
+        result_box: dict[str, str],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared Jira/Notion tool execution for chat and canvas loops."""
+        tool_result = ""
+        if call_name == "get_work_item":
+            work_key = (args.get("work_key") or "").strip()
+            live = args.get("live", False)
+            yield {
+                "type": "tool-input-available",
+                "toolCallId": call_id,
+                "toolName": "get_work_item",
+                "input": {"work_key": work_key, "live": live},
+                "dynamic": True,
+            }
+            if not work_key:
+                tool_result = "Error: work_key is required."
+                yield {
+                    "type": "tool-output-error",
+                    "toolCallId": call_id,
+                    "errorText": tool_result,
+                    "dynamic": True,
+                }
+            else:
+                yield _status("fetching work item" + (" (live)" if live else ""))
+                try:
+                    recall = self._assembler._work_recall_factory(self._db)
+                    snapshot = await recall.build_snapshot(
+                        project.id,
+                        user_id=str(user_id),
+                        work_key=work_key,
+                        live=live,
+                    )
+                    tool_result = format_work_snapshot(snapshot, mode="compact")
+                    context_data.setdefault("work_items", []).append(
+                        {
+                            "work_key": snapshot.get("work_key"),
+                            "title": snapshot.get("title"),
+                            "status": snapshot.get("status"),
+                            "url": snapshot.get("url"),
+                            "provider": snapshot.get("provider"),
+                        }
+                    )
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": call_id,
+                        "output": {
+                            "work_key": snapshot.get("work_key"),
+                            "title": snapshot.get("title"),
+                            "status": snapshot.get("status"),
+                        },
+                        "dynamic": True,
+                    }
+                except AnchorAmbiguousError as exc:
+                    candidates_text = "\n".join(
+                        f"- {c['work_key']}: {c['title']}" for c in exc.candidates
+                    )
+                    tool_result = f"{exc.message}\n\nDid you mean:\n{candidates_text}"
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": call_id,
+                        "output": {"ambiguous": True, "candidates": exc.candidates},
+                        "dynamic": True,
+                    }
+                except NotFoundError as exc:
+                    tool_result = f"Work item '{work_key}' not found. {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+                except Exception as exc:
+                    logger.warning("chat.get_work_item_failed", error=str(exc))
+                    tool_result = f"Failed to fetch work item: {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+        elif call_name == "search_work":
+            search_query = (args.get("query") or "").strip()
+            limit = args.get("limit", 5)
+            yield {
+                "type": "tool-input-available",
+                "toolCallId": call_id,
+                "toolName": "search_work",
+                "input": {"query": search_query, "limit": limit},
+                "dynamic": True,
+            }
+            if not search_query:
+                tool_result = "Error: query is required."
+                yield {
+                    "type": "tool-output-error",
+                    "toolCallId": call_id,
+                    "errorText": tool_result,
+                    "dynamic": True,
+                }
+            else:
+                yield _status("searching work items")
+                try:
+                    from app.work.recall.anchor import AnchorResolver
+
+                    resolver = AnchorResolver(self._db)
+                    entity, score, candidates = await resolver._resolve_from_message(
+                        project.id,
+                        search_query,
+                        viewer_jira_account_id=None,
+                        return_candidates=True,
+                    )
+                    results = []
+                    for ent, sc in (candidates or [])[:limit]:
+                        meta = ent.metadata_json or {}
+                        results.append(
+                            {
+                                "work_key": meta.get("issue_key") or ent.external_id,
+                                "title": ent.title,
+                                "status": ent.status,
+                                "score": sc,
+                            }
+                        )
+                    if not results and entity is not None:
+                        meta = entity.metadata_json or {}
+                        results.append(
+                            {
+                                "work_key": meta.get("issue_key") or entity.external_id,
+                                "title": entity.title,
+                                "status": entity.status,
+                                "score": score,
+                            }
+                        )
+                    tool_result = format_work_search_results(results)
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": call_id,
+                        "output": {
+                            "query": search_query,
+                            "result_count": len(results),
+                            "top_result": results[0] if results else None,
+                        },
+                        "dynamic": True,
+                    }
+                except Exception as exc:
+                    logger.warning("chat.search_work_failed", error=str(exc))
+                    tool_result = f"Failed to search work items: {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+        else:
+            work_key = (args.get("work_key") or "").strip()
+            yield {
+                "type": "tool-input-available",
+                "toolCallId": call_id,
+                "toolName": "inspect_context",
+                "input": {"work_key": work_key},
+                "dynamic": True,
+            }
+            if not work_key:
+                tool_result = "Error: work_key is required."
+                yield {
+                    "type": "tool-output-error",
+                    "toolCallId": call_id,
+                    "errorText": tool_result,
+                    "dynamic": True,
+                }
+            else:
+                yield _status("inspecting context")
+                try:
+                    recall = self._assembler._work_recall_factory(self._db)
+                    snapshot = await recall.build_snapshot(
+                        project.id,
+                        user_id=str(user_id),
+                        work_key=work_key,
+                    )
+                    tool_result = format_work_snapshot(snapshot, mode="full")
+                    context_data.setdefault("work_items", []).append(
+                        {
+                            "work_key": snapshot.get("work_key"),
+                            "title": snapshot.get("title"),
+                            "status": snapshot.get("status"),
+                            "url": snapshot.get("url"),
+                            "provider": snapshot.get("provider"),
+                            "code_targets": snapshot.get("code_targets", []),
+                        }
+                    )
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": call_id,
+                        "output": {
+                            "work_key": snapshot.get("work_key"),
+                            "title": snapshot.get("title"),
+                            "requirements_count": len(snapshot.get("requirements", [])),
+                            "code_files_count": len(snapshot.get("code_targets", [])),
+                        },
+                        "dynamic": True,
+                    }
+                except NotFoundError as exc:
+                    tool_result = f"Work item '{work_key}' not found. {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+                except Exception as exc:
+                    logger.warning("chat.inspect_context_failed", error=str(exc))
+                    tool_result = f"Failed to inspect context: {str(exc)}"
+                    yield {
+                        "type": "tool-output-error",
+                        "toolCallId": call_id,
+                        "errorText": tool_result,
+                        "dynamic": True,
+                    }
+        result_box["text"] = tool_result
+
+    async def _emit_list_files_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        call_name: str,
+        project: Any,
+        user_id: UUID,
+        overlay_pid: UUID | None,
+        seen_listings: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared list_files execution for chat and canvas loops.
+
+        Prefers a live directory listing from a connected desktop Agent when
+        one is paired; falls back to the index-based listing otherwise, or on
+        any live error. ``result_box["cache_hit"]`` tells the caller whether
+        to bump its round cache-hit counter.
+        """
+        tool_result = ""
+        list_path = (args.get("path") or "").strip() or None
+        list_pattern = (args.get("pattern") or "").strip() or None
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": call_name,
+            "input": {"path": list_path, "pattern": list_pattern},
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        listing_key = make_listing_cache_key(list_path, list_pattern)
+        cached = seen_listings.get(listing_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "list_files", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        else:
+            source = "index"
+            try:
+                if await is_live_available(project, user_id=user_id, session=self._projects.session):
+                    try:
+                        listing = await live_list_files(
+                            project,
+                            path=list_path,
+                            pattern=list_pattern,
+                            user_id=user_id,
+                            session=self._projects.session,
+                        )
+                        source = "agent"
+                    except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
+                        logger.info("chat.live_list_files_fallback", error=str(exc))
+                        listing = self._assembler.list_files(
+                            project.id,
+                            path=list_path,
+                            pattern=list_pattern,
+                            overlay_project_id=overlay_pid,
+                        )
+                else:
+                    listing = self._assembler.list_files(
+                        project.id,
+                        path=list_path,
+                        pattern=list_pattern,
+                        overlay_project_id=overlay_pid,
+                    )
+                tool_result = listing.render()
+                listing_output = {**listing_summary(listing), "source": source}
+                seen_listings[listing_key] = {
+                    "result": tool_result,
+                    "output": listing_output,
+                    "round": tool_rounds,
+                }
+                yield {
+                    "type": "tool-output-available",
+                    "toolCallId": call_id,
+                    "output": listing_output,
+                    "dynamic": True,
+                }
+                await asyncio.sleep(0)
+            except Exception as exc:
+                logger.warning(
+                    "chat.list_files_failed", error=str(exc), path=list_path, pattern=list_pattern
+                )
+                tool_result = (
+                    "Listing the file index failed. Do NOT invent file "
+                    "paths — use search_codebase, or say Prism could not "
+                    "read the index."
+                )
+                yield {
+                    "type": "tool-output-error",
+                    "toolCallId": call_id,
+                    "errorText": str(exc) or "Listing failed",
+                    "dynamic": True,
+                }
+                await asyncio.sleep(0)
+        result_box["text"] = tool_result
+
+    async def _emit_read_file_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        call_name: str,
+        project: Any,
+        user_id: UUID,
+        overlay_pid: UUID | None,
+        seen_reads: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        context_data: dict[str, Any],
+        reading_status: str,
+        emit_grounding_status: bool = False,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared read_file execution for chat and canvas loops.
+
+        Prefers a live read from a connected desktop Agent when one is
+        paired; falls back to the index-based read otherwise, or on any live
+        error. ``result_box["cache_hit"]`` tells the caller whether to bump
+        its round cache-hit counter.
+        """
+        tool_result = ""
+        read_path = (args.get("path") or "").strip()
+        read_symbol = (args.get("symbol") or "").strip() or None
+        read_start = _as_line_number(args.get("start_line"))
+        read_end = _as_line_number(args.get("end_line"))
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": call_name,
+            "input": {
+                "path": read_path,
+                "symbol": read_symbol,
+                "start_line": read_start,
+                "end_line": read_end,
+            },
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        if not read_path:
+            tool_result = "Error: path is required. Use list_files to find the path first."
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": tool_result,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        read_key = make_read_cache_key(read_path, read_symbol, read_start, read_end)
+        cached = seen_reads.get(read_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "read_file", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        yield _status(reading_status)
+        await asyncio.sleep(0)
+        source = "index"
+        try:
+            if await is_live_available(project, user_id=user_id, session=self._projects.session):
+                try:
+                    read_result = await live_read_file(
+                        project,
+                        path=read_path,
+                        symbol=read_symbol,
+                        start_line=read_start,
+                        end_line=read_end,
+                        user_id=user_id,
+                        session=self._projects.session,
+                    )
+                    source = "agent"
+                except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
+                    logger.info("chat.live_read_file_fallback", error=str(exc))
+                    read_result = self._assembler.read_file(
+                        project.id,
+                        path=read_path,
+                        symbol=read_symbol,
+                        start_line=read_start,
+                        end_line=read_end,
+                        overlay_project_id=overlay_pid,
+                    )
+            else:
+                read_result = self._assembler.read_file(
+                    project.id,
+                    path=read_path,
+                    symbol=read_symbol,
+                    start_line=read_start,
+                    end_line=read_end,
+                    overlay_project_id=overlay_pid,
+                )
+            tool_result = read_result.render()
+            cited = _absorb_read_evidence(
+                context_data, read_evidence_symbols(read_result), project.name
+            )
+            read_output = {**read_summary(read_result), "source": source, "cited_spans": cited}
+            seen_reads[read_key] = {
+                "result": tool_result,
+                "output": read_output,
+                "round": tool_rounds,
+            }
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": read_output,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            if cited and emit_grounding_status:
+                yield _status("grounding", sources=len(context_data.get("symbols") or []))
+                await asyncio.sleep(0)
+        except Exception as exc:
+            logger.warning("chat.read_file_failed", error=str(exc), path=read_path)
+            tool_result = (
+                "Reading that file failed. Do NOT invent its "
+                "contents — use search_codebase, or say Prism "
+                "could not read the file."
+            )
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": str(exc) or "Read failed",
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        result_box["text"] = tool_result
+
+    async def _emit_grep_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        call_name: str,
+        project: Any,
+        user_id: UUID,
+        overlay_pid: UUID | None,
+        seen_greps: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Shared grep_files execution for chat and canvas loops.
+
+        Prefers a live regex search over a connected desktop Agent's real disk
+        when one is paired; falls back to a regex scan over indexed chunk
+        content otherwise, or on any live error. ``result_box["cache_hit"]``
+        tells the caller whether to bump its round cache-hit counter.
+        """
+        tool_result = ""
+        grep_pattern = (args.get("pattern") or "").strip()
+        grep_path = (args.get("path") or "").strip() or None
+        case_sensitive = args.get("case_sensitive")
+        case_sensitive = True if case_sensitive is None else bool(case_sensitive)
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": call_name,
+            "input": {"pattern": grep_pattern, "path": grep_path, "case_sensitive": case_sensitive},
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        if not grep_pattern:
+            tool_result = "Error: pattern is required."
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": tool_result,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        grep_key = make_grep_cache_key(grep_pattern, grep_path, case_sensitive)
+        cached = seen_greps.get(grep_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "grep_files", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        source = "index"
+        try:
+            if await is_live_available(project, user_id=user_id, session=self._projects.session):
+                try:
+                    grep_result = await live_grep_files(
+                        project,
+                        pattern=grep_pattern,
+                        path=grep_path,
+                        case_sensitive=case_sensitive,
+                        user_id=user_id,
+                        session=self._projects.session,
+                    )
+                    source = "agent"
+                except (AgentOfflineError, AgentRpcTimeoutError, AgentRpcError) as exc:
+                    logger.info("chat.live_grep_fallback", error=str(exc))
+                    grep_result = self._assembler.grep_files(
+                        project.id,
+                        pattern=grep_pattern,
+                        path=grep_path,
+                        case_sensitive=case_sensitive,
+                        overlay_project_id=overlay_pid,
+                    )
+            else:
+                grep_result = self._assembler.grep_files(
+                    project.id,
+                    pattern=grep_pattern,
+                    path=grep_path,
+                    case_sensitive=case_sensitive,
+                    overlay_project_id=overlay_pid,
+                )
+            tool_result = grep_result.render()
+            grep_output = {**grep_summary(grep_result), "source": source}
+            seen_greps[grep_key] = {
+                "result": tool_result,
+                "output": grep_output,
+                "round": tool_rounds,
+            }
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": grep_output,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        except Exception as exc:
+            logger.warning(
+                "chat.grep_failed", error=str(exc), pattern=grep_pattern, path=grep_path
+            )
+            tool_result = (
+                "Searching file contents failed. Do NOT invent matches — use "
+                "search_codebase, or say Prism could not search the project."
+            )
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": str(exc) or "Grep failed",
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+        result_box["text"] = tool_result
+
     async def _generate_title(self, text: str, *, fallback: str) -> str:
         gateway = get_llm_gateway()
         if not gateway.is_configured():
             return fallback
         try:
-            raw = await gateway.complete(_TITLE_PROMPT.format(text=text[:2000]))
+            with usage_scope(operation=OP_CHAT_TITLE):
+                raw = await gateway.complete(_TITLE_PROMPT.format(text=text[:2000]))
         except Exception as exc:
             logger.warning("chat.title_generation_failed", error=str(exc))
             return fallback
@@ -710,9 +2019,16 @@ class ChatService:
         self, user_id: UUID, conversation_id: UUID, user_text: str
     ) -> AsyncIterator[dict[str, Any]]:
         conversation = await self._require_conversation(user_id, conversation_id)
-        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(conversation.project_id))
+        project = await self._require_project(user_id, conversation.project_id)
+        overlay_pid = await self._active_overlay_id(user_id, project.id)
+        # Not usage_scope(): this is an async generator, so a scope spanning a
+        # yield would reset inside the caller's context. The request task owns
+        # this context and discards it when the turn ends.
+        set_usage_context(
+            user_id=str(user_id),
+            project_id=str(project.id),
+            conversation_id=str(conversation_id),
+        )
 
         prior = await self._messages.list_for_conversation(conversation_id)
 
@@ -728,37 +2044,72 @@ class ChatService:
                 user_text = cleaned_text or user_text
 
         # Add work tools if work recall factory is available
-        tools = [_SEARCH_TOOL]
+        tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL, _GREP_TOOL]
         work_tools_available = (
             self._assembler._work_recall_factory is not None and self._db is not None
         )
         if work_tools_available:
             tools.extend([_GET_WORK_TOOL, _SEARCH_WORK_TOOL, _INSPECT_CONTEXT_TOOL])
         
-        system_prompt = _TOOL_SYSTEM_PROMPT
+        try:
+            overview = self._assembler.project_overview(
+                project.id, overlay_project_id=overlay_pid
+            )
+        except Exception as exc:
+            logger.warning("chat.project_overview_failed", error=str(exc))
+            overview = {"total_files": 0}
+        project_preamble = _build_project_preamble(
+            project.name, overview, work_tools_available=work_tools_available
+        )
+        system_prompt = f"{_TOOL_SYSTEM_PROMPT}\n\n{project_preamble}"
         if conversation.mode == "enhance" and conversation.canvas_content:
             tools.append(_CANVAS_EDIT_TOOL)
             system_prompt = (
-                f"{_TOOL_SYSTEM_PROMPT}\n\nThe user is reviewing this generated prompt (the "
-                f"'canvas'):\n\n{conversation.canvas_content}\n\nTwo kinds of edit requests, "
-                "handled differently:\n"
-                "1. MECHANICAL — translate, shorten, reformat, fix wording, reorder, or any "
-                "change using text you already have. No search needed: call "
+                f"{_TOOL_SYSTEM_PROMPT}\n\n{project_preamble}\n\nThe user is reviewing this "
+                f"generated prompt (the 'canvas'):\n\n{conversation.canvas_content}\n\n"
+                "The canvas text is a draft, not retrieved evidence — do not cite it as code.\n\n"
+                "Three kinds of messages, handled differently:\n"
+                "1. MECHANICAL EDIT — translate, shorten, reformat, fix wording, reorder, or "
+                "any change using text you already have. No search needed: call "
                 "propose_canvas_edit directly, quoting the exact text to replace.\n"
-                "2. NEEDS GROUNDING — 'add more context', 'enhance/expand this point', 'why is "
-                "X needed', 'fill in missing details', or anything asking for facts not "
-                "already in the canvas. Call search_codebase FIRST to find the real code/"
-                "usage/callers behind that part, THEN call propose_canvas_edit using what you "
-                "found. Do not invent plausible-sounding detail — an elaboration not grounded "
-                "in retrieved evidence is worse than no elaboration.\n"
+                "2. GROUNDED EDIT REQUEST — 'add more context', 'enhance/expand this point', "
+                "'fill in missing details', or anything explicitly asking you to change the "
+                "canvas using facts not already in it. Call search_codebase FIRST to find the "
+                "real code/usage/callers behind that part, THEN call propose_canvas_edit using "
+                "what you found. Do not invent plausible-sounding detail — an elaboration not "
+                "grounded in retrieved evidence is worse than no elaboration.\n"
+                "3. PLAIN QUESTION — the user just asks something ('what's the pattern for X', "
+                "'why is Y needed'), with no explicit edit instruction. Search and answer it "
+                "normally in chat. BUT: if your answer resolves — fully or partially — an item "
+                "listed under the canvas's '## Open Questions' section (or fills a gap the "
+                "canvas flagged elsewhere as unspecified/assumed), you MUST ALSO call "
+                "propose_canvas_edit in that same turn to fold the resolved answer into the "
+                "canvas (e.g. replacing the relevant Open Questions bullet, or removing it if "
+                "nothing about it remains open) — do not leave the canvas stating a question is "
+                "open once you and the user both know the answer. A plain question that doesn't "
+                "touch anything the canvas flagged as open or missing needs no edit.\n"
                 "If several spots need changing, include all of them as separate entries in "
                 "one propose_canvas_edit call instead of calling it multiple times. The user "
                 "must approve before anything applies."
             )
         chat_messages_payload: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for m in prior[-_CHAT_HISTORY_MAX_MESSAGES:]:
+        for m in _select_history(prior):
             chat_messages_payload.append({"role": m.role, "content": m.content})
+        ledger = compact_ledger_message(prior)
+        if ledger:
+            chat_messages_payload.append(ledger)
         chat_messages_payload.append({"role": "user", "content": user_text})
+        mode = conversation.mode or "chat"
+        task_kind = classify_task_kind(
+            user_text, mode=mode, canvas_content=conversation.canvas_content
+        )
+        pin_key = pinned_work_key_from_conversation(conversation)
+        prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode=mode)
+        did_prepack = False
+        assemble_failed = False
+        skip_drill = False
+        content_spans = 0
+        prepack_base = 0
 
         await self._messages.add(
             ChatMessage(conversation_id=conversation_id, role="user", content=user_text)
@@ -783,7 +2134,10 @@ class ChatService:
         if not gateway.is_configured():
             yield {"type": "start-step"}
             yield {"type": "text-start", "id": message_id}
-            fallback = "No LLM is configured on the server (openrouter_model / openrouter_api_key)."
+            fallback = (
+                "No LLM is configured on the server "
+                "(llm_model / llm_service_account_file / llm_gcp_project)."
+            )
             full_text_parts.append(fallback)
             yield {"type": "text-delta", "id": message_id, "delta": fallback}
             yield {"type": "text-end", "id": message_id}
@@ -792,35 +2146,104 @@ class ChatService:
         else:
             try:
                 tool_rounds = 0
-                seen_search_queries: set[str] = set()
-                yield _status("thinking")
-                await asyncio.sleep(0)
-                first_turn_choice = (
-                    "required"
-                    if not prior and conversation.mode == "chat" and not _looks_like_small_talk(user_text)
-                    else "auto"
+                stalled_rounds = 0
+                checkpoint_msg: dict[str, Any] | None = None
+                seen_search_queries: dict[str, dict[str, Any]] = {}
+                seen_listings: dict[str, dict[str, Any]] = {}
+                seen_reads: dict[str, dict[str, Any]] = {}
+                seen_greps: dict[str, dict[str, Any]] = {}
+                prepack_query = _merge_user_constraints_into_query(user_text, user_text)
+                grounding = await run_prepack(
+                    assembler=self._assembler,
+                    user_id=user_id,
+                    project_id=project.id,
+                    query=prepack_query,
+                    task_kind=task_kind,
+                    payload=chat_messages_payload,
+                    db_session=self._db,
+                    overlay_project_id=overlay_pid,
+                    prefer_scaffold=prefer_scaffold,
+                    pinned_work_key=pin_key,
+                    include_work=True,
+                    project_name=project.name,
+                    enhance_open_questions=(
+                        mode == "enhance"
+                        and bool(conversation.canvas_content)
+                        and "## Open Questions" in (conversation.canvas_content or "")
+                    ),
                 )
-                decision = _coerce_tool_decision(
-                    await gateway.chat_with_tools(
-                        chat_messages_payload, tools=tools, tool_choice=first_turn_choice
+                did_prepack = grounding.did_prepack
+                assemble_failed = grounding.assemble_failed
+                for event in grounding.events:
+                    yield event
+                    await asyncio.sleep(0)
+                seen_search_queries.update(grounding.seen_search_queries)
+                seen_reads.update(grounding.seen_reads)
+                seen_listings.update(grounding.seen_listings)
+                if grounding.context_data:
+                    context_data = _merge_retrieved_context(
+                        context_data, grounding.context_data
                     )
-                )
+                task_kind = refine_task_kind(task_kind, context_data, mode=mode)
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode=mode)
+                context_data["task_kind"] = task_kind
+                context_data.setdefault("query", user_text)
+                content_spans = content_span_count(context_data.get("symbols"))
+                if grounding.assemble_failed:
+                    skip_drill = True
+                elif should_skip_drill(
+                    task_kind,
+                    content_spans=content_spans,
+                    query=context_data.get("query") or user_text,
+                    symbols=context_data.get("symbols") or [],
+                    missing_obligations=_missing_obligations(context_data),
+                    hop_pending=bool(context_data.get("hop_pending")),
+                ):
+                    skip_drill = True
+                else:
+                    skip_drill = False
+                if did_prepack:
+                    tool_rounds = 1
+                    prepack_base = 1
+                max_tool_rounds = tool_rounds + _post_prepack_max_rounds(did_prepack)
+                decision = None
+                if not skip_drill:
+                    yield _status("thinking")
+                    await asyncio.sleep(0)
+                    decision = _coerce_tool_decision(
+                        await gateway.chat_with_tools(
+                            chat_messages_payload,
+                            tools=tools,
+                            tool_choice=(
+                                "required" if _force_tool_use(context_data) else "auto"
+                            ),
+                        )
+                    )
 
                 while (
                     decision
                     and (decision.get("tool_calls") or [])
-                    and tool_rounds < _MAX_TOOL_ROUNDS
+                    and tool_rounds < max_tool_rounds
                 ):
                     tool_rounds += 1
+                    round_calls = 0
+                    round_cache_hits = 0
                     round_assistant_calls: list[dict] = []
                     round_tool_msgs: list[dict] = []
                     for call in list(decision.get("tool_calls") or []):
+                        round_calls += 1
                         call_id = call["id"]
                         call_name = call["name"]
                         try:
                             args = json.loads(call.get("arguments") or "{}")
                         except json.JSONDecodeError:
                             args = {}
+                        logger.info(
+                            "chat.tool_dispatch",
+                            tool=call_name,
+                            round=tool_rounds,
+                            args=args,
+                        )
 
                         yield {"type": "start-step"}
                         await asyncio.sleep(0)
@@ -846,6 +2269,40 @@ class ChatService:
 
                             error = _validate_canvas_edits(conversation.canvas_content or "", edits)
                             if error is None:
+                                from app.intelligence.canvas_verifier import (
+                                    apply_canvas_edits,
+                                    listing_dirs_from_context,
+                                    strip_canvas,
+                                    verify_canvas,
+                                )
+
+                                preview = apply_canvas_edits(
+                                    conversation.canvas_content or "", edits
+                                )
+                                canvas_kind = context_data.get("task_kind") or task_kind
+                                canvas_report = verify_canvas(
+                                    text=preview,
+                                    task_kind=canvas_kind,
+                                    symbols=context_data.get("symbols") or [],
+                                    listing_dirs=listing_dirs_from_context(context_data),
+                                    seam_paths=list(context_data.get("seam_paths") or []),
+                                    query=user_text,
+                                )
+                                if not canvas_report.ok:
+                                    stripped = strip_canvas(
+                                        preview,
+                                        _extract_canvas_task(preview, user_text),
+                                        canvas_report.violations,
+                                    )
+                                    edits = [
+                                        {
+                                            "find": conversation.canvas_content or "",
+                                            "replace": stripped,
+                                            "label": "stripped_after_verify",
+                                        }
+                                    ]
+                                    context_data["canvas_stripped"] = True
+                                context_data["canvas_verification"] = canvas_report.to_dict()
                                 yield {"type": "finish-step"}
                                 await asyncio.sleep(0)
                                 pending_text = decision.get("content")
@@ -1145,21 +2602,20 @@ class ChatService:
                             await asyncio.sleep(0)
 
                             normalized_query = search_query.strip().lower()
-                            if normalized_query in seen_search_queries:
-                                tool_result = (
-                                    "You already searched for this. Do not repeat the search — "
-                                    "answer with what you have, or if the request is to edit the "
-                                    "canvas, use propose_canvas_edit instead."
+                            cached = seen_search_queries.get(normalized_query)
+                            if cached is not None:
+                                round_cache_hits += 1
+                                tool_result = _cached_tool_result(
+                                    cached, "search_codebase", tool_rounds
                                 )
                                 yield {
-                                    "type": "tool-output-error",
+                                    "type": "tool-output-available",
                                     "toolCallId": call_id,
-                                    "errorText": tool_result,
+                                    "output": {**cached["output"], "cached": True},
                                     "dynamic": True,
                                 }
                                 await asyncio.sleep(0)
                             else:
-                                seen_search_queries.add(normalized_query)
                                 yield _status("searching")
                                 await asyncio.sleep(0)
                                 try:
@@ -1170,8 +2626,13 @@ class ChatService:
                                         db_session=self._db,
                                         limit=_TOOL_SEARCH_LIMIT,
                                         self_correct=True,
-                                        repo_meta_hint=user_text,
-                                        repo_meta_override=about_project_setup,
+                                        about_project_setup=bool(about_project_setup)
+                                        or looks_like_stack_setup(search_query),
+                                        overlay_project_id=overlay_pid,
+                                        prefer_scaffold=prefer_scaffold,
+                                        pinned_work_key=pin_key,
+                                        include_memory=False,
+                                        auto_read=True,
                                     )
                                     round_context = assembled.to_retrieved_context()
                                     round_context["project_name"] = project.name
@@ -1184,6 +2645,19 @@ class ChatService:
                                     tool_result = (
                                         context_block or "No relevant evidence found in the codebase."
                                     )
+                                    if (
+                                        conversation.mode == "enhance"
+                                        and conversation.canvas_content
+                                        and "## Open Questions" in conversation.canvas_content
+                                    ):
+                                        tool_result += (
+                                            "\n\n[Reminder: the canvas has an '## Open Questions' "
+                                            "section. If the evidence above answers or narrows any "
+                                            "item listed there, you MUST call propose_canvas_edit "
+                                            "now — in this same round, before replying in chat — to "
+                                            "fold the answer into the canvas (replace or remove that "
+                                            "bullet). Do not leave a resolved question marked open.]"
+                                        )
                                     context_data = _merge_retrieved_context(context_data, round_context)
 
                                     symbols = round_context.get("symbols") or []
@@ -1192,15 +2666,21 @@ class ChatService:
                                             s.get("file_path") for s in symbols if s.get("file_path")
                                         )
                                     )[:5]
+                                    search_output = {
+                                        "query": search_query,
+                                        "confidence": round_context.get("confidence"),
+                                        "result_count": len(symbols),
+                                        "files": files,
+                                    }
+                                    seen_search_queries[normalized_query] = {
+                                        "result": tool_result,
+                                        "output": search_output,
+                                        "round": tool_rounds,
+                                    }
                                     yield {
                                         "type": "tool-output-available",
                                         "toolCallId": call_id,
-                                        "output": {
-                                            "query": search_query,
-                                            "confidence": round_context.get("confidence"),
-                                            "result_count": len(symbols),
-                                            "files": files,
-                                        },
+                                        "output": search_output,
                                         "dynamic": True,
                                     }
                                     await asyncio.sleep(0)
@@ -1223,6 +2703,52 @@ class ChatService:
                                         "dynamic": True,
                                     }
                                     await asyncio.sleep(0)
+                        elif call_name in {"list_files", "read_file", "grep_files"}:
+                            result_box: dict[str, Any] = {"text": ""}
+                            if call_name == "list_files":
+                                emitter = self._emit_list_files_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_listings=seen_listings,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            elif call_name == "grep_files":
+                                emitter = self._emit_grep_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_greps=seen_greps,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            else:
+                                emitter = self._emit_read_file_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_reads=seen_reads,
+                                    tool_rounds=tool_rounds,
+                                    context_data=context_data,
+                                    reading_status="reading file",
+                                    result_box=result_box,
+                                )
+                            async for event in emitter:
+                                yield event
+                                await asyncio.sleep(0)
+                            if result_box.get("cache_hit"):
+                                round_cache_hits += 1
+                            tool_result = result_box.get("text") or ""
                         else:
                             tool_result = (
                                 f"Unknown tool '{call_name}'. Answer with what you already have; "
@@ -1266,16 +2792,66 @@ class ChatService:
                     )
                     chat_messages_payload.extend(round_tool_msgs)
 
-                    if tool_rounds < _MAX_TOOL_ROUNDS:
-                        yield _status("thinking")
-                        await asyncio.sleep(0)
-                        decision = _coerce_tool_decision(
-                            await gateway.chat_with_tools(
-                                chat_messages_payload, tools=tools
-                            )
-                        )
+                    if checkpoint_msg is not None:
+                        try:
+                            chat_messages_payload.remove(checkpoint_msg)
+                        except ValueError:
+                            pass
+                        checkpoint_msg = None
+
+                    if round_calls and round_cache_hits == round_calls:
+                        stalled_rounds += 1
                     else:
+                        stalled_rounds = 0
+
+                    if stalled_rounds >= _MAX_STALLED_ROUNDS:
+                        logger.info(
+                            "chat.tool_loop_stalled",
+                            tool_rounds=tool_rounds,
+                            stalled_rounds=stalled_rounds,
+                        )
+                        chat_messages_payload.append(
+                            {
+                                "role": "user",
+                                "content": _NO_PROGRESS_PROMPT.format(rounds=stalled_rounds),
+                            }
+                        )
                         decision = None
+                        break
+
+                    if _should_emit_checkpoint(
+                        did_prepack=did_prepack,
+                        tool_rounds=tool_rounds,
+                        prepack_base=prepack_base,
+                    ):
+                        checkpoint_msg = {
+                            "role": "user",
+                            "content": _ROUND_CHECKPOINT_PROMPT.format(rounds=tool_rounds),
+                        }
+                        chat_messages_payload.append(checkpoint_msg)
+                    else:
+                        checkpoint_msg = None
+
+                    yield _status("thinking")
+                    await asyncio.sleep(0)
+                    decision = _coerce_tool_decision(
+                        await gateway.chat_with_tools(
+                            chat_messages_payload,
+                            tools=tools,
+                            tool_choice=(
+                                "required"
+                                if _force_tool_use(context_data, continuation=True)
+                                else "auto"
+                            ),
+                        )
+                    )
+
+                if checkpoint_msg is not None:
+                    try:
+                        chat_messages_payload.remove(checkpoint_msg)
+                    except ValueError:
+                        pass
+                    checkpoint_msg = None
 
                 yield _status("streaming")
                 await asyncio.sleep(0)
@@ -1301,46 +2877,58 @@ class ChatService:
                             "content": tool_turn_content,
                         }
 
+                task_kind = refine_task_kind(task_kind, context_data, mode=mode)
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode=mode)
+                content_spans = content_span_count(context_data.get("symbols"))
+                context_data = attach_ledger(context_data, task_kind=task_kind)
+
                 answer, gen_meta = await generate_final_answer(
                     gateway,
                     chat_messages_payload,
                     tool_turn_content=tool_turn_content,
+                    force_prompt=_pick_force_prompt(
+                        task_kind,
+                        content_spans=content_spans,
+                        assemble_failed=assemble_failed,
+                    ),
                 )
                 if not answer:
-                    answer = _EMPTY_ANSWER_FALLBACK
+                    answer = (
+                        _EMPTY_ANSWER_FALLBACK
+                        if tool_rounds
+                        else _NO_TOOL_EMPTY_ANSWER_FALLBACK
+                    )
 
                 try:
+                    if should_skip_verification(task_kind):
+                        raise _SkipVerification
                     from app.intelligence.answer_verifier import verify_answer
                     from app.intelligence.obligation_planner import (
                         obligation_coverage,
                         plan_obligations,
                     )
 
-                    evidence_rows: list[dict[str, Any]] = []
-                    from app.intelligence.evidence_span import normalize_hit
-
-                    for sym in context_data.get("symbols") or []:
-                        start_line, end_line = _parse_symbol_lines(sym.get("lines"))
-                        evidence_rows.append(
-                            normalize_hit(
-                                {
-                                    "file_path": sym.get("file_path"),
-                                    "start_line": start_line,
-                                    "end_line": end_line,
-                                    "text": (
-                                        sym.get("code")
-                                        or sym.get("chunk_text")
-                                        or sym.get("body_snippet")
-                                        or sym.get("text")
-                                        or ""
-                                    ),
-                                    "chunk_text": sym.get("chunk_text") or sym.get("code") or "",
-                                    "preview": sym.get("summary") or "",
-                                    "project_id": str(conversation.project_id),
-                                    "authorized": True,
-                                }
-                            )
+                    content_rows = _content_evidence_rows(context_data)
+                    if task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING} and not content_rows:
+                        answer = (
+                            "Insufficient evidence in the indexed codebase to answer "
+                            "this question reliably. Prism is abstaining rather than "
+                            "inventing code facts."
                         )
+                        context_data["verification"] = {
+                            "ok": False,
+                            "abstain": True,
+                            "status": "insufficient_evidence",
+                            "unsupported_claims": [],
+                            "missing_obligations": [],
+                            "warnings": ["No read_file content spans in the evidence pack"],
+                        }
+                        context_data["task_kind"] = task_kind
+                        raise _SkipVerification
+                    evidence_rows = (
+                        content_rows if task_kind != IMPLEMENT_NEW else _all_evidence_rows(context_data)
+                    )
+                    require_quotes = task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING}
                     obl_plan = plan_obligations(user_text)
                     coverage = obligation_coverage(obl_plan, evidence_rows)
                     missing = [
@@ -1352,6 +2940,7 @@ class ChatService:
                         answer=answer,
                         evidence_rows=evidence_rows,
                         missing_obligations=missing,
+                        require_quotes=require_quotes,
                     )
                     # Verifier flagged incomplete generation — one more continue after the
                     # length/truncation continue (at most one incomplete pass).
@@ -1377,6 +2966,7 @@ class ChatService:
                                     answer=answer,
                                     evidence_rows=evidence_rows,
                                     missing_obligations=missing,
+                                    require_quotes=require_quotes,
                                 )
                         except Exception as cont_exc:
                             logger.warning(
@@ -1385,12 +2975,7 @@ class ChatService:
                     if report.unsupported_claims and not report.abstain and report.status != (
                         "incomplete_generation"
                     ):
-                        repair_prompt = (
-                            "Repair pass: keep only claims supported by the evidence below. "
-                            "Drop unsupported claims. Cite as path:start-end with a verbatim quote.\n"
-                            f"Unsupported: {', '.join(report.unsupported_claims[:8])}\n"
-                            "Rewrite the answer."
-                        )
+                        repair_prompt = _repair_prompt_for(report)
                         chat_messages_payload.append({"role": "user", "content": repair_prompt})
                         repaired_text, _repair_meta = await _stream_completion(
                             gateway, chat_messages_payload
@@ -1401,6 +2986,7 @@ class ChatService:
                                 answer=answer,
                                 evidence_rows=evidence_rows,
                                 missing_obligations=missing,
+                                require_quotes=require_quotes,
                             )
                     status = getattr(report, "status", None) or (
                         "insufficient_evidence" if report.abstain else "verified_complete"
@@ -1425,6 +3011,7 @@ class ChatService:
                         )
                         if not answer.lower().startswith("partial answer"):
                             answer = note + answer
+                    context_data["task_kind"] = task_kind
                     context_data["verification"] = {
                         **report.to_dict(),
                         "obligation_coverage": coverage,
@@ -1445,6 +3032,8 @@ class ChatService:
                         )
                     else:
                         context_data["confidence"] = float(report.confidence)
+                except _SkipVerification:
+                    pass
                 except Exception as exc:
                     logger.warning("chat.answer_verification_failed", error=str(exc))
                     context_data.setdefault("verification", {})
@@ -1507,14 +3096,34 @@ class ChatService:
         yield {"type": "finish"}
 
     async def generate_canvas(
-        self, user_id: UUID, conversation_id: UUID, draft_text: str
+        self,
+        user_id: UUID,
+        conversation_id: UUID,
+        draft_text: str,
+        *,
+        target_agent: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         conversation = await self._require_conversation(user_id, conversation_id)
         if conversation.mode != "enhance":
             raise ValidationError("Canvas generation is only available for 'enhance' conversations")
-        project = await self._projects.get_by_id_for_user(conversation.project_id, user_id)
-        if project is None:
-            raise NotFoundError("Project", str(conversation.project_id))
+        project = await self._require_project(user_id, conversation.project_id)
+        overlay_pid = await self._active_overlay_id(user_id, project.id)
+        set_usage_context(
+            user_id=str(user_id),
+            project_id=str(project.id),
+            conversation_id=str(conversation_id),
+            operation=OP_CHAT_CANVAS,
+        )
+
+        pins, cleaned_draft = extract_pins(draft_text)
+        if pins:
+            conversation.pinned_work_keys = {
+                "pins": [{"type": p.type, "value": p.value, "display": p.display} for p in pins]
+            }
+            await self._conversations.touch(conversation)
+            draft_text = cleaned_draft or draft_text
+
+        prior = await self._messages.list_for_conversation(conversation_id)
 
         await self._messages.add(
             ChatMessage(conversation_id=conversation_id, role="user", content=draft_text)
@@ -1539,7 +3148,10 @@ class ChatService:
         if not gateway.is_configured():
             yield {"type": "start-step"}
             yield {"type": "text-start", "id": message_id}
-            fallback = "No LLM is configured on the server (openrouter_model / openrouter_api_key)."
+            fallback = (
+                "No LLM is configured on the server "
+                "(llm_model / llm_service_account_file / llm_gcp_project)."
+            )
             full_text_parts.append(fallback)
             yield {"type": "text-delta", "id": message_id, "delta": fallback}
             yield {"type": "text-end", "id": message_id}
@@ -1547,26 +3159,476 @@ class ChatService:
             await asyncio.sleep(0)
         else:
             try:
-                yield _status("searching")
-                await asyncio.sleep(0)
-                assembled = await self._assembler.assemble(
+                tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL, _GREP_TOOL]
+                work_tools_available = (
+                    self._assembler._work_recall_factory is not None and self._db is not None
+                )
+                if work_tools_available:
+                    tools.extend([_GET_WORK_TOOL, _SEARCH_WORK_TOOL, _INSPECT_CONTEXT_TOOL])
+                try:
+                    overview = self._assembler.project_overview(
+                project.id, overlay_project_id=overlay_pid
+            )
+                except Exception as exc:
+                    logger.warning("chat.project_overview_failed", error=str(exc))
+                    overview = {"total_files": 0}
+                project_preamble = _build_project_preamble(
+                    project.name, overview, work_tools_available=work_tools_available
+                )
+                task_kind = classify_task_kind(draft_text, mode="enhance")
+                pin_key = pinned_work_key_from_conversation(conversation)
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode="enhance")
+                canvas_system_prompt = _build_canvas_system_prompt(
+                    target_agent, task_kind=task_kind
+                )
+                system_prompt = (
+                    f"{canvas_system_prompt}\n\n{project_preamble}\n\n{_CANVAS_INVESTIGATE_PROMPT}"
+                )
+                canvas_messages: list[dict[str, Any]] = [
+                    {"role": "system", "content": system_prompt},
+                ]
+                ledger = compact_ledger_message(prior)
+                if ledger:
+                    canvas_messages.append(ledger)
+                canvas_messages.append({"role": "user", "content": draft_text})
+
+                tool_rounds = 0
+                stalled_rounds = 0
+                checkpoint_msg: dict[str, Any] | None = None
+                seen_search_queries: dict[str, dict[str, Any]] = {}
+                seen_listings: dict[str, dict[str, Any]] = {}
+                seen_reads: dict[str, dict[str, Any]] = {}
+                seen_greps: dict[str, dict[str, Any]] = {}
+                did_prepack = False
+                assemble_failed = False
+                skip_drill = False
+                prepack_base = 0
+                content_spans = 0
+                prepack_query = _merge_user_constraints_into_query(draft_text, draft_text)
+                grounding = await run_prepack(
+                    assembler=self._assembler,
                     user_id=user_id,
                     project_id=project.id,
-                    query=draft_text,
+                    query=prepack_query,
+                    task_kind=task_kind,
+                    payload=canvas_messages,
                     db_session=self._db,
+                    overlay_project_id=overlay_pid,
+                    prefer_scaffold=prefer_scaffold,
+                    pinned_work_key=pin_key,
+                    include_work=True,
+                    project_name=project.name,
+                    enhance_open_questions=bool(
+                        conversation.canvas_content
+                        and "## Open Questions" in (conversation.canvas_content or "")
+                    ),
                 )
-                context_data = assembled.to_retrieved_context()
-                context_data["project_name"] = project.name
-                context_block = format_context_block(context_data)
-                system_prompt = (
-                    f"{_CANVAS_SYSTEM_PROMPT}\n{context_block}"
-                    if context_block
-                    else _CANVAS_SYSTEM_PROMPT
+                did_prepack = grounding.did_prepack
+                assemble_failed = grounding.assemble_failed
+                for event in grounding.events:
+                    yield event
+                    await asyncio.sleep(0)
+                seen_search_queries.update(grounding.seen_search_queries)
+                seen_reads.update(grounding.seen_reads)
+                seen_listings.update(grounding.seen_listings)
+                if grounding.context_data:
+                    context_data = _merge_retrieved_context(
+                        context_data, grounding.context_data
+                    )
+                task_kind = refine_task_kind(task_kind, context_data, mode="enhance")
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode="enhance")
+                context_data["task_kind"] = task_kind
+                context_data.setdefault("query", draft_text)
+                content_spans = content_span_count(context_data.get("symbols"))
+                canvas_system_prompt = _build_canvas_system_prompt(
+                    target_agent, task_kind=task_kind
                 )
-                canvas_messages = [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": draft_text},
-                ]
+                if canvas_messages and canvas_messages[0].get("role") == "system":
+                    canvas_messages[0]["content"] = (
+                        f"{canvas_system_prompt}\n\n{project_preamble}\n\n{_CANVAS_INVESTIGATE_PROMPT}"
+                    )
+                if grounding.assemble_failed:
+                    skip_drill = True
+                elif should_skip_drill(
+                    task_kind,
+                    content_spans=content_spans,
+                    query=context_data.get("query") or draft_text,
+                    symbols=context_data.get("symbols") or [],
+                    missing_obligations=_missing_obligations(context_data),
+                    hop_pending=bool(context_data.get("hop_pending")),
+                ):
+                    skip_drill = True
+                else:
+                    skip_drill = False
+                if did_prepack:
+                    tool_rounds = 1
+                    prepack_base = 1
+                max_tool_rounds = tool_rounds + _post_prepack_max_rounds(did_prepack)
+                decision = None
+                if not skip_drill:
+                    yield _status("searching")
+                    await asyncio.sleep(0)
+                    decision = _coerce_tool_decision(
+                        await gateway.chat_with_tools(
+                            canvas_messages,
+                            tools=tools,
+                            tool_choice=(
+                                "required" if _force_tool_use(context_data) else "auto"
+                            ),
+                            include_reasoning=True,
+                        )
+                    )
+
+                while (
+                    decision
+                    and (decision.get("tool_calls") or [])
+                    and tool_rounds < max_tool_rounds
+                ):
+                    tool_rounds += 1
+                    round_calls = 0
+                    round_cache_hits = 0
+                    round_assistant_calls: list[dict] = []
+                    round_tool_msgs: list[dict] = []
+                    round_reasoning = decision.get("reasoning")
+                    if round_reasoning:
+                        yield {"type": "reasoning-start", "id": message_id}
+                        yield {"type": "reasoning-delta", "id": message_id, "delta": round_reasoning}
+                        yield {"type": "reasoning-end", "id": message_id}
+                        await asyncio.sleep(0)
+                    for call in list(decision.get("tool_calls") or []):
+                        round_calls += 1
+                        call_id = call["id"]
+                        call_name = call["name"]
+                        try:
+                            args = json.loads(call.get("arguments") or "{}")
+                        except json.JSONDecodeError:
+                            args = {}
+                        logger.info(
+                            "chat.canvas_tool_dispatch",
+                            tool=call_name,
+                            round=tool_rounds,
+                            args=args,
+                        )
+
+                        yield {"type": "start-step"}
+                        await asyncio.sleep(0)
+                        yield {
+                            "type": "tool-input-start",
+                            "toolCallId": call_id,
+                            "toolName": call_name,
+                            "dynamic": True,
+                        }
+                        await asyncio.sleep(0)
+
+                        if call_name in {"get_work_item", "search_work", "inspect_context"}:
+                            result_box: dict[str, str] = {"text": ""}
+                            async for event in self._emit_work_tool(
+                                call_name=call_name,
+                                args=args,
+                                call_id=call_id,
+                                project=project,
+                                user_id=user_id,
+                                context_data=context_data,
+                                result_box=result_box,
+                            ):
+                                yield event
+                                await asyncio.sleep(0)
+                            tool_result = result_box.get("text") or ""
+                        elif call_name == "search_codebase":
+                            search_query = (args.get("query") or "").strip() or draft_text
+                            search_query = _merge_user_constraints_into_query(
+                                draft_text, search_query
+                            )
+                            about_project_setup = args.get("about_project_setup")
+                            if not isinstance(about_project_setup, bool):
+                                about_project_setup = False
+                            yield {
+                                "type": "tool-input-available",
+                                "toolCallId": call_id,
+                                "toolName": call_name,
+                                "input": {"query": search_query},
+                                "dynamic": True,
+                            }
+                            await asyncio.sleep(0)
+                            normalized_query = search_query.strip().lower()
+                            cached = seen_search_queries.get(normalized_query)
+                            if cached is not None:
+                                round_cache_hits += 1
+                                tool_result = _cached_tool_result(
+                                    cached, "search_codebase", tool_rounds
+                                )
+                                yield {
+                                    "type": "tool-output-available",
+                                    "toolCallId": call_id,
+                                    "output": {**cached["output"], "cached": True},
+                                    "dynamic": True,
+                                }
+                                await asyncio.sleep(0)
+                            else:
+                                yield _status("searching")
+                                await asyncio.sleep(0)
+                                try:
+                                    assembled = await self._assembler.assemble(
+                                        user_id=user_id,
+                                        project_id=project.id,
+                                        query=search_query,
+                                        db_session=self._db,
+                                        limit=_TOOL_SEARCH_LIMIT,
+                                        self_correct=True,
+                                        about_project_setup=bool(about_project_setup)
+                                        or looks_like_stack_setup(search_query),
+                                        overlay_project_id=overlay_pid,
+                                        prefer_scaffold=prefer_scaffold,
+                                        pinned_work_key=pin_key,
+                                        include_memory=False,
+                                        auto_read=True,
+                                    )
+                                    round_context = assembled.to_retrieved_context()
+                                    round_context["project_name"] = project.name
+                                    context_block = format_context_block(round_context)
+                                    if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
+                                        context_block = (
+                                            context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
+                                            + "\n... (truncated)\n[/Prism context]"
+                                        )
+                                    tool_result = (
+                                        context_block
+                                        or "No relevant evidence found in the codebase."
+                                    )
+                                    context_data = _merge_retrieved_context(
+                                        context_data, round_context
+                                    )
+                                    symbols = round_context.get("symbols") or []
+                                    files = list(
+                                        dict.fromkeys(
+                                            s.get("file_path") for s in symbols if s.get("file_path")
+                                        )
+                                    )[:5]
+                                    search_output = {
+                                        "query": search_query,
+                                        "confidence": round_context.get("confidence"),
+                                        "result_count": len(symbols),
+                                        "files": files,
+                                    }
+                                    seen_search_queries[normalized_query] = {
+                                        "result": tool_result,
+                                        "output": search_output,
+                                        "round": tool_rounds,
+                                    }
+                                    yield {
+                                        "type": "tool-output-available",
+                                        "toolCallId": call_id,
+                                        "output": search_output,
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                                    yield _status(
+                                        "grounding",
+                                        sources=len(context_data.get("symbols") or []),
+                                    )
+                                    await asyncio.sleep(0)
+                                except Exception as exc:
+                                    logger.warning(
+                                        "chat.canvas_context_retrieval_failed",
+                                        error=str(exc),
+                                        round=tool_rounds,
+                                    )
+                                    tool_result = (
+                                        "Search failed or is temporarily unavailable. "
+                                        "Do NOT invent file paths, APIs, or code behavior."
+                                    )
+                                    yield {
+                                        "type": "tool-output-error",
+                                        "toolCallId": call_id,
+                                        "errorText": str(exc) or "Search failed",
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                        elif call_name in {"list_files", "read_file", "grep_files"}:
+                            result_box: dict[str, Any] = {"text": ""}
+                            if call_name == "list_files":
+                                emitter = self._emit_list_files_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_listings=seen_listings,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            elif call_name == "grep_files":
+                                emitter = self._emit_grep_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_greps=seen_greps,
+                                    tool_rounds=tool_rounds,
+                                    result_box=result_box,
+                                )
+                            else:
+                                emitter = self._emit_read_file_tool(
+                                    args=args,
+                                    call_id=call_id,
+                                    call_name=call_name,
+                                    project=project,
+                                    user_id=user_id,
+                                    overlay_pid=overlay_pid,
+                                    seen_reads=seen_reads,
+                                    tool_rounds=tool_rounds,
+                                    context_data=context_data,
+                                    reading_status="searching",
+                                    emit_grounding_status=True,
+                                    result_box=result_box,
+                                )
+                            async for event in emitter:
+                                yield event
+                                await asyncio.sleep(0)
+                            if result_box.get("cache_hit"):
+                                round_cache_hits += 1
+                            tool_result = result_box.get("text") or ""
+                        else:
+                            tool_result = (
+                                f"Unknown tool '{call_name}'. Answer with what you already "
+                                "have; do not emit tool_call XML."
+                            )
+                            yield {
+                                "type": "tool-output-error",
+                                "toolCallId": call_id,
+                                "errorText": tool_result,
+                                "dynamic": True,
+                            }
+                            await asyncio.sleep(0)
+
+                        yield {"type": "finish-step"}
+                        await asyncio.sleep(0)
+                        title_part = titles.poll()
+                        if title_part:
+                            yield title_part
+                            await asyncio.sleep(0)
+
+                        round_assistant_calls.append(
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": call_name,
+                                    "arguments": call.get("arguments") or "{}",
+                                },
+                            }
+                        )
+                        round_tool_msgs.append(
+                            {"role": "tool", "tool_call_id": call_id, "content": tool_result}
+                        )
+
+                    canvas_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": decision.get("content"),
+                            "tool_calls": round_assistant_calls,
+                        }
+                    )
+                    canvas_messages.extend(round_tool_msgs)
+
+                    if checkpoint_msg is not None:
+                        try:
+                            canvas_messages.remove(checkpoint_msg)
+                        except ValueError:
+                            pass
+                        checkpoint_msg = None
+
+                    if round_calls and round_cache_hits == round_calls:
+                        stalled_rounds += 1
+                    else:
+                        stalled_rounds = 0
+
+                    if stalled_rounds >= _MAX_STALLED_ROUNDS:
+                        logger.info(
+                            "chat.canvas_tool_loop_stalled",
+                            tool_rounds=tool_rounds,
+                            stalled_rounds=stalled_rounds,
+                        )
+                        canvas_messages.append(
+                            {
+                                "role": "user",
+                                "content": _NO_PROGRESS_PROMPT.format(rounds=stalled_rounds),
+                            }
+                        )
+                        decision = None
+                        break
+
+                    if _should_emit_checkpoint(
+                        did_prepack=did_prepack,
+                        tool_rounds=tool_rounds,
+                        prepack_base=prepack_base,
+                    ):
+                        checkpoint_msg = {
+                            "role": "user",
+                            "content": _ROUND_CHECKPOINT_PROMPT.format(rounds=tool_rounds),
+                        }
+                        canvas_messages.append(checkpoint_msg)
+                    else:
+                        checkpoint_msg = None
+
+                    decision = _coerce_tool_decision(
+                        await gateway.chat_with_tools(
+                            canvas_messages,
+                            tools=tools,
+                            tool_choice=(
+                                "required"
+                                if _force_tool_use(context_data, continuation=True)
+                                else "auto"
+                            ),
+                            include_reasoning=True,
+                        )
+                    )
+
+                if checkpoint_msg is not None:
+                    try:
+                        canvas_messages.remove(checkpoint_msg)
+                    except ValueError:
+                        pass
+                    checkpoint_msg = None
+
+                task_kind = refine_task_kind(task_kind, context_data, mode="enhance")
+                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode="enhance")
+                content_spans = content_span_count(context_data.get("symbols"))
+                context_data = attach_ledger(context_data, task_kind=task_kind)
+                canvas_system_prompt = _build_canvas_system_prompt(
+                    target_agent, task_kind=task_kind
+                )
+                if canvas_messages and canvas_messages[0].get("role") == "system":
+                    canvas_messages[0]["content"] = (
+                        f"{canvas_system_prompt}\n\n{project_preamble}\n\n{_CANVAS_INVESTIGATE_PROMPT}"
+                    )
+
+                if decision and decision.get("tool_calls"):
+                    canvas_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": _sanitize_assistant_output(decision.get("content") or "")
+                            or None,
+                        }
+                    )
+                write_now = _CANVAS_WRITE_NOW_PROMPT
+                if assemble_failed:
+                    write_now = (
+                        "Search failed. Output only ## Task (restating the draft) and "
+                        "## Open Questions. Do not invent existing APIs, modules, or file paths."
+                    )
+                mandatory_oqs = context_data.get("mandatory_open_questions") or []
+                if mandatory_oqs:
+                    write_now += (
+                        "\n\nCONTRACT GAPS — these were NOT found in the indexed codebase:\n"
+                        + "\n".join(f"- {q}" for q in mandatory_oqs)
+                        + "\nEach gap MUST appear as a bullet under ## Open Questions. "
+                        "Do NOT invent their implementation details."
+                    )
+                canvas_messages.append({"role": "user", "content": write_now})
 
                 yield _status("streaming")
                 await asyncio.sleep(0)
@@ -1574,14 +3636,61 @@ class ChatService:
                 if title_part:
                     yield title_part
                     await asyncio.sleep(0)
+
+                conclusion_reasoning = (decision.get("reasoning") if decision else None) or ""
+                if conclusion_reasoning:
+                    yield {"type": "reasoning-start", "id": message_id}
+                    yield {"type": "reasoning-delta", "id": message_id, "delta": conclusion_reasoning}
+                    yield {"type": "reasoning-end", "id": message_id}
+                    await asyncio.sleep(0)
+
                 yield {"type": "start-step"}
                 await asyncio.sleep(0)
                 yield {"type": "text-start", "id": message_id}
                 await asyncio.sleep(0)
-                async for delta in gateway.stream_chat(canvas_messages):
-                    full_text_parts.append(delta)
-                    yield {"type": "text-delta", "id": message_id, "delta": delta}
+                stream_meta: dict[str, Any] = {}
+                reasoning_open = False
+                async for raw_item in gateway.stream_chat(
+                    canvas_messages, meta=stream_meta, emit_reasoning=True
+                ):
+                    item = cast(dict[str, str], raw_item)
+                    if item["type"] == "reasoning":
+                        if not reasoning_open:
+                            yield {"type": "reasoning-start", "id": message_id}
+                            await asyncio.sleep(0)
+                            reasoning_open = True
+                        yield {"type": "reasoning-delta", "id": message_id, "delta": item["delta"]}
+                        await asyncio.sleep(0)
+                        continue
+                    if reasoning_open:
+                        yield {"type": "reasoning-end", "id": message_id}
+                        await asyncio.sleep(0)
+                        reasoning_open = False
+                    full_text_parts.append(item["delta"])
+                    yield {"type": "text-delta", "id": message_id, "delta": item["delta"]}
                     await asyncio.sleep(0)
+                if reasoning_open:
+                    yield {"type": "reasoning-end", "id": message_id}
+                    await asyncio.sleep(0)
+
+                # One continuation pass if the model was cut off mid-section — keeps
+                # a truncated canvas from being saved and shown as final.
+                full_so_far = "".join(full_text_parts)
+                if stream_meta.get("finish_reason") == "length" or looks_truncated(full_so_far):
+                    yield _status("continuing")
+                    await asyncio.sleep(0)
+                    continuation_messages = canvas_messages + [
+                        {"role": "assistant", "content": full_so_far},
+                        {"role": "user", "content": _CONTINUE_ANSWER_PROMPT},
+                    ]
+                    try:
+                        async for delta in gateway.stream_chat(continuation_messages):
+                            full_text_parts.append(delta)
+                            yield {"type": "text-delta", "id": message_id, "delta": delta}
+                            await asyncio.sleep(0)
+                    except Exception as cont_exc:
+                        logger.warning("chat.canvas_continue_failed", error=str(cont_exc))
+
                 yield {"type": "text-end", "id": message_id}
                 await asyncio.sleep(0)
                 yield {"type": "finish-step"}
@@ -1589,7 +3698,11 @@ class ChatService:
             except (asyncio.CancelledError, GeneratorExit):
                 logger.info("chat.canvas_generate_cancelled")
                 titles.settle()
-                if full_text_parts:
+                from app.intelligence.canvas_verifier import should_persist_canvas_partial
+
+                if full_text_parts and should_persist_canvas_partial(
+                    cancelled=True, verified_ok=False
+                ):
                     partial_text = "".join(full_text_parts)
                     await self._conversations.update_canvas_content(conversation, partial_text)
                     await self._messages.add(
@@ -1623,7 +3736,87 @@ class ChatService:
             await asyncio.sleep(0)
 
         canvas_text = _sanitize_canvas_output("".join(full_text_parts) or "(no response)")
-        await self._conversations.update_canvas_content(conversation, canvas_text)
+        from app.intelligence.canvas_verifier import (
+            CanvasVerification,
+            listing_dirs_from_context,
+            should_persist_canvas_partial,
+            strip_canvas,
+            verify_canvas,
+        )
+
+        skip_verify = "No LLM is configured" in canvas_text
+        canvas_kind = context_data.get("task_kind") or classify_task_kind(
+            draft_text, mode="enhance"
+        )
+        canvas_report = CanvasVerification(ok=True)
+        analog_dirs = listing_dirs_from_context(context_data)
+        if not skip_verify:
+            canvas_report = verify_canvas(
+                text=canvas_text,
+                task_kind=canvas_kind,
+                symbols=context_data.get("symbols") or [],
+                listing_dirs=analog_dirs,
+                seam_paths=list(context_data.get("seam_paths") or []),
+                query=draft_text,
+            )
+        if not canvas_report.ok and gateway.is_configured():
+            repair = _CANVAS_REPAIR_PROMPT.format(
+                violations="\n".join(f"- {v}" for v in canvas_report.violations[:8])
+            )
+            try:
+                repaired, _meta = await _stream_completion(
+                    gateway,
+                    [
+                        {"role": "system", "content": "Rewrite the enhance prompt."},
+                        {"role": "assistant", "content": canvas_text},
+                        {"role": "user", "content": repair},
+                    ],
+                )
+                if repaired:
+                    repaired_text = _sanitize_canvas_output(repaired)
+                    repaired_report = verify_canvas(
+                        text=repaired_text,
+                        task_kind=canvas_kind,
+                        symbols=context_data.get("symbols") or [],
+                        listing_dirs=analog_dirs,
+                        seam_paths=list(context_data.get("seam_paths") or []),
+                        query=draft_text,
+                    )
+                    if repaired_report.ok:
+                        canvas_text = repaired_text
+                        canvas_report = repaired_report
+                    else:
+                        canvas_text = strip_canvas(
+                            repaired_text,
+                            _extract_canvas_task(repaired_text, draft_text),
+                            repaired_report.violations,
+                        )
+                        canvas_report = repaired_report
+                        canvas_report.stripped = True
+                        context_data["canvas_stripped"] = True
+            except Exception as repair_exc:
+                logger.warning("chat.canvas_verify_repair_failed", error=str(repair_exc))
+                canvas_text = strip_canvas(
+                    canvas_text,
+                    _extract_canvas_task(canvas_text, draft_text),
+                    canvas_report.violations,
+                )
+                canvas_report.stripped = True
+                context_data["canvas_stripped"] = True
+        elif not canvas_report.ok:
+            canvas_text = strip_canvas(
+                canvas_text,
+                _extract_canvas_task(canvas_text, draft_text),
+                canvas_report.violations,
+            )
+            canvas_report.stripped = True
+            context_data["canvas_stripped"] = True
+        context_data["task_kind"] = canvas_kind
+        context_data["verification"] = canvas_report.to_dict()
+        if should_persist_canvas_partial(
+            cancelled=False, verified_ok=canvas_report.ok or canvas_report.stripped
+        ):
+            await self._conversations.update_canvas_content(conversation, canvas_text)
         await self._messages.add(
             ChatMessage(
                 conversation_id=conversation_id,
@@ -1642,9 +3835,57 @@ class ChatService:
         yield {"type": "finish"}
 
     async def update_canvas(
-        self, user_id: UUID, conversation_id: UUID, content: str
+        self,
+        user_id: UUID,
+        conversation_id: UUID,
+        content: str,
+        *,
+        checkpoint: bool = False,
+        label: str | None = None,
     ) -> ChatConversation:
         conversation = await self._require_conversation(user_id, conversation_id)
         if conversation.mode != "enhance":
             raise ValidationError("Only 'enhance' conversations have a canvas")
+        if checkpoint and conversation.canvas_content and conversation.canvas_content != content:
+            history = list(conversation.canvas_history or [])
+            history.append(
+                {
+                    "id": uuid.uuid4().hex,
+                    "content": conversation.canvas_content,
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "label": label,
+                }
+            )
+            conversation.canvas_history = history[-_MAX_CANVAS_HISTORY:]
         return await self._conversations.update_canvas_content(conversation, content)
+
+    async def list_canvas_revisions(
+        self, user_id: UUID, conversation_id: UUID
+    ) -> list[dict[str, Any]]:
+        conversation = await self._require_conversation(user_id, conversation_id)
+        if conversation.mode != "enhance":
+            raise ValidationError("Only 'enhance' conversations have a canvas")
+        return list(conversation.canvas_history or [])
+
+    async def restore_canvas_revision(
+        self, user_id: UUID, conversation_id: UUID, revision_id: str
+    ) -> ChatConversation:
+        conversation = await self._require_conversation(user_id, conversation_id)
+        if conversation.mode != "enhance":
+            raise ValidationError("Only 'enhance' conversations have a canvas")
+        history = list(conversation.canvas_history or [])
+        idx = next((i for i, entry in enumerate(history) if entry.get("id") == revision_id), None)
+        if idx is None:
+            raise NotFoundError("CanvasRevision", revision_id)
+        entry = history.pop(idx)
+        if conversation.canvas_content:
+            history.append(
+                {
+                    "id": uuid.uuid4().hex,
+                    "content": conversation.canvas_content,
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "label": "Before restore",
+                }
+            )
+        conversation.canvas_history = history[-_MAX_CANVAS_HISTORY:]
+        return await self._conversations.update_canvas_content(conversation, entry["content"])

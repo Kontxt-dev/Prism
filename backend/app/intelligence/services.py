@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from pathlib import Path
+import os
+import re
+import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 from app.core.enums import IndexStatus
 from app.core.logging import get_logger
-from app.infrastructure.llm_gateway import get_llm_gateway
+from app.infrastructure.llm_gateway import get_enrich_llm_gateway, get_llm_gateway
 from app.infrastructure.qdrant_client import get_vector_store
 from app.infrastructure.zoekt_client import get_zoekt_client
 from app.intelligence.analytics import (
@@ -21,21 +24,45 @@ from app.intelligence.analytics import (
 )
 from app.intelligence.chunks import build_chunks_for_symbols
 from app.intelligence.cluster import community_labels, detect_communities
+from app.intelligence.document_chunks import build_document_chunks, is_document_language
 from app.intelligence.embedder import (
     EmbeddingUnavailable,
     build_embed_text,
     embed_texts_async,
     get_effective_embed_model,
 )
-from app.intelligence.hashing import sha256_text
-from app.intelligence.document_chunks import build_document_chunks, is_document_language
 from app.intelligence.file_class import classify_file
+from app.intelligence.file_listing import ListingResult, build_listing
+from app.intelligence.file_reader import (
+    MAX_READ_LINES,
+    OUTLINE_SYMBOL_LIMIT,
+    FileReadResult,
+    build_file_read,
+    file_candidates,
+    resolve_file,
+    strip_chunk_header,
+)
 from app.intelligence.graph_build import (
     _drop_superseded_ambiguous_calls,
     build_cross_file_edges,
     build_file_payload,
 )
+from app.intelligence.grep_search import MAX_GREP_MATCHES, GrepResult, build_grep
+from app.intelligence.hashing import (
+    build_merkle_root,
+    normalize_newlines,
+    sha256_hex,
+    sha256_text,
+)
+from app.intelligence.parse_cache import file_content_hash, load_cached, save_cached
+from app.intelligence.parser import (
+    parse_file,
+    parsed_from_cache_dict,
+    parsed_to_cache_dict,
+)
 from app.intelligence.repo_map import build_repo_map, seed_symbol_ids_from_hits
+from app.intelligence.repository import IntelligenceRepository, qdrant_point_id
+from app.intelligence.scanner import scan_directory, should_skip_parse_path
 from app.intelligence.scip import load_precise_index_for_root
 from app.intelligence.zoekt_scope import (
     load_zoekt_legacy_basenames,
@@ -43,11 +70,6 @@ from app.intelligence.zoekt_scope import (
     write_zoekt_project_name,
     zoekt_repo_filter_candidates,
 )
-from app.intelligence.hashing import build_merkle_root, normalize_newlines, sha256_hex
-from app.intelligence.parse_cache import file_content_hash, load_cached, save_cached
-from app.intelligence.parser import parse_file, parsed_from_cache_dict, parsed_to_cache_dict
-from app.intelligence.repository import IntelligenceRepository, qdrant_point_id
-from app.intelligence.scanner import scan_directory, should_skip_parse_path
 
 logger = get_logger(__name__)
 
@@ -72,6 +94,68 @@ def _warn_unsupported_language(language: str, path: str) -> None:
 
 
 class ScanService:
+    def _parse_one_file(
+        self,
+        pid: str,
+        scanned,
+        provenance: str,
+        skip: set[str],
+        cache_base: Path,
+    ) -> dict[str, Any] | None:
+        if scanned.path in skip:
+            return None
+        file_entry = self._file_entry(scanned.path, scanned.content_hash, scanned.language, provenance)
+        try:
+            raw = scanned.absolute_path.read_bytes()
+            source = raw.decode("utf-8", errors="replace")
+        except OSError:
+            return {
+                "file_entry": file_entry,
+                "path": scanned.path,
+                "source": None,
+                "symbols": None,
+                "edges": None,
+                "imports": None,
+            }
+
+        # Document/config files: inventory + document chunks only (no tree-sitter).
+        if is_document_language(scanned.language):
+            return {
+                "file_entry": file_entry,
+                "path": scanned.path,
+                "source": source,
+                "symbols": None,
+                "edges": None,
+                "imports": None,
+            }
+
+        content_hash = file_content_hash(raw)
+        cached = load_cached(cache_base, content_hash)
+        if cached is not None:
+            parsed = parsed_from_cache_dict(scanned.path, scanned.language or "python", cached)
+        else:
+            parsed = parse_file(scanned.path, scanned.language or "python", source)
+            save_cached(cache_base, content_hash, parsed_to_cache_dict(parsed))
+        if not parsed.symbols and scanned.language not in {
+            "python",
+            "javascript",
+            "typescript",
+            "go",
+        }:
+            _warn_unsupported_language(scanned.language or "unknown", scanned.path)
+
+        file_syms, file_edges, _ = build_file_payload(
+            project_id=pid, path=scanned.path, parsed=parsed
+        )
+        return {
+            "file_entry": file_entry,
+            "path": scanned.path,
+            "source": source,
+            "symbols": file_syms,
+            "edges": file_edges,
+            "imports": parsed.imports,
+        }
+
     def build_index_payload(
         self,
         *,
@@ -106,44 +190,33 @@ class ScanService:
             allowed = set(parsed_files)
             target_files = [f for f in scan.files if f.path in allowed]
 
-        for scanned in target_files:
-            if scanned.path in skip:
-                continue
-            file_entry = self._file_entry(scanned.path, scanned.content_hash, scanned.language, provenance)
-            files.append(file_entry)
-            try:
-                raw = scanned.absolute_path.read_bytes()
-                source = raw.decode("utf-8", errors="replace")
-            except OSError:
-                continue
-            file_sources[scanned.path] = source
-
-            # Document/config files: inventory + document chunks only (no tree-sitter).
-            if is_document_language(scanned.language):
-                continue
-
-            content_hash = file_content_hash(raw)
-            cached = load_cached(cache_base, content_hash)
-            if cached is not None:
-                parsed = parsed_from_cache_dict(scanned.path, scanned.language or "python", cached)
-            else:
-                parsed = parse_file(scanned.path, scanned.language or "python", source)
-                save_cached(cache_base, content_hash, parsed_to_cache_dict(parsed))
-            if not parsed.symbols and scanned.language not in {
-                "python",
-                "javascript",
-                "typescript",
-                "go",
-            }:
-                _warn_unsupported_language(scanned.language or "unknown", scanned.path)
-
-            file_syms, file_edges, _ = build_file_payload(
-                project_id=pid, path=scanned.path, parsed=parsed
+        total = len(target_files)
+        workers = min(8, (os.cpu_count() or 1) * 2)
+        started_at = time.monotonic()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            parsed_results = pool.map(
+                lambda scanned: self._parse_one_file(pid, scanned, provenance, skip, cache_base),
+                target_files,
             )
-            symbols.extend(file_syms)
-            edges.extend(file_edges)
-            symbols_by_file[scanned.path] = file_syms
-            imports_by_file[scanned.path] = parsed.imports
+            for i, result in enumerate(parsed_results, start=1):
+                if i % 200 == 0 or i == total:
+                    logger.info(
+                        "index.scan.progress",
+                        project_id=pid,
+                        files_parsed=i,
+                        files_total=total,
+                        elapsed_sec=round(time.monotonic() - started_at, 1),
+                    )
+                if result is None:
+                    continue
+                files.append(result["file_entry"])
+                if result["source"] is not None:
+                    file_sources[result["path"]] = result["source"]
+                if result["symbols"] is not None:
+                    symbols.extend(result["symbols"])
+                    edges.extend(result["edges"])
+                    symbols_by_file[result["path"]] = result["symbols"]
+                    imports_by_file[result["path"]] = result["imports"]
 
         cross_edges = build_cross_file_edges(
             project_id=pid,
@@ -619,89 +692,6 @@ class IngestService:
             limit=len(pending),
             progress=progress,
         )
-
-    async def apply_chunk_contexts_batch(
-        self,
-        *,
-        project_id: UUID,
-        file_paths: list[str],
-        root_path: str | None = None,
-        file_cache: Any | None = None,
-    ) -> int:
-        """Generate and persist LLM chunk contexts for a batch of files."""
-        from app.config import settings
-        from app.intelligence.contextual_chunk import FileContentCache, chunk_embed_document
-
-        if not getattr(settings, "contextual_enrichment_enabled", True):
-            return 0
-        if not file_paths:
-            return 0
-
-        gateway = get_llm_gateway()
-        if gateway is None or not gateway.is_configured():
-            return 0
-
-        cache = file_cache if file_cache is not None else FileContentCache()
-        pid = str(project_id)
-        max_file_chars = int(getattr(settings, "contextual_enrichment_max_file_chars", 8000) or 8000)
-        batch_chunks = int(getattr(settings, "contextual_enrichment_batch_chunks", 12) or 12)
-
-        async def _one_file(file_path: str) -> int:
-            chunks = self._repo.list_chunks_for_file_path(pid, file_path)
-            if not chunks:
-                return 0
-            pending = [
-                c
-                for c in chunks
-                if (c.get("context_status") or "pending") in {"pending", "failed"}
-            ]
-            if not pending:
-                return 0
-            content_hash = pending[0].get("content_hash") or ""
-            file_content = cache.get(
-                project_id=pid,
-                file_path=file_path,
-                content_hash=str(content_hash),
-                root_path=root_path,
-                chunks=chunks,
-                max_chars=max_file_chars,
-            )
-            updated = 0
-            for start in range(0, len(pending), batch_chunks):
-                batch = pending[start : start + batch_chunks]
-                contexts = await gateway.generate_chunk_contexts_batch(
-                    file_path=file_path,
-                    file_content=file_content,
-                    chunks=batch,
-                )
-                updates: list[tuple[str, str, str, str]] = []
-                for chunk in batch:
-                    cid = str(chunk["chunk_id"])
-                    ctx = contexts.get(cid)
-                    if not ctx:
-                        continue
-                    enriched = dict(chunk)
-                    enriched["model_context"] = ctx
-                    fts_text = chunk_embed_document(enriched)
-                    ctx_hash = sha256_text(f"{chunk.get('content_hash')}:{ctx}")
-                    updates.append((cid, ctx, ctx_hash, fts_text))
-                if updates:
-                    self._repo.update_chunk_context_batch(pid, updates)
-                    updated += len(updates)
-                else:
-                    self._repo.mark_chunk_context_skipped(
-                        pid, [str(c["chunk_id"]) for c in batch]
-                    )
-            return updated
-
-        parallel = max(1, int(getattr(settings, "contextual_enrichment_parallel_files", 1) or 1))
-        if parallel <= 1 or len(file_paths) <= 1:
-            total = 0
-            for file_path in file_paths:
-                total += await _one_file(file_path)
-            return total
-        results = await asyncio.gather(*[_one_file(fp) for fp in file_paths])
-        return sum(results)
 
     async def apply_embeddings_chunk(
         self,
@@ -1191,7 +1181,7 @@ class IngestService:
     ) -> int:
         from app.config import settings
 
-        gateway = get_llm_gateway()
+        gateway = get_enrich_llm_gateway()
         pid = str(project_id)
         if not pending:
             return offset
@@ -1213,7 +1203,7 @@ class IngestService:
             summary_hashes = {}
             for sym in batch:
                 summary_hashes[sym["symbol_id"]] = sha256_text(
-                    f"summary-v2|{settings.openrouter_model}|"
+                    f"summary-v2|{settings.llm_model}|"
                     f"{sym['qualified_name']}|{sym.get('signature') or ''}"
                 )
 
@@ -1252,17 +1242,6 @@ class IngestService:
                         summary = summaries.get(sym["symbol_id"])
                         if summary:
                             _apply_summary(sym, summary)
-                elif gateway.provider_quota_exhausted():
-                    logger.warning(
-                        "llm.summary_skipped_quota",
-                        project_id=pid,
-                        batch_size=len(items),
-                    )
-                    for sym in batch:
-                        if not sym.get("summary"):
-                            self._repo.update_symbol_summary_status(
-                                pid, sym["symbol_id"], "skipped"
-                            )
                 else:
                     logger.warning(
                         "llm.summary_batch_empty",
@@ -1275,7 +1254,7 @@ class IngestService:
                 unresolved_syms = [
                     sym for sym in batch if not sym.get("summary")
                 ]
-                if unresolved_syms and not gateway.provider_quota_exhausted():
+                if unresolved_syms:
                     logger.info(
                         "llm.summary_single_fill",
                         project_id=pid,
@@ -1289,22 +1268,14 @@ class IngestService:
                         )
                         if summary:
                             _apply_summary(sym, summary)
-                elif unresolved_syms and gateway.provider_quota_exhausted():
-                    for sym in unresolved_syms:
-                        self._repo.update_symbol_summary_status(
-                            pid, sym["symbol_id"], "skipped"
-                        )
 
             if cached_entries:
                 self._repo.set_summary_cache(cached_entries)
             unresolved = [sym["symbol_id"] for sym in batch if not sym.get("summary")]
-            if unresolved and not gateway.provider_quota_exhausted():
+            if unresolved:
                 raise RuntimeError(
                     f"LLM summary incomplete after single-fill for {len(unresolved)} symbol(s)"
                 )
-            if unresolved and gateway.provider_quota_exhausted():
-                for sid in unresolved:
-                    self._repo.update_symbol_summary_status(pid, sid, "skipped")
 
             offset = cursor + len(batch)
             if progress:
@@ -1411,6 +1382,42 @@ _PRIMARY_REQUIREMENTS_NAMES = frozenset({
 })
 
 
+def _overlay_wins_merge(
+    parent_hits: list[dict[str, Any]],
+    overlay_hits: list[dict[str, Any]],
+    extra_parent: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    overlay_paths = {
+        str(h.get("file_path") or "")
+        for h in overlay_hits
+        if h.get("file_path")
+    }
+    kept_parent = [
+        h for h in parent_hits if str(h.get("file_path") or "") not in overlay_paths
+    ]
+    seen = {
+        str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id") or "")
+        for h in overlay_hits + kept_parent
+    }
+    extras: list[dict[str, Any]] = []
+    for h in extra_parent or []:
+        path = str(h.get("file_path") or "")
+        if path in overlay_paths:
+            continue
+        key = str(h.get("hit_id") or h.get("symbol_id") or h.get("chunk_id") or "")
+        if key and key in seen:
+            continue
+        seen.add(key)
+        extras.append(h)
+    return overlay_hits + extras + kept_parent
+
+
+def _overlay_wins_paths(parent_paths: list[str], overlay_paths: list[str]) -> list[str]:
+    overlay_kept = [p for p in overlay_paths if p]
+    overlay_set = set(overlay_kept)
+    return overlay_kept + [p for p in parent_paths if p and p not in overlay_set]
+
+
 class QueryService:
     def __init__(self, repository: IntelligenceRepository) -> None:
         self._repo = repository
@@ -1493,9 +1500,6 @@ class QueryService:
         insights = self.get_insights(project_id)
         return insights.get("graph_diff")
 
-    def resolve_symbol(self, project_id: UUID, path: str, line: int) -> dict[str, Any] | None:
-        return self._repo.resolve_symbol_at_line(str(project_id), path, line)
-
     def get_repo_map(
         self,
         project_id: UUID,
@@ -1525,10 +1529,126 @@ class QueryService:
             limit_symbols=limit_symbols,
         )
 
-    def get_context(self, project_id: UUID, symbol_id_value: str, hops: int = 2) -> dict[str, Any]:
+    def get_context(
+        self,
+        project_id: UUID,
+        symbol_id_value: str,
+        hops: int = 2,
+        *,
+        overlay_project_id: UUID | None = None,
+    ) -> dict[str, Any]:
+        if overlay_project_id is not None:
+            ctx = self._repo.get_symbol_context(
+                str(overlay_project_id), symbol_id_value, hops=hops
+            )
+            if ctx.get("symbol"):
+                return ctx
         return self._repo.get_symbol_context(str(project_id), symbol_id_value, hops=hops)
 
+    def resolve_symbol(
+        self,
+        project_id: UUID,
+        path: str,
+        line: int,
+        *,
+        overlay_project_id: UUID | None = None,
+    ) -> dict[str, Any] | None:
+        if overlay_project_id is not None:
+            row = self._repo.resolve_symbol_at_line(str(overlay_project_id), path, line)
+            if row is not None:
+                return row
+        return self._repo.resolve_symbol_at_line(str(project_id), path, line)
+
     async def search(
+        self,
+        project_id: UUID,
+        query: str,
+        *,
+        overlay_project_id: UUID | None = None,
+        limit: int = 20,
+        mode: str = "hybrid",
+        disabled_channels: set[str] | None = None,
+        channel_weights: dict[str, float] | None = None,
+    ) -> list[dict[str, Any]]:
+        if overlay_project_id is not None:
+            return await self._search_with_overlay(
+                project_id,
+                overlay_project_id,
+                query,
+                limit=limit,
+                mode=mode,
+                disabled_channels=disabled_channels,
+                channel_weights=channel_weights,
+            )
+        return await self._search_single(
+            project_id,
+            query,
+            limit=limit,
+            mode=mode,
+            disabled_channels=disabled_channels,
+            channel_weights=channel_weights,
+        )
+
+    async def _search_with_overlay(
+        self,
+        project_id: UUID,
+        overlay_project_id: UUID,
+        query: str,
+        *,
+        limit: int,
+        mode: str,
+        disabled_channels: set[str] | None,
+        channel_weights: dict[str, float] | None,
+    ) -> list[dict[str, Any]]:
+        from app.intelligence.retrieval import expand_graph_neighbors
+
+        parent_hits = await self._search_single(
+            project_id,
+            query,
+            limit=limit,
+            mode=mode,
+            disabled_channels=disabled_channels,
+            channel_weights=channel_weights,
+        )
+        overlay_disabled = set(disabled_channels or set())
+        overlay_disabled.add("exact_code")
+        overlay_hits = await self._search_single(
+            overlay_project_id,
+            query,
+            limit=limit,
+            mode=mode,
+            disabled_channels=overlay_disabled,
+            channel_weights=channel_weights,
+        )
+        overlay_seeds = [h for h in overlay_hits if h.get("symbol_id")][:12]
+        extra: list[dict[str, Any]] = []
+        if overlay_seeds:
+            neighbor_map = self._repo.list_neighbor_symbols_union(
+                [str(project_id), str(overlay_project_id)],
+                [str(r["symbol_id"]) for r in overlay_seeds if r.get("symbol_id")],
+                limit_per=4,
+            )
+            extra = expand_graph_neighbors(overlay_seeds, neighbor_map=neighbor_map)
+        merged = _overlay_wins_merge(parent_hits, overlay_hits, extra)
+        from app.intelligence.query_planner import plan_retrieval
+        from app.intelligence.retrieval import diversify_hits, feature_rerank, hierarchical_boost
+
+        plan = plan_retrieval(
+            query,
+            mode=mode,
+            disabled_channels=disabled_channels,
+            channel_weights=channel_weights,
+        )
+        preferred_paths = {
+            str(h.get("file_path") or "")
+            for h in overlay_hits
+            if h.get("file_path")
+        }
+        fused = hierarchical_boost(merged, preferred_paths=preferred_paths)
+        fused = feature_rerank(fused, query=query, classification=plan.classification)
+        return diversify_hits(fused, limit=limit)[:limit]
+
+    async def _search_single(
         self,
         project_id: UUID,
         query: str,
@@ -1617,8 +1737,13 @@ class QueryService:
                 async def _zoekt_with_fallbacks(
                     search_coro_factory,
                 ) -> list[Any]:
-                    for repo_filter in repo_filters:
-                        matches = await search_coro_factory(repo_filter)
+                    results = await asyncio.gather(
+                        *(search_coro_factory(rf) for rf in repo_filters),
+                        return_exceptions=True,
+                    )
+                    for matches in results:
+                        if isinstance(matches, BaseException):
+                            continue
                         if matches:
                             return matches
                     return []
@@ -2108,6 +2233,216 @@ class QueryService:
             return scoped
         return out
 
+    def list_project_files(
+        self,
+        project_id: UUID | str,
+        *,
+        path: str | None = None,
+        pattern: str | None = None,
+        overlay_project_id: UUID | str | None = None,
+    ) -> ListingResult:
+        """List a directory level, or glob the tree, over the indexed inventory."""
+        parent_paths = [
+            str(f.get("path") or "") for f in self._repo.list_files(str(project_id))
+        ]
+        if overlay_project_id is None:
+            return build_listing(parent_paths, path=path, pattern=pattern)
+        overlay_paths = [
+            str(f.get("path") or "") for f in self._repo.list_files(str(overlay_project_id))
+        ]
+        return build_listing(
+            _overlay_wins_paths(parent_paths, overlay_paths),
+            path=path,
+            pattern=pattern,
+        )
+
+    def project_overview(
+        self,
+        project_id: UUID | str,
+        *,
+        overlay_project_id: UUID | str | None = None,
+    ) -> dict[str, Any]:
+        rows = self._repo.list_files(str(project_id))
+        if overlay_project_id is not None:
+            overlay_rows = self._repo.list_files(str(overlay_project_id))
+            overlay_by_path = {
+                str(row.get("path") or ""): row for row in overlay_rows if row.get("path")
+            }
+            merged: list[dict[str, Any]] = list(overlay_by_path.values())
+            for row in rows:
+                path = str(row.get("path") or "")
+                if path and path not in overlay_by_path:
+                    merged.append(row)
+            rows = merged
+        total = len(rows)
+        lang_counts: dict[str, int] = {}
+        for row in rows:
+            lang = str(row.get("language") or "").strip()
+            if not lang:
+                continue
+            lang_counts[lang] = lang_counts.get(lang, 0) + 1
+        top_languages = sorted(lang_counts.items(), key=lambda kv: -kv[1])[:5]
+
+        paths = [str(f.get("path") or "") for f in rows if f.get("path")]
+        root = build_listing(paths)
+        top_dirs = [d.name for d in root.directories[:12]]
+        root_files = list(root.files[:8])
+
+        return {
+            "total_files": total,
+            "top_languages": top_languages,
+            "top_dirs": top_dirs,
+            "root_files": root_files,
+            "indexed": total > 0,
+        }
+
+    def read_project_file(
+        self,
+        project_id: UUID | str,
+        *,
+        path: str,
+        symbol: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        max_lines: int = MAX_READ_LINES,
+        overlay_project_id: UUID | str | None = None,
+    ) -> FileReadResult:
+        if overlay_project_id is not None:
+            overlay_hit = self._read_project_file_one(
+                overlay_project_id,
+                path=path,
+                symbol=symbol,
+                start_line=start_line,
+                end_line=end_line,
+                max_lines=max_lines,
+            )
+            if overlay_hit.kind != "not_found":
+                return overlay_hit
+        return self._read_project_file_one(
+            project_id,
+            path=path,
+            symbol=symbol,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+        )
+
+    def _read_project_file_one(
+        self,
+        project_id: UUID | str,
+        *,
+        path: str,
+        symbol: str | None,
+        start_line: int | None,
+        end_line: int | None,
+        max_lines: int,
+    ) -> FileReadResult:
+        pid = str(project_id)
+        rows = self._repo.list_files(pid)
+        paths = [str(f.get("path") or "") for f in rows if f.get("path")]
+        resolved = resolve_file(paths, path)
+        if resolved is None:
+            return FileReadResult(
+                kind="not_found",
+                path=path,
+                candidates=file_candidates(paths, path),
+            )
+        target, resolved_from = resolved
+        language = ""
+        for row in rows:
+            if str(row.get("path") or "") == target:
+                language = str(row.get("language") or "")
+                break
+        chunk_ids = self._repo.list_chunk_ids_for_paths(pid, [target])
+        chunks = self._repo.list_chunks_by_ids(pid, chunk_ids)
+        symbol_rows = self._repo.list_symbols_in_file(
+            pid, target, limit=OUTLINE_SYMBOL_LIMIT
+        )
+        return build_file_read(
+            path=target.replace("\\", "/"),
+            resolved_from=resolved_from,
+            language=language,
+            chunks=chunks,
+            symbol_rows=symbol_rows,
+            symbol=symbol,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+        )
+
+    def grep_project_files(
+        self,
+        project_id: UUID | str,
+        *,
+        pattern: str,
+        path: str | None = None,
+        case_sensitive: bool = True,
+        max_results: int = MAX_GREP_MATCHES,
+        overlay_project_id: UUID | str | None = None,
+    ) -> GrepResult:
+        """Regex line search over indexed file content — no ranking, no embeddings."""
+        try:
+            regex = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+        except re.error as exc:
+            return GrepResult(kind="invalid_pattern", pattern=pattern, error=str(exc))
+
+        parent_matches, truncated = self._grep_one_project(
+            project_id, regex, path, max_results
+        )
+        if overlay_project_id is None:
+            return build_grep(parent_matches, pattern=pattern, path=path, truncated=truncated)
+
+        overlay_matches, overlay_truncated = self._grep_one_project(
+            overlay_project_id, regex, path, max_results
+        )
+        overlay_paths = {m["path"] for m in overlay_matches}
+        merged = overlay_matches + [m for m in parent_matches if m["path"] not in overlay_paths]
+        merged.sort(key=lambda m: (m["path"], m["line"]))
+        merged = merged[:max_results]
+        return build_grep(
+            merged,
+            pattern=pattern,
+            path=path,
+            truncated=truncated or overlay_truncated or len(merged) >= max_results,
+        )
+
+    def _grep_one_project(
+        self,
+        project_id: UUID | str,
+        regex: re.Pattern[str],
+        path_prefix: str | None,
+        max_results: int,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        pid = str(project_id)
+        paths = [str(r.get("path") or "") for r in self._repo.list_files(pid) if r.get("path")]
+        if path_prefix:
+            norm = path_prefix.replace("\\", "/").strip("/")
+            paths = [p for p in paths if p == norm or p.startswith(norm + "/")]
+        if not paths:
+            return [], False
+
+        chunk_ids = self._repo.list_chunk_ids_for_paths(pid, paths)
+        chunks = self._repo.list_chunks_by_ids(pid, chunk_ids)
+        chunks.sort(key=lambda c: (str(c.get("file_path") or ""), int(c.get("start_line") or 0)))
+
+        matches: list[dict[str, Any]] = []
+        seen: set[tuple[str, int]] = set()
+        for chunk in chunks:
+            file_path = str(chunk.get("file_path") or "").replace("\\", "/")
+            text = strip_chunk_header(str(chunk.get("text") or ""))
+            start_line = int(chunk.get("start_line") or 1)
+            for offset, line in enumerate(text.split("\n")):
+                if not regex.search(line):
+                    continue
+                key = (file_path, start_line + offset)
+                if key in seen:
+                    continue
+                seen.add(key)
+                matches.append({"path": file_path, "line": key[1], "text": line})
+                if len(matches) >= max_results:
+                    return matches, True
+        return matches, False
+
     def fetch_manifests(
         self,
         project_id: UUID | str,
@@ -2116,6 +2451,7 @@ class QueryService:
         names: tuple[str, ...] = MANIFEST_FILENAMES,
         limit: int = 6,
         max_chars_per_file: int = 6000,
+        overlay_project_id: UUID | str | None = None,
     ) -> list[dict[str, Any]]:
         """Return manifest/config files by exact filename, most-authoritative first.
 
@@ -2124,6 +2460,25 @@ class QueryService:
         similarity contest against application code. They are addressed by
         name here instead of hoped for from ranking.
         """
+        if overlay_project_id is not None:
+            overlay = self.fetch_manifests(
+                overlay_project_id,
+                query=query,
+                names=names,
+                limit=limit,
+                max_chars_per_file=max_chars_per_file,
+            )
+            parent = self.fetch_manifests(
+                project_id,
+                query=query,
+                names=names,
+                limit=limit,
+                max_chars_per_file=max_chars_per_file,
+            )
+            overlay_paths = {str(row.get("file_path") or "") for row in overlay}
+            return overlay + [
+                row for row in parent if str(row.get("file_path") or "") not in overlay_paths
+            ]
         pid = str(project_id)
         lowered = tuple(n.lower() for n in names)
         paths = [

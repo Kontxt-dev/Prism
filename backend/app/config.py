@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     zoekt_timeout_sec: int = 5
     zoekt_num_context_lines: int = 2
 
+    agent_ws_enabled: bool = True
+    agent_rpc_timeout_sec: float = 4.0
+
     # Retrieval hardening (Layers 1–5)
     retrieval_gen_limit: int = 320
     retrieval_dense_gen_limit: int = 120
@@ -106,30 +109,57 @@ class Settings(BaseSettings):
     retrieval_adaptive_rrf_high_idf: float = 3.0
     retrieval_adaptive_rrf_low_idf: float = 2.0
 
-    contextual_enrichment_enabled: bool = True
-    contextual_enrichment_model: str = "openai/gpt-4o-mini"
-    contextual_enrichment_max_file_chars: int = 8000
-    contextual_enrichment_batch_chunks: int = 12
-    contextual_enrichment_file_batch: int = 4
-    contextual_enrichment_parallel_files: int = 1
-    # When true, next enrichment scheduling resets chunk contexts and re-embeds.
-    force_contextual_reenrich: bool = False
     enrichment_legacy_sequential_enabled: bool = False
 
-    openrouter_api_key: str | None = None
-    openrouter_model: str = "meta-llama/llama-3.3-70b-instruct"
-    llm_api_base_url: str = "https://openrouter.ai/api/v1/chat/completions"
+    llm_service_account_file: str | None = None
+    llm_gcp_project: str | None = None
+    llm_gcp_location: str = "us-central1"
+    llm_model: str = "gemini-2.5-flash"
     llm_max_rpm: int = 60
     llm_max_concurrent: int = 6
     llm_retry_max: int = 3
     llm_timeout_sec: int = 90
     llm_summary_batch_size: int = 8
     # Tool rounds stay short; final answers use a larger budget.
-    llm_tool_max_tokens: int = 1024
+    llm_tool_max_tokens: int = 4096
     llm_answer_max_tokens: int = 8192
 
-    retrieval_openrouter_api_key: str | None = None
-    retrieval_openrouter_model: str | None = None
+    retrieval_llm_model: str | None = None
+
+    # -- Gemini token metering / costing -------------------------------
+    llm_usage_enabled: bool = True
+    llm_usage_flush_interval_sec: float = 2.0
+    llm_usage_flush_batch: int = 200
+    llm_usage_queue_max: int = 10_000
+    llm_usage_retention_days: int = 90
+    # JSON object of {model: {input, output, cached_input, ...}} in USD per 1M
+    # tokens. Overrides app.infrastructure.llm_pricing defaults at runtime.
+    llm_pricing_json: str | None = None
+    # Thought tokens bill at the output rate. -1 keeps Gemini's dynamic
+    # thinking (current behaviour); >= 0 caps the budget per call.
+    llm_answer_thinking_budget: int = -1
+    llm_tool_thinking_budget: int = 256
+
+    # First-party chat/enhance backend-first pack.
+    chat_prepack_enabled: bool = False
+    chat_auto_read_top_n: int = 6
+    chat_auto_read_max_chars: int = 48000
+    chat_scaffold_seam_reads: int = 3
+    chat_post_prepack_max_tool_rounds: int = 8
+
+    # Index-time enrichment LLM pool (isolated semaphore/RPM from chat).
+    # Enrichment writes one or two flat descriptive sentences per chunk/symbol
+    # with thinking disabled, so it runs on the cheapest text model rather than
+    # the chat model: Flash-Lite is 3x cheaper on input and 6.25x on output.
+    enrich_llm_model: str | None = "gemini-2.5-flash-lite"
+
+    enrich_llm_max_concurrent: int = 24
+    enrich_llm_max_rpm: int = 200
+    enrich_llm_rpm_wait_max_sec: float = 30.0
+    enrich_llm_429_backoff_base_sec: float = 2.0
+    enrich_llm_429_backoff_max_sec: float = 60.0
+    enrich_llm_429_max_retries: int = 6
+    enrich_llm_quota_cooldown_sec: int = 90
 
     # Indexing queue configuration
     structural_job_timeout_sec: int = 900
@@ -160,10 +190,23 @@ class Settings(BaseSettings):
     voyage_rerank_model: str = "rerank-2.5"
     voyage_rerank_timeout_sec: float = 6.0
 
+    # ── Connector / work-item embeddings (voyage-context-4) ─────
+    # Set connector_embed_model=voyage-context-4 to upgrade Jira/Notion/Linear
+    # and all future connectors (Sentry, Prometheus, etc.) to context-aware
+    # 1024-dim embeddings.  Falls back to Jina 768-dim when unset or when
+    # VOYAGE_API_KEY is absent.  Code embeddings (voyage-code-4) are unaffected.
+    connector_embed_model: str = "voyage-context-4"
+    connector_embed_dimension: int = 1024
+    # Chunking parameters forwarded to contextualized_embed() when
+    # enable_auto_chunking=False (we pre-chunk; Voyage adds context).
+    voyage_context_chunk_size: int = 512
+    voyage_context_chunk_overlap: int = 64
+
     github_client_id: str | None = None
     github_client_secret: str | None = None
     github_oauth_scopes: str = "repo read:user"
     github_clone_root: str = "/data/github-clones"
+    agent_mirror_root: str = "/data/agent-mirrors"
     github_webhook_secret: str | None = None
 
     jira_client_id: str | None = None

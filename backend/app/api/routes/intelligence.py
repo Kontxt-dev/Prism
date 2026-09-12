@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, WebSocket, WebSocketDisconnect, status
 
 from app.api.dependencies import enforce_auth_read_rate_limit, enforce_auth_write_rate_limit, get_current_user, get_db
 from app.core.enums import IndexStatus, ProjectSource
@@ -14,6 +14,7 @@ from app.api.intelligence_dependencies import (
 )
 from app.db.models.agent_device import AgentDevice
 from app.db.models.user import User
+from app.core.exceptions import NotFoundError
 from app.schemas.intelligence import (
     AgentClaimRequest,
     AgentDeviceDetailResponse,
@@ -25,6 +26,7 @@ from app.schemas.intelligence import (
     AgentPairRequest,
     IndexBatchRequest,
     IndexBatchResponse,
+    OverlayStatusResponse,
     PairingCodeResponse,
     ProjectCreateRequest,
     ProjectFromDeviceRequest,
@@ -119,6 +121,54 @@ async def get_project_status(
     )
 
 
+def _overlay_status_payload(overlay, overlay_project=None) -> OverlayStatusResponse:
+    return OverlayStatusResponse(
+        overlay_project_id=overlay.overlay_project_id,
+        parent_project_id=overlay.parent_project_id,
+        status=overlay.status or "idle",
+        ahead_count=int(overlay.ahead_count or 0),
+        last_synced_at=overlay.last_synced_at or getattr(overlay_project, "last_synced_at", None),
+        enrichment_total=overlay.enrichment_total
+        if overlay.enrichment_total is not None
+        else getattr(overlay_project, "enrichment_total", None),
+        enrichment_completed=overlay.enrichment_completed
+        if overlay.enrichment_completed is not None
+        else getattr(overlay_project, "enrichment_completed", None),
+        file_count=getattr(overlay_project, "file_count", None),
+        index_status=getattr(overlay_project, "index_status", None),
+    )
+
+
+@router.post(
+    "/projects/{project_id}/overlay",
+    response_model=OverlayStatusResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_project_overlay(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> OverlayStatusResponse:
+    overlay = await project_service.ensure_overlay(current_user.id, project_id)
+    overlay_project = await project_service._projects.get_by_id(overlay.overlay_project_id)
+    return _overlay_status_payload(overlay, overlay_project)
+
+
+@router.get("/projects/{project_id}/overlay/status", response_model=OverlayStatusResponse)
+async def get_project_overlay_status(
+    project_id: UUID,
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> OverlayStatusResponse:
+    overlay = await project_service.get_overlay(current_user.id, project_id)
+    if overlay is None:
+        return OverlayStatusResponse(status="none")
+    overlay_project = await project_service._projects.get_by_id(overlay.overlay_project_id)
+    return _overlay_status_payload(overlay, overlay_project)
+
+
 @router.post("/projects/from-device", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
 async def connect_project_from_device(
     body: ProjectFromDeviceRequest,
@@ -133,11 +183,12 @@ async def connect_project_from_device(
         device_id=device.id,
         name=body.name,
         host_root_path=body.host_root_path,
+        remote_url=body.remote_url,
     )
     await device_service.queue_index_command(
         device_id=device.id,
         project_id=project.id,
-        root_path=normalize_agent_host_path(project.host_root_path or project.root_path),
+        root_path=normalize_agent_host_path(body.host_root_path),
     )
     device.last_project_id = project.id
     return ProjectResponse.model_validate(project)
@@ -167,20 +218,6 @@ async def reindex_project(
         project_id,
         device_service=device_service,
         background_tasks=background_tasks,
-    )
-
-
-@router.post("/projects/{project_id}/reenrich-context", response_model=ProjectResponse)
-async def reenrich_project_context(
-    project_id: UUID,
-    force: bool = False,
-    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
-    current_user: User = Depends(get_current_user),
-    project_service: ProjectService = Depends(get_project_service),
-) -> ProjectResponse:
-    """Re-run chunk-context LLM enrichment + chunk re-embed without a full structural scan."""
-    return await project_service.reenrich_context_for_user(
-        current_user.id, project_id, force=force
     )
 
 
@@ -284,12 +321,74 @@ async def agent_heartbeat(
     command = await device_service.pop_pending_command(device.id)
     if command is None and linked is not None:
         project = await project_service.get_for_user(device.user_id, linked)
+        local_root = host_root
+        repo_name = (getattr(project, "github_repo_full_name", None) or "").lower()
+        if body.repos and repo_name:
+            for repo in body.repos:
+                remote = (repo.get("remote_url") or "").lower().replace(
+                    "git@github.com:", "https://github.com/"
+                )
+                if repo_name in remote and repo.get("path"):
+                    local_root = repo["path"]
+                    break
         command = {
             "action": "index",
             "project_id": str(linked),
-            "root_path": normalize_agent_host_path(project.host_root_path or project.root_path),
+            "root_path": normalize_agent_host_path(
+                local_root or project.host_root_path or project.root_path
+            ),
         }
     return AgentHeartbeatResponse(device_id=device.id, online=True, command=command)
+
+
+@agent_router.websocket("/ws")
+async def agent_ws(
+    websocket: WebSocket,
+    device_service: AgentDeviceService = Depends(get_agent_device_service),
+    session: AsyncSession = Depends(get_db),
+) -> None:
+    """Live RPC channel: backend asks a connected agent to read/list files now.
+
+    The agent never initiates a request here — it only ever sends replies to
+    requests the backend pushed, so the receive loop below just routes each
+    incoming message to the pending future waiting on its `id`.
+    """
+    from app.config import settings
+    from app.services.agent_connection_registry import get_agent_registry
+    from app.services.agent_rpc_client import AgentOfflineError
+
+    if not settings.agent_ws_enabled:
+        await websocket.close(code=4404)
+        return
+
+    auth_header = websocket.headers.get("authorization", "")
+    token = auth_header[7:] if auth_header.lower().startswith("bearer ") else ""
+    if not token:
+        await websocket.close(code=4401)
+        return
+    try:
+        device = await device_service.authenticate(token)
+        await session.commit()
+    except Exception:
+        await websocket.close(code=4401)
+        return
+
+    await websocket.accept()
+    registry = get_agent_registry()
+    conn = registry.register(device.id, websocket)
+    try:
+        while True:
+            message = await websocket.receive_json()
+            request_id = message.get("id")
+            if request_id:
+                conn.resolve(request_id, message)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        registry.unregister(device.id)
+        conn.fail_all(AgentOfflineError("Agent disconnected"))
 
 
 @agent_router.get("/projects/{project_id}/remote-hashes")
@@ -299,8 +398,7 @@ async def get_remote_hashes(
     agent_user: User = Depends(get_agent_user),
     project_service: ProjectService = Depends(get_project_service),
 ) -> dict[str, str]:
-    await project_service.get_for_user(agent_user.id, project_id)
-    return project_service.get_remote_hashes(project_id)
+    return await project_service.remote_hashes_for_agent(agent_user.id, project_id)
 
 
 @agent_router.post("/pair", response_model=AgentDeviceResponse, status_code=status.HTTP_201_CREATED)
@@ -326,17 +424,22 @@ async def ingest_index_batch(
     agent_user: User = Depends(get_agent_user),
     project_service: ProjectService = Depends(get_project_service),
 ) -> IndexBatchResponse:
+    target_project_id = await project_service.resolve_agent_index_project_id(
+        agent_user.id, body.project_id
+    )
     project = await project_service.mark_agent_batch_queued(
         user_id=agent_user.id,
-        project_id=body.project_id,
+        project_id=target_project_id,
         index_generation=body.index_generation,
         merkle_root=body.merkle_root,
     )
+    batch_payload = body.model_dump(mode="json")
+    batch_payload["project_id"] = str(target_project_id)
     if project.index_status != IndexStatus.CANCELLED.value:
         await enqueue_structural_batch(
             user_id=agent_user.id,
-            project_id=body.project_id,
-            batch=body.model_dump(mode="json"),
+            project_id=target_project_id,
+            batch=batch_payload,
         )
     device.last_project_id = project.id
     return IndexBatchResponse(
@@ -356,11 +459,16 @@ async def report_agent_index_failure(
     agent_user: User = Depends(get_agent_user),
     project_service: ProjectService = Depends(get_project_service),
 ) -> ProjectStatusResponse:
+    target_project_id = await project_service.resolve_agent_index_project_id(
+        agent_user.id, body.project_id
+    )
     project = await project_service.report_agent_index_failure(
         user_id=agent_user.id,
-        project_id=body.project_id,
+        project_id=target_project_id,
         error=body.error,
     )
+    if getattr(project, "is_overlay", False):
+        await project_service.mark_overlay_row_status(project.id, status="failed")
     device.last_project_id = project.id
     return ProjectStatusResponse(
         project_id=project.id,
@@ -388,7 +496,10 @@ async def complete_agent_index(
     agent_user: User = Depends(get_agent_user),
     project_service: ProjectService = Depends(get_project_service),
 ) -> ProjectStatusResponse:
-    project = await project_service.get_for_user(agent_user.id, body.project_id)
+    target_project_id = await project_service.resolve_agent_index_project_id(
+        agent_user.id, body.project_id
+    )
+    project = await project_service.get_for_user(agent_user.id, target_project_id)
     if body.merkle_root:
         project.merkle_root = body.merkle_root
         await project_service._projects.session.flush()
@@ -397,7 +508,9 @@ async def complete_agent_index(
         body.index_generation,
         batch_seq=body.batch_seq,
     )
-    project = await project_service.get_for_user(agent_user.id, body.project_id)
+    project = await project_service.get_for_user(agent_user.id, target_project_id)
+    if getattr(project, "is_overlay", False):
+        await project_service.mark_overlay_row_status(project.id, status="ready")
     device.last_project_id = project.id
     return ProjectStatusResponse(
         project_id=project.id,
@@ -429,7 +542,10 @@ async def resolve_symbol(
     query_service: QueryService = Depends(get_query_service),
 ) -> SymbolResponse:
     await project_service.get_for_user(current_user.id, project_id)
-    row = query_service.resolve_symbol(project_id, path, line)
+    overlay_id = await project_service.active_overlay_id(current_user.id, project_id)
+    row = query_service.resolve_symbol(
+        project_id, path, line, overlay_project_id=overlay_id
+    )
     if row is None:
         from app.core.exceptions import NotFoundError
 
@@ -458,7 +574,10 @@ async def get_symbol_context(
     query_service: QueryService = Depends(get_query_service),
 ) -> SymbolContextResponse:
     await project_service.get_for_user(current_user.id, project_id)
-    ctx = query_service.get_context(project_id, symbol_id, hops=hops)
+    overlay_id = await project_service.active_overlay_id(current_user.id, project_id)
+    ctx = query_service.get_context(
+        project_id, symbol_id, hops=hops, overlay_project_id=overlay_id
+    )
     symbol = ctx.get("symbol")
     return SymbolContextResponse(
         symbol=_to_symbol(symbol) if symbol else None,
@@ -536,7 +655,10 @@ async def search_symbols(
     query_service: QueryService = Depends(get_query_service),
 ) -> SearchResponse:
     await project_service.get_for_user(current_user.id, project_id)
-    hits = await query_service.search(project_id, q, limit=limit, mode=mode)
+    overlay_id = await project_service.active_overlay_id(current_user.id, project_id)
+    hits = await query_service.search(
+        project_id, q, limit=limit, mode=mode, overlay_project_id=overlay_id
+    )
     query_class = hits[0].get("query_class") if hits else None
     return SearchResponse(
         query=q,
@@ -559,7 +681,10 @@ async def get_context_pack(
     query_service: QueryService = Depends(get_query_service),
 ) -> dict:
     await project_service.get_for_user(current_user.id, project_id)
-    hits = await query_service.search(project_id, q, limit=limit, mode=mode)
+    overlay_id = await project_service.active_overlay_id(current_user.id, project_id)
+    hits = await query_service.search(
+        project_id, q, limit=limit, mode=mode, overlay_project_id=overlay_id
+    )
     return query_service.pack_context(project_id, q, hits, token_budget=token_budget)
 
 

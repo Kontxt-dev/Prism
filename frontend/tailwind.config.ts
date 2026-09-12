@@ -139,6 +139,8 @@ const config: Config = {
         "slide-up": "slide-up 0.45s cubic-bezier(0.16,1,0.3,1) forwards",
         "fade-in": "fade-in 0.35s ease forwards",
         "glow-pulse": "glow-pulse 2.4s ease-in-out infinite",
+        "text-shimmer": "text-shimmer 2.2s linear infinite",
+        indeterminate: "indeterminate 1.5s cubic-bezier(0.4,0,0.2,1) infinite",
       },
       keyframes: {
         shimmer: {
@@ -156,6 +158,15 @@ const config: Config = {
         "glow-pulse": {
           "0%, 100%": { opacity: "0.4" },
           "50%": { opacity: "0.75" },
+        },
+        "text-shimmer": {
+          "0%": { backgroundPosition: "200% 0" },
+          "100%": { backgroundPosition: "-200% 0" },
+        },
+        indeterminate: {
+          "0%": { transform: "translateX(-100%) scaleX(0.5)" },
+          "50%": { transform: "translateX(30%) scaleX(0.7)" },
+          "100%": { transform: "translateX(120%) scaleX(0.5)" },
         },
       },
       backdropBlur: {

@@ -1,28 +1,297 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
+import random
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
-import httpx
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from google.oauth2 import service_account
 
 from app.config import settings
-from app.core.logging import get_logger
+from app.core.logging import get_correlation_id, get_logger
+from app.infrastructure.llm_pricing import PRICING_VERSION, compute_cost_usd
+from app.observability import usage_context as uctx
+from app.observability.usage_recorder import record_usage
 
 logger = get_logger(__name__)
 
 _SUMMARY_MAX_WORDS = 25
 
 
-def _openrouter_headers(api_key: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
+def _generation_config(
+    max_tokens: int, temperature: float, response_format: dict[str, Any] | None
+) -> types.GenerateContentConfig:
+    config = types.GenerateContentConfig(
+        max_output_tokens=max_tokens,
+        temperature=temperature,
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+    )
+    if response_format:
+        kind = response_format.get("type")
+        if kind == "json_object":
+            config.response_mime_type = "application/json"
+        elif kind == "json_schema" and response_format.get("schema"):
+            config.response_mime_type = "application/json"
+            config.response_schema = response_format["schema"]
+    return config
+
+
+@dataclass(frozen=True)
+class LlmResult:
+    text: str
+    finish_reason: str | None = None
+    output_tokens: int = 0
+
+    @property
+    def truncated(self) -> bool:
+        return (self.finish_reason or "").lower() in {"length", "max_tokens"}
+
+
+_FINISH_REASON_MAP = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "OTHER": "stop",
+}
+
+
+def _map_finish_reason(reason: Any) -> str | None:
+    if not reason:
+        return None
+    name = reason.name if hasattr(reason, "name") else str(reason)
+    return _FINISH_REASON_MAP.get(name, name.lower())
+
+
+def _messages_to_contents(
+    messages: list[dict[str, Any]],
+) -> tuple[list[types.Content], str | None]:
+    contents: list[types.Content] = []
+    system_parts: list[str] = []
+    call_names: dict[str, str] = {}
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            text = m.get("content") or ""
+            if text:
+                system_parts.append(text)
+            continue
+        if role == "assistant":
+            tool_calls = m.get("tool_calls") or []
+            parts: list[types.Part] = []
+            text = m.get("content")
+            if text:
+                parts.append(types.Part(text=text))
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = fn.get("name") or ""
+                call_names[str(tc.get("id") or "")] = name
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                parts.append(types.Part(function_call=types.FunctionCall(name=name, args=args)))
+            if not parts:
+                parts = [types.Part(text="")]
+            contents.append(types.Content(role="model", parts=parts))
+            continue
+        if role == "tool":
+            name = call_names.get(str(m.get("tool_call_id") or ""), "")
+            content = m.get("content")
+            response_payload = (
+                content if isinstance(content, dict) else {"content": str(content or "")}
+            )
+            part = types.Part(
+                function_response=types.FunctionResponse(name=name, response=response_payload)
+            )
+            if contents and contents[-1].role == "function":
+                (contents[-1].parts or []).append(part)
+            else:
+                contents.append(types.Content(role="function", parts=[part]))
+            continue
+        contents.append(
+            types.Content(role="user", parts=[types.Part(text=m.get("content") or "")])
+        )
+    system_instruction = "\n\n".join(system_parts) if system_parts else None
+    return contents, system_instruction
+
+
+def _tools_to_genai(tools: list[dict[str, Any]]) -> list[types.Tool]:
+    declarations = []
+    for t in tools:
+        fn = t.get("function") or t
+        declarations.append(
+            types.FunctionDeclaration(
+                name=fn.get("name"),
+                description=fn.get("description") or "",
+                parameters_json_schema=fn.get("parameters")
+                or {"type": "object", "properties": {}},
+            )
+        )
+    return [types.Tool(function_declarations=declarations)]
+
+
+def _tool_choice_to_config(tool_choice: str | dict[str, Any]) -> types.ToolConfig:
+    if tool_choice == "none":
+        return types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="NONE"))
+    # "required"/"any": the model must call something, but picks which. Only the
+    # single-named form was reachable before, so a caller that knew the evidence
+    # was incomplete still had no way to insist the model go look.
+    if tool_choice in {"required", "any"}:
+        return types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="ANY"))
+    if isinstance(tool_choice, dict):
+        name = (tool_choice.get("function") or {}).get("name")
+        if name:
+            return types.ToolConfig(
+                function_calling_config=types.FunctionCallingConfig(
+                    mode="ANY", allowed_function_names=[name]
+                )
+            )
+    return types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="AUTO"))
+
+
+def _response_parts(
+    response: types.GenerateContentResponse,
+) -> tuple[str | None, str | None, list[types.Part], str | None]:
+    candidates = response.candidates or []
+    if not candidates:
+        return None, None, [], None
+    cand0 = candidates[0]
+    finish_reason = _map_finish_reason(cand0.finish_reason)
+    parts = (cand0.content.parts if cand0.content else None) or []
+    text_chunks: list[str] = []
+    thought_chunks: list[str] = []
+    for p in parts:
+        if not p.text:
+            continue
+        (thought_chunks if p.thought else text_chunks).append(p.text)
+    content = "".join(text_chunks) if text_chunks else None
+    thought = "".join(thought_chunks) if thought_chunks else None
+    return content, finish_reason, parts, thought
+
+
+def _modality_rows(details: Any) -> list[dict[str, Any]] | None:
+    """Flatten a ``*_tokens_details`` list into JSON-safe modality counts."""
+    if not details:
+        return None
+    rows: list[dict[str, Any]] = []
+    for entry in details:
+        modality = getattr(entry, "modality", None)
+        name = getattr(modality, "name", None) or (str(modality) if modality else "UNKNOWN")
+        rows.append({"modality": name, "tokens": int(getattr(entry, "token_count", 0) or 0)})
+    return rows or None
+
+
+def _usage_metrics(response: Any) -> dict[str, Any]:
+    """Pull every billable counter Vertex reports off a response.
+
+    ``promptTokenCount`` already contains the cached tokens, and
+    ``thoughtsTokenCount`` is billed at the output rate — both are handled in
+    :func:`app.infrastructure.llm_pricing.compute_cost_usd`, not here.
+    """
+    out: dict[str, Any] = {
+        "prompt_tokens": 0,
+        "cached_prompt_tokens": 0,
+        "output_tokens": 0,
+        "thoughts_tokens": 0,
+        "tool_prompt_tokens": 0,
+        "total_tokens": 0,
+        "traffic_type": None,
+        "modality_json": None,
+        "usage_source": "missing",
     }
+    usage = getattr(response, "usage_metadata", None)
+    if usage is None:
+        return out
+
+    def _count(name: str) -> int:
+        return int(getattr(usage, name, None) or 0)
+
+    out["prompt_tokens"] = _count("prompt_token_count")
+    out["cached_prompt_tokens"] = _count("cached_content_token_count")
+    out["output_tokens"] = _count("candidates_token_count")
+    out["thoughts_tokens"] = _count("thoughts_token_count")
+    out["tool_prompt_tokens"] = _count("tool_use_prompt_token_count")
+    out["total_tokens"] = _count("total_token_count") or (
+        out["prompt_tokens"] + out["output_tokens"] + out["thoughts_tokens"]
+    )
+    traffic = getattr(usage, "traffic_type", None)
+    if traffic is not None:
+        out["traffic_type"] = getattr(traffic, "name", None) or str(traffic)
+    modality = {
+        "prompt": _modality_rows(getattr(usage, "prompt_tokens_details", None)),
+        "candidates": _modality_rows(getattr(usage, "candidates_tokens_details", None)),
+        "cache": _modality_rows(getattr(usage, "cache_tokens_details", None)),
+        "tool_prompt": _modality_rows(getattr(usage, "tool_use_prompt_tokens_details", None)),
+    }
+    modality = {k: v for k, v in modality.items() if v}
+    out["modality_json"] = modality or None
+    out["usage_source"] = "reported"
+    return out
+
+
+def _thinking_config(budget: Any, *, include_thoughts: bool) -> types.ThinkingConfig | None:
+    """Explicit thinking config for the chat paths.
+
+    Gemini 2.5 bills thought tokens at the output rate, and the streaming and
+    tool-calling paths previously left thinking entirely at the provider
+    default. A budget of -1 keeps that dynamic behaviour; >= 0 caps it.
+    """
+    try:
+        value = int(budget)
+    except (TypeError, ValueError):
+        value = -1
+    if value < 0 and not include_thoughts:
+        return None
+    config = types.ThinkingConfig()
+    if include_thoughts:
+        config.include_thoughts = True
+    if value >= 0:
+        config.thinking_budget = value
+    return config
+
+
+def _error_code(exc: BaseException) -> str:
+    code = getattr(exc, "code", None)
+    if code is not None:
+        return str(code)[:64]
+    return type(exc).__name__[:64]
+
+
+@contextmanager
+def _default_operation(default: str) -> Iterator[None]:
+    """Label calls with ``default`` unless a caller already set an operation."""
+    ctx = uctx.current_usage_context()
+    if ctx is not None and ctx.operation and ctx.operation != uctx.OP_UNKNOWN:
+        yield
+        return
+    with uctx.usage_scope(operation=default):
+        yield
+
+
+def _labelled(operation: str):
+    """Tag every LLM call a coroutine makes, unless the caller set a label."""
+
+    def decorate(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, **kwargs: Any):
+            with _default_operation(operation):
+                return await fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorate
 
 
 @dataclass
@@ -115,20 +384,75 @@ def _parse_summary_payload(raw: str, expected_ids: set[str]) -> dict[str, str]:
     return parsed_out
 
 
+_client: genai.Client | None = None
+
+
+def _get_client() -> genai.Client | None:
+    global _client
+    if _client is not None:
+        return _client
+    key_file = (settings.llm_service_account_file or "").strip()
+    project = (settings.llm_gcp_project or "").strip()
+    if not key_file or not project:
+        return None
+    credentials = service_account.Credentials.from_service_account_file(
+        key_file, scopes=["https://www.googleapis.com/auth/cloud-platform"]
+    )
+    _client = genai.Client(
+        vertexai=True,
+        credentials=credentials,
+        project=project,
+        location=settings.llm_gcp_location,
+    )
+    return _client
+
+
+class LlmRateLimitError(Exception):
+    """Transient Vertex/client rate limit (429 or RPM bucket empty)."""
+
+
 class LlmQuotaExhaustedError(Exception):
-    """OpenRouter/provider quota exhausted (e.g. free-tier daily cap)."""
+    """LLM provider quota exhausted for this pool."""
 
 
 class LLMGateway:
-    def __init__(self) -> None:
+    def __init__(self, *, pool: str = "default") -> None:
+        self._pool = pool
         self._lock = asyncio.Lock()
-        self._semaphore = asyncio.Semaphore(settings.llm_max_concurrent)
-        self._rpm_tokens = float(settings.llm_max_rpm)
+        if pool == "enrich":
+            max_conc = int(
+                getattr(settings, "enrich_llm_max_concurrent", None)
+                or settings.llm_max_concurrent
+            )
+            max_rpm = int(
+                getattr(settings, "enrich_llm_max_rpm", None) or settings.llm_max_rpm
+            )
+            self._adaptive_rate_limit = True
+        else:
+            max_conc = settings.llm_max_concurrent
+            max_rpm = settings.llm_max_rpm
+            self._adaptive_rate_limit = False
+        self._semaphore = asyncio.Semaphore(max(1, max_conc))
+        self._rpm_tokens = float(max(1, max_rpm))
         self._state = LlmRateState(tokens=self._rpm_tokens, last_refill=time.monotonic())
         self._provider_quota_exhausted = False
+        self._quota_exhausted_at: float | None = None
 
     def provider_quota_exhausted(self) -> bool:
         return self._provider_quota_exhausted
+
+    def _maybe_clear_quota_cooldown(self) -> None:
+        if not self._provider_quota_exhausted or self._quota_exhausted_at is None:
+            return
+        cooldown = float(getattr(settings, "enrich_llm_quota_cooldown_sec", 90) or 90)
+        if time.monotonic() - self._quota_exhausted_at >= cooldown:
+            self._provider_quota_exhausted = False
+            self._quota_exhausted_at = None
+            logger.info("llm.quota_cooldown_cleared", pool=self._pool)
+
+    def _mark_quota_exhausted(self) -> None:
+        self._provider_quota_exhausted = True
+        self._quota_exhausted_at = time.monotonic()
 
     def _refill(self) -> None:
         now = time.monotonic()
@@ -145,98 +469,222 @@ class LLMGateway:
             self._state.tokens -= 1
             return True
 
-    def _primary_config(self) -> tuple[str | None, str | None]:
-        model = (settings.openrouter_model or "").strip() or None
-        api_key = (settings.openrouter_api_key or "").strip() or None
-        if model and api_key:
-            return model, api_key
-        return None, None
+    async def _acquire_with_wait(self) -> bool:
+        if not self._adaptive_rate_limit:
+            return await self._acquire()
+        deadline = time.monotonic() + float(
+            getattr(settings, "enrich_llm_rpm_wait_max_sec", 30.0) or 30.0
+        )
+        while time.monotonic() < deadline:
+            self._maybe_clear_quota_cooldown()
+            if await self._acquire():
+                return True
+            await asyncio.sleep(0.1 + random.random() * 0.4)
+        logger.warning("llm.rate_limited", pool=self._pool)
+        return False
+
+    def _primary_model(self) -> str | None:
+        return (settings.llm_model or "").strip() or None
+
+    def _enrich_model(self) -> str | None:
+        return (getattr(settings, "enrich_llm_model", None) or "").strip() or self._retrieval_model()
+
+    def _index_model(self) -> str | None:
+        """Model for index-time work (summaries).
+
+        Callers reach these through ``get_enrich_llm_gateway()``, so the enrich
+        model is the right answer; the default pool keeps the primary model for
+        any ad-hoc use.
+        """
+        return self._enrich_model() if self._pool == "enrich" else self._primary_model()
 
     def is_configured(self) -> bool:
-        model, api_key = self._primary_config()
-        return bool(model and api_key)
+        model = self._enrich_model() if self._pool == "enrich" else self._primary_model()
+        return bool(model and _get_client())
 
-    def _resolve_model(self) -> tuple[str | None, str | None]:
-        return self._primary_config()
+    def _retrieval_model(self) -> str | None:
+        return (settings.retrieval_llm_model or "").strip() or self._primary_model()
 
-    def _retrieval_config(self) -> tuple[str | None, str | None]:
-        model = (settings.retrieval_openrouter_model or "").strip() or None
-        api_key = (settings.retrieval_openrouter_api_key or "").strip() or None
-        if model and api_key:
-            return model, api_key
-        if model and not api_key:
-            _, primary_key = self._primary_config()
-            if primary_key:
-                return model, primary_key
-        return self._resolve_model()
+    def _record_usage(
+        self,
+        *,
+        model: str,
+        call_kind: str,
+        attempt: int,
+        started: float,
+        response: Any = None,
+        status: str = "ok",
+        error: BaseException | None = None,
+        ttft_ms: int | None = None,
+        finish_reason: str | None = None,
+        operation: str | None = None,
+    ) -> None:
+        """Emit one usage row. Best-effort: metering never breaks a call."""
+        try:
+            metrics = _usage_metrics(response)
+            ctx = uctx.current_usage_context() or uctx.UsageContext()
+            served_model = getattr(response, "model_version", None) or model
+            cost = compute_cost_usd(
+                model=served_model,
+                prompt_tokens=metrics["prompt_tokens"],
+                cached_prompt_tokens=metrics["cached_prompt_tokens"],
+                output_tokens=metrics["output_tokens"],
+                thoughts_tokens=metrics["thoughts_tokens"],
+                tool_prompt_tokens=metrics["tool_prompt_tokens"],
+                traffic_type=metrics["traffic_type"],
+            )
+            event: dict[str, Any] = {
+                **ctx.as_labels(),
+                **metrics,
+                "pool": self._pool,
+                "provider": "vertex",
+                "model": model,
+                "model_version": getattr(response, "model_version", None),
+                "call_kind": call_kind,
+                "attempt": attempt,
+                "status": status,
+                "finish_reason": finish_reason,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "ttft_ms": ttft_ms,
+                "cost_usd": cost,
+                "pricing_version": PRICING_VERSION if cost is not None else None,
+                "vendor_response_id": getattr(response, "response_id", None),
+                "created_at": datetime.now(UTC),
+            }
+            if operation:
+                event["operation"] = operation
+            if event.get("correlation_id") is None:
+                event["correlation_id"] = get_correlation_id()
+            if error is not None:
+                event["error_code"] = _error_code(error)
+                event["error_message"] = str(error)[:2000]
+            record_usage(event)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("llm.usage.record_failed", error=str(exc))
 
     async def _call_llm(
         self,
         *,
         model: str,
-        api_key: str,
         prompt: str,
         max_tokens: int = 120,
         response_format: dict[str, Any] | None = None,
-    ) -> str | None:
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "temperature": 0.1,
-        }
-        if response_format is not None:
-            payload["response_format"] = response_format
-
-        try:
-            async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
-                resp = await client.post(
-                    settings.llm_api_base_url, headers=_openrouter_headers(api_key), json=payload
-                )
-        except Exception as exc:
-            logger.warning("llm.request_failed", model=model, error=str(exc))
+        attempt: int = 0,
+    ) -> LlmResult | None:
+        client = _get_client()
+        if client is None:
             return None
-
-        if resp.status_code >= 400:
-            error_text = resp.text
-            logger.warning(
-                "llm.request_failed", model=model, status=resp.status_code, error=error_text[:500]
+        config = _generation_config(max_tokens, 0.1, response_format)
+        started = time.perf_counter()
+        try:
+            response = await client.aio.models.generate_content(
+                model=model, contents=prompt, config=config
             )
-            if resp.status_code == 429 or "rate limit" in error_text.lower():
-                self._provider_quota_exhausted = True
+        except genai_errors.APIError as exc:
+            message = str(exc)
+            status = getattr(exc, "code", None)
+            logger.warning(
+                "llm.request_failed",
+                model=model,
+                status=status,
+                error=message[:500],
+            )
+            lowered = message.lower()
+            rate_limited = (
+                status == 429 or "quota" in lowered or "resource_exhausted" in lowered
+            )
+            self._record_usage(
+                model=model,
+                call_kind="generate",
+                attempt=attempt,
+                started=started,
+                status="rate_limited" if rate_limited else "error",
+                error=exc,
+            )
+            if rate_limited:
+                if self._adaptive_rate_limit:
+                    raise LlmRateLimitError(message[:300])
+                self._mark_quota_exhausted()
                 logger.error(
                     "llm.provider_quota_exhausted",
                     model=model,
-                    hint="OpenRouter quota hit; summaries will be skipped until reset or credits added",
+                    hint="LLM provider quota hit; summaries will be skipped until reset or credits added",
                 )
-                raise LlmQuotaExhaustedError(error_text[:300])
-            # Retry without response_format if the provider rejects it.
-            if response_format is not None and "response_format" in error_text.lower():
+                raise LlmQuotaExhaustedError(message[:300])
+            # Retry without JSON-mode if the provider rejects responseMimeType.
+            # That is a second billable call, so it records under its own attempt.
+            if response_format is not None and "responsemimetype" in lowered:
                 return await self._call_llm(
                     model=model,
-                    api_key=api_key,
                     prompt=prompt,
                     max_tokens=max_tokens,
                     response_format=None,
+                    attempt=attempt + 1,
                 )
             return None
+        except Exception as exc:
+            logger.warning("llm.request_failed", model=model, error=str(exc))
+            self._record_usage(
+                model=model,
+                call_kind="generate",
+                attempt=attempt,
+                started=started,
+                status="error",
+                error=exc,
+            )
+            return None
 
-        data = resp.json()
-        content = data["choices"][0]["message"]["content"]
-        return content.strip() if content else None
+        content, finish_reason, _parts, _thought = _response_parts(response)
+        self._record_usage(
+            model=model,
+            call_kind="generate",
+            attempt=attempt,
+            started=started,
+            response=response,
+            finish_reason=finish_reason,
+        )
+        usage = response.usage_metadata
+        output_tokens = int((usage.candidates_token_count if usage else 0) or 0)
+        return LlmResult(
+            text=(content or "").strip(),
+            finish_reason=finish_reason,
+            output_tokens=output_tokens,
+        )
 
     async def _complete_with_retry(
         self,
         *,
         model: str,
-        api_key: str,
         prompt: str,
         max_tokens: int = 120,
         response_format: dict[str, Any] | None = None,
     ) -> str | None:
+        result = await self._complete_detailed(
+            model=model,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        )
+        return result.text if result and result.text else None
+
+    async def _complete_detailed(
+        self,
+        *,
+        model: str,
+        prompt: str,
+        max_tokens: int = 120,
+        response_format: dict[str, Any] | None = None,
+    ) -> LlmResult | None:
         async with self._semaphore:
+            if self._adaptive_rate_limit:
+                return await self._complete_detailed_adaptive(
+                    model=model,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                )
             if not await self._acquire():
-                logger.warning("llm.rate_limited", model=model)
+                logger.warning("llm.rate_limited", model=model, pool=self._pool)
                 return None
             for attempt in range(settings.llm_retry_max):
                 if self._provider_quota_exhausted:
@@ -244,14 +692,14 @@ class LLMGateway:
                 try:
                     result = await self._call_llm(
                         model=model,
-                        api_key=api_key,
                         prompt=prompt,
                         max_tokens=max_tokens,
                         response_format=response_format,
+                        attempt=attempt,
                     )
                 except LlmQuotaExhaustedError:
                     return None
-                if result is not None:
+                if result is not None and (result.text or result.truncated):
                     return result
                 if self._provider_quota_exhausted:
                     return None
@@ -259,6 +707,57 @@ class LLMGateway:
                     await asyncio.sleep(1.5 * (attempt + 1))
         return None
 
+    async def _complete_detailed_adaptive(
+        self,
+        *,
+        model: str,
+        prompt: str,
+        max_tokens: int = 120,
+        response_format: dict[str, Any] | None = None,
+    ) -> LlmResult | None:
+        if not await self._acquire_with_wait():
+            return None
+        max_retries = max(1, int(getattr(settings, "enrich_llm_429_max_retries", 6) or 6))
+        base = float(getattr(settings, "enrich_llm_429_backoff_base_sec", 2.0) or 2.0)
+        cap = float(getattr(settings, "enrich_llm_429_backoff_max_sec", 60.0) or 60.0)
+        for attempt in range(max_retries):
+            self._maybe_clear_quota_cooldown()
+            if self._provider_quota_exhausted:
+                delay = min(cap, base * (2**attempt)) * (0.8 + random.random() * 0.4)
+                await asyncio.sleep(delay)
+                self._maybe_clear_quota_cooldown()
+                if self._provider_quota_exhausted:
+                    continue
+            try:
+                result = await self._call_llm(
+                    model=model,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                    attempt=attempt,
+                )
+            except LlmRateLimitError:
+                delay = min(cap, base * (2**attempt)) * (0.8 + random.random() * 0.4)
+                logger.info(
+                    "llm.rate_limit_backoff",
+                    pool=self._pool,
+                    attempt=attempt + 1,
+                    delay_sec=round(delay, 2),
+                )
+                await asyncio.sleep(delay)
+                continue
+            except LlmQuotaExhaustedError:
+                self._mark_quota_exhausted()
+                delay = min(cap, base * (2**attempt)) * (0.8 + random.random() * 0.4)
+                await asyncio.sleep(delay)
+                continue
+            if result is not None and (result.text or result.truncated):
+                return result
+            if attempt + 1 < max_retries:
+                await asyncio.sleep(1.5 * (attempt + 1))
+        return None
+
+    @_labelled(uctx.OP_ENRICH_SYMBOL_SUMMARY)
     async def summarize_symbol(
         self,
         *,
@@ -266,8 +765,8 @@ class LLMGateway:
         signature: str,
         docstring: str | None,
     ) -> str | None:
-        model, api_key = self._resolve_model()
-        if not model or not api_key:
+        model = self._index_model()
+        if not model or not _get_client():
             return None
 
         prompt = (
@@ -278,11 +777,10 @@ class LLMGateway:
             f"Docstring: {docstring or 'none'}"
         )
 
-        raw = await self._complete_with_retry(model=model, api_key=api_key, prompt=prompt)
+        raw = await self._complete_with_retry(model=model, prompt=prompt)
         return _clip_summary(raw) if raw else None
 
     def _batch_max_tokens(self, item_count: int) -> int:
-        # ~80 completion tokens per summary keeps free-tier models from truncating.
         return min(4096, max(256, 80 * max(1, item_count)))
 
     def _batch_prompt(
@@ -312,14 +810,15 @@ class LLMGateway:
         prompt += "\n" + "\n\n".join(lines)
         return prompt
 
+    @_labelled(uctx.OP_ENRICH_SYMBOL_SUMMARY)
     async def summarize_symbols_batch(
         self,
         items: list[dict[str, str]],
     ) -> dict[str, str]:
         if not items:
             return {}
-        model, api_key = self._resolve_model()
-        if not model or not api_key:
+        model = self._index_model()
+        if not model or not _get_client():
             return {}
 
         expected_ids = {str(item["symbol_id"]) for item in items}
@@ -330,7 +829,6 @@ class LLMGateway:
         prompt = self._batch_prompt(items)
         raw = await self._complete_with_retry(
             model=model,
-            api_key=api_key,
             prompt=prompt,
             max_tokens=max_tokens,
             response_format=response_format,
@@ -354,7 +852,6 @@ class LLMGateway:
             )
             repaired_raw = await self._complete_with_retry(
                 model=model,
-                api_key=api_key,
                 prompt=repair_prompt,
                 max_tokens=self._batch_max_tokens(len(repair_items)),
                 response_format=response_format,
@@ -377,18 +874,18 @@ class LLMGateway:
         max_tokens: int = 120,
         response_format: dict[str, Any] | None = None,
     ) -> str | None:
-        model, api_key = self._retrieval_config()
-        if not model or not api_key:
+        model = self._retrieval_model()
+        if not model or not _get_client():
             return None
 
         return await self._complete_with_retry(
             model=model,
-            api_key=api_key,
             prompt=prompt,
             max_tokens=max_tokens,
             response_format=response_format,
         )
 
+    @_labelled(uctx.OP_RETRIEVAL_OBLIGATIONS)
     async def plan_obligations(self, query: str) -> list[dict[str, Any]]:
         """Decompose a code question into 2–4 generic retrieval obligations.
 
@@ -397,9 +894,8 @@ class LLMGateway:
         q = (query or "").strip()
         if not q:
             return []
-        # Decomposition must use the retrieval model slot (gpt-4o-mini), not primary chat.
-        model, api_key = self._retrieval_config()
-        if not model or not api_key:
+        model = self._retrieval_model()
+        if not model or not _get_client():
             return []
         prompt = (
             "Break this software codebase question into 2-4 independent searchable "
@@ -454,72 +950,6 @@ class LLMGateway:
                 out.append(row)
         return out
 
-    def _contextual_enrichment_config(self) -> tuple[str | None, str | None]:
-        model = (getattr(settings, "contextual_enrichment_model", None) or "").strip() or None
-        api_key = (settings.openrouter_api_key or "").strip() or None
-        if model and api_key:
-            return model, api_key
-        return self._retrieval_config()
-
-    async def generate_chunk_contexts_batch(
-        self,
-        *,
-        file_path: str,
-        file_content: str,
-        chunks: list[dict[str, Any]],
-    ) -> dict[str, str]:
-        """Return chunk_id -> short retrieval context (one LLM call per batch)."""
-        if not chunks:
-            return {}
-        model, api_key = self._contextual_enrichment_config()
-        if not model or not api_key:
-            return {}
-
-        max_file_chars = int(
-            getattr(settings, "contextual_enrichment_max_file_chars", 8000) or 8000
-        )
-        lines = []
-        for idx, chunk in enumerate(chunks, start=1):
-            lines.append(
-                f'{idx}. chunk_id={chunk.get("chunk_id")} lines={chunk.get("start_line")}-'
-                f'{chunk.get("end_line")}\n```\n{(chunk.get("text") or "")[:1200]}\n```'
-            )
-        prompt = (
-            "For each code chunk below, write 1-2 sentences explaining what the chunk "
-            "does in the context of the whole file. Focus on behavior, callers/callees, "
-            "and pipeline role. Do not invent APIs not visible in the file.\n"
-            "Return ONLY JSON:\n"
-            '{"contexts":[{"chunk_id":"<id>","context":"<text>"}]}\n'
-            f"File: {file_path}\n\n"
-            f"File excerpt:\n{file_content[:max_file_chars]}\n\n"
-            "Chunks:\n" + "\n\n".join(lines)
-        )
-        raw = await self._complete_with_retry(
-            model=model,
-            api_key=api_key,
-            prompt=prompt,
-            max_tokens=min(4096, 120 * max(1, len(chunks))),
-            response_format={"type": "json_object"},
-        )
-        if not raw:
-            return {}
-        try:
-            data = json.loads(_strip_json_fence(raw))
-        except json.JSONDecodeError:
-            return {}
-        rows = data.get("contexts") if isinstance(data, dict) else None
-        if not isinstance(rows, list):
-            return {}
-        out: dict[str, str] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            cid = str(row.get("chunk_id") or "").strip()
-            ctx = str(row.get("context") or "").strip()
-            if cid and ctx:
-                out[cid] = ctx[:400]
-        return out
-
     async def stream_chat(
         self,
         messages: list[dict[str, str]],
@@ -527,16 +957,23 @@ class LLMGateway:
         max_tokens: int | None = None,
         temperature: float = 0.2,
         meta: dict[str, Any] | None = None,
-    ) -> AsyncIterator[str]:
+        emit_reasoning: bool = False,
+    ) -> AsyncIterator[str | dict[str, str]]:
         """Yield text deltas for a multi-turn chat completion.
 
         Reuses the same rate-limit gate as one-shot completions so chat
         streaming can't bypass the existing RPM/concurrency budget.
 
-        When ``meta`` is provided it is filled with ``finish_reason`` and ``chars``.
+        When ``meta`` is provided it is filled with ``finish_reason``, ``chars``,
+        and ``reasoning`` (the concatenated thought-summary text, if any).
+
+        When ``emit_reasoning`` is True, Gemini's thought summaries are requested
+        and each yielded item becomes ``{"type": "text"|"reasoning", "delta": str}``
+        instead of a bare string — existing callers must not pass this.
         """
-        model, api_key = self._resolve_model()
-        if not model or not api_key:
+        model = self._primary_model()
+        client = _get_client()
+        if not model or client is None:
             if meta is not None:
                 meta["finish_reason"] = None
                 meta["chars"] = 0
@@ -550,59 +987,68 @@ class LLMGateway:
                 logger.warning("llm.rate_limited", model=model)
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
-            payload: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "stream": True,
-            }
+            contents, system_instruction = _messages_to_contents(messages)
+            config = types.GenerateContentConfig(
+                max_output_tokens=max_tokens,
+                temperature=temperature,
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            )
+            thinking = _thinking_config(
+                getattr(settings, "llm_answer_thinking_budget", -1),
+                include_thoughts=emit_reasoning,
+            )
+            if thinking is not None:
+                config.thinking_config = thinking
+            if system_instruction:
+                config.system_instruction = system_instruction
+
+            operation = uctx.resolve_operation(uctx.OP_CHAT_ANSWER)
             yielded_any = False
             finish_reason: str | None = None
             chars = 0
+            reasoning_parts: list[str] = []
             for attempt in range(settings.llm_retry_max):
+                started = time.perf_counter()
+                ttft_ms: int | None = None
+                # Vertex reports cumulative usage on each chunk; the last
+                # non-null one carries the totals for the whole stream.
+                last_usage_chunk: Any = None
                 try:
-                    async with (
-                        httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client,
-                        client.stream(
-                            "POST",
-                            settings.llm_api_base_url,
-                            headers=_openrouter_headers(api_key),
-                            json=payload,
-                        ) as response,
-                    ):
-                        if response.status_code >= 400:
-                            body = await response.aread()
-                            raise RuntimeError(
-                                f"OpenRouter error {response.status_code}: "
-                                f"{body.decode(errors='replace')[:500]}"
-                            )
-                        async for line in response.aiter_lines():
-                            if not line or not line.startswith("data:"):
-                                continue
-                            data_str = line[len("data:") :].strip()
-                            if data_str == "[DONE]":
-                                break
-                            try:
-                                chunk = json.loads(data_str)
-                            except json.JSONDecodeError:
-                                continue
-                            choices = chunk.get("choices") or []
-                            if not choices:
-                                continue
-                            choice0 = choices[0] or {}
-                            fr = choice0.get("finish_reason")
-                            if fr:
-                                finish_reason = str(fr)
-                            delta = (choice0.get("delta") or {}).get("content")
-                            if delta:
-                                yielded_any = True
-                                chars += len(delta)
-                                yield delta
+                    stream = await client.aio.models.generate_content_stream(
+                        model=model, contents=contents, config=config
+                    )
+                    async for chunk in stream:
+                        if getattr(chunk, "usage_metadata", None) is not None:
+                            last_usage_chunk = chunk
+                        delta, fr, _parts, thought = _response_parts(chunk)
+                        if fr:
+                            finish_reason = fr
+                        if thought:
+                            reasoning_parts.append(thought)
+                            if emit_reasoning:
+                                yield {"type": "reasoning", "delta": thought}
                                 await asyncio.sleep(0)
+                        if delta:
+                            if not yielded_any:
+                                ttft_ms = int((time.perf_counter() - started) * 1000)
+                            yielded_any = True
+                            chars += len(delta)
+                            yield {"type": "text", "delta": delta} if emit_reasoning else delta
+                            await asyncio.sleep(0)
+                    self._record_usage(
+                        model=model,
+                        call_kind="stream",
+                        attempt=attempt,
+                        started=started,
+                        response=last_usage_chunk,
+                        finish_reason=finish_reason,
+                        ttft_ms=ttft_ms,
+                        operation=operation,
+                    )
                     if meta is not None:
                         meta["finish_reason"] = finish_reason
                         meta["chars"] = chars
+                        meta["reasoning"] = "".join(reasoning_parts)
                     logger.info(
                         "llm.stream_done",
                         model=model,
@@ -610,12 +1056,24 @@ class LLMGateway:
                         chars=chars,
                     )
                     return
-                except (httpx.HTTPError, OSError) as exc:
+                except genai_errors.APIError as exc:
                     logger.warning(
                         "llm.stream_failed", model=model, error=str(exc), attempt=attempt + 1
                     )
-                    # A connection can fail before the stream starts (e.g. DNS) or
-                    # partway through — only retry the former, since re-issuing the
+                    self._record_usage(
+                        model=model,
+                        call_kind="stream",
+                        attempt=attempt,
+                        started=started,
+                        response=last_usage_chunk,
+                        status="error",
+                        error=exc,
+                        finish_reason=finish_reason,
+                        ttft_ms=ttft_ms,
+                        operation=operation,
+                    )
+                    # A connection can fail before the stream starts or partway
+                    # through — only retry the former, since re-issuing the
                     # request after content was already yielded would duplicate it.
                     if yielded_any or attempt + 1 >= settings.llm_retry_max:
                         if meta is not None:
@@ -625,6 +1083,18 @@ class LLMGateway:
                     await asyncio.sleep(1.5 * (attempt + 1))
                 except Exception as exc:
                     logger.warning("llm.stream_failed", model=model, error=str(exc))
+                    self._record_usage(
+                        model=model,
+                        call_kind="stream",
+                        attempt=attempt,
+                        started=started,
+                        response=last_usage_chunk,
+                        status="error",
+                        error=exc,
+                        finish_reason=finish_reason,
+                        ttft_ms=ttft_ms,
+                        operation=operation,
+                    )
                     if meta is not None:
                         meta["finish_reason"] = finish_reason or "error"
                         meta["chars"] = chars
@@ -638,15 +1108,19 @@ class LLMGateway:
         max_tokens: int | None = None,
         temperature: float = 0.2,
         tool_choice: str = "auto",
+        include_reasoning: bool = False,
     ) -> dict[str, Any] | None:
         """One non-streaming turn with tool-calling enabled.
 
-        Returns {"content", "tool_calls", "finish_reason"} so the caller can
-        decide whether the model wants to invoke a tool before committing to a
-        (streamed) final answer.
+        Returns {"content", "tool_calls", "finish_reason", "reasoning"} so the
+        caller can decide whether the model wants to invoke a tool before
+        committing to a (streamed) final answer. ``reasoning`` is Gemini's
+        thought-summary text for this turn (only populated when
+        ``include_reasoning`` is True), or None.
         """
-        model, api_key = self._resolve_model()
-        if not model or not api_key:
+        model = self._primary_model()
+        client = _get_client()
+        if not model or client is None:
             return None
 
         if max_tokens is None:
@@ -657,46 +1131,74 @@ class LLMGateway:
                 logger.warning("llm.rate_limited", model=model)
                 raise RuntimeError("Rate limited — too many requests to the LLM right now.")
 
-            payload: dict[str, Any] = {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "tools": tools,
-                "tool_choice": tool_choice,
-            }
-            resp = None
+            contents, system_instruction = _messages_to_contents(messages)
+            config = types.GenerateContentConfig(
+                max_output_tokens=max_tokens,
+                temperature=temperature,
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                tools=_tools_to_genai(tools),
+                tool_config=_tool_choice_to_config(tool_choice),
+            )
+            thinking = _thinking_config(
+                getattr(settings, "llm_tool_thinking_budget", -1),
+                include_thoughts=include_reasoning,
+            )
+            if thinking is not None:
+                config.thinking_config = thinking
+            if system_instruction:
+                config.system_instruction = system_instruction
+
+            operation = uctx.resolve_operation(uctx.OP_CHAT_TOOL_LOOP)
+            response = None
+            started = time.perf_counter()
+            attempt = 0
             for attempt in range(settings.llm_retry_max):
+                started = time.perf_counter()
                 try:
-                    async with httpx.AsyncClient(timeout=settings.llm_timeout_sec) as client:
-                        resp = await client.post(
-                            settings.llm_api_base_url,
-                            headers=_openrouter_headers(api_key),
-                            json=payload,
-                        )
+                    response = await client.aio.models.generate_content(
+                        model=model, contents=contents, config=config
+                    )
                     break
-                except (httpx.HTTPError, OSError) as exc:
+                except genai_errors.APIError as exc:
                     logger.warning(
                         "llm.request_failed", model=model, error=str(exc), attempt=attempt + 1
+                    )
+                    self._record_usage(
+                        model=model,
+                        call_kind="tools",
+                        attempt=attempt,
+                        started=started,
+                        status="error",
+                        error=exc,
+                        operation=operation,
                     )
                     if attempt + 1 >= settings.llm_retry_max:
                         raise
                     await asyncio.sleep(1.5 * (attempt + 1))
-            if resp.status_code >= 400:
-                raise RuntimeError(f"OpenRouter error {resp.status_code}: {resp.text[:500]}")
+            assert response is not None
 
-            choice0 = (resp.json().get("choices") or [{}])[0] or {}
-            message = choice0.get("message") or {}
-            finish_reason = choice0.get("finish_reason")
-            content = message.get("content")
-            calls = [
-                {
-                    "id": tc["id"],
-                    "name": tc["function"]["name"],
-                    "arguments": tc["function"]["arguments"],
-                }
-                for tc in (message.get("tool_calls") or [])
-            ]
+            content, finish_reason, parts, thought = _response_parts(response)
+            self._record_usage(
+                model=model,
+                call_kind="tools",
+                attempt=attempt,
+                started=started,
+                response=response,
+                finish_reason=finish_reason,
+                operation=operation,
+            )
+            calls = []
+            for i, p in enumerate(parts):
+                fc = p.function_call
+                if not fc:
+                    continue
+                calls.append(
+                    {
+                        "id": f"call_{i}_{fc.name or ''}",
+                        "name": fc.name,
+                        "arguments": json.dumps(fc.args or {}),
+                    }
+                )
             logger.info(
                 "llm.chat_tools_done",
                 model=model,
@@ -708,8 +1210,10 @@ class LLMGateway:
                 "content": content,
                 "tool_calls": calls,
                 "finish_reason": finish_reason,
+                "reasoning": thought,
             }
 
+    @_labelled(uctx.OP_RETRIEVAL_RERANK)
     async def listwise_rerank(
         self,
         query: str,
@@ -773,6 +1277,7 @@ class LLMGateway:
         out = [str(x) for x in ordered if str(x) in valid]
         return out
 
+    @_labelled(uctx.OP_RETRIEVAL_ANSWERABILITY)
     async def judge_answerability(
         self,
         query: str,
@@ -861,11 +1366,21 @@ class LLMGateway:
         except Exception as exc:
             logger.warning("llm.answerability_timeout", error=str(exc))
             return _answerability_timeout_fallback(
-                heuristic, evidence, pack=pack, empty=empty, reason="llm_timeout_heuristic_fallback"
+                heuristic,
+                evidence,
+                pack=pack,
+                empty=empty,
+                reason="llm_timeout_heuristic_fallback",
+                query=query,
             )
         if not raw:
             return _answerability_timeout_fallback(
-                heuristic, evidence, pack=pack, empty=empty, reason="llm_empty_heuristic_fallback"
+                heuristic,
+                evidence,
+                pack=pack,
+                empty=empty,
+                reason="llm_empty_heuristic_fallback",
+                query=query,
             )
         try:
             data = json.loads(_strip_json_fence(raw))
@@ -940,17 +1455,14 @@ def _answerability_timeout_fallback(
     pack: dict[str, Any] | None,
     empty: dict[str, Any],
     reason: str,
+    query: str = "",
 ) -> dict[str, Any]:
-    """On judge timeout/empty: soft-degrade to answerable when evidence is strong."""
+    """On judge timeout/empty: keep heuristic unless distinctive tokens are grounded."""
+    from app.intelligence.subject_grounding import subject_grounded
+
     base = dict(heuristic) if heuristic is not None else dict(empty)
     base["source"] = "heuristic_fallback"
-    coverage_ratio = _pack_coverage_ratio(pack)
-    strong = len(evidence) >= 8 and (
-        bool(base.get("answerable"))
-        or _evidence_has_impl_def(evidence)
-        or (coverage_ratio is not None and coverage_ratio >= 0.7)
-    )
-    if strong:
+    if subject_grounded(query, list(evidence or [])):
         base["answerable"] = True
         base["reason"] = "judge_timeout_degraded"
         base["followup_searches"] = []
@@ -960,10 +1472,18 @@ def _answerability_timeout_fallback(
 
 
 _gateway: LLMGateway | None = None
+_enrich_gateway: LLMGateway | None = None
 
 
 def get_llm_gateway() -> LLMGateway:
     global _gateway
     if _gateway is None:
-        _gateway = LLMGateway()
+        _gateway = LLMGateway(pool="default")
     return _gateway
+
+
+def get_enrich_llm_gateway() -> LLMGateway:
+    global _enrich_gateway
+    if _enrich_gateway is None:
+        _enrich_gateway = LLMGateway(pool="enrich")
+    return _enrich_gateway

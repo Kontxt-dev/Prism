@@ -20,6 +20,7 @@ class ProjectFromDeviceRequest(BaseModel):
     device_id: UUID
     name: str = Field(..., min_length=1, max_length=255)
     host_root_path: str = Field(..., min_length=1, max_length=4096)
+    remote_url: str | None = Field(default=None, max_length=4096)
 
 
 class ProjectResponse(BaseModel):
@@ -394,3 +395,15 @@ class RepoMapResponse(BaseModel):
     files: list[RepoMapFile] = Field(default_factory=list)
     symbols: list[RepoMapSymbol] = Field(default_factory=list)
     seed_count: int = 0
+
+
+class OverlayStatusResponse(BaseModel):
+    overlay_project_id: UUID | None = None
+    parent_project_id: UUID | None = None
+    status: str
+    ahead_count: int = 0
+    last_synced_at: datetime | None = None
+    enrichment_total: int | None = None
+    enrichment_completed: int | None = None
+    file_count: int | None = None
+    index_status: str | None = None

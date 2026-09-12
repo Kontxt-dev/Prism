@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_user, get_db
 from app.context.assembler import ContextAssembler
+from app.core.access import load_project_for_user
 from app.db.models.user import User
 from app.evaluation.runner import EvalRunner
 from app.evaluation.schemas import EvalQuery, EvalReport
@@ -30,6 +32,14 @@ async def run_evaluation(
     session: AsyncSession = Depends(get_db),
 ) -> EvalReport:
     """Run evaluation harness on a set of queries."""
+    seen: set[UUID] = set()
+    for query in queries:
+        pid = UUID(str(query.project_id))
+        if pid in seen:
+            continue
+        seen.add(pid)
+        await load_project_for_user(session, current_user.id, pid)
+
     query_service = QueryService(get_intelligence_repository())
     assembler = ContextAssembler(
         query_service=query_service,

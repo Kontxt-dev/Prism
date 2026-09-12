@@ -84,6 +84,7 @@ class JiraLiveSnapshotService:
                 limit=12,
                 include_memory=False,
                 include_work=False,
+                db_session=self._session,
             )
             code_targets = [self._to_code_target(s) for s in assembled.symbols]
             overall_confidence = assembled.confidence

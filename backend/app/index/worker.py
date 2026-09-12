@@ -9,7 +9,6 @@ from app.config import settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_db, init_db
 from app.index.enrichment_queue import (
-    ENRICH_CHUNK_CONTEXT_QUEUE,
     ENRICH_CHUNK_QUEUE,
     ENRICH_GRAPH_QUEUE,
     ENRICH_QUEUE,
@@ -20,42 +19,37 @@ from app.index.enrichment_queue import (
 from app.infrastructure.qdrant_client import close_vector_store, init_vector_store
 from app.infrastructure.redis_client import close_redis, init_redis
 from app.intelligence.dependencies import init_intelligence_store
+from app.observability.usage_recorder import start_usage_recorder, stop_usage_recorder
 
 logger = get_logger(__name__)
+
+
+def _tail_queue_groups(tail_workers: int) -> list[list[str]]:
+    all_q = [
+        ENRICH_CHUNK_QUEUE,
+        ENRICH_SYMBOL_QUEUE,
+        ENRICH_SUMMARY_QUEUE,
+        ENRICH_GRAPH_QUEUE,
+    ]
+    if tail_workers <= 1:
+        return [all_q]
+    if tail_workers >= len(all_q):
+        return [[q] for q in all_q]
+    if tail_workers == 2:
+        return [[all_q[0], all_q[1]], [all_q[2], all_q[3]]]
+    if tail_workers == 3:
+        return [[all_q[0]], [all_q[1], all_q[2]], [all_q[3]]]
+    return [all_q]
 
 
 def _queues_for_worker(worker_index: int, concurrency: int) -> list[str]:
     legacy = settings.enrichment_legacy_sequential_enabled
     drain_queue = [ENRICH_QUEUE] if legacy else []
-    if concurrency <= 1:
-        return [
-            ENRICH_CHUNK_CONTEXT_QUEUE,
-            ENRICH_SYMBOL_QUEUE,
-            ENRICH_CHUNK_QUEUE,
-            ENRICH_SUMMARY_QUEUE,
-            ENRICH_GRAPH_QUEUE,
-            *drain_queue,
-        ]
-    if concurrency == 2:
-        return (
-            [ENRICH_CHUNK_CONTEXT_QUEUE, ENRICH_SUMMARY_QUEUE, *drain_queue]
-            if worker_index == 0
-            else [ENRICH_CHUNK_QUEUE, ENRICH_SYMBOL_QUEUE, ENRICH_GRAPH_QUEUE]
-        )
-    if concurrency == 3:
-        groups = [
-            [ENRICH_CHUNK_CONTEXT_QUEUE, *drain_queue],
-            [ENRICH_CHUNK_QUEUE],
-            [ENRICH_SUMMARY_QUEUE, ENRICH_SYMBOL_QUEUE, ENRICH_GRAPH_QUEUE],
-        ]
-        return groups[worker_index]
-    groups = [
-        [ENRICH_CHUNK_CONTEXT_QUEUE, ENRICH_SUMMARY_QUEUE, *drain_queue],
-        [ENRICH_CHUNK_QUEUE],
-        [ENRICH_SYMBOL_QUEUE],
-        [ENRICH_GRAPH_QUEUE],
-    ]
-    return groups[worker_index % len(groups)]
+    groups = _tail_queue_groups(concurrency)
+    queues = groups[worker_index % len(groups)]
+    if worker_index == 0 and drain_queue:
+        queues = [*drain_queue, *queues]
+    return queues
 
 
 async def _run() -> None:
@@ -63,6 +57,7 @@ async def _run() -> None:
     await init_redis()
     await init_db()
     init_intelligence_store(Path(settings.intelligence_db_path))
+    start_usage_recorder()
     init_vector_store()
     concurrency = max(1, settings.enrich_worker_concurrency)
     logger.info("index.worker.started", concurrency=concurrency)
@@ -77,6 +72,7 @@ async def _run() -> None:
                     name=f"enrichment-worker-{worker_index}",
                 )
     finally:
+        await stop_usage_recorder()
         close_vector_store()
         await close_redis()
         await close_db()

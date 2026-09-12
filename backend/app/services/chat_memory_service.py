@@ -13,6 +13,7 @@ from app.core.logging import get_logger
 from app.db.models.chatbot_session import ChatbotSession
 from app.db.models.memory_fact import MemoryFact
 from app.infrastructure.llm_gateway import get_llm_gateway
+from app.observability.usage_context import OP_CHAT_MEMORY, usage_scope
 from app.infrastructure.qdrant_client import VectorStore
 from app.intelligence.embedder import embed_chat_memory_texts_async
 
@@ -507,7 +508,8 @@ async def _extract_facts_via_llm(
         f"Known files: {', '.join(paths) or 'none'}\n"
     )
     gateway = get_llm_gateway()
-    raw = await gateway.complete(prompt)
+    with usage_scope(operation=OP_CHAT_MEMORY):
+        raw = await gateway.complete(prompt)
     if not raw:
         return []
     text = raw.strip()

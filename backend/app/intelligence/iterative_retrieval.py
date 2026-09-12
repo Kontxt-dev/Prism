@@ -45,32 +45,16 @@ def heuristic_answerability(
     """Deterministic answerability when LLM is unavailable."""
     from app.intelligence.query_literals import extract_query_literals
 
+    from app.intelligence.subject_grounding import hit_text_blob
+
     literals = extract_query_literals(query)
     terms = literals.pin_terms(limit=10)
     blob_parts: list[str] = []
     for h in hits[:16]:
-        blob_parts.append(
-            " ".join(
-                str(h.get(k) or "")
-                for k in (
-                    "qualified_name",
-                    "name",
-                    "file_path",
-                    "signature",
-                    "chunk_text",
-                    "body_snippet",
-                    "summary",
-                )
-            )
-        )
+        blob_parts.append(hit_text_blob(h))
     for zone in ("primary_evidence", "definitions", "related_evidence"):
         for item in ((pack or {}).get(zone) or []):
-            blob_parts.append(
-                " ".join(
-                    str(item.get(k) or "")
-                    for k in ("qualified_name", "file_path", "chunk_text", "signature")
-                )
-            )
+            blob_parts.append(hit_text_blob(item))
     blob = "\n".join(blob_parts).lower()
     grounded: list[str] = []
     missing: list[str] = []
@@ -104,9 +88,6 @@ def heuristic_answerability(
         )
         if missing and not has_impl_def:
             answerable = False
-        # Soften pipeline-style questions: strong impl packs outweigh missing English pins.
-        elif has_impl_def and len(hits) >= 8 and missing:
-            answerable = True
     else:
         rerank_scores = [float(h["rerank_score"]) for h in hits[:12] if h.get("rerank_score") is not None]
         if rerank_scores:
@@ -114,9 +95,6 @@ def heuristic_answerability(
         else:
             best_score = max((float(h.get("score") or 0.0) for h in hits), default=0.0)
             answerable = bool(hits) and best_score >= 0.08
-    # Strong implementation evidence without pin literals (or empty pin set) still answers.
-    if not answerable and has_impl_def and len(hits) >= 8:
-        answerable = True
     followups = list(missing[:6])
     if not followups and not answerable:
         followups = terms[:4]
@@ -230,17 +208,26 @@ def merge_iterative_hits(
         if "obligation" in channels:
             # Mild pin so obligation evidence survives diversify/top-k.
             candidate = max(candidate, own * 1.05 if own > 0 else rank_contrib * 2.0)
+        if "scaffold_analog" in channels:
+            # The sibling implementation a "build something new" query is
+            # modelled on. Without a pin it loses top-k to docs and manifests,
+            # which is how "add an HTTP method shortcut" came back citing
+            # pyproject.toml instead of the file defining every shortcut.
+            candidate = max(candidate, own * 1.05 if own > 0 else rank_contrib * 2.0)
 
         if key in scores:
             scores[key] = max(scores[key], candidate)
         else:
             scores[key] = candidate
 
+        # Carry the secondary row's own channels across. Merging only the
+        # literal "iterative" silently dropped scaffold_analog/_docs/_shared,
+        # so nothing downstream could tell what kind of evidence this was.
         if key not in meta:
             meta[key] = dict(row)
-            _merge_channels(meta[key], "iterative")
+            _merge_channels(meta[key], "iterative", *channels)
         else:
-            _merge_channels(meta[key], "iterative")
+            _merge_channels(meta[key], "iterative", *channels)
             # Prefer richer body text from the higher-scoring representation.
             if own >= float(meta[key].get("score") or 0.0):
                 for field in (

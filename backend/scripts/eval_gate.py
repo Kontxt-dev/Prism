@@ -8,6 +8,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
+
 
 CORE_METRICS = (
     "avg_file_recall",

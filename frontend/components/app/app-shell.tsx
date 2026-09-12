@@ -15,6 +15,7 @@ import {
   IconProjects,
   IconSessions,
   IconSettings,
+  IconUsage,
   IconSignOut,
   IconSun,
 } from "@/components/app/sidebar-icons";
@@ -34,6 +35,7 @@ const primaryNav = [
 const secondaryNav = [
   { href: "/app/connections", label: "Connections", icon: IconConnections },
   { href: "/app/sessions", label: "Sessions", icon: IconSessions },
+  { href: "/app/usage", label: "Gemini usage", icon: IconUsage },
   { href: "/app/settings", label: "Settings", icon: IconSettings },
 ] as const;
 
@@ -329,6 +331,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     </p>
                     {user.full_name && (
                       <p className="truncate text-[11px] text-ink-muted">{user.email}</p>
+                    )}
+                    {user.team && (
+                      <p className="truncate text-[11px] text-ink-muted">
+                        {user.team.name} · {user.team.role.charAt(0).toUpperCase() + user.team.role.slice(1)}
+                      </p>
                     )}
                   </div>
                 </div>

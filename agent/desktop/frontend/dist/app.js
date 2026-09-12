@@ -15,10 +15,72 @@ function showError(msg) {
   el.classList.remove("hidden");
 }
 
+let lastFittedHeight = 0;
+
+function fitWindowToContent() {
+  const api = app();
+  if (!api?.FitWindowToContent) return;
+  const root = document.querySelector(".app");
+  if (!root) return;
+  const content = Math.ceil(root.getBoundingClientRect().height);
+  const viewport = Math.ceil(window.innerHeight);
+  if (!content || !viewport) return;
+  if (Math.abs(content - lastFittedHeight) < 2) return;
+  lastFittedHeight = content;
+  try {
+    api.FitWindowToContent(content, viewport);
+  } catch (err) {}
+}
+
+function watchContentHeight() {
+  const root = document.querySelector(".app");
+  if (!root) return;
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => fitWindowToContent()).observe(root);
+  }
+  fitWindowToContent();
+  document.fonts?.ready.then(() => fitWindowToContent()).catch(() => {});
+}
+
 function showSaved(msg) {
   const el = $("save-hint");
   if (!el) return;
   el.textContent = msg || "";
+}
+
+function showStartupHint(msg) {
+  const el = $("startup-hint");
+  if (!el) return;
+  el.textContent = msg || "";
+  if (msg) setTimeout(() => { if (el.textContent === msg) el.textContent = ""; }, 3000);
+}
+
+async function refreshStartupSettings() {
+  const api = app();
+  const section = $("startup-section");
+  if (!api || !section) return;
+
+  const row = $("auto-launch-row");
+  let hasAutoLaunch = false;
+  try {
+    hasAutoLaunch = !api.IsAutoLaunchSupported || (await api.IsAutoLaunchSupported());
+    if (hasAutoLaunch) {
+      $("auto-launch").checked = !!(await api.IsAutoLaunchEnabled());
+    }
+  } catch (err) {
+    hasAutoLaunch = false;
+  }
+  row.classList.toggle("hidden", !hasAutoLaunch);
+  section.classList.toggle("no-autolaunch", !hasAutoLaunch);
+
+  try {
+    const background = !!(await api.GetRunInBackground());
+    $("run-background").checked = background;
+    $("quit-btn").classList.toggle("hidden", !background);
+  } catch (err) {
+    showError(String(err));
+  }
+  section.classList.remove("hidden");
 }
 
 function setConnectedUI(connected) {
@@ -51,15 +113,16 @@ async function refreshManualRepos() {
   const api = app();
   if (!api?.ListManualRepos) return;
   try {
-    const repos = await api.ListManualRepos();
+    const repos = (await api.ListManualRepos()) ?? [];
     const list = $("manual-repo-list");
     list.innerHTML = "";
-    for (const repo of repos ?? []) {
+    for (const repo of repos) {
       const li = document.createElement("li");
       li.className = "repo-item";
       li.innerHTML = repoItemHTML(repo);
       list.appendChild(li);
     }
+    $("repo-count").textContent = repos.length;
   } catch (err) {
     showError(String(err));
   }
@@ -123,6 +186,8 @@ async function init() {
     }
     await refresh();
     await refreshManualRepos();
+    await refreshStartupSettings();
+    watchContentHeight();
     setInterval(refresh, 5000);
   } catch (err) {
     showError(String(err));
@@ -206,6 +271,57 @@ $("manual-repo-list").addEventListener("click", async (e) => {
   try {
     await api.RemoveManualRepo(btn.dataset.removeRepo);
     await refreshManualRepos();
+  } catch (err) {
+    showError(String(err));
+  }
+});
+
+$("auto-launch").addEventListener("change", async (e) => {
+  showError("");
+  const api = app();
+  const toggle = e.target;
+  if (!api?.SetAutoLaunch) return;
+  const wanted = toggle.checked;
+  toggle.disabled = true;
+  try {
+    await api.SetAutoLaunch(wanted);
+    showStartupHint(wanted
+      ? "Prism Agent will start when you sign in"
+      : "Removed from startup apps");
+  } catch (err) {
+    toggle.checked = !wanted;
+    showError(String(err));
+  } finally {
+    toggle.disabled = false;
+  }
+});
+
+$("run-background").addEventListener("change", async (e) => {
+  showError("");
+  const api = app();
+  const toggle = e.target;
+  if (!api?.SetRunInBackground) return;
+  const wanted = toggle.checked;
+  toggle.disabled = true;
+  try {
+    await api.SetRunInBackground(wanted);
+    $("quit-btn").classList.toggle("hidden", !wanted);
+    showStartupHint(wanted
+      ? "Closing the window keeps indexing — reopen Prism Agent to come back"
+      : "Closing the window now quits the agent");
+  } catch (err) {
+    toggle.checked = !wanted;
+    showError(String(err));
+  } finally {
+    toggle.disabled = false;
+  }
+});
+
+$("quit-btn").addEventListener("click", async () => {
+  const api = app();
+  if (!api?.QuitApp) return;
+  try {
+    await api.QuitApp();
   } catch (err) {
     showError(String(err));
   }
