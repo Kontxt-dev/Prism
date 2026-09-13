@@ -82,6 +82,10 @@ async def lifespan(app: FastAPI):
 
     start_work_sync_worker()
     start_reconcile_worker()
+    from app.project_eval.rpc_bridge import start_eval_rpc_subscriber
+
+    if settings.project_eval_enabled:
+        start_eval_rpc_subscriber()
     if settings.run_enrichment_worker:
         start_enrichment_worker()
     logger.info("app.started", version=settings.app_version, debug=settings.debug)
@@ -91,6 +95,9 @@ async def lifespan(app: FastAPI):
 
     await stop_work_sync_worker()
     await stop_reconcile_worker()
+    from app.project_eval.rpc_bridge import stop_eval_rpc_subscriber
+
+    await stop_eval_rpc_subscriber()
     if settings.run_enrichment_worker:
         await stop_enrichment_worker()
     await stop_usage_recorder()

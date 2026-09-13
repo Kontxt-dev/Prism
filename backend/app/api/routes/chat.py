@@ -146,7 +146,7 @@ async def delete_conversation(
     _rate_limit: None = Depends(enforce_auth_write_rate_limit),
     current_user: User = Depends(get_current_user),
     chat_service: ChatService = Depends(get_chat_service),
-) -> None:
+):
     await chat_service.delete_conversation(current_user.id, conversation_id)
 
 

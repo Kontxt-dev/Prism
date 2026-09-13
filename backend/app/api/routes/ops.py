@@ -74,6 +74,9 @@ async def ops_health(
 
     redis = get_redis()
     dlq_len = int(await redis.llen(WORK_SYNC_DLQ) or 0)
+    from app.project_eval.queue import EVAL_DLQ, dlq_length
+
+    eval_dlq_len = await dlq_length()
 
     intel = get_intelligence_repository()
     index_rows: list[dict[str, Any]] = []
@@ -97,6 +100,7 @@ async def ops_health(
         "work_entities": entity_count,
         "failed_sync_jobs": int(failed_jobs or 0),
         "dlq_depth": dlq_len,
+        "project_eval_dlq_depth": eval_dlq_len,
         "bindings": [
             {
                 "id": str(b.id),
@@ -125,6 +129,27 @@ async def list_dlq(
         except Exception:
             payload = {"raw": raw}
         items.append(payload)
+    return {
+        "count": len(items),
+        "items": items,
+        "project_eval_dlq": await _eval_dlq_items(redis, limit),
+    }
+
+
+async def _eval_dlq_items(redis, limit: int) -> dict[str, Any]:
+    from app.project_eval.queue import EVAL_DLQ
+
+    try:
+        raw = await redis.xrange(EVAL_DLQ, min="-", max="+", count=limit)
+    except Exception:
+        return {"count": 0, "items": []}
+    items: list[dict[str, Any]] = []
+    for message_id, fields in raw or []:
+        payload = fields.get("payload") if isinstance(fields, dict) else None
+        try:
+            items.append(json.loads(payload) if payload else {"id": message_id})
+        except Exception:
+            items.append({"id": str(message_id), "raw": payload})
     return {"count": len(items), "items": items}
 
 
