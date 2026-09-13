@@ -9,6 +9,7 @@ import {
   IconChat,
   IconConnections,
   IconDashboard,
+  IconEval,
   IconMoon,
   IconPanelCollapse,
   IconPanelExpand,
@@ -30,6 +31,7 @@ const primaryNav = [
   { href: "/app", label: "Dashboard", icon: IconDashboard, exact: true },
   { href: "/app/chat", label: "Chat", icon: IconChat },
   { href: "/app/projects", label: "Projects", icon: IconProjects },
+  { href: "/app/evaluation", label: "Eval", icon: IconEval },
 ] as const;
 
 const secondaryNav = [

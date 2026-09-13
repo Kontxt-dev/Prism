@@ -1,173 +1,562 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { BarChart3, TrendingUp, TrendingDown } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import { PageHeader } from "@/components/app/app-shell";
+import { useAuth } from "@/components/providers/auth-provider";
+import { Button } from "@/components/ui/button";
+import { Container } from "@/components/ui/container";
+import {
+  ApiError,
+  cancelEvalRun,
+  createEvalRun,
+  evalFindingChat,
+  evalFindingEnhance,
+  formatApiError,
+  getEvalRun,
+  getEvalTeamReport,
+  getOverlayStatus,
+  listEvalFindings,
+  listProjects,
+  publishEvalRun,
+  triageEvalFinding,
+  type EvalFinding,
+  type EvalRun,
+  type EvalScope,
+  type OverlayStatus,
+  type Project,
+} from "@/lib/api";
 import { getStoredSession } from "@/lib/auth-storage";
-import { formatApiError } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
-interface EvalResult {
-  query_id: string;
-  resolved_work_key: string | null;
-  anchor_correct: boolean;
-  anchor_confidence: number;
-  files_retrieved: string[];
-  recall_at_5: number;
-  precision_at_1: number;
-  latency_ms: number;
+const PROJECT_STORAGE_KEY = "prism_chat_project_id";
+
+function loc(finding: EvalFinding): string {
+  const span = finding.evidence?.[0];
+  if (!span) return "";
+  return `${span.path}:${span.start_line}`;
 }
 
-interface EvalReport {
-  total_queries: number;
-  anchor_accuracy: number;
-  mean_anchor_confidence: number;
-  mean_recall_at_5: number;
-  mean_precision_at_1: number;
-  median_latency_ms: number;
-  p95_latency_ms: number;
-  results: EvalResult[];
+function testsNoteCopy(note?: string): string | null {
+  if (!note) return null;
+  if (note === "timeout") return "Tests timed out — that is not a pass and mutation did not run.";
+  if (note === "collected_empty") return "No tests were collected — that is not a pass.";
+  if (note === "passed_empty") return "The test runner reported ok with an empty suite — not a pass.";
+  if (note === "failed_unmapped") return "Tests failed but the output did not map to an indexed path:line.";
+  if (note === "skipped") return "No test recipe was found; live tests were skipped.";
+  if (note === "flaky") return "Test results disagreed across two runs — treated as unknown.";
+  if (note === "not_run" || note === "tests_unavailable") return "Tests did not run.";
+  return `Tests: ${note}`;
 }
 
 export default function EvaluationPage() {
+  const router = useRouter();
+  const { user } = useAuth();
   const accessToken = getStoredSession()?.accessToken ?? null;
-  const [report, setReport] = useState<EvalReport | null>(null);
+  const role = user?.team?.role ?? "owner";
+  const canEntire = role === "owner" || role === "admin" || !user?.team;
+  const isViewer = role === "viewer";
+
+  const [tab, setTab] = useState<"my_changes" | "team">("my_changes");
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [run, setRun] = useState<EvalRun | null>(null);
+  const [findings, setFindings] = useState<EvalFinding[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [area, setArea] = useState("");
+  const [verdict, setVerdict] = useState("");
+  const [severity, setSeverity] = useState("");
+  const [pathPrefix, setPathPrefix] = useState("");
+  const [workKey, setWorkKey] = useState("");
+  const [liveSource, setLiveSource] = useState("");
+  const [thisDiff, setThisDiff] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [headRef, setHeadRef] = useState("");
+  const [overlay, setOverlay] = useState<OverlayStatus | null>(null);
 
   useEffect(() => {
-    // Load latest eval report if available
-    // For now, show placeholder
+    if (!accessToken) return;
+    listProjects(accessToken)
+      .then((list) => {
+        setProjects(list);
+        const stored = typeof window !== "undefined" ? localStorage.getItem(PROJECT_STORAGE_KEY) : null;
+        const fallback = stored && list.some((p) => p.id === stored) ? stored : list[0]?.id ?? null;
+        setProjectId(fallback);
+      })
+      .catch((err) => setError(formatApiError(err, "Failed to load projects")));
   }, [accessToken]);
+
+  useEffect(() => {
+    if (!accessToken || !projectId) {
+      setOverlay(null);
+      return;
+    }
+    getOverlayStatus(accessToken, projectId)
+      .then(setOverlay)
+      .catch(() => setOverlay(null));
+  }, [accessToken, projectId]);
+
+  const project = useMemo(
+    () => projects.find((p) => p.id === projectId) ?? null,
+    [projects, projectId],
+  );
+
+  const stale =
+    Boolean(run?.summary?.index_drift) ||
+    (run?.status === "completed" &&
+      project != null &&
+      run.index_generation != null &&
+      project.index_generation !== run.index_generation);
+
+  const loadFindings = useCallback(
+    async (runId: string, next?: string | null, append = false) => {
+      if (!accessToken || !projectId) return;
+      const page = await listEvalFindings(accessToken, projectId, runId, {
+        limit: 50,
+        cursor: next ?? undefined,
+        area: area || undefined,
+        verdict: verdict || undefined,
+        severity: severity || undefined,
+        path_prefix: pathPrefix.trim() || undefined,
+        work_key: workKey.trim() || undefined,
+        this_diff: thisDiff || undefined,
+        live_source: liveSource || undefined,
+      });
+      setFindings((prev) => (append ? [...prev, ...page.items] : page.items));
+      setCursor(page.next_cursor);
+    },
+    [accessToken, projectId, area, verdict, severity, pathPrefix, workKey, thisDiff, liveSource],
+  );
+
+  useEffect(() => {
+    if (!run || run.status !== "completed") return;
+    void loadFindings(run.id);
+  }, [run?.id, run?.status, loadFindings]);
+
+  useEffect(() => {
+    if (!accessToken || !projectId || !run) return;
+    if (run.status !== "queued" && run.status !== "running") return;
+    const timer = setInterval(() => {
+      getEvalRun(accessToken, projectId, run.id)
+        .then(setRun)
+        .catch(() => undefined);
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [accessToken, projectId, run]);
+
+  const startRun = async (scope: EvalScope, force = false) => {
+    if (!accessToken || !projectId) return;
+    setError(null);
+    setLoading(true);
+    try {
+      const created = await createEvalRun(accessToken, projectId, {
+        scope,
+        force,
+        head_ref: scope === "my_changes" && headRef.trim() ? headRef.trim() : undefined,
+      });
+      setRun(created);
+      setFindings([]);
+      setSelected(new Set());
+    } catch (err) {
+      setError(formatApiError(err, "Failed to start eval"));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadTeam = async () => {
+    if (!accessToken || !projectId) return;
+    setError(null);
+    try {
+      const report = await getEvalTeamReport(accessToken, projectId);
+      setRun(report.run);
+      setFindings(report.findings);
+      setCursor(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setRun(null);
+        setFindings([]);
+        setError("No published team report yet.");
+        return;
+      }
+      setError(formatApiError(err, "Failed to load team report"));
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "team") void loadTeam();
+  }, [tab, projectId]);
+
+  const onChat = async (finding: EvalFinding) => {
+    if (!accessToken || !projectId) return;
+    try {
+      const res = await evalFindingChat(accessToken, projectId, finding.id);
+      router.push(
+        `/app/chat?project=${projectId}&mode=chat&conversation=${res.conversation_id}&eval_reply=1`,
+      );
+    } catch (err) {
+      setError(formatApiError(err, "Failed to open Chat"));
+    }
+  };
+
+  const onEnhance = async (finding: EvalFinding) => {
+    if (!accessToken || !projectId) return;
+    try {
+      const extras = [...selected].filter((id) => id !== finding.id);
+      const res = await evalFindingEnhance(
+        accessToken,
+        projectId,
+        finding.id,
+        extras.length ? [finding.id, ...extras] : undefined,
+      );
+      router.push(
+        `/app/chat?project=${projectId}&mode=enhance&conversation=${res.conversation_id}&autogen=1`,
+      );
+    } catch (err) {
+      setError(formatApiError(err, "Failed to open Enhance"));
+    }
+  };
 
   if (!accessToken) {
     return (
-      <div className="flex h-full items-center justify-center">
-        <p className="text-ink-muted">Please sign in to view evaluation metrics</p>
-      </div>
+      <Container className="py-10">
+        <p className="text-ink-muted">Sign in to run App Eval.</p>
+      </Container>
     );
   }
 
+  const failCount = run?.summary?.counts?.fail ?? 0;
+  const unknownCount = run?.summary?.counts?.unknown ?? 0;
+  const running = run?.status === "queued" || run?.status === "running";
+
   return (
-    <div className="mx-auto max-w-6xl p-6">
-      <div className="relative mb-8 overflow-hidden rounded-[12px] border border-line bg-surface p-6 shadow-card">
-        <div className="pointer-events-none absolute inset-0 bg-canvas-glow opacity-50" />
-        <div className="relative">
-          <p className="eyebrow">Ops</p>
-          <h1 className="mt-2 font-display text-display-sm font-semibold tracking-[-0.03em] text-ink">
-            Evaluation Dashboard
-          </h1>
-          <p className="mt-2 text-[14px] text-ink-muted">
-            Track retrieval quality metrics over time
-          </p>
+    <Container className="py-8">
+      <PageHeader
+        eyebrow="App"
+        title="Eval"
+        description="Catch silent 500s, broken flows, and placeholder data after an agent says the work is done. Zero fail cards is not a pass."
+      />
+
+      <div className="mt-6 flex flex-wrap items-center gap-3">
+        <select
+          value={projectId ?? ""}
+          onChange={(e) => {
+            setProjectId(e.target.value);
+            localStorage.setItem(PROJECT_STORAGE_KEY, e.target.value);
+            setRun(null);
+            setFindings([]);
+          }}
+          className="premium-input h-9 min-w-[12rem] text-[13px]"
+        >
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <div className="tab-list shadow-card" data-cols="2" style={{ ["--tab-i" as string]: tab === "my_changes" ? 0 : 1 }}>
+          <span className="tab-pill" aria-hidden />
+          <button
+            type="button"
+            className={cn("tab-trigger", tab === "my_changes" && "tab-trigger-active")}
+            onClick={() => setTab("my_changes")}
+          >
+            My changes
+          </button>
+          <button
+            type="button"
+            className={cn("tab-trigger", tab === "team" && "tab-trigger-active")}
+            onClick={() => setTab("team")}
+          >
+            Team report
+          </button>
         </div>
       </div>
+
+      {project && project.index_status !== "ready_semantic" && (
+        <p className="mt-4 rounded-lg border border-line bg-elevated px-4 py-3 text-[13px] text-ink-muted">
+          Index this project to <span className="text-ink">ready_semantic</span> before running Eval.
+        </p>
+      )}
+
+      {stale && (
+        <div className="mt-4 flex items-center justify-between rounded-lg border border-amber-300/60 bg-amber-50 px-4 py-3 text-[13px] text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+          <span>Stale — the index moved since this run. Re-run to judge current files.</span>
+          {!isViewer && (
+            <Button size="sm" onClick={() => void startRun(tab === "team" ? "entire_project" : "my_changes", true)}>
+              Re-run
+            </Button>
+          )}
+        </div>
+      )}
 
       {error && (
-        <div className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-red-700">
+        <p className="mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[13px] text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
           {error}
-        </div>
+        </p>
       )}
 
-      {/* Metrics Grid */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
-        <MetricCard
-          title="Anchor Accuracy"
-          value={report?.anchor_accuracy ? `${(report.anchor_accuracy * 100).toFixed(1)}%` : "-"}
-          icon={<BarChart3 className="h-5 w-5" />}
-          trend={null}
-        />
-        <MetricCard
-          title="Mean Recall@5"
-          value={report?.mean_recall_at_5 ? `${(report.mean_recall_at_5 * 100).toFixed(1)}%` : "-"}
-          icon={<BarChart3 className="h-5 w-5" />}
-          trend={null}
-        />
-        <MetricCard
-          title="Mean Precision@1"
-          value={report?.mean_precision_at_1 ? `${(report.mean_precision_at_1 * 100).toFixed(1)}%` : "-"}
-          icon={<BarChart3 className="h-5 w-5" />}
-          trend={null}
-        />
-        <MetricCard
-          title="Median Latency"
-          value={report?.median_latency_ms ? `${report.median_latency_ms.toFixed(0)}ms` : "-"}
-          icon={<BarChart3 className="h-5 w-5" />}
-          trend={null}
-        />
-      </div>
-
-      {/* Placeholder for charts */}
-      <div className="mt-6 rounded-lg border border-line bg-elevated p-6">
-        <h2 className="mb-4 text-lg font-semibold text-ink">Performance Over Time</h2>
-        <div className="flex h-64 items-center justify-center text-ink-muted">
-          <div className="text-center">
-            <BarChart3 className="mx-auto mb-2 h-12 w-12 opacity-50" />
-            <p>Run evaluations to see metrics</p>
-            <p className="mt-1 text-sm">Use: python scripts/run_eval.py</p>
-          </div>
-        </div>
-      </div>
-
-      {/* Recent Results */}
-      {report && report.results.length > 0 && (
-        <div className="mt-6 rounded-lg border border-line bg-elevated">
-          <div className="border-b border-line px-6 py-4">
-            <h2 className="text-lg font-semibold text-ink">Recent Queries</h2>
-          </div>
-          <div className="divide-y divide-line">
-            {report.results.slice(0, 10).map((result) => (
-              <div key={result.query_id} className="px-6 py-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-sm text-ink">{result.query_id}</span>
-                  <div className="flex items-center gap-3 text-xs">
-                    <span className={result.anchor_correct ? "text-green-600" : "text-red-600"}>
-                      {result.anchor_correct ? "✓" : "✗"} Anchor
-                    </span>
-                    <span className="text-ink-muted">
-                      R@5: {(result.recall_at_5 * 100).toFixed(0)}%
-                    </span>
-                    <span className="text-ink-muted">
-                      {result.latency_ms.toFixed(0)}ms
-                    </span>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+      {run?.status === "failed" && (
+        <p className="mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[13px] text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
+          Eval failed{run.error_text ? `: ${run.error_text}` : "."}
+        </p>
       )}
-    </div>
-  );
-}
 
-function MetricCard({
-  title,
-  value,
-  icon,
-  trend,
-}: {
-  title: string;
-  value: string;
-  icon: React.ReactNode;
-  trend: "up" | "down" | null;
-}) {
-  return (
-    <div className="rounded-lg border border-line bg-elevated p-4">
-      <div className="flex items-center justify-between">
-        <div className="text-ink-muted">{icon}</div>
-        {trend && (
-          <div className={trend === "up" ? "text-green-600" : "text-red-600"}>
-            {trend === "up" ? (
-              <TrendingUp className="h-4 w-4" />
-            ) : (
-              <TrendingDown className="h-4 w-4" />
+      {run?.status === "cancelled" && (
+        <p className="mt-4 text-[13px] text-ink-muted">This eval run was cancelled.</p>
+      )}
+
+      <div className="mt-4 flex flex-wrap gap-2">
+        {tab === "my_changes" && !isViewer && (
+          <>
+            <input
+              value={headRef}
+              onChange={(e) => setHeadRef(e.target.value)}
+              placeholder={overlay ? "Branch (optional)" : "Feature branch (if no agent/overlay)"}
+              className="premium-input h-9 min-w-[14rem] text-[13px]"
+              aria-label="Git branch for my-changes eval"
+            />
+            <Button disabled={loading || running} onClick={() => void startRun("my_changes")}>
+              Run my changes
+            </Button>
+            {running && (
+              <Button variant="ghost" onClick={() => run && accessToken && projectId && cancelEvalRun(accessToken, projectId, run.id).then(setRun)}>
+                Cancel
+              </Button>
             )}
-          </div>
+          </>
+        )}
+        {tab === "team" && canEntire && !isViewer && (
+          <>
+            <Button disabled={loading || running} onClick={() => void startRun("entire_project")}>
+              Run entire project
+            </Button>
+            {run?.status === "completed" && run.scope === "entire_project" && !run.published_at && (
+              <Button
+                variant="ghost"
+                onClick={() =>
+                  accessToken && projectId && publishEvalRun(accessToken, projectId, run.id).then(setRun)
+                }
+              >
+                Publish as team report
+              </Button>
+            )}
+          </>
+        )}
+        {tab === "team" && !canEntire && (
+          <p className="text-[13px] text-ink-muted">Entire-project eval is owner/admin only. Viewers can read a published report.</p>
         )}
       </div>
-      <div className="mt-2">
-        <div className="text-2xl font-bold text-ink">{value}</div>
-        <div className="text-sm text-ink-muted">{title}</div>
+
+      {running && (
+        <p className="mt-4 text-[13px] text-ink-muted">
+          Running… stage {run?.progress?.stage ?? "queued"}
+        </p>
+      )}
+
+      {run?.summary?.empty_diff && (
+        <p className="mt-4 text-[13px] text-ink-muted">
+          No unmerged files vs `{run.base_ref}`.
+        </p>
+      )}
+
+      {run?.summary?.cached && (
+        <p className="mt-2 text-[12px] text-ink-faint">Returned a cached run for this snapshot.</p>
+      )}
+
+      {run?.status === "completed" && (
+        <div className="mt-6 grid gap-3 sm:grid-cols-3">
+          <div className="rounded-xl border border-line bg-surface px-4 py-3 shadow-card">
+            <p className="text-[11px] text-ink-faint">Fail cards</p>
+            <p className="mt-1 text-[22px] font-semibold tabular-nums">{failCount}</p>
+          </div>
+          <div className="rounded-xl border border-line bg-surface px-4 py-3 shadow-card">
+            <p className="text-[11px] text-ink-faint">Unknown cards</p>
+            <p className="mt-1 text-[22px] font-semibold tabular-nums">{unknownCount}</p>
+          </div>
+          <div className="rounded-xl border border-line bg-surface px-4 py-3 shadow-card">
+            <p className="text-[11px] text-ink-faint">Judged files</p>
+            <p className="mt-1 text-[22px] font-semibold tabular-nums">
+              {run.summary.judged_files ?? 0}
+              <span className="text-[13px] font-normal text-ink-muted">
+                {" "}
+                of {run.summary.source_files ?? "?"}
+              </span>
+            </p>
+          </div>
+        </div>
+      )}
+
+      {run?.status === "completed" && failCount === 0 && (
+        <p className="mt-4 rounded-lg border border-line bg-elevated px-4 py-3 text-[13px] text-ink">
+          Nothing we could prove — not a pass.
+        </p>
+      )}
+
+      {run?.summary?.live_available === false && (
+        <p className="mt-2 text-[12px] text-ink-muted">Desktop agent offline — live probes skipped.</p>
+      )}
+
+      {testsNoteCopy(run?.summary?.tests_note) && run?.status === "completed" && (
+        <p className="mt-2 text-[12px] text-ink-muted">{testsNoteCopy(run?.summary?.tests_note)}</p>
+      )}
+
+      {run?.summary?.budget_hit && (
+        <p className="mt-2 text-[12px] text-ink-muted">
+          LLM budget hit before every candidate was judged. Leftovers are unknown cards, not a pass.
+        </p>
+      )}
+
+      {(run?.summary?.oracles_skipped?.length ?? 0) > 0 && (
+        <p className="mt-2 text-[12px] text-ink-muted">
+          Live oracles skipped: {run?.summary?.oracles_skipped?.join(", ")}.
+        </p>
+      )}
+
+      {run?.summary?.perf?.test_wall_ms != null && (
+        <p className="mt-2 text-[12px] text-ink-muted">
+          Tests {run.summary.perf.test_wall_ms}ms
+          {run.summary.perf.last_test_wall_ms != null
+            ? ` vs last ${run.summary.perf.last_test_wall_ms}ms`
+            : ""}
+          {run.summary.perf.http_p95_ms != null ? ` · HTTP p95 ${run.summary.perf.http_p95_ms}ms` : ""}.
+        </p>
+      )}
+
+      {(run?.summary?.unparsed_languages?.length ?? 0) > 0 && (
+        <p className="mt-2 text-[12px] text-ink-muted">
+          Unparsed languages: {run?.summary?.unparsed_languages?.join(", ")}
+        </p>
+      )}
+
+      {run?.status === "completed" && (
+        <div className="mt-6 flex flex-wrap gap-2">
+          <select value={area} onChange={(e) => setArea(e.target.value)} className="premium-input h-9 text-[12px]">
+            <option value="">All areas</option>
+            {["honesty", "contract", "tests", "architecture", "security", "live", "mutation"].map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </select>
+          <select value={verdict} onChange={(e) => setVerdict(e.target.value)} className="premium-input h-9 text-[12px]">
+            <option value="">All verdicts</option>
+            <option value="fail">fail</option>
+            <option value="unknown">unknown</option>
+          </select>
+          <select value={severity} onChange={(e) => setSeverity(e.target.value)} className="premium-input h-9 text-[12px]">
+            <option value="">All severities</option>
+            {["critical", "high", "medium", "low", "info"].map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+          <input
+            value={pathPrefix}
+            onChange={(e) => setPathPrefix(e.target.value)}
+            placeholder="Path prefix"
+            className="premium-input h-9 w-40 text-[12px]"
+          />
+          <input
+            value={workKey}
+            onChange={(e) => setWorkKey(e.target.value)}
+            placeholder="Work key"
+            className="premium-input h-9 w-36 text-[12px]"
+          />
+          <label className="flex items-center gap-2 text-[12px] text-ink-muted">
+            <input type="checkbox" checked={thisDiff} onChange={(e) => setThisDiff(e.target.checked)} />
+            This diff
+          </label>
+          <select value={liveSource} onChange={(e) => setLiveSource(e.target.value)} className="premium-input h-9 text-[12px]">
+            <option value="">All live sources</option>
+            {["typecheck", "tests", "hang", "race", "fuzz", "http", "cli", "perf"].map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      <div className="mt-6 grid gap-3 md:grid-cols-2">
+        {run?.status === "completed" && findings.length === 0 && (
+          <p className="col-span-full text-[13px] text-ink-muted">
+            {area || verdict || severity || pathPrefix || workKey || liveSource || thisDiff
+              ? "No findings match filters."
+              : "No finding cards. Zero fail is not a pass."}
+          </p>
+        )}
+        {findings.map((f) => (
+          <article key={f.id} className="rounded-xl border border-line bg-surface p-4 shadow-card">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="text-[11px] uppercase tracking-wide text-ink-faint">
+                  {f.severity} · {f.area} · {f.verdict}
+                  {f.live_source ? ` · ${f.live_source}` : ""}
+                  {f.signal ? ` · ${f.signal}` : ""}
+                  {f.regression === "known_open" ? " · known open" : ""}
+                </p>
+                <h3 className="mt-1 text-[15px] font-semibold text-ink">{f.title}</h3>
+                <p className="mt-1 font-mono text-[12px] text-ink-muted">{loc(f)}</p>
+              </div>
+              <input
+                type="checkbox"
+                checked={selected.has(f.id)}
+                onChange={(e) => {
+                  setSelected((prev) => {
+                    const next = new Set(prev);
+                    if (e.target.checked) next.add(f.id);
+                    else next.delete(f.id);
+                    return next;
+                  });
+                }}
+                aria-label="Select for Enhance"
+              />
+            </div>
+            <p className="mt-3 line-clamp-4 text-[13px] text-ink-soft">{f.body}</p>
+            <p className="mt-2 text-[12px] text-ink-muted">Verify: {f.how_to_verify}</p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {!isViewer && (
+                <>
+                  <Button size="sm" variant="ghost" onClick={() => void onChat(f)}>
+                    Ask in Chat
+                  </Button>
+                  <Button size="sm" onClick={() => void onEnhance(f)}>
+                    Fix in Enhance
+                  </Button>
+                  <select
+                    className="premium-input h-8 text-[12px]"
+                    value={f.triage_status}
+                    onChange={(e) => {
+                      if (!accessToken || !projectId) return;
+                      void triageEvalFinding(accessToken, projectId, f.id, {
+                        status: e.target.value as "open" | "false_positive" | "wontfix",
+                      }).then((updated) =>
+                        setFindings((prev) => prev.map((x) => (x.id === updated.id ? updated : x))),
+                      );
+                    }}
+                  >
+                    <option value="open">open</option>
+                    <option value="false_positive">false positive</option>
+                    <option value="wontfix">wontfix</option>
+                  </select>
+                </>
+              )}
+            </div>
+          </article>
+        ))}
       </div>
-    </div>
+
+      {cursor && run && (
+        <div className="mt-6">
+          <Button variant="ghost" onClick={() => void loadFindings(run.id, cursor, true)}>
+            Load more
+          </Button>
+        </div>
+      )}
+    </Container>
   );
 }

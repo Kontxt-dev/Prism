@@ -1547,3 +1547,196 @@ export async function restoreCanvasRevision(
   );
   return parseResponse<ChatConversation>(res);
 }
+
+export type EvalScope = "my_changes" | "entire_project";
+export type EvalVerdict = "fail" | "unknown";
+
+export interface EvalRun {
+  id: string;
+  project_id: string;
+  overlay_project_id: string | null;
+  scope: EvalScope;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  base_ref: string | null;
+  head_ref: string | null;
+  changed_paths: string[];
+  shapes: string[];
+  progress: { stage?: string; stages?: { name: string; status: string }[] };
+  summary: {
+    counts?: { fail?: number; unknown?: number };
+    coverage_note?: string;
+        tests_note?: string;
+        live_available?: boolean;
+        index_drift?: boolean;
+        empty_diff?: boolean;
+        unparsed_languages?: string[];
+        budget_hit?: boolean;
+        cached?: boolean;
+        judged_files?: number;
+        source_files?: number;
+        settings_hash?: string;
+        oracles_skipped?: string[];
+        leftover_kinds?: string[];
+        candidates_total?: number;
+        candidates_sent_to_specialist?: number;
+        findings_judged?: number;
+        perf?: { test_wall_ms?: number; http_p95_ms?: number; fuzz_ms?: number; last_test_wall_ms?: number; test_wall_ms_repeat?: number };
+  };
+  published_at: string | null;
+  error_text: string | null;
+  index_generation: number | null;
+  overlay_merkle: string | null;
+  created_by: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface EvalFinding {
+  id: string;
+  run_id: string;
+  fingerprint: string;
+  area: string;
+  stage: string;
+  shape: string | null;
+  severity: string;
+  verdict: EvalVerdict;
+  candidate_kind: string | null;
+  title: string;
+  body: string;
+  evidence: { path: string; start_line: number; end_line: number; snippet?: string }[];
+  how_to_verify: string;
+  live_source: string | null;
+  regression: string | null;
+  triage_status: string;
+  signal: string | null;
+  chat_conversation_id: string | null;
+  enhance_conversation_id: string | null;
+  created_at: string | null;
+}
+
+export async function createEvalRun(
+  accessToken: string,
+  projectId: string,
+  body: {
+    scope: EvalScope;
+    base_ref?: string;
+    head_ref?: string;
+    path_prefixes?: string[];
+    force?: boolean;
+  },
+): Promise<EvalRun> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/eval/runs`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(body),
+  });
+  return parseResponse<EvalRun>(res);
+}
+
+export async function getEvalRun(
+  accessToken: string,
+  projectId: string,
+  runId: string,
+): Promise<EvalRun> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/eval/runs/${runId}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<EvalRun>(res);
+}
+
+export async function cancelEvalRun(
+  accessToken: string,
+  projectId: string,
+  runId: string,
+): Promise<EvalRun> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/eval/runs/${runId}/cancel`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<EvalRun>(res);
+}
+
+export async function listEvalFindings(
+  accessToken: string,
+  projectId: string,
+  runId: string,
+  query: Record<string, string | boolean | number | undefined> = {},
+): Promise<{ items: EvalFinding[]; next_cursor: string | null }> {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === "") continue;
+    params.set(key, String(value));
+  }
+  const res = await fetch(
+    apiUrl(`/api/v1/projects/${projectId}/eval/runs/${runId}/findings?${params.toString()}`),
+    { headers: authHeaders(accessToken), cache: "no-store" },
+  );
+  return parseResponse(res);
+}
+
+export async function getEvalTeamReport(
+  accessToken: string,
+  projectId: string,
+): Promise<{ run: EvalRun; findings: EvalFinding[] }> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/eval/team-report`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse(res);
+}
+
+export async function publishEvalRun(
+  accessToken: string,
+  projectId: string,
+  runId: string,
+): Promise<EvalRun> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/eval/runs/${runId}/publish`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse<EvalRun>(res);
+}
+
+export async function triageEvalFinding(
+  accessToken: string,
+  projectId: string,
+  findingId: string,
+  body: { status: "open" | "false_positive" | "wontfix"; note?: string },
+): Promise<EvalFinding> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/eval/findings/${findingId}/triage`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(body),
+  });
+  return parseResponse<EvalFinding>(res);
+}
+
+export async function evalFindingChat(
+  accessToken: string,
+  projectId: string,
+  findingId: string,
+): Promise<{ conversation_id: string; mode: string }> {
+  const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/eval/findings/${findingId}/chat`), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  return parseResponse(res);
+}
+
+export async function evalFindingEnhance(
+  accessToken: string,
+  projectId: string,
+  findingId: string,
+  findingIds?: string[],
+): Promise<{ conversation_id: string; mode: string }> {
+  const res = await fetch(
+    apiUrl(`/api/v1/projects/${projectId}/eval/findings/${findingId}/enhance`),
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+      body: JSON.stringify({ finding_ids: findingIds ?? null }),
+    },
+  );
+  return parseResponse(res);
+}
