@@ -4,7 +4,7 @@ from logging.config import fileConfig
 from alembic import context
 from app.config import settings
 from app.db.base import Base
-from app.db.models import IndexJob, User  # noqa: F401 — register metadata
+from app.db.models import IndexJob, ProjectEvalReproducer, ProjectEvalRun, User  # noqa: F401 — register metadata
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config

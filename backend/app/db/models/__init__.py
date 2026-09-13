@@ -18,6 +18,7 @@ from app.db.models.organization import (
 from app.db.models.project import Project
 from app.db.models.project_binding import ProjectBinding
 from app.db.models.project_device_link import ProjectDeviceLink
+from app.db.models.project_eval import ProjectEvalFinding, ProjectEvalReproducer, ProjectEvalRun, ProjectEvalTriage
 from app.db.models.project_overlay import ProjectOverlay
 from app.db.models.sync_job import SyncJob
 from app.db.models.user import User
@@ -43,6 +44,10 @@ __all__ = [
     "Project",
     "ProjectBinding",
     "ProjectDeviceLink",
+    "ProjectEvalFinding",
+    "ProjectEvalReproducer",
+    "ProjectEvalRun",
+    "ProjectEvalTriage",
     "ProjectOverlay",
     "RepositoryGrant",
     "SyncJob",
