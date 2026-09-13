@@ -73,7 +73,7 @@ _TITLE_MAX = 80
 _CHAT_CONTEXT_BLOCK_MAX_CHARS = 9000
 _CHAT_HISTORY_MAX_MESSAGES = 20
 _CHAT_HISTORY_MAX_CHARS = 24000
-_MAX_TOOL_ROUNDS = 30
+_MAX_TOOL_ROUNDS = 15
 _MAX_CANVAS_HISTORY = 20
 # Keep chat evidence density aligned with MCP/assembler defaults (not a thin top-6).
 _TOOL_SEARCH_LIMIT = 12
@@ -212,7 +212,12 @@ _ROUND_CHECKPOINT_PROMPT = (
     "the user's question end-to-end from the evidence gathered so far, with a citation for "
     "every claim you intend to make? If yes, stop calling tools and write the answer now. "
     "If no, name to yourself the one specific thing still missing and make the next call go "
-    "get exactly that \u2014 new arguments, not a repeat of a call already made."
+    "get exactly that \u2014 new arguments, not a repeat of a call already made. "
+    "Two patterns mean you should stop, not keep going: (1) your last search returned nothing "
+    "useful and your next call is the same query reworded, or (2) a file/symbol lookup just "
+    "failed and your next call is a guessed alternate path or name for that same target. "
+    "In both cases you already have your answer \u2014 write it now and say plainly what you "
+    "could not confirm, instead of guessing again."
 )
 
 _NO_PROGRESS_PROMPT = (
@@ -1531,6 +1536,7 @@ class ChatService:
                             "work_key": snapshot.get("work_key"),
                             "title": snapshot.get("title"),
                             "status": snapshot.get("status"),
+                            "provider": snapshot.get("provider"),
                         }
                         if not live:
                             seen_work_items[cache_key] = {
@@ -1622,6 +1628,7 @@ class ChatService:
                                     "work_key": meta.get("issue_key") or ent.external_id,
                                     "title": ent.title,
                                     "status": ent.status,
+                                    "provider": ent.provider,
                                     "score": sc,
                                 }
                             )
@@ -1632,6 +1639,7 @@ class ChatService:
                                     "work_key": meta.get("issue_key") or entity.external_id,
                                     "title": entity.title,
                                     "status": entity.status,
+                                    "provider": entity.provider,
                                     "score": score,
                                 }
                             )
@@ -1713,6 +1721,7 @@ class ChatService:
                         output = {
                             "work_key": snapshot.get("work_key"),
                             "title": snapshot.get("title"),
+                            "provider": snapshot.get("provider"),
                             "requirements_count": len(snapshot.get("requirements", [])),
                             "code_files_count": len(snapshot.get("code_targets", [])),
                         }
@@ -2471,6 +2480,7 @@ class ChatService:
                                             "work_key": snapshot.get("work_key"),
                                             "title": snapshot.get("title"),
                                             "status": snapshot.get("status"),
+                                            "provider": snapshot.get("provider"),
                                         }
                                         if not live:
                                             seen_work_items[cache_key] = {
@@ -2577,6 +2587,7 @@ class ChatService:
                                                 "work_key": meta.get("issue_key") or ent.external_id,
                                                 "title": ent.title,
                                                 "status": ent.status,
+                                                "provider": ent.provider,
                                                 "score": sc,
                                             })
                                         if not results and entity is not None:
@@ -2585,6 +2596,7 @@ class ChatService:
                                                 "work_key": meta.get("issue_key") or entity.external_id,
                                                 "title": entity.title,
                                                 "status": entity.status,
+                                                "provider": entity.provider,
                                                 "score": score,
                                             })
 
@@ -2676,6 +2688,7 @@ class ChatService:
                                         inspect_output = {
                                             "work_key": snapshot.get("work_key"),
                                             "title": snapshot.get("title"),
+                                            "provider": snapshot.get("provider"),
                                             "requirements_count": len(snapshot.get("requirements", [])),
                                             "code_files_count": len(snapshot.get("code_targets", [])),
                                         }

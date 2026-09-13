@@ -34,7 +34,7 @@ def format_work_snapshot(snapshot: dict[str, Any], mode: str = "compact") -> str
     
     # Build output
     if mode == "compact":
-        parts = [f"**{work_key}**: {title}"]
+        parts = [f"**{work_key}** [{provider}]: {title}"]
         if status:
             parts.append(f"(Status: {status})")
         if url:
@@ -124,11 +124,14 @@ def format_work_search_results(results: list[dict[str, Any]]) -> str:
         work_key = item.get("work_key", "unknown")
         title = item.get("title", "Untitled")
         status = item.get("status")
+        provider = item.get("provider")
         score = item.get("score", 0.0)
-        
+
         line = f"{i}. **{work_key}**: {title}"
         if status:
             line += f" ({status})"
+        if provider:
+            line += f" [{provider}]"
         line += f" [confidence: {score:.2f}]"
         parts.append(line)
     

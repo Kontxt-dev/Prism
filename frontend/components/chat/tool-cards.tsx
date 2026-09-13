@@ -225,13 +225,28 @@ export interface WorkItemToolOutput {
   work_key?: string;
   title?: string;
   status?: string;
+  provider?: string;
   query?: string;
   result_count?: number;
-  top_result?: { work_key?: string; title?: string; status?: string; score?: number } | null;
+  top_result?: {
+    work_key?: string;
+    title?: string;
+    status?: string;
+    provider?: string;
+    score?: number;
+  } | null;
   requirements_count?: number;
   code_files_count?: number;
   ambiguous?: boolean;
   candidates?: Array<{ work_key: string; title: string }>;
+}
+
+function providerLabel(provider?: string | null): string | null {
+  if (!provider) return null;
+  if (provider === "jira") return "Jira";
+  if (provider === "notion") return "Notion";
+  if (provider === "linear") return "Linear";
+  return provider.charAt(0).toUpperCase() + provider.slice(1);
 }
 
 export interface WorkItemToolPart {
@@ -266,6 +281,7 @@ export function WorkItemCard({ part, spacious = false }: { part: WorkItemToolPar
   const failed = part.state === "output-error";
   const done = part.state === "output-available";
   const topResult = part.output?.top_result;
+  const provider = providerLabel(part.output?.provider ?? topResult?.provider);
 
   return (
     <div className={cardWrapperClass(spacious)}>
@@ -278,6 +294,11 @@ export function WorkItemCard({ part, spacious = false }: { part: WorkItemToolPar
           {done && workItemLabel(part, "done")}
           {failed && workItemLabel(part, "failed")}
         </span>
+        {done && provider && (
+          <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-ink-faint">
+            {provider}
+          </span>
+        )}
         {done && part.output?.status && (
           <span className="text-[10px] text-ink-faint">{part.output.status}</span>
         )}
