@@ -37,6 +37,7 @@ export function EnhancePanel({
   initialConversation,
   onEnhanced,
   onTitleUpdate,
+  autogen = false,
 }: {
   accessToken: string;
   projectId: string;
@@ -44,6 +45,7 @@ export function EnhancePanel({
   initialConversation?: ChatConversationDetail | null;
   onEnhanced?: () => void;
   onTitleUpdate?: (conversationId: string, title: string) => void;
+  autogen?: boolean;
 }) {
   const [conversationId, setConversationId] = useState<string | null>(
     initialConversation?.id ?? null,
@@ -71,6 +73,7 @@ export function EnhancePanel({
   const [revisionsLoading, setRevisionsLoading] = useState(false);
   const canvasRef = useRef<CanvasPaneHandle>(null);
   const draftInputRef = useRef<HTMLTextAreaElement>(null);
+  const autogenStarted = useRef(false);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -238,6 +241,15 @@ export function EnhancePanel({
     },
     [accessToken, projectId, conversationId, onEnhanced, onTitleUpdate, targetAgent],
   );
+
+  useEffect(() => {
+    if (!autogen || autogenStarted.current) return;
+    if (initialConversation?.canvas_content) return;
+    const draft = initialConversation?.messages?.[0]?.content;
+    if (!draft) return;
+    autogenStarted.current = true;
+    void generate(draft);
+  }, [autogen, generate, initialConversation]);
 
   const handleSaveCanvas = useCallback(
     (content: string, opts?: { checkpoint?: boolean; label?: string }) => {

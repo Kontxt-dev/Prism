@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { MessageCirclePlus, MessageCircle, Trash2 } from "lucide-react";
 import { EmptyState, LoadingState } from "@/components/app/app-shell";
 import { ChatPanel } from "@/components/chat/chat-panel";
@@ -27,8 +28,21 @@ import { useAuth } from "@/components/providers/auth-provider";
 const PROJECT_STORAGE_KEY = "prism_chat_project_id";
 
 export default function ChatPage() {
+  return (
+    <Suspense fallback={<LoadingState />}>
+      <ChatPageInner />
+    </Suspense>
+  );
+}
+
+function ChatPageInner() {
   const { user } = useAuth();
   const accessToken = getStoredSession()?.accessToken ?? null;
+  const searchParams = useSearchParams();
+  const [autogen, setAutogen] = useState(false);
+  const [evalReply, setEvalReply] = useState(false);
+  const [evalReplyFor, setEvalReplyFor] = useState<string | null>(null);
+  const consumedEvalReplyFor = useRef<string | null>(null);
 
   const [mode, setMode] = useState<ChatMode>("chat");
   const [projects, setProjects] = useState<Project[]>([]);
@@ -62,13 +76,18 @@ export default function ChatPage() {
     listProjects(accessToken)
       .then((list) => {
         setProjects(list);
+        const qProject = searchParams.get("project");
         const stored = typeof window !== "undefined" ? localStorage.getItem(PROJECT_STORAGE_KEY) : null;
-        const fallback = stored && list.some((p) => p.id === stored) ? stored : list[0]?.id ?? null;
+        const fromQuery = qProject && list.some((p) => p.id === qProject) ? qProject : null;
+        const fallback = fromQuery ?? (stored && list.some((p) => p.id === stored) ? stored : list[0]?.id ?? null);
+        if (fromQuery && typeof window !== "undefined") {
+          localStorage.setItem(PROJECT_STORAGE_KEY, fromQuery);
+        }
         setProjectId(fallback);
       })
       .catch((err) => setError(formatApiError(err, "Failed to load projects")))
       .finally(() => setProjectsLoading(false));
-  }, [accessToken]);
+  }, [accessToken, searchParams]);
 
   const applyConversationTitle = useCallback((conversationId: string, title: string) => {
     setConversations((prev) =>
@@ -98,10 +117,13 @@ export default function ChatPage() {
     void loadConversations();
     if (skipNextResetRef.current) {
       skipNextResetRef.current = false;
-    } else {
-      setActiveConversation(null);
+      return;
     }
-  }, [loadConversations]);
+    if (searchParams.get("conversation")) {
+      return;
+    }
+    setActiveConversation(null);
+  }, [loadConversations, searchParams]);
 
   const openConversation = useCallback(
     async (id: string) => {
@@ -118,6 +140,26 @@ export default function ChatPage() {
     },
     [accessToken],
   );
+
+  useEffect(() => {
+    const qMode = searchParams.get("mode");
+    const qConv = searchParams.get("conversation");
+    const qAutogen = searchParams.get("autogen");
+    const qEvalReply = searchParams.get("eval_reply");
+    if (qMode === "chat" || qMode === "enhance") {
+      skipNextResetRef.current = true;
+      setMode(qMode);
+    }
+    if (qAutogen === "1") setAutogen(true);
+    if (qEvalReply === "1" && qConv && consumedEvalReplyFor.current !== qConv) {
+      setEvalReply(true);
+      setEvalReplyFor(qConv);
+    }
+    if (qConv && accessToken) {
+      skipNextResetRef.current = true;
+      void openConversation(qConv);
+    }
+  }, [searchParams, accessToken, openConversation]);
 
   const startConversationWithDraft = useCallback(
     async (draft: string) => {
@@ -326,6 +368,7 @@ export default function ChatPage() {
                   initialConversation={activeConversation}
                   onEnhanced={() => void loadConversations()}
                   onTitleUpdate={applyConversationTitle}
+                  autogen={autogen}
                 />
               )
             ) : activeLoading ? (
@@ -343,6 +386,12 @@ export default function ChatPage() {
                 onDraftConsumed={() => setPendingDraft(null)}
                 onFirstMessage={() => void loadConversations()}
                 onTitleUpdate={(title) => applyConversationTitle(activeConversation.id, title)}
+                evalReply={Boolean(evalReply && evalReplyFor && activeConversation.id === evalReplyFor)}
+                onEvalReplyConsumed={() => {
+                  if (evalReplyFor) consumedEvalReplyFor.current = evalReplyFor;
+                  setEvalReply(false);
+                  setEvalReplyFor(null);
+                }}
               />
             ) : (
               <NewChatComposer

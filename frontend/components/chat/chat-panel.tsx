@@ -326,6 +326,8 @@ export function ChatPanel({
   emptyStateDescription,
   onApplyCanvasEdit,
   autoApplyCanvasEdits,
+  evalReply = false,
+  onEvalReplyConsumed,
 }: {
   conversationId: string;
   accessToken: string;
@@ -344,6 +346,8 @@ export function ChatPanel({
   onApplyCanvasEdit?: (edits: { find: string; replace: string }[]) => boolean;
   /** When true, proposed canvas edits apply immediately instead of waiting for Accept. */
   autoApplyCanvasEdits?: boolean;
+  evalReply?: boolean;
+  onEvalReplyConsumed?: () => void;
 }) {
   const [input, setInput] = useState("");
   const draftSentRef = useRef(false);
@@ -393,6 +397,19 @@ export function ChatPanel({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialDraft]);
+
+  useEffect(() => {
+    if (!evalReply || draftSentRef.current) return;
+    const users = initialMessages.filter((m) => m.role === "user");
+    const assistants = initialMessages.filter((m) => m.role === "assistant");
+    const seed = users[0]?.content?.trim();
+    if (users.length === 1 && assistants.length === 0 && seed) {
+      draftSentRef.current = true;
+      onEvalReplyConsumed?.();
+      void sendMessage({ text: seed });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [evalReply, initialMessages]);
 
   useEffect(() => {
     if (!prefillText) return;
