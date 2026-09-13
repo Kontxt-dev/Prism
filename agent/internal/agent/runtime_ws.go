@@ -22,9 +22,17 @@ func (r *Runtime) wsLoop() {
 	const maxBackoff = 30 * time.Second
 
 	handlers := map[string]wsclient.Handler{
-		"list_files": r.handleLiveListFiles,
-		"read_file":  r.handleLiveReadFile,
-		"grep_files": r.handleLiveGrep,
+		"list_files":          r.handleLiveListFiles,
+		"read_file":           r.handleLiveReadFile,
+		"grep_files":          r.handleLiveGrep,
+		"git_changed_files":   r.handleGitChangedFiles,
+		"run_tests":           r.handleRunTests,
+		"run_typecheck":       r.handleRunTypecheck,
+		"mutate_changed":      r.handleMutateChanged,
+		"http_probe":          r.handleHttpProbe,
+		"http_probe_parallel": r.handleHttpProbeParallel,
+		"cli_probe":           r.handleCliProbe,
+		"run_fuzz":            r.handleRunFuzz,
 	}
 
 	for {
