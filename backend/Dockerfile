@@ -25,12 +25,15 @@ COPY app ./app
 COPY entrypoint.sh .
 COPY worker-entrypoint.sh .
 COPY ingest-worker-entrypoint.sh .
+COPY eval-worker-entrypoint.sh .
 RUN sed -i 's/\r$//' entrypoint.sh
 RUN chmod +x entrypoint.sh
 RUN sed -i 's/\r$//' worker-entrypoint.sh
 RUN chmod +x worker-entrypoint.sh
 RUN sed -i 's/\r$//' ingest-worker-entrypoint.sh
 RUN chmod +x ingest-worker-entrypoint.sh
+RUN sed -i 's/\r$//' eval-worker-entrypoint.sh
+RUN chmod +x eval-worker-entrypoint.sh
 
 # Pre-download embedding model so index-worker never blocks on HF Hub mid-job.
 RUN python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='jinaai/jina-embeddings-v2-base-code')"
