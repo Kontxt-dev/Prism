@@ -29,6 +29,7 @@ import {
   type WorkEntitySummary,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { StatusPill, syncLabel, syncProgressText } from "./sync-status";
 
 function formatPrismContextBlock(
   header: string,
@@ -43,62 +44,6 @@ function formatPrismContextBlock(
     return `- ${name} (${range})`;
   });
   return `[Prism context — ${header}]\n${lines.join("\n")}\n[/Prism context]`;
-}
-
-function syncLabel(status: string | null | undefined): {
-  label: string;
-  tone: "ok" | "warn" | "bad" | "idle";
-  help: string;
-} {
-  const s = (status || "").toLowerCase();
-  if (s === "ready" || s === "synced" || s === "idle" || s === "completed") {
-    return {
-      label: "Up to date",
-      tone: "ok",
-      help: "Prism has this Jira board synced and ready for chat.",
-    };
-  }
-  if (s === "syncing" || s === "running" || s === "pending" || s === "queued") {
-    return {
-      label: "Syncing…",
-      tone: "warn",
-      help: "Tickets are being pulled in. This can take a minute for large boards.",
-    };
-  }
-  if (s === "failed" || s === "error") {
-    return {
-      label: "Needs attention",
-      tone: "bad",
-      help: "Last sync failed. Try Sync again, or Full re-sync if tickets look incomplete.",
-    };
-  }
-  return {
-    label: status || "Not synced yet",
-    tone: "idle",
-    help: "Link a board, then press Sync to pull tickets into Prism.",
-  };
-}
-
-function StatusPill({
-  tone,
-  children,
-}: {
-  tone: "ok" | "warn" | "bad" | "idle";
-  children: React.ReactNode;
-}) {
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium",
-        tone === "ok" && "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
-        tone === "warn" && "bg-amber-500/12 text-amber-800 dark:text-amber-200",
-        tone === "bad" && "bg-red-500/12 text-red-700 dark:text-red-300",
-        tone === "idle" && "bg-elevated text-ink-muted",
-      )}
-    >
-      {children}
-    </span>
-  );
 }
 
 export function WorkContextPanel({
@@ -405,11 +350,12 @@ export function WorkContextPanel({
                     : "Waiting for first sync"}
             </p>
             <p className="mt-1 text-[12px] text-ink-muted">
-              {primary?.sync_status === "syncing"
-                ? "Fetching issues and comments"
-                : primary?.last_error
-                  ? `Last error: ${primary.last_error.slice(0, 80)}`
-                  : "Descriptions, status, and links feed chat"}
+              {primary
+                ? (syncProgressText(primary, "tickets") ??
+                  (primary.last_error
+                    ? `Last error: ${primary.last_error.slice(0, 80)}`
+                    : "Descriptions, status, and links feed chat"))
+                : "Descriptions, status, and links feed chat"}
             </p>
           </div>
         </div>
