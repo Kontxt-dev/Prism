@@ -378,15 +378,27 @@ class TreeSitterParser:
             self._parsers[key] = Parser(self._languages[key])
         return self._parsers[key]
 
-    def parse_file(self, path: str, language: str, source_text: str) -> ParsedFile:
+    def parse_with_tree(
+        self, path: str, language: str, source_text: str
+    ) -> tuple[ParsedFile, Node | None, bytes]:
+        """Parse file and keep the tree root for extra structural walks."""
         parser = self._get_parser(language, path)
-        if parser is None:
-            return ParsedFile(path=path, language=language)
-
         source = source_text.encode("utf-8")
+        if parser is None:
+            return ParsedFile(path=path, language=language), None, source
+
         tree = parser.parse(source)
         root = tree.root_node
+        parsed = self._dispatch_parse(path, language, source, root)
+        return parsed, root, source
 
+    def parse_file(self, path: str, language: str, source_text: str) -> ParsedFile:
+        parsed, _, _ = self.parse_with_tree(path, language, source_text)
+        return parsed
+
+    def _dispatch_parse(
+        self, path: str, language: str, source: bytes, root: Node
+    ) -> ParsedFile:
         dispatch = {
             "python": self._parse_python,
             "javascript": self._parse_js,
