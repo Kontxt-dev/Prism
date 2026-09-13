@@ -73,6 +73,10 @@ class WorkRecallService:
             work_context.get("siblings") or [],
             user_id=viewer_jira_account_id or user_id,
         )
+        work_context["related_docs"] = self._permissions.filter_entities(
+            work_context.get("related_docs") or [],
+            user_id=viewer_jira_account_id or user_id,
+        )
 
         code_context = await self._expander.expand_code(entity)
         thin_context = await self._thin.reconstruct(
@@ -137,6 +141,15 @@ class WorkRecallService:
             "body_raw": entity.body_raw,
             "requirements": derived.get("requirements") or [],
             "technical_decisions": derived.get("decisions") or [],
+            "related_docs": [
+                {
+                    "work_key": (d.metadata_json or {}).get("issue_key"),
+                    "title": d.title,
+                    "provider": d.provider,
+                    "url": d.external_url,
+                }
+                for d in work_context.get("related_docs") or []
+            ],
             "work_context": {
                 "title": entity.title,
                 "status": entity.status,
