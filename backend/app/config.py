@@ -227,6 +227,32 @@ class Settings(BaseSettings):
 
     agent_version: str = "1.0.0"
     agent_releases_path: str = "/data/agent-releases"
+    agent_eval_rpc_timeout_sec: float = 180.0
+
+    # Kontxt App Eval (post-change "is this actually done?"). Separate from retrieval eval.
+    project_eval_enabled: bool = True
+    project_eval_max_suspects: int = 40
+    project_eval_max_suspects_full: int = 80
+    project_eval_neighbor_cap: int = 30
+    project_eval_stage_tool_rounds: int = 4
+    project_eval_max_llm_calls: int = 60
+    project_eval_max_llm_calls_full: int = 120
+    project_eval_job_timeout_sec: int = 600
+    project_eval_job_timeout_full_sec: int = 1800
+    project_eval_test_timeout_sec: int = 120
+    project_eval_http_probe_max_urls: int = 10
+    project_eval_schema_probe_max_cases: int = 20
+    project_eval_validator_max_findings: int = 25
+    project_eval_llm_temperature: float = 0.0
+    project_eval_max_mutants: int = 8
+    project_eval_mutation_timeout_sec: int = 180
+    project_eval_cli_timeout_sec: int = 30
+    project_eval_http_timeout_sec: int = 5
+    project_eval_collect_timeout_sec: int = 30
+    project_eval_fuzz_seconds: int = 20
+    project_eval_fuzz_reproduce_n: int = 3
+    project_eval_http_parallel_n: int = 8
+    project_eval_reproducer_max_bytes: int = 65536
 
     @field_validator("api_base_url", "frontend_url", "qdrant_url", "redis_url", mode="before")
     @classmethod

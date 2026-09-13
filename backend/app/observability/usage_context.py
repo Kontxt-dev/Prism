@@ -30,6 +30,15 @@ OP_ENRICH_SYMBOL_SUMMARY = "enrich.symbol_summary"
 OP_ENRICH_CHUNK_CONTEXT = "enrich.chunk_context"
 OP_WORK_ENRICH = "work.enrich"
 OP_WORK_LINK_RERANK = "work.link_rerank"
+OP_EVAL_MAP = "eval.map"
+OP_EVAL_HONESTY = "eval.honesty"
+OP_EVAL_CONTRACT = "eval.contract"
+OP_EVAL_TESTS = "eval.tests"
+OP_EVAL_ARCHITECTURE = "eval.architecture"
+OP_EVAL_SECURITY = "eval.security"
+OP_EVAL_VALIDATE = "eval.validate"
+OP_EVAL_WRITER = "eval.writer"
+OP_EVAL_MUTANT = "eval.mutant"
 
 KNOWN_OPERATIONS = frozenset(
     {
@@ -47,6 +56,15 @@ KNOWN_OPERATIONS = frozenset(
         OP_ENRICH_CHUNK_CONTEXT,
         OP_WORK_ENRICH,
         OP_WORK_LINK_RERANK,
+        OP_EVAL_MAP,
+        OP_EVAL_HONESTY,
+        OP_EVAL_CONTRACT,
+        OP_EVAL_TESTS,
+        OP_EVAL_ARCHITECTURE,
+        OP_EVAL_SECURITY,
+        OP_EVAL_VALIDATE,
+        OP_EVAL_WRITER,
+        OP_EVAL_MUTANT,
     }
 )
 

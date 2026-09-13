@@ -574,7 +574,11 @@ class LLMGateway:
         client = _get_client()
         if client is None:
             return None
-        config = _generation_config(max_tokens, 0.1, response_format)
+        temp = 0.1
+        ctx = uctx.current_usage_context()
+        if ctx is not None and str(ctx.operation or "").startswith("eval."):
+            temp = float(settings.project_eval_llm_temperature)
+        config = _generation_config(max_tokens, temp, response_format)
         started = time.perf_counter()
         try:
             response = await client.aio.models.generate_content(
