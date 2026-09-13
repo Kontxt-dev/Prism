@@ -69,6 +69,9 @@ class ProjectBindingResponse(BaseModel):
     external_resource_id: str
     external_meta_json: dict[str, Any] | None = None
     sync_status: str
+    sync_stage: str | None = None
+    sync_progress_completed: int | None = None
+    sync_progress_total: int | None = None
     entity_count: int
     last_synced_at: datetime | None = None
     last_error: str | None = None

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -107,6 +109,9 @@ class BindingService:
 
         await self._sync_jobs.mark_running(job_id)
         binding.sync_status = SyncStatus.SYNCING.value
+        binding.sync_stage = None
+        binding.sync_progress_completed = None
+        binding.sync_progress_total = None
         binding.last_error = None
         await self._session.commit()
 
@@ -123,10 +128,36 @@ class BindingService:
             await self._sync_jobs.mark_completed(job_id, cursor=binding.sync_cursor)
         except Exception as exc:
             binding.sync_status = SyncStatus.FAILED.value
+            binding.sync_stage = None
+            binding.sync_progress_completed = None
+            binding.sync_progress_total = None
             binding.last_error = str(exc)[:2000]
             await self._sync_jobs.mark_failed(job_id, str(exc)[:2000])
             await self._session.flush()
             raise
+
+    def _progress_reporter(
+        self, binding: ProjectBinding, stage: str
+    ) -> Callable[[int, int | None], Awaitable[None]]:
+        """Build a throttled progress callback for a sync stage.
+
+        Commits binding.sync_progress_* at most once/second (plus always on
+        the final call) so concurrent GET /bindings requests can observe live
+        progress without the fetch/embed loop paying a commit per item.
+        """
+        last_commit = 0.0
+
+        async def _cb(current: int, total: int | None) -> None:
+            nonlocal last_commit
+            binding.sync_stage = stage
+            binding.sync_progress_completed = current
+            binding.sync_progress_total = total
+            now = time.monotonic()
+            if now - last_commit >= 1.0 or (total is not None and current >= total):
+                await self._session.commit()
+                last_commit = now
+
+        return _cb
 
     async def _sync_jira_binding(self, binding: ProjectBinding, *, cold: bool) -> None:
         meta = dict(binding.external_meta_json or {})
@@ -149,10 +180,14 @@ class BindingService:
             cursor=None if cold else binding.sync_cursor,
             cold=cold,
             sprint_field_id=meta.get("sprint_field_id"),
+            on_progress=self._progress_reporter(binding, "fetching"),
         )
         orchestrator = SyncOrchestrator(self._session)
         await orchestrator.persist_normalized_entities(
-            binding, entities, reconcile_tombstones=cold
+            binding,
+            entities,
+            reconcile_tombstones=cold,
+            on_progress=self._progress_reporter(binding, "processing"),
         )
         if new_cursor:
             binding.sync_cursor = new_cursor
@@ -171,10 +206,14 @@ class BindingService:
             cursor=None if cold else binding.sync_cursor,
             cold=cold,
             work_database_ids=work_databases,
+            on_progress=self._progress_reporter(binding, "fetching"),
         )
         orchestrator = SyncOrchestrator(self._session)
         await orchestrator.persist_normalized_entities(
-            binding, entities, reconcile_tombstones=cold
+            binding,
+            entities,
+            reconcile_tombstones=cold,
+            on_progress=self._progress_reporter(binding, "processing"),
         )
         if new_cursor:
             binding.sync_cursor = new_cursor

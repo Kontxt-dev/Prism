@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
@@ -299,6 +300,7 @@ class JiraService:
         cold: bool = False,
         max_results: int = 50,
         sprint_field_id: str | None = None,
+        on_progress: Callable[[int, int | None], Awaitable[None]] | None = None,
     ) -> tuple[list[Any], str | None]:
         token = await self._ensure_token(user_id)
         jql = f'project = "{project_key}"'
@@ -309,6 +311,7 @@ class JiraService:
         next_page_token: str | None = None
         all_entities: list[Any] = []
         latest_cursor = cursor
+        issues_fetched = 0
 
         async with httpx.AsyncClient(timeout=60) as client:
             while True:
@@ -363,6 +366,10 @@ class JiraService:
                     updated = fields.get("updated")
                     if updated:
                         latest_cursor = updated
+
+                issues_fetched += len(issues)
+                if on_progress:
+                    await on_progress(issues_fetched, None)
 
                 next_page_token = data.get("nextPageToken")
                 if data.get("isLast", not next_page_token) or not next_page_token:
