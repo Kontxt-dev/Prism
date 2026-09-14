@@ -119,6 +119,49 @@ func (c *Client) ClaimPairing(baseURL string, req ClaimRequest) (*ClaimResponse,
 	return &parsed, nil
 }
 
+type ExtensionClaimRequest struct {
+	Code     string `json:"code"`
+	Provider string `json:"provider"`
+	Browser  string `json:"browser,omitempty"`
+}
+
+// ClaimExtensionPairing claims a pairing code as an extension device (the
+// same device type the browser extensions use) rather than an agent device —
+// used for integrations like the Claude Code CLI hook that need a bearer
+// token scoped to /extension/* endpoints, not /agent/*.
+func (c *Client) ClaimExtensionPairing(baseURL string, req ExtensionClaimRequest) (*ClaimResponse, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("%s/api/v1/extension/pair/claim", baseURL)
+	httpReq, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("pairing failed (%d): %s", resp.StatusCode, string(raw))
+	}
+	var parsed ClaimResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	if parsed.DeviceToken == "" {
+		return nil, fmt.Errorf("pairing response missing device token")
+	}
+	return &parsed, nil
+}
+
 func (c *Client) Heartbeat(req HeartbeatRequest) (*HeartbeatResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {

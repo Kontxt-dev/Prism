@@ -37,7 +37,11 @@ class ExtensionDeviceService:
         user_id = await self._pairing.consume_pairing_code(code)
         token = f"{EXTENSION_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
         prefix = extract_stored_prefix(token)
-        provider_label = {"chatgpt": "ChatGPT", "claude": "Claude"}.get(provider, provider.capitalize())
+        provider_label = {
+            "chatgpt": "ChatGPT",
+            "claude": "Claude",
+            "claude-code": "Claude Code",
+        }.get(provider, provider.capitalize())
         display_name = f"{provider_label} ({(browser or 'browser').capitalize()})"
         device = ExtensionDevice(
             user_id=user_id,

@@ -60,6 +60,32 @@
       </div>
     </details>
 
+    <section id="claude-code-section" class="card hidden">
+      <h2>Claude Code</h2>
+      <p class="hint">Feed indexed project context into <code>claude</code> sessions automatically.</p>
+
+      <div id="claude-code-pair" class="hidden">
+        <input id="claude-code-code" type="text" maxlength="8" placeholder="ABC-123" autocomplete="off" />
+        <button id="claude-code-pair-btn" class="btn btn-secondary">Connect</button>
+      </div>
+
+      <div id="claude-code-connected" class="hidden">
+        <div class="toggle-row">
+          <div class="toggle-copy">
+            <span class="toggle-title">Enable in Claude Code</span>
+            <p class="hint">Wires the hook into your global <code>~/.claude/settings.json</code>.</p>
+          </div>
+          <label class="switch">
+            <input id="claude-code-toggle" type="checkbox" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+        <button id="claude-code-unpair-btn" class="btn btn-ghost">Disconnect</button>
+      </div>
+
+      <p id="claude-code-hint" class="hint save-hint"></p>
+    </section>
+
     <section id="startup-section" class="card hidden">
       <h2>Startup &amp; background</h2>
 
