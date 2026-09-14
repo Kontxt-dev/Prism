@@ -1,8 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
-import { PageHeader } from "@/components/app/app-shell";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { LoadingState, PageHeader } from "@/components/app/app-shell";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
@@ -15,6 +15,7 @@ import {
   formatApiError,
   getEvalRun,
   getEvalTeamReport,
+  getLatestEvalRun,
   getOverlayStatus,
   listEvalFindings,
   listProjects,
@@ -30,6 +31,8 @@ import { getStoredSession } from "@/lib/auth-storage";
 import { cn } from "@/lib/utils";
 
 const PROJECT_STORAGE_KEY = "prism_chat_project_id";
+const EVAL_RUN_STORAGE_PREFIX = "prism_eval_last_run_";
+const EVAL_TEAM_RUN_STORAGE_PREFIX = "prism_eval_team_run_";
 
 function loc(finding: EvalFinding): string {
   const span = finding.evidence?.[0];
@@ -50,18 +53,37 @@ function testsNoteCopy(note?: string): string | null {
 }
 
 export default function EvaluationPage() {
+  return (
+    <Suspense fallback={<LoadingState />}>
+      <EvaluationPageInner />
+    </Suspense>
+  );
+}
+
+function EvaluationPageInner() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { user } = useAuth();
   const accessToken = getStoredSession()?.accessToken ?? null;
   const role = user?.team?.role ?? "owner";
   const canEntire = role === "owner" || role === "admin" || !user?.team;
   const isViewer = role === "viewer";
 
-  const [tab, setTab] = useState<"my_changes" | "team">("my_changes");
+  const initialTab = searchParams.get("tab") === "team" ? "team" : "my_changes";
+  const [tab, setTab] = useState<"my_changes" | "team">(initialTab);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState<string | null>(null);
-  const [run, setRun] = useState<EvalRun | null>(null);
-  const [findings, setFindings] = useState<EvalFinding[]>([]);
+
+  // Sub-tab isolated states
+  const [myRun, setMyRun] = useState<EvalRun | null>(null);
+  const [myFindings, setMyFindings] = useState<EvalFinding[]>([]);
+  const [teamRun, setTeamRun] = useState<EvalRun | null>(null);
+  const [teamFindings, setTeamFindings] = useState<EvalFinding[]>([]);
+
+  // Active run & findings derived from current tab
+  const run = tab === "team" ? teamRun : myRun;
+  const findings = tab === "team" ? teamFindings : myFindings;
+
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,17 +98,37 @@ export default function EvaluationPage() {
   const [headRef, setHeadRef] = useState("");
   const [overlay, setOverlay] = useState<OverlayStatus | null>(null);
 
+  // Helper to sync run/tab to URL and localStorage
+  const syncToUrl = useCallback(
+    (currentTab: "my_changes" | "team", currentRunId?: string | null) => {
+      const params = new URLSearchParams();
+      if (projectId) params.set("project", projectId);
+      if (currentTab === "team") {
+        params.set("tab", "team");
+      }
+      if (currentRunId) {
+        params.set("run", currentRunId);
+      }
+      const query = params.toString();
+      const target = query ? `/app/evaluation?${query}` : "/app/evaluation";
+      router.replace(target);
+    },
+    [projectId, router],
+  );
+
   useEffect(() => {
     if (!accessToken) return;
     listProjects(accessToken)
       .then((list) => {
         setProjects(list);
+        const urlProject = searchParams.get("project");
         const stored = typeof window !== "undefined" ? localStorage.getItem(PROJECT_STORAGE_KEY) : null;
-        const fallback = stored && list.some((p) => p.id === stored) ? stored : list[0]?.id ?? null;
+        const candidate = urlProject || stored;
+        const fallback = candidate && list.some((p) => p.id === candidate) ? candidate : list[0]?.id ?? null;
         setProjectId(fallback);
       })
       .catch((err) => setError(formatApiError(err, "Failed to load projects")));
-  }, [accessToken]);
+  }, [accessToken, searchParams]);
 
   useEffect(() => {
     if (!accessToken || !projectId) {
@@ -111,7 +153,7 @@ export default function EvaluationPage() {
       project.index_generation !== run.index_generation);
 
   const loadFindings = useCallback(
-    async (runId: string, next?: string | null, append = false) => {
+    async (runId: string, targetTab: "my_changes" | "team" = tab, next?: string | null, append = false) => {
       if (!accessToken || !projectId) return;
       const page = await listEvalFindings(accessToken, projectId, runId, {
         limit: 50,
@@ -124,27 +166,100 @@ export default function EvaluationPage() {
         this_diff: thisDiff || undefined,
         live_source: liveSource || undefined,
       });
-      setFindings((prev) => (append ? [...prev, ...page.items] : page.items));
+      if (targetTab === "team") {
+        setTeamFindings((prev) => (append ? [...prev, ...page.items] : page.items));
+      } else {
+        setMyFindings((prev) => (append ? [...prev, ...page.items] : page.items));
+      }
       setCursor(page.next_cursor);
     },
-    [accessToken, projectId, area, verdict, severity, pathPrefix, workKey, thisDiff, liveSource],
+    [accessToken, projectId, area, verdict, severity, pathPrefix, workKey, thisDiff, liveSource, tab],
   );
 
+  // Restore latest / saved run for "my_changes"
+  const restoredRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!accessToken || !projectId) return;
+    const restoreKey = `${projectId}:my_changes`;
+    if (restoredRef.current === restoreKey) return;
+    restoredRef.current = restoreKey;
+
+    const urlRunId = searchParams.get("run");
+    const storedRunId =
+      typeof window !== "undefined"
+        ? localStorage.getItem(`${EVAL_RUN_STORAGE_PREFIX}${projectId}`)
+        : null;
+    const targetRunId = urlRunId || storedRunId;
+
+    if (targetRunId) {
+      getEvalRun(accessToken, projectId, targetRunId)
+        .then((fetched) => {
+          setMyRun(fetched);
+          if (typeof window !== "undefined") {
+            localStorage.setItem(`${EVAL_RUN_STORAGE_PREFIX}${projectId}`, fetched.id);
+          }
+        })
+        .catch(() => {
+          // If stored run is invalid, fallback to latest backend run
+          getLatestEvalRun(accessToken, projectId, "my_changes")
+            .then((latest) => {
+              if (latest) {
+                setMyRun(latest);
+                if (typeof window !== "undefined") {
+                  localStorage.setItem(`${EVAL_RUN_STORAGE_PREFIX}${projectId}`, latest.id);
+                }
+              }
+            })
+            .catch(() => undefined);
+        });
+    } else {
+      getLatestEvalRun(accessToken, projectId, "my_changes")
+        .then((latest) => {
+          if (latest) {
+            setMyRun(latest);
+            if (typeof window !== "undefined") {
+              localStorage.setItem(`${EVAL_RUN_STORAGE_PREFIX}${projectId}`, latest.id);
+            }
+          }
+        })
+        .catch(() => undefined);
+    }
+  }, [accessToken, projectId, searchParams]);
+
+  // When myRun changes, keep URL and localStorage in sync
+  useEffect(() => {
+    if (!myRun || !projectId) return;
+    if (typeof window !== "undefined") {
+      localStorage.setItem(`${EVAL_RUN_STORAGE_PREFIX}${projectId}`, myRun.id);
+    }
+    if (tab === "my_changes") {
+      syncToUrl("my_changes", myRun.id);
+    }
+  }, [myRun, projectId, tab, syncToUrl]);
+
+  // Load findings when active completed run is ready or filters change
   useEffect(() => {
     if (!run || run.status !== "completed") return;
-    void loadFindings(run.id);
-  }, [run?.id, run?.status, loadFindings]);
+    void loadFindings(run.id, tab);
+  }, [run?.id, run?.status, tab, loadFindings]);
 
+  // Poll in-progress run
   useEffect(() => {
     if (!accessToken || !projectId || !run) return;
     if (run.status !== "queued" && run.status !== "running") return;
     const timer = setInterval(() => {
       getEvalRun(accessToken, projectId, run.id)
-        .then(setRun)
+        .then((updated) => {
+          if (tab === "team") {
+            setTeamRun(updated);
+          } else {
+            setMyRun(updated);
+          }
+        })
         .catch(() => undefined);
     }, 2000);
     return () => clearInterval(timer);
-  }, [accessToken, projectId, run]);
+  }, [accessToken, projectId, run, tab]);
 
   const startRun = async (scope: EvalScope, force = false) => {
     if (!accessToken || !projectId) return;
@@ -156,8 +271,13 @@ export default function EvaluationPage() {
         force,
         head_ref: scope === "my_changes" && headRef.trim() ? headRef.trim() : undefined,
       });
-      setRun(created);
-      setFindings([]);
+      if (scope === "entire_project") {
+        setTeamRun(created);
+        setTeamFindings([]);
+      } else {
+        setMyRun(created);
+        setMyFindings([]);
+      }
       setSelected(new Set());
     } catch (err) {
       setError(formatApiError(err, "Failed to start eval"));
@@ -166,28 +286,80 @@ export default function EvaluationPage() {
     }
   };
 
-  const loadTeam = async () => {
+  const loadTeam = useCallback(async () => {
     if (!accessToken || !projectId) return;
-    setError(null);
     try {
+      // First try to load the published team report
       const report = await getEvalTeamReport(accessToken, projectId);
-      setRun(report.run);
-      setFindings(report.findings);
+      setTeamRun(report.run);
+      setTeamFindings(report.findings);
       setCursor(null);
+      if (typeof window !== "undefined") {
+        localStorage.setItem(`${EVAL_TEAM_RUN_STORAGE_PREFIX}${projectId}`, report.run.id);
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
-        setRun(null);
-        setFindings([]);
-        setError("No published team report yet.");
+        // Fallback: Check if there's a stored or latest entire_project run
+        const storedTeamRunId =
+          typeof window !== "undefined"
+            ? localStorage.getItem(`${EVAL_TEAM_RUN_STORAGE_PREFIX}${projectId}`)
+            : null;
+        if (storedTeamRunId) {
+          try {
+            const fetched = await getEvalRun(accessToken, projectId, storedTeamRunId);
+            setTeamRun(fetched);
+            if (fetched.status === "completed") {
+              void loadFindings(fetched.id, "team");
+            }
+            return;
+          } catch {
+            // Stored run failed, try latest
+          }
+        }
+        try {
+          const latest = await getLatestEvalRun(accessToken, projectId, "entire_project");
+          if (latest) {
+            setTeamRun(latest);
+            if (typeof window !== "undefined") {
+              localStorage.setItem(`${EVAL_TEAM_RUN_STORAGE_PREFIX}${projectId}`, latest.id);
+            }
+            if (latest.status === "completed") {
+              void loadFindings(latest.id, "team");
+            }
+            return;
+          }
+        } catch {
+          // No latest entire project run
+        }
+        setTeamRun(null);
+        setTeamFindings([]);
         return;
       }
       setError(formatApiError(err, "Failed to load team report"));
     }
-  };
+  }, [accessToken, projectId, loadFindings]);
 
+  // When teamRun changes, keep localStorage and URL in sync
   useEffect(() => {
-    if (tab === "team") void loadTeam();
-  }, [tab, projectId]);
+    if (!teamRun || !projectId) return;
+    if (typeof window !== "undefined") {
+      localStorage.setItem(`${EVAL_TEAM_RUN_STORAGE_PREFIX}${projectId}`, teamRun.id);
+    }
+    if (tab === "team") {
+      syncToUrl("team", teamRun.id);
+    }
+  }, [teamRun, projectId, tab, syncToUrl]);
+
+  // When switching tabs, clear transient errors and sync URL
+  useEffect(() => {
+    setError(null);
+    if (tab === "team") {
+      void loadTeam();
+      syncToUrl("team", teamRun?.id);
+    } else {
+      syncToUrl("my_changes", myRun?.id);
+    }
+  }, [tab, projectId, loadTeam, syncToUrl, myRun?.id, teamRun?.id]);
 
   const onChat = async (finding: EvalFinding) => {
     if (!accessToken || !projectId) return;
@@ -243,10 +415,14 @@ export default function EvaluationPage() {
         <select
           value={projectId ?? ""}
           onChange={(e) => {
-            setProjectId(e.target.value);
-            localStorage.setItem(PROJECT_STORAGE_KEY, e.target.value);
-            setRun(null);
-            setFindings([]);
+            const nextProj = e.target.value;
+            setProjectId(nextProj);
+            localStorage.setItem(PROJECT_STORAGE_KEY, nextProj);
+            restoredRef.current = null;
+            setMyRun(null);
+            setMyFindings([]);
+            setTeamRun(null);
+            setTeamFindings([]);
           }}
           className="premium-input h-9 min-w-[12rem] text-[13px]"
         >
@@ -322,7 +498,7 @@ export default function EvaluationPage() {
               Run my changes
             </Button>
             {running && (
-              <Button variant="ghost" onClick={() => run && accessToken && projectId && cancelEvalRun(accessToken, projectId, run.id).then(setRun)}>
+              <Button variant="ghost" onClick={() => run && accessToken && projectId && cancelEvalRun(accessToken, projectId, run.id).then(setMyRun)}>
                 Cancel
               </Button>
             )}
@@ -337,7 +513,7 @@ export default function EvaluationPage() {
               <Button
                 variant="ghost"
                 onClick={() =>
-                  accessToken && projectId && publishEvalRun(accessToken, projectId, run.id).then(setRun)
+                  accessToken && projectId && publishEvalRun(accessToken, projectId, run.id).then(setTeamRun)
                 }
               >
                 Publish as team report
@@ -482,6 +658,11 @@ export default function EvaluationPage() {
       )}
 
       <div className="mt-6 grid gap-3 md:grid-cols-2">
+        {tab === "team" && !teamRun && !loading && !error && (
+          <p className="col-span-full text-[13px] text-ink-muted">
+            No published team report yet. Run an entire-project eval or publish a completed run to share findings with your team.
+          </p>
+        )}
         {run?.status === "completed" && findings.length === 0 && (
           <p className="col-span-full text-[13px] text-ink-muted">
             {area || verdict || severity || pathPrefix || workKey || liveSource || thisDiff
@@ -534,9 +715,14 @@ export default function EvaluationPage() {
                       if (!accessToken || !projectId) return;
                       void triageEvalFinding(accessToken, projectId, f.id, {
                         status: e.target.value as "open" | "false_positive" | "wontfix",
-                      }).then((updated) =>
-                        setFindings((prev) => prev.map((x) => (x.id === updated.id ? updated : x))),
-                      );
+                      }).then((updated) => {
+                        const updater = (prev: EvalFinding[]) => prev.map((x) => (x.id === updated.id ? updated : x));
+                        if (tab === "team") {
+                          setTeamFindings(updater);
+                        } else {
+                          setMyFindings(updater);
+                        }
+                      });
                     }}
                   >
                     <option value="open">open</option>
@@ -552,7 +738,7 @@ export default function EvaluationPage() {
 
       {cursor && run && (
         <div className="mt-6">
-          <Button variant="ghost" onClick={() => void loadFindings(run.id, cursor, true)}>
+          <Button variant="ghost" onClick={() => void loadFindings(run.id, tab, cursor, true)}>
             Load more
           </Button>
         </div>

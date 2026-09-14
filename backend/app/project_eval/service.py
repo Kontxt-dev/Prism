@@ -216,8 +216,9 @@ class ProjectEvalService:
             summary={"settings_hash": settings_hash, "cached": False},
         )
         self._session.add(run)
-        await self._session.flush()
         run.correlation_id = str(run.id)
+        await self._session.commit()
+        await self._session.refresh(run)
         await enqueue_run(run.id)
         return run, False
 
@@ -267,6 +268,23 @@ class ProjectEvalService:
                     continue
                 return row
         return None
+
+    async def get_latest_run(
+        self, user: User, project_id: UUID, scope: str = "my_changes"
+    ) -> ProjectEvalRun | None:
+        project = await load_project_for_user(self._session, user.id, project_id, min_role="viewer")
+        stmt = (
+            select(ProjectEvalRun)
+            .where(
+                ProjectEvalRun.project_id == project.id,
+                ProjectEvalRun.scope == scope,
+            )
+        )
+        if scope == "my_changes":
+            stmt = stmt.where(ProjectEvalRun.created_by == user.id)
+        stmt = stmt.order_by(ProjectEvalRun.created_at.desc()).limit(1)
+        run = (await self._session.execute(stmt)).scalar_one_or_none()
+        return run
 
     async def get_run(self, user: User, project_id: UUID, run_id: UUID) -> ProjectEvalRun:
         project = await load_project_for_user(self._session, user.id, project_id, min_role="viewer")

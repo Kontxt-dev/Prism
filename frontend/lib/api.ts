@@ -1645,6 +1645,22 @@ export async function getEvalRun(
   return parseResponse<EvalRun>(res);
 }
 
+export async function getLatestEvalRun(
+  accessToken: string,
+  projectId: string,
+  scope: EvalScope = "my_changes",
+): Promise<EvalRun | null> {
+  const res = await fetch(
+    apiUrl(`/api/v1/projects/${projectId}/eval/runs/latest?scope=${encodeURIComponent(scope)}`),
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    },
+  );
+  if (res.status === 404) return null;
+  return parseResponse<EvalRun>(res);
+}
+
 export async function cancelEvalRun(
   accessToken: string,
   projectId: string,

@@ -373,10 +373,17 @@ export function ChatPanel({
     onTitleUpdateRef.current = onTitleUpdate;
   }, [onTitleUpdate]);
 
+  // When evalReply is active for a fresh seeded conversation (single user message, no assistant yet),
+  // exclude that message from useChat's initial state so that sendMessage({ text: seed }) provides the single user bubble.
+  const hasSeededSingleUser =
+    Boolean(evalReply) &&
+    initialMessages.filter((m) => m.role === "user").length === 1 &&
+    initialMessages.filter((m) => m.role === "assistant").length === 0;
+
   const { messages, sendMessage, status, error } = useChat({
     id: conversationId,
     transport,
-    messages: toUIMessages(initialMessages),
+    messages: toUIMessages(hasSeededSingleUser ? [] : initialMessages),
     onData: (dataPart) => {
       if (dataPart.type === "data-title") {
         const title = (dataPart.data as { title?: string })?.title;

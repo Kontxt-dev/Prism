@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from typing import Any
 from uuid import UUID
@@ -71,7 +72,18 @@ async def worker_call(
         "wait_key": wait_key(request_id),
     }
     await redis.publish(RPC_CHANNEL, json.dumps(payload))
-    item = await redis.brpop(wait_key(request_id), timeout=max(1, int(wait_sec)))
+    end_time = time.monotonic() + wait_sec
+    item = None
+    while time.monotonic() < end_time:
+        chunk = min(5, max(1, int(end_time - time.monotonic())))
+        try:
+            item = await redis.brpop(wait_key(request_id), timeout=chunk)
+            if item:
+                break
+        except Exception as exc:
+            if "Timeout reading from redis" in str(exc) or "TimeoutError" in type(exc).__name__:
+                continue
+            raise
     if not item:
         raise TimeoutError(f"eval rpc timeout: {rpc_type}")
     _, raw = item

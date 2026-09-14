@@ -2203,13 +2203,22 @@ class ChatService:
                 "one propose_canvas_edit call instead of calling it multiple times. The user "
                 "must approve before anything applies."
             )
+        # If the conversation was seeded with an initial finding prompt (e.g. from eval handoff)
+        # and has not received an assistant reply yet, avoid duplicating that initial user message.
+        is_seeded_unreplied = (
+            len(prior) == 1
+            and prior[0].role == "user"
+            and prior[0].content.strip() == user_text.strip()
+        )
+
         chat_messages_payload: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for m in _select_history(prior):
             chat_messages_payload.append({"role": m.role, "content": m.content})
         ledger = compact_ledger_message(prior)
         if ledger:
             chat_messages_payload.append(ledger)
-        chat_messages_payload.append({"role": "user", "content": user_text})
+        if not is_seeded_unreplied:
+            chat_messages_payload.append({"role": "user", "content": user_text})
         mode = conversation.mode or "chat"
         task_kind = classify_task_kind(
             user_text, mode=mode, canvas_content=conversation.canvas_content
@@ -2222,9 +2231,10 @@ class ChatService:
         content_spans = 0
         prepack_base = 0
 
-        await self._messages.add(
-            ChatMessage(conversation_id=conversation_id, role="user", content=user_text)
-        )
+        if not is_seeded_unreplied:
+            await self._messages.add(
+                ChatMessage(conversation_id=conversation_id, role="user", content=user_text)
+            )
         title_task: asyncio.Task[str] | None = None
         if not conversation.title:
             title_task = asyncio.create_task(

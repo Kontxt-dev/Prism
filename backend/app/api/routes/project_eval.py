@@ -53,6 +53,19 @@ async def create_run(
     return JSONResponse(status_code=202, content=payload)
 
 
+@router.get("/runs/latest")
+async def get_latest_run(
+    project_id: UUID,
+    scope: str = Query(default="my_changes"),
+    service: ProjectEvalService = Depends(_service),
+    current_user: User = Depends(get_current_user),
+):
+    run = await service.get_latest_run(current_user, project_id, scope=scope)
+    if run is None:
+        raise NotFoundError("EvalRun", f"latest:{scope}")
+    return _run_payload(run)
+
+
 @router.get("/runs/{run_id}")
 async def get_run(
     project_id: UUID,
