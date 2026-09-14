@@ -132,14 +132,6 @@ class IntelligenceStore:
             conn.execute("ALTER TABLE code_chunks ADD COLUMN evidence_id TEXT")
         if "evidence_json" not in chunk_cols:
             conn.execute("ALTER TABLE code_chunks ADD COLUMN evidence_json TEXT")
-        if "model_context" not in chunk_cols:
-            conn.execute("ALTER TABLE code_chunks ADD COLUMN model_context TEXT")
-        if "context_status" not in chunk_cols:
-            conn.execute(
-                "ALTER TABLE code_chunks ADD COLUMN context_status TEXT NOT NULL DEFAULT 'pending'"
-            )
-        if "context_hash" not in chunk_cols:
-            conn.execute("ALTER TABLE code_chunks ADD COLUMN context_hash TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_code_chunks_project ON code_chunks(project_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_code_chunks_symbol ON code_chunks(symbol_id)")
         conn.execute(

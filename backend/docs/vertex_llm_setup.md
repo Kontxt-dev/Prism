@@ -1,6 +1,6 @@
 # LLM provider: Vertex AI (Gemini)
 
-Prism's backend calls Google Vertex AI for every LLM use case (chat, retrieval judge, contextual enrichment) through Google's official `google-genai` SDK — `llm_gateway.py` no longer hand-rolls the REST request/response shapes.
+Prism's backend calls Google Vertex AI for every LLM use case (chat, retrieval judge, symbol summarization) through Google's official `google-genai` SDK — `llm_gateway.py` no longer hand-rolls the REST request/response shapes.
 
 ## Auth: service-account credentials
 
@@ -19,10 +19,9 @@ LLM_GCP_LOCATION=us-central1
 LLM_MODEL=gemini-2.5-flash
 
 RETRIEVAL_LLM_MODEL=gemini-2.5-flash
-CONTEXTUAL_ENRICHMENT_MODEL=gemini-2.5-flash
 ```
 
-`RETRIEVAL_LLM_MODEL` and `CONTEXTUAL_ENRICHMENT_MODEL` can point at a different model string, but always authenticate through the same shared client/credentials — there's no more per-call API key to isolate quota with; the client-side semaphore/RPM limiter (`LLM_MAX_CONCURRENT`/`LLM_MAX_RPM`) is the only throttle now.
+`RETRIEVAL_LLM_MODEL` can point at a different model string, but always authenticates through the same shared client/credentials — there's no more per-call API key to isolate quota with; the client-side semaphore/RPM limiter (`LLM_MAX_CONCURRENT`/`LLM_MAX_RPM`) is the only throttle now.
 
 Every model string in config must be a bare Vertex publisher model id (`gemini-2.5-flash`), not an OpenRouter/OpenAI-style id.
 
@@ -30,15 +29,15 @@ Every model string in config must be a bare Vertex publisher model id (`gemini-2
 
 | Model | Use for | Notes |
 |---|---|---|
-| `gemini-2.5-flash` | Default for everything right now | Fast, cheap, good default for judge/rerank/enrichment/chat |
-| `gemini-2.5-flash-lite` | High-volume, latency-sensitive calls (e.g. per-chunk enrichment at scale) | Cheaper/faster than flash, lower quality ceiling |
+| `gemini-2.5-flash` | Default for everything right now | Fast, cheap, good default for judge/rerank/summarization/chat |
+| `gemini-2.5-flash-lite` | High-volume, latency-sensitive calls (e.g. per-symbol summarization at scale) | Cheaper/faster than flash, lower quality ceiling |
 | `gemini-2.5-pro` | Final chat answers only, if flash's quality falls short | Slower and more expensive — don't use for the judge/rerank/obligations loop |
 
 ## Gemini 2.5's hidden "thinking" tokens
 
 Gemini 2.5 models spend part of `maxOutputTokens` on an invisible internal reasoning pass before producing visible output — enabled by default. With a small token budget (the judge, rerank, and summary calls all use budgets under ~600 tokens), this silently starved the visible output and produced truncated or hallucinated JSON.
 
-Fixed by setting `thinking_config=ThinkingConfig(thinking_budget=0)` on every call that goes through `_call_llm` (i.e. `complete`, `summarize_symbol`, `summarize_symbols_batch`, `plan_obligations`, `listwise_rerank`, `judge_answerability`, `generate_chunk_contexts_batch`). `stream_chat` and `chat_with_tools` (the user-facing chat path) were left with thinking enabled — they use much larger budgets (8192 / 1024 tokens) where the reasoning pass doesn't starve the answer, and can instead be surfaced to the user as thought-summary text (`emit_reasoning`/`include_reasoning`).
+Fixed by setting `thinking_config=ThinkingConfig(thinking_budget=0)` on every call that goes through `_call_llm` (i.e. `complete`, `summarize_symbol`, `summarize_symbols_batch`, `plan_obligations`, `listwise_rerank`, `judge_answerability`). `stream_chat` and `chat_with_tools` (the user-facing chat path) were left with thinking enabled — they use much larger budgets (8192 / 1024 tokens) where the reasoning pass doesn't starve the answer, and can instead be surfaced to the user as thought-summary text (`emit_reasoning`/`include_reasoning`).
 
 ## What the SDK replaced
 
