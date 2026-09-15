@@ -727,6 +727,9 @@ export interface ProjectBinding {
   external_resource_id: string;
   external_meta_json?: Record<string, unknown> | null;
   sync_status: string;
+  sync_stage?: "fetching" | "processing" | null;
+  sync_progress_completed?: number | null;
+  sync_progress_total?: number | null;
   entity_count: number;
   last_synced_at?: string | null;
   last_error?: string | null;

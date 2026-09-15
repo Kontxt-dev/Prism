@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Link2, RefreshCw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Link2, Loader2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   createProjectBinding,
@@ -15,6 +15,7 @@ import {
   type ProjectBinding,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { StatusPill, syncLabel, syncProgressText } from "./sync-status";
 
 export function NotionContextPanel({
   accessToken,
@@ -61,6 +62,17 @@ export function NotionContextPanel({
     void load();
   }, [load]);
 
+  // Soft poll while syncing so page counts and stage update live.
+  useEffect(() => {
+    if (!binding) return;
+    const s = (binding.sync_status || "").toLowerCase();
+    if (!["syncing", "running", "pending", "queued"].includes(s)) return;
+    const id = setInterval(() => {
+      void load();
+    }, 4000);
+    return () => clearInterval(id);
+  }, [binding, load]);
+
   const toggleDb = (id: string) => {
     setSelectedDbIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
@@ -96,7 +108,11 @@ export function NotionContextPanel({
     setError(null);
     try {
       await triggerBindingSync(accessToken, projectId, binding.id, cold);
-      await load();
+      // Optimistically flip to "syncing" so the poller above kicks in right away.
+      setBinding((prev) => (prev ? { ...prev, sync_status: "syncing", last_error: null } : prev));
+      setTimeout(() => {
+        void load();
+      }, 1000);
     } catch (err) {
       setError(formatApiError(err, "Sync failed"));
     } finally {
@@ -121,13 +137,18 @@ export function NotionContextPanel({
     );
   }
 
+  const status = syncLabel(binding?.sync_status);
+  const progressText = binding ? syncProgressText(binding, "pages") : null;
+
   return (
     <section className="mt-10">
       <div className="mb-4 flex items-center justify-between">
         <div>
           <h2 className="font-display text-lg font-semibold text-ink">Notion</h2>
           <p className="text-[12px] text-ink-muted">
-            {workspace.name} — select work databases to treat as tickets
+            {binding
+              ? workspace.name
+              : `${workspace.name} — select work databases to treat as tickets`}
           </p>
         </div>
         <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading}>
@@ -172,11 +193,26 @@ export function NotionContextPanel({
           </>
         ) : (
           <>
-            <p className="text-sm text-ink">
-              {binding.entity_count} pages indexed · {binding.sync_status}
-              {binding.last_synced_at
-                ? ` · synced ${new Date(binding.last_synced_at).toLocaleString()}`
-                : ""}
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-display text-[20px] font-semibold tabular-nums text-ink">
+                {binding.entity_count.toLocaleString()} pages indexed
+              </p>
+              <StatusPill tone={status.tone}>
+                {status.tone === "warn" ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : status.tone === "ok" ? (
+                  <CheckCircle2 className="h-3 w-3" />
+                ) : status.tone === "bad" ? (
+                  <AlertTriangle className="h-3 w-3" />
+                ) : null}
+                {status.label}
+              </StatusPill>
+            </div>
+            <p className="text-[12px] text-ink-muted">
+              {progressText ??
+                (binding.last_synced_at
+                  ? `Synced ${new Date(binding.last_synced_at).toLocaleString()}`
+                  : status.help)}
             </p>
             {selectedDbIds.length > 0 && (
               <p className="text-[12px] text-ink-muted">

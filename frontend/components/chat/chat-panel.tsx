@@ -14,15 +14,16 @@ import { Message, MessageContent, MessageResponse } from "@/components/ai-elemen
 import { PromptInput, PromptInputSubmit, PromptInputTextarea } from "@/components/ai-elements/prompt-input";
 import { chatApiUrl, getApiBaseUrl, type ChatMessageRecord, type WorkPin } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { CitationsPanel, type RetrievedContext } from "@/components/chat/citations-panel";
 import {
   getTraceParts,
   GrepFileCard,
   ReadFileCard,
   ToolCallCard,
+  WorkItemCard,
   type GrepFileToolPart,
   type ReadFileToolPart,
   type SearchToolPart,
+  type WorkItemToolPart,
 } from "@/components/chat/tool-cards";
 
 function toUIMessages(records: ChatMessageRecord[]): UIMessage[] {
@@ -69,13 +70,6 @@ function statusBusyLabel(state: string | null): string {
   if (_STATUS_LABELS[state]) return _STATUS_LABELS[state];
   if (state.startsWith("fetching work item")) return "Fetching work item…";
   return `${state.charAt(0).toUpperCase()}${state.slice(1)}…`;
-}
-
-function getContextFromParts(message: UIMessage): RetrievedContext | null {
-  const part = message.parts?.find((p) => (p as { type: string }).type === "data-context") as
-    | { data: RetrievedContext }
-    | undefined;
-  return part?.data ?? null;
 }
 
 function getTextFromParts(message: UIMessage): string {
@@ -438,7 +432,6 @@ export function ChatPanel({
             />
           )}
           {messages.map((message) => {
-            const context = getContextFromParts(message);
             const text = getTextFromParts(message);
             const traceParts = getTraceParts(message);
             const editParts = getEditProposalParts(message);
@@ -452,6 +445,13 @@ export function ChatPanel({
                     }
                     if (part.toolName === "grep_files") {
                       return <GrepFileCard key={part.toolCallId} part={part as GrepFileToolPart} />;
+                    }
+                    if (
+                      part.toolName === "get_work_item" ||
+                      part.toolName === "search_work" ||
+                      part.toolName === "inspect_context"
+                    ) {
+                      return <WorkItemCard key={part.toolCallId} part={part as WorkItemToolPart} />;
                     }
                     return <ToolCallCard key={part.toolCallId} part={part as SearchToolPart} />;
                   })}
@@ -472,7 +472,6 @@ export function ChatPanel({
                     <MessageResponse>{text}</MessageResponse>
                   )}
                 </MessageContent>
-                {context && message.role === "assistant" && <CitationsPanel context={context} />}
               </Message>
             );
           })}

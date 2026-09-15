@@ -86,6 +86,12 @@ class ContextExpander:
 
         epics = [e for e in related_entities if e.entity_type == "epic"]
 
+        related_docs = [
+            e
+            for e in related_entities
+            if e.provider != entity.provider and e.entity_type in {"document", "work_item"}
+        ]
+
         siblings = await self._entities.list_for_project(entity.project_id, limit=30)
 
         sibling_items = [
@@ -115,6 +121,8 @@ class ContextExpander:
             "comments": comments,
 
             "epics": epics,
+
+            "related_docs": related_docs,
 
             "siblings": sibling_items,
 

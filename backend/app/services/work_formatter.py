@@ -31,10 +31,11 @@ def format_work_snapshot(snapshot: dict[str, Any], mode: str = "compact") -> str
     
     # Code targets from linker
     code_targets = snapshot.get("code_targets", [])
+    related_docs = snapshot.get("related_docs", [])
     
     # Build output
     if mode == "compact":
-        parts = [f"**{work_key}**: {title}"]
+        parts = [f"**{work_key}** [{provider}]: {title}"]
         if status:
             parts.append(f"(Status: {status})")
         if url:
@@ -51,6 +52,11 @@ def format_work_snapshot(snapshot: dict[str, Any], mode: str = "compact") -> str
                 parts.append(f"- {target.get('file_path', 'unknown')}")
             if len(code_targets) > 5:
                 parts.append(f"... and {len(code_targets) - 5} more")
+        if related_docs:
+            parts.append(f"\n\nRelated documents ({len(related_docs)}):")
+            for doc in related_docs[:3]:
+                key_prefix = f"{doc['work_key']} " if doc.get("work_key") else ""
+                parts.append(f"- {key_prefix}[{doc.get('provider')}]: {doc.get('title')}")
         return "\n".join(parts)
     
     # Full mode for inspect_context
@@ -77,7 +83,13 @@ def format_work_snapshot(snapshot: dict[str, Any], mode: str = "compact") -> str
         parts.append("\n\n## Technical Decisions\n")
         for i, dec in enumerate(decisions, 1):
             parts.append(f"{i}. {dec}")
-    
+
+    if related_docs:
+        parts.append("\n\n## Related Documents\n")
+        for doc in related_docs:
+            key_prefix = f"{doc['work_key']} " if doc.get("work_key") else ""
+            parts.append(f"- {key_prefix}[{doc.get('provider')}]: {doc.get('title')}")
+
     if code_targets:
         parts.append(f"\n\n## Linked Code ({len(code_targets)} files)\n")
         for target in code_targets[:15]:
@@ -124,11 +136,14 @@ def format_work_search_results(results: list[dict[str, Any]]) -> str:
         work_key = item.get("work_key", "unknown")
         title = item.get("title", "Untitled")
         status = item.get("status")
+        provider = item.get("provider")
         score = item.get("score", 0.0)
-        
+
         line = f"{i}. **{work_key}**: {title}"
         if status:
             line += f" ({status})"
+        if provider:
+            line += f" [{provider}]"
         line += f" [confidence: {score:.2f}]"
         parts.append(line)
     

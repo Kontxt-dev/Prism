@@ -89,8 +89,9 @@ class LinkerOrchestrator:
         from app.repositories.work_repository import WorkRelationRepository
 
         external_id = candidate["to_target_id"]
+        target_provider = external_id.split(":", 1)[0] if ":" in external_id else entity.provider
         other = await self._work_entities.get_by_external_id(
-            entity.project_id, entity.provider, external_id
+            entity.project_id, target_provider, external_id
         )
         if other is None:
             return
