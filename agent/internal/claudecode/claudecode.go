@@ -175,12 +175,23 @@ func Enable() error {
 		return err
 	}
 	cmd := hookCommand(scriptPath)
-	addHook(settings, "SessionStart", "startup|resume|clear", cmd)
-	addHook(settings, "UserPromptSubmit", "", cmd)
+	// Claude Code's own default hook timeout is 30s on UserPromptSubmit
+	// (600s on SessionStart/PostToolUse) and discards the hook's entire
+	// output on timeout, not just the slow part. A cold /extension/context
+	// call measured ~24s in practice -- uncomfortably close to that 30s
+	// default -- so every entry gets an explicit timeout matching the
+	// hook script's own REQUEST_TIMEOUT_SECONDS, making the script's
+	// timeout the one that actually governs instead of a tighter one
+	// silently overriding it.
+	addHook(settings, "SessionStart", "startup|resume|clear", cmd, 300)
+	addHook(settings, "UserPromptSubmit", "", cmd, 300)
 	// Reports back which injected files actually got read -- a relevance
 	// signal captured for future ranking work, see run_hook's PostToolUse
-	// branch and GPTIntegrationService.record_context_feedback.
-	addHook(settings, "PostToolUse", "Read", cmd)
+	// branch and GPTIntegrationService.record_context_feedback. Short
+	// timeout: this is a small best-effort POST, and a synchronous hook
+	// blocks progress until it returns, so a hang here shouldn't cost the
+	// user real time waiting after every file read.
+	addHook(settings, "PostToolUse", "Read", cmd, 15)
 	return writeSettings(settings)
 }
 
@@ -266,17 +277,17 @@ func hasOurHook(settings map[string]any, event string) bool {
 	return false
 }
 
-func addHook(settings map[string]any, event, matcher, command string) {
+func addHook(settings map[string]any, event, matcher, command string, timeoutSeconds int) {
 	if hasOurHook(settings, event) {
 		return
 	}
 	hooks := hooksMap(settings)
 	entries, _ := hooks[event].([]any)
-	block := map[string]any{
-		"hooks": []any{
-			map[string]any{"type": "command", "command": command},
-		},
+	hookDef := map[string]any{"type": "command", "command": command}
+	if timeoutSeconds > 0 {
+		hookDef["timeout"] = timeoutSeconds
 	}
+	block := map[string]any{"hooks": []any{hookDef}}
 	if matcher != "" {
 		block["matcher"] = matcher
 	}
