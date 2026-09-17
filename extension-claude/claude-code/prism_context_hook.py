@@ -43,8 +43,15 @@ SESSION_START_QUERY = (
     "making changes."
 )
 SESSION_START_SOURCES = {"startup", "resume", "clear"}
-SESSION_START_LIMIT = 4
-USER_PROMPT_LIMIT = 6
+# Requested from the API -- larger than what actually gets displayed
+# (MAX_SYMBOLS_SHOWN) on purpose. filter_and_record_shown drops results
+# whose file was already shown earlier this session; without a bigger raw
+# pool to filter from, a session that's already covered a few files would
+# just show fewer results instead of backfilling with fresh ones. Doesn't
+# cost Claude Code anything extra -- MAX_SYMBOLS_SHOWN still caps what's
+# printed, this only changes how much Prism computes server-side.
+SESSION_START_LIMIT = 8
+USER_PROMPT_LIMIT = 12
 MAX_SYMBOLS_SHOWN = 5
 MAX_SNIPPET_CHARS = 120
 
