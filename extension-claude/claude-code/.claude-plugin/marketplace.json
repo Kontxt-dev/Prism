@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "prism-concise",
-      "description": "Cut output tokens without cutting content — no preamble, point at code instead of re-pasting it.",
+      "description": "Minimizes output tokens — finds the shortest level of detail that resolves the question and stops there. Never drops a fact or caveat.",
       "source": "./",
       "category": "productivity"
     }

@@ -30,10 +30,21 @@ instead of re-running full retrieval. Requires a backend restart to pick up.
 
 ## Companion plugin: prism-concise (recommended), ponytail (situational)
 
-- **prism-concise** (this repo, `skills/prism-concise/`) governs *how Claude talks*:
-  no preamble/recap/filler, `path:line` pointers instead of re-pasted code, never
-  cuts a fact or caveat for brevity. Measured clean win paired with the hook: output
-  tokens down 21-33% across a 4-prompt Q&A eval, no turn increase.
+- **prism-concise** (this repo, `skills/prism-concise/`, v2) governs *how Claude
+  talks*: a "stopping ladder" finds the shortest level of detail that resolves the
+  question and stops there, `path:line` pointers instead of re-pasted code, never
+  cuts a fact or caveat for brevity. Original content — not a copy of either source
+  below — written for output-token economy specifically rather than general
+  readability, which is why it deliberately skips mandates that cost tokens for
+  clarity's sake (forced per-turn state recaps, forced time estimates). Ideas it
+  draws on, credited rather than copied:
+  - ponytail's "stop at the rung that already holds" ladder, adapted from
+    code-minimalism to explanation-sizing.
+  - [i-have-adhd](https://github.com/ayghri/i-have-adhd)'s action-first,
+    no-preamble, no-recap shape.
+
+  Measured clean win (v1) paired with the hook: output tokens down 21-33% across a
+  4-prompt Q&A eval, no turn increase.
 - **[ponytail](https://github.com/dietrichgebert/ponytail)** (third-party, MIT) governs
   *what code Claude writes*: YAGNI, reuse-before-write, stdlib/native before a new
   dependency, shortest correct diff. Independently benchmarked -54% LOC / -22% tokens /
