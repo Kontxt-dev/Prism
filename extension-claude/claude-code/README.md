@@ -28,32 +28,37 @@ keyed by (project, index generation, query, limit) — opt-in via `cache_ttl_sec
 identical queries (SessionStart's fixed onboarding query, above all) return instantly
 instead of re-running full retrieval. Requires a backend restart to pick up.
 
-## Companion plugins: ponytail + prism-concise
+## Companion plugin: prism-concise (recommended), ponytail (situational)
 
-Two skills, two different axes of the same problem — pair them:
-
-- **[ponytail](https://github.com/dietrichgebert/ponytail)** (third-party, MIT) governs
-  *what code Claude writes*: YAGNI, reuse-before-write, stdlib/native before a new
-  dependency, shortest correct diff. Benchmarked -54% LOC / -22% tokens / -20% cost /
-  -27% time vs no skill, 100% safe. Its "look before you write, reuse what's already in
-  the codebase" ladder is exactly the behavior that makes the hook's injected context
-  worth having — Claude trusting a pointer instead of re-deriving it.
 - **prism-concise** (this repo, `skills/prism-concise/`) governs *how Claude talks*:
   no preamble/recap/filler, `path:line` pointers instead of re-pasted code, never
-  cuts a fact or caveat for brevity.
+  cuts a fact or caveat for brevity. Measured clean win paired with the hook: output
+  tokens down 21-33% across a 4-prompt Q&A eval, no turn increase.
+- **[ponytail](https://github.com/dietrichgebert/ponytail)** (third-party, MIT) governs
+  *what code Claude writes*: YAGNI, reuse-before-write, stdlib/native before a new
+  dependency, shortest correct diff. Independently benchmarked -54% LOC / -22% tokens /
+  -20% cost / -27% time vs no skill on coding tasks, 100% safe — but it's a
+  **code-writing** skill. Measured on a pure Q&A eval (explain-the-codebase questions,
+  nothing written or edited) it made cost *worse* (+8.7-8.8% on the two hardest
+  prompts): its "trace the whole thing first" instinct still fires on explanation
+  tasks, adding exploration with no code-minimalism payoff to offset it. Enable it for
+  sessions that write/edit code, not for pure Q&A — install and toggle with
+  `/ponytail` per-session rather than leaving it on at user scope.
 
-Install both as real plugins (not loose skill files):
+Install as real plugins (not loose skill files):
 
 ```bash
-claude plugin marketplace add dietrichgebert/ponytail
-claude plugin install ponytail@ponytail
-
 claude plugin marketplace add <path-to-this-repo>/extension-claude/claude-code
 claude plugin install prism-concise@prism-claude-code
+
+# optional, situational — see above
+claude plugin marketplace add dietrichgebert/ponytail
+claude plugin install ponytail@ponytail
+claude plugin disable ponytail@ponytail   # off by default; /ponytail to turn on per-session
 ```
 
-`/ponytail` and `/prism-concise` to turn each on; "stop ponytail" / "stop prism-concise"
-to turn off. Both persist for the session once invoked.
+`/prism-concise` and `/ponytail` to turn each on for the session; "stop prism-concise" /
+"stop ponytail" to turn off.
 
 ## Setup: Prism Agent (single source of truth)
 
