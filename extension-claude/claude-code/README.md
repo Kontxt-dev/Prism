@@ -5,11 +5,36 @@ with real project knowledge instead of a blank slate. Sibling integration to thi
 folder's browser extension (`extension-claude/`) — same idea, CLI instead of DOM.
 
 Two hooks:
-- `SessionStart` — injects a project overview when a session starts, resumes, or is cleared.
-- `UserPromptSubmit` — enriches each prompt with retrieved code/work-item context before Claude sees it.
+- `SessionStart` — injects a small project overview when a session starts, resumes, or is cleared.
+- `UserPromptSubmit` — enriches a prompt with retrieved code/work-item context before Claude sees it.
 
 Both call Prism's existing `/extension/context` endpoint (the same one the browser
 extensions use) — no new backend surface, just a new caller.
+
+**Dedup:** a one-shot `claude -p` call fires SessionStart and the first UserPromptSubmit
+back to back for the same turn. Firing two broad-context fetches for one turn is pure
+overhead, so UserPromptSubmit skips its own fetch when it lands within 120s of a
+SessionStart injection in the same session — subsequent prompts in a resumed session
+still get their own targeted fetch. State lives in `~/.prism/hook-state/`, self-cleaning.
+
+**Sizing:** SessionStart pulls 4 results with no memories section; UserPromptSubmit
+pulls 6 with up to 4 memories. Output is capped at 2500 chars total, ~120 chars per
+code snippet — tuned down from an earlier version that injected up to 6000 chars and
+measurably added more tokens than it saved on anything but the broadest queries.
+
+**Server-side cache:** `/extension/context` caches the full assembled result for 90s,
+keyed by (project, index generation, query, limit) — opt-in via `cache_ttl_seconds` on
+`GPTIntegrationService.get_context`, only extension/hook callers use it. Makes repeat
+identical queries (SessionStart's fixed onboarding query, above all) return instantly
+instead of re-running full retrieval. Requires a backend restart to pick up.
+
+## Companion skill: prism-concise
+
+`skills/prism-concise/SKILL.md` shapes Claude's own *output* to cut narration/preamble/
+restated-context without dropping any technical content — same spirit as the
+`i-have-adhd` plugin, tuned for "trim words, never substance" rather than pure brevity.
+Load it alongside the hook if you want the token savings on both sides of the
+conversation. `/prism-concise` to turn on, "stop prism-concise" to turn off.
 
 ## Setup: Prism Agent (single source of truth)
 

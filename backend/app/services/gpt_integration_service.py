@@ -80,17 +80,34 @@ class GPTIntegrationService:
         limit: int = 12,
         external_conversation_id: str | None = None,
         provider: str = "chatgpt",
+        cache_ttl_seconds: float = 0,
     ) -> dict[str, Any]:
         project = await self.resolve_project(
             user_id, project_id=project_id, project_name=project_name
         )
-        assembled = await self._assembler.assemble(
-            user_id=user_id,
-            project_id=project.id,
-            query=query,
-            limit=limit,
-            db_session=self._db,
-        )
+
+        cache_key = None
+        assembled = None
+        if cache_ttl_seconds > 0:
+            from app.intelligence.artifact_cache import (
+                context_result_key,
+                get_cached_context_result,
+                set_cached_context_result,
+            )
+
+            cache_key = context_result_key(str(project.id), project.index_generation, query, limit)
+            assembled = get_cached_context_result(cache_key, cache_ttl_seconds)
+
+        if assembled is None:
+            assembled = await self._assembler.assemble(
+                user_id=user_id,
+                project_id=project.id,
+                query=query,
+                limit=limit,
+                db_session=self._db,
+            )
+            if cache_key is not None:
+                set_cached_context_result(cache_key, assembled)
 
         session = await self._sessions.add(
             ChatbotSession(

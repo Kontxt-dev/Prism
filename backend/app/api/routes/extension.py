@@ -114,6 +114,12 @@ async def get_extension_context(
         limit=body.limit,
         external_conversation_id=body.external_conversation_id,
         provider=device.provider,
+        # Extension/hook callers (browser extensions, the Claude Code hook)
+        # commonly repeat the exact same fixed query in quick succession —
+        # e.g. a SessionStart onboarding query fired once per session. A
+        # short TTL avoids re-running the full retrieval pipeline for an
+        # identical (project, query, limit) within that window.
+        cache_ttl_seconds=90,
     )
     return ExtensionContextResponse(
         session_id=result["session"].id,
