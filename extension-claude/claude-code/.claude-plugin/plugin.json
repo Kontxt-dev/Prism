@@ -1,0 +1,8 @@
+{
+  "name": "prism-concise",
+  "version": "1.0.0",
+  "description": "Cut output tokens without cutting content: no preamble/recap/filler, point at code with file:line instead of re-pasting it. Pairs with ponytail (code minimalism) for the prose side.",
+  "author": {
+    "name": "Prism"
+  }
+}

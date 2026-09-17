@@ -28,13 +28,32 @@ keyed by (project, index generation, query, limit) — opt-in via `cache_ttl_sec
 identical queries (SessionStart's fixed onboarding query, above all) return instantly
 instead of re-running full retrieval. Requires a backend restart to pick up.
 
-## Companion skill: prism-concise
+## Companion plugins: ponytail + prism-concise
 
-`skills/prism-concise/SKILL.md` shapes Claude's own *output* to cut narration/preamble/
-restated-context without dropping any technical content — same spirit as the
-`i-have-adhd` plugin, tuned for "trim words, never substance" rather than pure brevity.
-Load it alongside the hook if you want the token savings on both sides of the
-conversation. `/prism-concise` to turn on, "stop prism-concise" to turn off.
+Two skills, two different axes of the same problem — pair them:
+
+- **[ponytail](https://github.com/dietrichgebert/ponytail)** (third-party, MIT) governs
+  *what code Claude writes*: YAGNI, reuse-before-write, stdlib/native before a new
+  dependency, shortest correct diff. Benchmarked -54% LOC / -22% tokens / -20% cost /
+  -27% time vs no skill, 100% safe. Its "look before you write, reuse what's already in
+  the codebase" ladder is exactly the behavior that makes the hook's injected context
+  worth having — Claude trusting a pointer instead of re-deriving it.
+- **prism-concise** (this repo, `skills/prism-concise/`) governs *how Claude talks*:
+  no preamble/recap/filler, `path:line` pointers instead of re-pasted code, never
+  cuts a fact or caveat for brevity.
+
+Install both as real plugins (not loose skill files):
+
+```bash
+claude plugin marketplace add dietrichgebert/ponytail
+claude plugin install ponytail@ponytail
+
+claude plugin marketplace add <path-to-this-repo>/extension-claude/claude-code
+claude plugin install prism-concise@prism-claude-code
+```
+
+`/ponytail` and `/prism-concise` to turn each on; "stop ponytail" / "stop prism-concise"
+to turn off. Both persist for the session once invoked.
 
 ## Setup: Prism Agent (single source of truth)
 

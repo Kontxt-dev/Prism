@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "prism-claude-code",
+  "description": "Prism's Claude Code integration: context-injection hooks and companion skills.",
+  "owner": {
+    "name": "Prism"
+  },
+  "plugins": [
+    {
+      "name": "prism-concise",
+      "description": "Cut output tokens without cutting content — no preamble, point at code instead of re-pasting it.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}
