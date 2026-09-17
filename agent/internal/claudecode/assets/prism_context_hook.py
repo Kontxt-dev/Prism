@@ -24,7 +24,7 @@ from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".prism" / "claude-code-token.json"
 DEFAULT_API_BASE = "http://localhost:8000"
-REQUEST_TIMEOUT_SECONDS = 5
+REQUEST_TIMEOUT_SECONDS = 300
 MAX_CONTEXT_CHARS = 6000
 
 SESSION_START_QUERY = (
