@@ -20,6 +20,17 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\""
+          }
+        ]
+      }
     ]
   }
 }

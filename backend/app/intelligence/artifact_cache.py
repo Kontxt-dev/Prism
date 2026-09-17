@@ -67,8 +67,21 @@ def set_literal_cache(key: str, value: Any) -> None:
 _CONTEXT_RESULT: LRUCache = LRUCache(256)
 
 
-def context_result_key(project_id: str, index_generation: int | str, query: str, limit: int) -> str:
-    return f"{project_id}:{index_generation}:{limit}:{query.strip().lower()}"
+def context_result_key(
+    project_id: str,
+    index_generation: int | str,
+    query: str,
+    limit: int,
+    *,
+    include_memory: bool = True,
+    include_work: bool = True,
+) -> str:
+    # index_generation makes a cache entry unreachable the moment the project
+    # reindexes, so a long TTL is safe here -- correctness rides on the key,
+    # not the clock. Whichever caller hits an uncached (project, generation,
+    # query) combination first pays the full retrieval cost once; everyone
+    # else within the same generation gets the cached result.
+    return f"{project_id}:{index_generation}:{limit}:{include_memory}:{include_work}:{query.strip().lower()}"
 
 
 def get_cached_context_result(key: str, ttl_seconds: float) -> Any | None:

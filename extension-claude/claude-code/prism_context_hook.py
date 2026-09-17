@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Claude Code <-> Prism bridge hook: feeds indexed project context into
-Claude Code sessions via SessionStart / UserPromptSubmit hooks.
+Claude Code sessions via SessionStart / UserPromptSubmit / PostToolUse hooks.
 
 This script only runs hooks — it has no setup of its own. Pairing, writing
 this file to ~/.prism/hooks/, and wiring it into ~/.claude/settings.json are
@@ -48,6 +48,12 @@ USER_PROMPT_LIMIT = 6
 MAX_SYMBOLS_SHOWN = 5
 MAX_SNIPPET_CHARS = 120
 
+# Fix 1: confidence gating. Below LOW, the match is noise -- injecting it
+# just gets re-verified by hand, which is the exact overhead this hook
+# exists to avoid. Between LOW and MID, give one pointer and nothing more.
+CONFIDENCE_SKIP_BELOW = 0.35
+CONFIDENCE_MINIMAL_BELOW = 0.6
+
 
 def load_config() -> dict | None:
     api_base = os.environ.get("PRISM_API_BASE")
@@ -72,50 +78,110 @@ def api_request(api_base: str, path: str, *, method: str = "GET", body: dict | N
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read()
+        return json.loads(raw.decode("utf-8")) if raw else {}
 
 
-def _session_marker_path(session_id: str) -> Path:
+# --- Fix 3: per-session state (dedup + already-shown files) ---------------
+
+
+def _state_path(session_id: str) -> Path:
     safe = "".join(c for c in session_id if c.isalnum() or c in "-_") or "unknown"
-    return STATE_DIR / f"{safe}.session_start_at"
+    return STATE_DIR / f"{safe}.json"
 
 
-def mark_session_start(session_id: str) -> None:
+def load_state(session_id: str) -> dict:
+    try:
+        return json.loads(_state_path(session_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(session_id: str, state: dict) -> None:
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        _session_marker_path(session_id).write_text(str(time.time()), encoding="utf-8")
+        _state_path(session_id).write_text(json.dumps(state), encoding="utf-8")
     except OSError:
-        pass  # dedup is an optimization, never fatal
+        pass  # state is an optimization, never fatal
 
 
-def consume_recent_session_start(session_id: str) -> bool:
-    """True (and clears the marker) if SessionStart injected context for this
-    session within the last RECENT_SESSION_START_WINDOW_SECONDS."""
-    path = _session_marker_path(session_id)
-    try:
-        marked_at = float(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+def should_skip_first_prompt_fetch(session_id: str) -> bool:
+    """True (and marks it consumed) exactly once per session: when a
+    UserPromptSubmit lands within RECENT_SESSION_START_WINDOW_SECONDS of
+    SessionStart's own fetch for the same session -- avoids paying for two
+    broad fetches on the same turn. Only fires once; later prompts in a
+    long session always get their own fetch."""
+    state = load_state(session_id)
+    if state.get("first_prompt_consumed"):
         return False
-    try:
-        path.unlink()
-    except OSError:
-        pass
-    return (time.time() - marked_at) < RECENT_SESSION_START_WINDOW_SECONDS
+    started_at = state.get("session_start_at")
+    if started_at is None:
+        return False
+    state["first_prompt_consumed"] = True
+    save_state(session_id, state)
+    return (time.time() - started_at) < RECENT_SESSION_START_WINDOW_SECONDS
 
 
-def format_context(project_name: str, ctx: dict, *, include_memories: bool) -> str:
+def mark_session_started(session_id: str) -> None:
+    # Only sets the timestamp used by should_skip_first_prompt_fetch --
+    # shown_files itself is maintained by filter_and_record_shown, called
+    # separately for every event including this one.
+    state = load_state(session_id)
+    state["session_start_at"] = time.time()
+    save_state(session_id, state)
+
+
+def _symbol_key(s: dict) -> str | None:
+    path = s.get("file_path")
+    if not path:
+        return None
+    span = s.get("lines")
+    return f"{path}::{span}" if span else path
+
+
+def filter_and_record_shown(session_id: str, symbols: list[dict]) -> list[dict]:
+    """Drops symbols already shown (same file *and* line span) earlier in
+    this session, then records the new ones -- a long session stops
+    re-injecting the exact same snippet turn after turn, without silencing
+    other symbols that happen to live in the same file."""
+    state = load_state(session_id)
+    shown_keys = set(state.get("shown_symbols") or [])
+    shown_files = set(state.get("shown_files") or [])
+    fresh = [s for s in symbols if _symbol_key(s) not in shown_keys]
+
+    new_keys = [k for k in (_symbol_key(s) for s in fresh) if k]
+    new_files = [p for p in (s.get("file_path") for s in fresh) if p]
+    if new_keys or new_files:
+        state["shown_symbols"] = list(dict.fromkeys(list(shown_keys) + new_keys))
+        state["shown_files"] = list(dict.fromkeys(list(shown_files) + new_files))
+        save_state(session_id, state)
+    return fresh
+
+
+def record_prism_session_id(claude_session_id: str, prism_session_id: str | None) -> None:
+    if not prism_session_id:
+        return
+    state = load_state(claude_session_id)
+    state["prism_session_id"] = prism_session_id
+    save_state(claude_session_id, state)
+
+
+# --- Formatting -------------------------------------------------------------
+
+
+def format_context(project_name: str, ctx: dict, symbols: list[dict], *, include_memories: bool) -> str:
     lines = [f"# Prism project context: {project_name}"]
 
-    symbols = ctx.get("symbols") or []
     if symbols:
         lines.append("\n## Relevant code")
         for s in symbols[:MAX_SYMBOLS_SHOWN]:
-            path = s.get("file_path") or s.get("path") or "?"
-            start = s.get("start_line")
-            end = s.get("end_line")
-            loc = f"{path}:{start}-{end}" if start else path
-            snippet = (s.get("snippet") or s.get("content") or "").strip()
-            lines.append(f"- {loc}" + (f" — {snippet[:MAX_SNIPPET_CHARS]}" if snippet else ""))
+            path = s.get("file_path") or "?"
+            span = s.get("lines")  # e.g. "49-586", already a formatted string
+            loc = f"{path}:{span}" if span else path
+            name = s.get("qualified_name")
+            code = (s.get("code") or "").strip()
+            head = f"- {loc}" + (f" `{name}`" if name else "")
+            lines.append(head + (f" — {code[:MAX_SNIPPET_CHARS]}" if code else ""))
 
     work_items = ctx.get("work_items") or []
     if work_items:
@@ -141,6 +207,102 @@ def format_context(project_name: str, ctx: dict, *, include_memories: bool) -> s
     return text
 
 
+# --- Hook events --------------------------------------------------------
+
+
+def handle_context_hook(event: str, payload: dict, config: dict) -> int:
+    session_id = payload.get("session_id") or ""
+    cwd = payload.get("cwd") or os.getcwd()
+    project_name = Path(cwd).name
+
+    if event == "SessionStart":
+        if payload.get("source") not in SESSION_START_SOURCES:
+            return 0
+        query = SESSION_START_QUERY
+        limit = SESSION_START_LIMIT
+        include_memories = False
+    else:  # UserPromptSubmit
+        if session_id and should_skip_first_prompt_fetch(session_id):
+            return 0
+        query = (payload.get("prompt") or "").strip()
+        if not query:
+            return 0
+        limit = USER_PROMPT_LIMIT
+        include_memories = True
+
+    try:
+        result = api_request(
+            config["api_base"],
+            "/api/v1/extension/context",
+            method="POST",
+            body={"project_name": project_name, "query": query[:1000], "limit": limit},
+            token=config["device_token"],
+        )
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+        return 0  # never block a Claude Code session on a Prism outage
+
+    # Fix 1: confidence gate -- a weak match is closer to noise than signal.
+    confidence = float(result.get("confidence") or 0.0)
+    if confidence < CONFIDENCE_SKIP_BELOW:
+        if event == "SessionStart" and session_id:
+            mark_session_started(session_id)
+        return 0
+    symbols = result.get("symbols") or []
+    if confidence < CONFIDENCE_MINIMAL_BELOW:
+        symbols = symbols[:1]
+        include_memories = False
+
+    # Fix 3: don't re-show a file already surfaced earlier this session.
+    if session_id:
+        symbols = filter_and_record_shown(session_id, symbols)
+    if not symbols and not (result.get("work_items") or (include_memories and result.get("memories"))):
+        if event == "SessionStart" and session_id:
+            mark_session_started(session_id)
+        return 0  # nothing new to say
+
+    if session_id:
+        if event == "SessionStart":
+            mark_session_started(session_id)
+        record_prism_session_id(session_id, result.get("session_id"))
+
+    additional_context = format_context(project_name, result, symbols, include_memories=include_memories)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": additional_context}}))
+    return 0
+
+
+def handle_post_tool_use(payload: dict, config: dict) -> int:
+    """Fix 2 (capture half): report back to Prism when Claude opens a file
+    that this session's context injection actually surfaced. Pure signal
+    capture -- not yet consumed by ranking, see record_context_feedback in
+    the backend for the current scope of this."""
+    if payload.get("tool_name") != "Read":
+        return 0
+    session_id = payload.get("session_id") or ""
+    if not session_id:
+        return 0
+    file_path = (payload.get("tool_input") or {}).get("file_path")
+    if not file_path:
+        return 0
+
+    state = load_state(session_id)
+    prism_session_id = state.get("prism_session_id")
+    shown = state.get("shown_files") or []
+    if not prism_session_id or not any(file_path.endswith(p) or p.endswith(file_path) for p in shown):
+        return 0  # only report opens that match something we actually injected
+
+    try:
+        api_request(
+            config["api_base"],
+            f"/api/v1/extension/sessions/{prism_session_id}/feedback",
+            method="POST",
+            body={"file_path": file_path},
+            token=config["device_token"],
+        )
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+        pass  # best-effort signal, never worth surfacing an error for
+    return 0
+
+
 def run_hook() -> int:
     try:
         payload = json.load(sys.stdin)
@@ -152,58 +314,10 @@ def run_hook() -> int:
         return 0  # not paired for this machine — stay silent
 
     event = payload.get("hook_event_name")
-    session_id = payload.get("session_id") or ""
-    cwd = payload.get("cwd") or os.getcwd()
-    project_name = Path(cwd).name
-
-    if event == "SessionStart":
-        if payload.get("source") not in SESSION_START_SOURCES:
-            return 0
-        query = SESSION_START_QUERY
-        limit = SESSION_START_LIMIT
-        include_memories = False
-    elif event == "UserPromptSubmit":
-        if session_id and consume_recent_session_start(session_id):
-            # SessionStart just injected broad context for this same turn —
-            # a second broad fetch back to back would be pure overhead.
-            return 0
-        query = (payload.get("prompt") or "").strip()
-        if not query:
-            return 0
-        limit = USER_PROMPT_LIMIT
-        include_memories = True
-    else:
-        return 0
-
-    try:
-        result = api_request(
-            config["api_base"],
-            "/api/v1/extension/context",
-            method="POST",
-            body={
-                "project_name": project_name,
-                "query": query[:1000],
-                "limit": limit,
-            },
-            token=config["device_token"],
-        )
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
-        return 0  # never block a Claude Code session on a Prism outage
-
-    if event == "SessionStart" and session_id:
-        mark_session_start(session_id)
-
-    additional_context = format_context(project_name, result, include_memories=include_memories)
-    print(
-        json.dumps(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": event,
-                    "additionalContext": additional_context,
-                }
-            }
-        )
-    )
+    if event in ("SessionStart", "UserPromptSubmit"):
+        return handle_context_hook(event, payload, config)
+    if event == "PostToolUse":
+        return handle_post_tool_use(payload, config)
     return 0
 
 

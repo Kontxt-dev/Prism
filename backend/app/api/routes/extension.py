@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
+from pydantic import BaseModel, Field
 
 from app.api.dependencies import (
     enforce_auth_read_rate_limit,
@@ -115,11 +116,20 @@ async def get_extension_context(
         external_conversation_id=body.external_conversation_id,
         provider=device.provider,
         # Extension/hook callers (browser extensions, the Claude Code hook)
-        # commonly repeat the exact same fixed query in quick succession —
-        # e.g. a SessionStart onboarding query fired once per session. A
-        # short TTL avoids re-running the full retrieval pipeline for an
-        # identical (project, query, limit) within that window.
-        cache_ttl_seconds=90,
+        # commonly repeat the exact same fixed query -- e.g. a SessionStart
+        # onboarding query fired once per session, identical for every
+        # session against the same project. The cache key includes
+        # index_generation, so a stale entry is simply unreachable the
+        # moment the project reindexes -- correctness rides on the key, not
+        # the clock, so a long TTL is safe: whoever's session hits an
+        # uncached (project, generation, query) combination first pays the
+        # real retrieval cost once, everyone else within that generation
+        # gets it back instantly.
+        cache_ttl_seconds=3600,
+        # A stack-trace/identifier/config question doesn't need the memory
+        # or work-item retrieval channels running at all -- skip them rather
+        # than fetch content the query class makes irrelevant.
+        auto_gate_channels=True,
     )
     return ExtensionContextResponse(
         session_id=result["session"].id,
@@ -167,3 +177,21 @@ async def complete_extension_session(
     return GPTSessionResponse(
         session_id=session.id, status=session.status, completed_at=session.completed_at
     )
+
+
+class ExtensionContextFeedbackRequest(BaseModel):
+    file_path: str = Field(..., min_length=1, max_length=1000)
+
+
+@router.post("/sessions/{session_id}/feedback", status_code=status.HTTP_204_NO_CONTENT)
+async def record_extension_context_feedback(
+    session_id: UUID,
+    body: ExtensionContextFeedbackRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+) -> None:
+    """A caller (e.g. the Claude Code hook) reports that it opened one of the
+    files this session's context injection surfaced -- a relevance signal,
+    captured against the session for future ranking work to consume."""
+    await gpt_service.record_context_feedback(device.user_id, session_id, body.file_path)

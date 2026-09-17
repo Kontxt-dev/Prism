@@ -85,7 +85,7 @@ func TestEnableWritesScriptAndSettings(t *testing.T) {
 	}
 
 	settings := readSettingsFile(t, home)
-	for _, event := range []string{"SessionStart", "UserPromptSubmit"} {
+	for _, event := range []string{"SessionStart", "UserPromptSubmit", "PostToolUse"} {
 		cmds := hookCommands(t, settings, event)
 		if len(cmds) != 1 || !containsMarker(cmds[0]) {
 			t.Errorf("%s: expected exactly one prism hook command, got %v", event, cmds)
@@ -214,10 +214,13 @@ func TestDisableRemovesOnlyOurHook(t *testing.T) {
 		t.Error("IsInstalled() = true after Disable()")
 	}
 
-	// UserPromptSubmit had only our hook — its block, and the key itself,
-	// should be gone entirely rather than left as an empty array.
+	// UserPromptSubmit and PostToolUse had only our hook — their blocks, and
+	// the keys themselves, should be gone entirely rather than left as an
+	// empty array.
 	hooks, _ := settings["hooks"].(map[string]any)
-	if _, present := hooks["UserPromptSubmit"]; present {
-		t.Error("expected UserPromptSubmit key to be removed once empty, not left dangling")
+	for _, event := range []string{"UserPromptSubmit", "PostToolUse"} {
+		if _, present := hooks[event]; present {
+			t.Errorf("expected %s key to be removed once empty, not left dangling", event)
+		}
 	}
 }

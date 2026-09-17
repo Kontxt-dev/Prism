@@ -156,8 +156,8 @@ func IsInstalled() bool {
 }
 
 // Enable writes the hook script to ~/.prism/hooks and wires SessionStart +
-// UserPromptSubmit entries into ~/.claude/settings.json, without disturbing
-// any other hooks or settings already there.
+// UserPromptSubmit + PostToolUse(Read) entries into ~/.claude/settings.json,
+// without disturbing any other hooks or settings already there.
 func Enable() error {
 	if !IsPaired() {
 		return fmt.Errorf("pair Claude Code with Prism first")
@@ -177,6 +177,10 @@ func Enable() error {
 	cmd := hookCommand(scriptPath)
 	addHook(settings, "SessionStart", "startup|resume|clear", cmd)
 	addHook(settings, "UserPromptSubmit", "", cmd)
+	// Reports back which injected files actually got read -- a relevance
+	// signal captured for future ranking work, see run_hook's PostToolUse
+	// branch and GPTIntegrationService.record_context_feedback.
+	addHook(settings, "PostToolUse", "Read", cmd)
 	return writeSettings(settings)
 }
 
@@ -190,6 +194,7 @@ func Disable() error {
 	}
 	removeHook(settings, "SessionStart")
 	removeHook(settings, "UserPromptSubmit")
+	removeHook(settings, "PostToolUse")
 	return writeSettings(settings)
 }
 
