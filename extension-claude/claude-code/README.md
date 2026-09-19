@@ -56,7 +56,18 @@ instead of re-running full retrieval. Requires a backend restart to pick up.
   sessions that write/edit code, not for pure Q&A — install and toggle with
   `/ponytail` per-session rather than leaving it on at user scope.
 
-Install as real plugins (not loose skill files):
+Easiest install: open **Prism Agent** → **Claude Code** section → toggle
+**Prism Concise skill**. `prism-concise` is just one `SKILL.md` (no hooks,
+commands, or MCP servers), so the agent installs it straight to Claude
+Code's personal skills directory (`~/.claude/skills/prism-concise/SKILL.md`)
+— no `claude plugin` commands, no pairing needed for this toggle
+specifically. Disabling flips the documented `skillOverrides` setting
+(`~/.claude/settings.json`) without deleting the file, so re-enabling is
+instant. See `agent/internal/claudecode/skill.go` for the install/toggle
+logic.
+
+Manual install (no desktop agent, or you prefer the CLI) works the same as
+any other plugin:
 
 ```bash
 claude plugin marketplace add <path-to-this-repo>/extension-claude/claude-code
@@ -83,9 +94,35 @@ and wiring/unwiring it in `~/.claude/settings.json`:
 
 That's it — writes the script to `~/.prism/hooks/prism_context_hook.py`, saves
 the device token to `~/.prism/claude-code-token.json`, and adds the hook entries
-to `~/.claude/settings.json`. Toggling off removes the hook entries again
+(`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`) to
+`~/.claude/settings.json`. Toggling off removes the hook entries again
 (the script file and token are left in place, harmless, and reused if you
 re-enable).
+
+The **Prism Concise skill** toggle in the same section is independent of
+this pairing — see "Easiest install" above.
+
+## Claude Code usage on the Prism dashboard
+
+Once the hook is enabled, the `Stop` hook reports each turn's token usage
+(input/output/cache tokens and model — no prompt or response text) back to
+Prism, computed by diffing the turn's transcript file. No cost is
+calculated or shown: Claude Code hooks never expose pricing, only token
+counts. See it on Prism's usage dashboard under the **Claude Code** panel.
+
+## Scope: indexed projects only
+
+The hook is wired into `~/.claude/settings.json`, which is global — it fires
+in every `claude` CLI session on the machine, not just Prism projects. To
+avoid injecting nothing (and reporting token usage) for repos Prism has
+never indexed, the hook fetches `GET /extension/projects` on first use per
+machine, caches the indexed project names for 5 minutes, and skips
+everything — context injection and usage reporting alike — for any project
+whose `index_status` isn't at least `ready_structural`. A project not in
+Prism at all, or still `pending`/`failed`/`cancelled`, is a no-op. If the
+projects list can't be fetched at all (Prism unreachable, first run before
+any successful fetch), it fails closed — treats the project as unindexed
+rather than guessing.
 
 ## Notes
 
@@ -95,5 +132,6 @@ re-enable).
   Agent registers repos (`agent/internal/repos/discover.go`).
 - Each paired "Claude Code" device is separate from your `claude.ai` browser
   extension device — revoke independently from Connections.
-- See `agent/internal/claudecode/claudecode.go` for the install/uninstall logic
-  and `settings.example.json` in this folder for what gets written.
+- See `agent/internal/claudecode/claudecode.go` for the hook install/uninstall
+  logic, `agent/internal/claudecode/skill.go` for the skill install/toggle
+  logic, and `settings.example.json` in this folder for what gets written.
