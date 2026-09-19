@@ -192,6 +192,10 @@ async function refreshClaudeCode() {
     if (status.paired) {
       $("claude-code-toggle").checked = !!status.enabled;
     }
+    if (api.ClaudeCodeSkillStatus) {
+      const skillStatus = await api.ClaudeCodeSkillStatus();
+      $("claude-code-skill-toggle").checked = !!skillStatus.installed && !!skillStatus.enabled;
+    }
     section.classList.remove("hidden");
   } catch (err) {
     showError(String(err));
@@ -370,6 +374,24 @@ $("claude-code-toggle").addEventListener("change", async (e) => {
   try {
     await api.SetClaudeCodeHookEnabled(wanted);
     showClaudeCodeHint(wanted ? "Enabled — new Claude Code sessions will use Prism context" : "Disabled");
+  } catch (err) {
+    toggle.checked = !wanted;
+    showError(String(err));
+  } finally {
+    toggle.disabled = false;
+  }
+});
+
+$("claude-code-skill-toggle").addEventListener("change", async (e) => {
+  showError("");
+  const api = app();
+  const toggle = e.target;
+  if (!api?.SetClaudeCodeSkillEnabled) return;
+  const wanted = toggle.checked;
+  toggle.disabled = true;
+  try {
+    await api.SetClaudeCodeSkillEnabled(wanted);
+    showClaudeCodeHint(wanted ? "Prism Concise enabled — use /prism-concise in a session" : "Prism Concise disabled");
   } catch (err) {
     toggle.checked = !wanted;
     showError(String(err));

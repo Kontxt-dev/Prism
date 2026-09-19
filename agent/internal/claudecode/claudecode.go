@@ -192,6 +192,10 @@ func Enable() error {
 	// blocks progress until it returns, so a hang here shouldn't cost the
 	// user real time waiting after every file read.
 	addHook(settings, "PostToolUse", "Read", cmd, 15)
+	// Reports token usage + model for the turn, derived by the script from
+	// the transcript file -- Claude Code hooks never expose cost or usage
+	// directly. Short timeout: local file read plus one small POST.
+	addHook(settings, "Stop", "", cmd, 30)
 	return writeSettings(settings)
 }
 
@@ -206,6 +210,7 @@ func Disable() error {
 	removeHook(settings, "SessionStart")
 	removeHook(settings, "UserPromptSubmit")
 	removeHook(settings, "PostToolUse")
+	removeHook(settings, "Stop")
 	return writeSettings(settings)
 }
 

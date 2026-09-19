@@ -276,3 +276,28 @@ func (a *App) SetClaudeCodeHookEnabled(enabled bool) error {
 	}
 	return claudecode.Disable()
 }
+
+type ClaudeCodeSkillStatus struct {
+	Installed bool `json:"installed"`
+	Enabled   bool `json:"enabled"`
+}
+
+// ClaudeCodeSkillStatus reports whether the prism-concise skill has been
+// installed to ~/.claude/skills and whether it's currently enabled. Unlike
+// the context hook, this needs no pairing -- it's a local file + settings
+// toggle only.
+func (a *App) ClaudeCodeSkillStatus() ClaudeCodeSkillStatus {
+	return ClaudeCodeSkillStatus{
+		Installed: claudecode.SkillInstalled(),
+		Enabled:   claudecode.SkillEnabled(),
+	}
+}
+
+// SetClaudeCodeSkillEnabled installs (if needed) and enables, or disables,
+// the prism-concise skill.
+func (a *App) SetClaudeCodeSkillEnabled(enabled bool) error {
+	if enabled {
+		return claudecode.EnableSkill()
+	}
+	return claudecode.DisableSkill()
+}

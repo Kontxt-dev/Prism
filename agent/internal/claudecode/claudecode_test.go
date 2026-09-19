@@ -85,7 +85,7 @@ func TestEnableWritesScriptAndSettings(t *testing.T) {
 	}
 
 	settings := readSettingsFile(t, home)
-	for _, event := range []string{"SessionStart", "UserPromptSubmit", "PostToolUse"} {
+	for _, event := range []string{"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"} {
 		cmds := hookCommands(t, settings, event)
 		if len(cmds) != 1 || !containsMarker(cmds[0]) {
 			t.Errorf("%s: expected exactly one prism hook command, got %v", event, cmds)
@@ -218,7 +218,7 @@ func TestDisableRemovesOnlyOurHook(t *testing.T) {
 	// the keys themselves, should be gone entirely rather than left as an
 	// empty array.
 	hooks, _ := settings["hooks"].(map[string]any)
-	for _, event := range []string{"UserPromptSubmit", "PostToolUse"} {
+	for _, event := range []string{"UserPromptSubmit", "PostToolUse", "Stop"} {
 		if _, present := hooks[event]; present {
 			t.Errorf("expected %s key to be removed once empty, not left dangling", event)
 		}
