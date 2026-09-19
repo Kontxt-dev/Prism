@@ -32,10 +32,24 @@ from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".prism" / "claude-code-token.json"
 STATE_DIR = Path.home() / ".prism" / "hook-state"
+KNOWN_PROJECTS_CACHE_PATH = STATE_DIR / "_known_projects.json"
 DEFAULT_API_BASE = "http://localhost:8000"
 REQUEST_TIMEOUT_SECONDS = 300
-MAX_CONTEXT_CHARS = 2500
+# Cut from 2500 -- every char here is a cache-write token paid on every
+# fresh session, not just once. Trimmed after the owncast eval showed a
+# ~5% token/cost premium per call for the injected pack.
+MAX_CONTEXT_CHARS = 1200
 RECENT_SESSION_START_WINDOW_SECONDS = 120
+# How long the known-projects list is trusted before re-fetching -- long
+# enough that every hook call in a session doesn't hit /extension/projects,
+# short enough that a project finishing its first index shows up without
+# needing a fresh Claude Code session.
+KNOWN_PROJECTS_TTL_SECONDS = 300
+# Only these index_status values mean there's real structural/semantic data
+# to retrieve -- "pending"/"failed"/"cancelled" (or a project Prism has
+# never heard of at all) get skipped rather than firing a request that
+# would come back empty anyway.
+INDEXED_STATUSES = {"ready_structural", "indexing_semantic", "ready_semantic"}
 
 SESSION_START_QUERY = (
     "Give me a concise onboarding overview of this project: architecture, "
@@ -52,8 +66,8 @@ SESSION_START_SOURCES = {"startup", "resume", "clear"}
 # printed, this only changes how much Prism computes server-side.
 SESSION_START_LIMIT = 8
 USER_PROMPT_LIMIT = 12
-MAX_SYMBOLS_SHOWN = 5
-MAX_SNIPPET_CHARS = 120
+MAX_SYMBOLS_SHOWN = 3
+MAX_SNIPPET_CHARS = 80
 
 # Fix 1: confidence gating. Below LOW, the match is noise -- injecting it
 # just gets re-verified by hand, which is the exact overhead this hook
@@ -181,6 +195,65 @@ def record_prism_session_id(claude_session_id: str, prism_session_id: str | None
     save_state(claude_session_id, state)
 
 
+# --- Known-projects gate ----------------------------------------------------
+#
+# Machine-wide, not per-session: which projects the paired Prism account has
+# actually indexed. The hook is wired into every Claude Code session on the
+# machine (Enable() writes ~/.claude/settings.json, which is global), so
+# without this it fires -- and reports token usage -- for every repo you
+# open, indexed or not. This scopes it down to indexed projects only.
+
+
+def _load_known_projects_cache() -> dict:
+    try:
+        return json.loads(KNOWN_PROJECTS_CACHE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_known_projects_cache(cache: dict) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        KNOWN_PROJECTS_CACHE_PATH.write_text(json.dumps(cache), encoding="utf-8")
+    except OSError:
+        pass  # cache is an optimization, never fatal
+
+
+def _fetch_known_projects(config: dict) -> dict[str, str] | None:
+    try:
+        result = api_request(
+            config["api_base"],
+            "/api/v1/extension/projects",
+            method="GET",
+            token=config["device_token"],
+            timeout=10,
+        )
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+        return None
+    projects = result if isinstance(result, list) else []
+    return {p["name"]: p.get("index_status", "") for p in projects if p.get("name")}
+
+
+def is_project_indexed(project_name: str, config: dict) -> bool:
+    """True only for a project Prism has actually indexed (or is at least
+    partway through indexing structurally) -- never fires the context or
+    usage hooks for a repo Prism has never heard of. Fails closed: if the
+    projects list can't be fetched at all (Prism unreachable, cache empty),
+    treat the project as not indexed rather than guessing."""
+    cache = _load_known_projects_cache()
+    fetched_at = cache.get("fetched_at", 0)
+    projects = cache.get("projects")
+    if projects is None or (time.time() - fetched_at) >= KNOWN_PROJECTS_TTL_SECONDS:
+        fresh = _fetch_known_projects(config)
+        if fresh is not None:
+            projects = fresh
+            _save_known_projects_cache({"fetched_at": time.time(), "projects": projects})
+        elif projects is None:
+            return False  # never fetched successfully -- fail closed
+
+    return projects.get(project_name, "") in INDEXED_STATUSES
+
+
 # --- Formatting -------------------------------------------------------------
 
 
@@ -255,6 +328,9 @@ def handle_context_hook(event: str, payload: dict, config: dict) -> int:
             return 0
         limit = USER_PROMPT_LIMIT
         include_memories = True
+
+    if not is_project_indexed(project_name, config):
+        return 0
 
     try:
         result = api_request(
@@ -334,6 +410,91 @@ def handle_post_tool_use(payload: dict, config: dict) -> int:
     return 0
 
 
+def handle_stop(payload: dict, config: dict) -> int:
+    """Fix 4 (usage half): sum the tokens Claude Code burned this turn by
+    diffing the transcript file since the last line this hook processed, and
+    report them to Prism -- tokens + model only, no cost. Claude Code hooks
+    never expose cost or even usage directly (confirmed against Anthropic's
+    docs); it has to be derived by reading transcript_path ourselves."""
+    session_id = payload.get("session_id") or ""
+    transcript_path = payload.get("transcript_path")
+    if not session_id or not transcript_path:
+        return 0
+
+    cwd = payload.get("cwd") or os.getcwd()
+    project_name = Path(cwd).name
+    if not is_project_indexed(project_name, config):
+        return 0
+
+    state = load_state(session_id)
+    offset = int(state.get("transcript_lines_read") or 0)
+
+    try:
+        with open(transcript_path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return 0
+
+    if offset > len(lines):
+        offset = 0  # transcript rotated/cleared under us -- start over
+    new_lines = lines[offset:]
+    if not new_lines:
+        return 0
+
+    input_tokens = cache_creation_tokens = cache_read_tokens = output_tokens = 0
+    model = ""
+    message_count = 0
+    for line in new_lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        message = entry.get("message") if isinstance(entry, dict) else None
+        if not isinstance(message, dict):
+            continue
+        usage = message.get("usage")
+        if entry.get("type") != "assistant" or not isinstance(usage, dict):
+            continue
+        input_tokens += int(usage.get("input_tokens") or 0)
+        cache_creation_tokens += int(usage.get("cache_creation_input_tokens") or 0)
+        cache_read_tokens += int(usage.get("cache_read_input_tokens") or 0)
+        output_tokens += int(usage.get("output_tokens") or 0)
+        message_count += 1
+        if message.get("model"):
+            model = message["model"]
+
+    state["transcript_lines_read"] = len(lines)
+    save_state(session_id, state)
+
+    if message_count == 0:
+        return 0
+
+    try:
+        api_request(
+            config["api_base"],
+            "/api/v1/extension/claude-code/usage",
+            method="POST",
+            body={
+                "claude_session_id": session_id,
+                "project_name": project_name,
+                "model": model or "unknown",
+                "input_tokens": input_tokens,
+                "cache_creation_tokens": cache_creation_tokens,
+                "cache_read_tokens": cache_read_tokens,
+                "output_tokens": output_tokens,
+                "message_count": message_count,
+            },
+            token=config["device_token"],
+            timeout=15,
+        )
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+        pass  # best-effort signal, never worth surfacing an error for
+    return 0
+
+
 def run_hook() -> int:
     try:
         payload = json.load(sys.stdin)
@@ -349,6 +510,8 @@ def run_hook() -> int:
         return handle_context_hook(event, payload, config)
     if event == "PostToolUse":
         return handle_post_tool_use(payload, config)
+    if event == "Stop":
+        return handle_stop(payload, config)
     return 0
 
 
