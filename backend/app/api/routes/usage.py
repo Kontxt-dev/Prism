@@ -20,8 +20,16 @@ from app.api.dependencies import enforce_auth_read_rate_limit, get_current_user,
 from app.core.exceptions import NotFoundError, ValidationError
 from app.db.models.user import User
 from app.infrastructure.llm_pricing import PRICING_VERSION, find_rate
+from app.repositories.claude_code_usage_repository import ClaudeCodeUsageRepository
 from app.repositories.usage_repository import UsageRepository
 from app.schemas.usage import (
+    ClaudeCodeUsageBreakdownRow,
+    ClaudeCodeUsageDayRow,
+    ClaudeCodeUsageEventResponse,
+    ClaudeCodeUsageEventsResponse,
+    ClaudeCodeUsageSeriesResponse,
+    ClaudeCodeUsageSummaryResponse,
+    ClaudeCodeUsageTotals,
     TeamUsageResponse,
     UsageEventsResponse,
     UsageSeriesResponse,
@@ -253,4 +261,65 @@ async def export_usage_csv(
         content=buffer.getvalue(),
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/claude-code/summary", response_model=ClaudeCodeUsageSummaryResponse)
+async def my_claude_code_usage_summary(
+    start: date | None = Query(default=None, alias="from"),
+    end: date | None = Query(default=None, alias="to"),
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ClaudeCodeUsageSummaryResponse:
+    start_day, end_day = _range(start, end)
+    repo = ClaudeCodeUsageRepository(db)
+    scope: dict[str, Any] = {"start": start_day, "end": end_day, "user_ids": [current_user.id]}
+    return ClaudeCodeUsageSummaryResponse(
+        start=start_day,
+        end=end_day,
+        totals=ClaudeCodeUsageTotals(**await repo.totals(**scope)),
+        by_model=[ClaudeCodeUsageBreakdownRow(**row) for row in await repo.by_model(**scope)],
+    )
+
+
+@router.get("/claude-code/series", response_model=ClaudeCodeUsageSeriesResponse)
+async def my_claude_code_usage_series(
+    start: date | None = Query(default=None, alias="from"),
+    end: date | None = Query(default=None, alias="to"),
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ClaudeCodeUsageSeriesResponse:
+    start_day, end_day = _range(start, end)
+    repo = ClaudeCodeUsageRepository(db)
+    scope: dict[str, Any] = {"start": start_day, "end": end_day, "user_ids": [current_user.id]}
+    return ClaudeCodeUsageSeriesResponse(
+        start=start_day,
+        end=end_day,
+        series=[ClaudeCodeUsageDayRow(**row) for row in await repo.series(**scope)],
+    )
+
+
+@router.get("/claude-code/events", response_model=ClaudeCodeUsageEventsResponse)
+async def my_claude_code_usage_events(
+    start: date | None = Query(default=None, alias="from"),
+    end: date | None = Query(default=None, alias="to"),
+    limit: int = Query(default=50, ge=1, le=200),
+    before: datetime | None = Query(default=None),
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ClaudeCodeUsageEventsResponse:
+    start_day, end_day = _range(start, end)
+    rows = await ClaudeCodeUsageRepository(db).events(
+        user_ids=[current_user.id],
+        start=datetime.combine(start_day, datetime.min.time(), tzinfo=UTC),
+        end=datetime.combine(end_day, datetime.max.time(), tzinfo=UTC),
+        limit=limit,
+        before=before,
+    )
+    return ClaudeCodeUsageEventsResponse(
+        events=[ClaudeCodeUsageEventResponse.model_validate(r) for r in rows],
+        next_before=rows[-1].created_at if len(rows) == limit else None,
     )

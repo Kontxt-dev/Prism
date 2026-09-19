@@ -1,13 +1,16 @@
+from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import (
     enforce_auth_read_rate_limit,
     enforce_auth_write_rate_limit,
     enforce_gpt_rate_limit,
     get_current_user,
+    get_db,
 )
 from app.api.intelligence_dependencies import (
     get_current_extension_device,
@@ -17,9 +20,11 @@ from app.api.intelligence_dependencies import (
 )
 from app.db.models.extension_device import ExtensionDevice
 from app.db.models.user import User
+from app.repositories.claude_code_usage_repository import ClaudeCodeUsageRepository
 from app.repositories.project_repository import ProjectRepository
 from app.schemas.extension import (
     ExtensionClaimRequest,
+    ExtensionClaudeCodeUsageRequest,
     ExtensionContextRequest,
     ExtensionContextResponse,
     ExtensionDeviceDetailResponse,
@@ -195,3 +200,32 @@ async def record_extension_context_feedback(
     files this session's context injection surfaced -- a relevance signal,
     captured against the session for future ranking work to consume."""
     await gpt_service.record_context_feedback(device.user_id, session_id, body.file_path)
+
+
+@router.post("/claude-code/usage", status_code=status.HTTP_204_NO_CONTENT)
+async def record_claude_code_usage(
+    body: ExtensionClaudeCodeUsageRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """Reported by the Claude Code Stop hook after each turn -- token counts
+    and model only, derived from the turn's transcript file. No cost: Claude
+    Code hooks never expose pricing. Silently ignored for any device that
+    isn't the Claude Code CLI bridge, so a mismatched token can't pollute
+    another provider's usage."""
+    if device.provider != "claude-code":
+        return
+    await ClaudeCodeUsageRepository(db).record(
+        user_id=device.user_id,
+        device_id=device.id,
+        project_name=body.project_name,
+        claude_session_id=body.claude_session_id,
+        model=body.model,
+        input_tokens=body.input_tokens,
+        cache_creation_tokens=body.cache_creation_tokens,
+        cache_read_tokens=body.cache_read_tokens,
+        output_tokens=body.output_tokens,
+        message_count=body.message_count,
+        created_at=datetime.now(UTC),
+    )

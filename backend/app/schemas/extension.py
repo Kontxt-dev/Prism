@@ -38,6 +38,17 @@ class ExtensionDeviceDetailResponse(BaseModel):
     created_at: datetime
 
 
+class ExtensionClaudeCodeUsageRequest(BaseModel):
+    claude_session_id: str | None = Field(default=None, max_length=128)
+    project_name: str | None = Field(default=None, max_length=255)
+    model: str = Field(..., min_length=1, max_length=128)
+    input_tokens: int = Field(default=0, ge=0)
+    cache_creation_tokens: int = Field(default=0, ge=0)
+    cache_read_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    message_count: int = Field(default=1, ge=1, le=1000)
+
+
 class ExtensionContextRequest(BaseModel):
     project_id: UUID | None = None
     project_name: str | None = Field(default=None, max_length=255)

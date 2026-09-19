@@ -107,3 +107,54 @@ class TeamUsageResponse(BaseModel):
     totals: UsageTotals
     members: list[TeamUsageMemberRow] = []
     by_operation: list[UsageBreakdownRow] = []
+
+
+class ClaudeCodeUsageTotals(BaseModel):
+    input_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    message_count: int = 0
+
+
+class ClaudeCodeUsageBreakdownRow(ClaudeCodeUsageTotals):
+    key: str
+
+
+class ClaudeCodeUsageDayRow(ClaudeCodeUsageTotals):
+    day: str
+
+
+class ClaudeCodeUsageSummaryResponse(BaseModel):
+    start: date
+    end: date
+    totals: ClaudeCodeUsageTotals
+    by_model: list[ClaudeCodeUsageBreakdownRow] = []
+
+
+class ClaudeCodeUsageSeriesResponse(BaseModel):
+    start: date
+    end: date
+    series: list[ClaudeCodeUsageDayRow] = []
+
+
+class ClaudeCodeUsageEventResponse(BaseModel):
+    id: UUID
+    created_at: datetime
+    project_name: str | None = None
+    claude_session_id: str | None = None
+    model: str
+    input_tokens: int
+    cache_creation_tokens: int
+    cache_read_tokens: int
+    output_tokens: int
+    total_tokens: int
+    message_count: int
+
+    model_config = {"from_attributes": True, "protected_namespaces": ()}
+
+
+class ClaudeCodeUsageEventsResponse(BaseModel):
+    events: list[ClaudeCodeUsageEventResponse] = []
+    next_before: datetime | None = None

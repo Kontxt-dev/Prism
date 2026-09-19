@@ -2,6 +2,7 @@ from app.db.models.agent_device import AgentDevice
 from app.db.models.chat_conversation import ChatConversation
 from app.db.models.chat_message import ChatMessage
 from app.db.models.chatbot_session import ChatbotSession
+from app.db.models.claude_code_usage import ClaudeCodeUsageEvent
 from app.db.models.context_relation import ContextRelation
 from app.db.models.entity_timeline import EntityTimeline
 from app.db.models.extension_device import ExtensionDevice
@@ -30,6 +31,7 @@ __all__ = [
     "ChatbotSession",
     "ChatConversation",
     "ChatMessage",
+    "ClaudeCodeUsageEvent",
     "ExtensionDevice",
     "ContextRelation",
     "EntityTimeline",
