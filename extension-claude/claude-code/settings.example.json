@@ -2,11 +2,12 @@
   "hooks": {
     "SessionStart": [
       {
-        "matcher": "startup|resume|clear",
+        "matcher": "startup|resume|clear|compact",
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\""
+            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\"",
+            "timeout": 20
           }
         ]
       }
@@ -16,7 +17,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\""
+            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\"",
+            "timeout": 15
           }
         ]
       }
@@ -27,7 +40,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\""
+            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\"",
+            "timeout": 15
           }
         ]
       }
@@ -37,7 +51,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\""
+            "command": "python \"$HOME/.prism/hooks/prism_context_hook.py\"",
+            "timeout": 30
           }
         ]
       }
@@ -45,5 +60,6 @@
   },
   "skillOverrides": {
     "prism-concise": "off"
-  }
+  },
+  "_comment_mcp": "Prism Agent also adds this to ~/.claude.json (not settings.json): \"mcpServers\": {\"prism\": {\"type\": \"stdio\", \"command\": \"python3\", \"args\": [\"$HOME/.prism/hooks/prism_mcp.py\"], \"env\": {}}}"
 }

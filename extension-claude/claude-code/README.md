@@ -4,32 +4,45 @@ Feeds Prism's indexed project context into Claude Code sessions, so `claude` sta
 with real project knowledge instead of a blank slate. Sibling integration to this
 folder's browser extension (`extension-claude/`) — same idea, CLI instead of DOM.
 
-Two hooks:
-- `SessionStart` — injects a small project overview when a session starts, resumes, or is cleared.
-- `UserPromptSubmit` — enriches a prompt with retrieved code/work-item context before Claude sees it.
+What it installs (all via Prism Agent, see Setup):
 
-Both call Prism's existing `/extension/context` endpoint (the same one the browser
-extensions use) — no new backend surface, just a new caller.
+| Piece | What it does |
+|---|---|
+| `SessionStart` hook | The ticket named by the git branch (`feat/PAY-12-retry` → PAY-12): description, requirements, constraints, out-of-scope, linked code. Plus a one-line pointer to the MCP tools. After compaction, re-injects the PreCompact snapshot. No broad "onboarding" retrieval: a fixed query rarely hit the code a session was about to touch. |
+| `UserPromptSubmit` hook | Tickets named in the prompt (once per session), plus targeted retrieval with a **4s budget** — over budget injects nothing instead of stalling the turn. Follow-ups ("yes", "continue", slash commands, <3 words) skip retrieval entirely. |
+| `PreCompact` hook | Saves tickets, files changed and the last few user requests locally (for re-injection) and to Prism memory. |
+| `PostToolUse(Read)` hook | Relevance feedback: which injected files Claude actually opened. |
+| `Stop` hook | Per-turn token usage, **one count per API message** — Claude Code writes one transcript line per content block, each repeating the message's usage, so summing lines overcounted ~1.8x. |
+| `prism` MCP server (`prism_mcp.py`) | `outline`, `symbol`, `references`, `ticket`, `search`, `remember`. The index says *where*; bodies are read from disk so they're never stale (a moved symbol is relocated by name and flagged). Tools list is empty outside indexed projects. |
+| `prism-build` skill | How to make a change: ticket as spec → locate via the index → ponytail's solution ladder → smallest complete diff → run covering tests → report. |
 
-**Dedup:** a one-shot `claude -p` call fires SessionStart and the first UserPromptSubmit
-back to back for the same turn. Firing two broad-context fetches for one turn is pure
-overhead, so UserPromptSubmit skips its own fetch when it lands within 120s of a
-SessionStart injection in the same session — subsequent prompts in a resumed session
-still get their own targeted fetch. State lives in `~/.prism/hook-state/`, self-cleaning.
+Backend endpoints (device-token auth, `/api/v1/extension/...`): `code/outline`, `code/symbols`, `code/references`, `work/ticket`, `remember`, plus the existing `context`, `projects`, `claude-code/usage`.
 
-**Sizing:** SessionStart pulls 4 results with no memories section; UserPromptSubmit
-pulls 6 with up to 4 memories. Output is capped at 2500 chars total, ~120 chars per
-code snippet — tuned down from an earlier version that injected up to 6000 chars and
-measurably added more tokens than it saved on anything but the broadest queries.
+**Sizing:** retrieval output is capped at 1200 chars, ~80 chars per snippet, cut on line boundaries; tickets at 2500 chars; the compaction snapshot at 1500.
 
-**Server-side cache:** `/extension/context` caches the full assembled result for 90s,
-keyed by (project, index generation, query, limit) — opt-in via `cache_ttl_seconds` on
-`GPTIntegrationService.get_context`, only extension/hook callers use it. Makes repeat
-identical queries (SessionStart's fixed onboarding query, above all) return instantly
-instead of re-running full retrieval. Requires a backend restart to pick up.
+**Server-side cache:** `/extension/context` caches the full assembled result keyed by (project, index generation, query, limit) — opt-in via `cache_ttl_seconds` on `GPTIntegrationService.get_context`, only extension/hook callers use it.
 
-## Companion plugin: prism-concise (recommended), ponytail (situational)
+**Kill switch:** `PRISM_CLAUDE_CODE_DISABLED=1` makes the hook and MCP server inert for that process — used by the A/B harness below.
 
+## Measuring it: `scripts/claude_code_ab.py`
+
+Runs the same tasks headless with Prism on and off, each in a fresh git worktree at HEAD, alternating arms, and reports median tokens, cost, turns, time, Read/Grep/Glob calls, prism tool calls, diff size and an optional per-task check command:
+
+```bash
+python3 scripts/claude_code_ab.py --repo ~/code/shop --tasks tasks.json --runs 3 --model claude-haiku-4-5 --max-budget-usd 1
+# tasks.json: [{"id": "retry", "prompt": "PAY-12: retry failed charges", "check": "pytest tests/test_billing.py -q"}]
+```
+
+Real, billed API calls. The repo's directory name must match the Prism project name.
+
+## Companion skills: prism-build (installed with the hook), prism-concise, ponytail
+
+- **prism-build** (`skills/prism-build/`) governs *how Claude makes a change*.
+  Installed and toggled together with the hook because it directs Claude to the
+  prism MCP tools. Solution ladder and "lazy, not negligent" rules adapted from
+  ponytail (MIT, credited in the skill); the rest is Prism-specific: the ticket
+  is the spec, `references` before changing behaviour, covering tests run
+  before reporting.
 - **prism-concise** (this repo, `skills/prism-concise/`, v2) governs *how Claude
   talks*: a "stopping ladder" finds the shortest level of detail that resolves the
   question and stops there, `path:line` pointers instead of re-pasted code, never
@@ -92,12 +105,16 @@ and wiring/unwiring it in `~/.claude/settings.json`:
 2. Open Prism Agent → **Claude Code** section → paste the code → Connect.
 3. Toggle **Enable in Claude Code**.
 
-That's it — writes the script to `~/.prism/hooks/prism_context_hook.py`, saves
-the device token to `~/.prism/claude-code-token.json`, and adds the hook entries
-(`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`) to
-`~/.claude/settings.json`. Toggling off removes the hook entries again
-(the script file and token are left in place, harmless, and reused if you
-re-enable).
+That's it — writes `prism_context_hook.py` and `prism_mcp.py` to
+`~/.prism/hooks/`, saves the device token to `~/.prism/claude-code-token.json`,
+adds the hook entries (`SessionStart`, `UserPromptSubmit`, `PreCompact`,
+`PostToolUse`, `Stop`) to `~/.claude/settings.json`, registers the `prism`
+MCP server under `mcpServers` in `~/.claude.json` (only that key is touched;
+it refuses to overwrite a server named `prism` that isn't ours), and installs
+`~/.claude/skills/prism-build/SKILL.md`. Re-enabling replaces our entries, so
+upgrades pick up new matchers and timeouts. Toggling off removes the hook
+entries and MCP registration and turns prism-build off via `skillOverrides`
+(files and token are left in place, harmless, and reused if you re-enable).
 
 The **Prism Concise skill** toggle in the same section is independent of
 this pairing — see "Easiest install" above.
