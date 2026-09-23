@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Claude Code <-> Prism bridge hook: feeds indexed project context into
-Claude Code sessions via SessionStart / UserPromptSubmit / PostToolUse hooks.
+Claude Code sessions via SessionStart / UserPromptSubmit / PreCompact /
+PostToolUse / Stop hooks.
 
 This script only runs hooks — it has no setup of its own. Pairing, writing
 this file to ~/.prism/hooks/, and wiring it into ~/.claude/settings.json are
@@ -12,18 +13,25 @@ section, pair with a code from Prism's Connections page, then toggle Enable.
 No token configured, or Prism unreachable -> hook exits 0 with no output, so
 Claude Code sessions in non-Prism projects (or before pairing) are unaffected.
 
-Eval note: a `claude -p` one-shot call fires SessionStart and the first
-UserPromptSubmit back to back for the same turn. Firing two broad-context
-fetches for one turn is pure overhead, so UserPromptSubmit skips its own
-fetch when it lands right after a SessionStart injection in the same
-session (state/dedup below) — subsequent prompts in a resumed session still
-get their own targeted fetch.
+What each event does:
+- SessionStart: the ticket named by the git branch (feat/PAY-12-...), plus a
+  one-line pointer to the prism MCP tools. No broad "onboarding" retrieval --
+  a fixed query rarely lands on the code the session is about to touch.
+  After compaction it also re-injects the snapshot PreCompact saved.
+- UserPromptSubmit: tickets named in the prompt, plus a targeted retrieval
+  on a short time budget. Follow-ups ("yes", "continue", slash commands) skip
+  retrieval entirely -- the prompt text carries no query.
+- PreCompact: saves what compaction tends to lose (ticket, files changed,
+  recent requests) locally for re-injection and to Prism memory.
+- PostToolUse(Read): relevance feedback for injected files.
+- Stop: per-turn token usage, one count per API message.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -33,13 +41,24 @@ from pathlib import Path
 CONFIG_PATH = Path.home() / ".prism" / "claude-code-token.json"
 STATE_DIR = Path.home() / ".prism" / "hook-state"
 KNOWN_PROJECTS_CACHE_PATH = STATE_DIR / "_known_projects.json"
+MCP_SERVER_PATH = Path(__file__).resolve().with_name("prism_mcp.py")
 DEFAULT_API_BASE = "http://localhost:8000"
-REQUEST_TIMEOUT_SECONDS = 300
+REQUEST_TIMEOUT_SECONDS = 30
+# UserPromptSubmit blocks the user's turn until it returns, so retrieval gets
+# a hard budget: a cold /extension/context call measured ~24s, and waiting
+# that long on every prompt costs more than the context saves. Over budget ->
+# inject nothing (the backend cache still warms for the next identical query).
+PROMPT_CONTEXT_TIMEOUT_SECONDS = 4
+# Ticket lookups run the ticket's own code-target retrieval server-side.
+# SessionStart fires once, so it can afford longer than a prompt can.
+SESSION_TICKET_TIMEOUT_SECONDS = 12
+PROMPT_TICKET_TIMEOUT_SECONDS = 6
 # Cut from 2500 -- every char here is a cache-write token paid on every
 # fresh session, not just once. Trimmed after the owncast eval showed a
 # ~5% token/cost premium per call for the injected pack.
 MAX_CONTEXT_CHARS = 1200
-RECENT_SESSION_START_WINDOW_SECONDS = 120
+MAX_TICKET_CHARS = 2500
+MAX_COMPACT_SNAPSHOT_CHARS = 1500
 # How long the known-projects list is trusted before re-fetching -- long
 # enough that every hook call in a session doesn't hit /extension/projects,
 # short enough that a project finishing its first index shows up without
@@ -51,20 +70,12 @@ KNOWN_PROJECTS_TTL_SECONDS = 300
 # would come back empty anyway.
 INDEXED_STATUSES = {"ready_structural", "indexing_semantic", "ready_semantic"}
 
-SESSION_START_QUERY = (
-    "Give me a concise onboarding overview of this project: architecture, "
-    "key modules, active work items, and anything important to know before "
-    "making changes."
-)
-SESSION_START_SOURCES = {"startup", "resume", "clear"}
+SESSION_START_SOURCES = {"startup", "resume", "clear", "compact"}
 # Requested from the API -- larger than what actually gets displayed
 # (MAX_SYMBOLS_SHOWN) on purpose. filter_and_record_shown drops results
 # whose file was already shown earlier this session; without a bigger raw
 # pool to filter from, a session that's already covered a few files would
-# just show fewer results instead of backfilling with fresh ones. Doesn't
-# cost Claude Code anything extra -- MAX_SYMBOLS_SHOWN still caps what's
-# printed, this only changes how much Prism computes server-side.
-SESSION_START_LIMIT = 8
+# just show fewer results instead of backfilling with fresh ones.
 USER_PROMPT_LIMIT = 12
 MAX_SYMBOLS_SHOWN = 3
 MAX_SNIPPET_CHARS = 80
@@ -75,8 +86,31 @@ MAX_SNIPPET_CHARS = 80
 CONFIDENCE_SKIP_BELOW = 0.35
 CONFIDENCE_MINIMAL_BELOW = 0.6
 
+# A prompt this short, or one of these acknowledgements, is a follow-up to
+# the previous turn rather than a new question -- retrieval on its text finds
+# nothing relevant and just adds latency.
+MIN_QUERY_WORDS = 3
+FOLLOW_UP_PROMPTS = {
+    "yes", "y", "yep", "yeah", "no", "n", "ok", "okay", "k", "sure", "thanks",
+    "thank you", "continue", "go on", "go ahead", "proceed", "do it", "go",
+    "next", "done", "retry", "try again", "sounds good", "looks good", "lgtm",
+}
+
+# Jira-style keys. Uppercase-only in prompts so "utf-8" or "x-1" in prose
+# don't fire lookups; branches are matched case-insensitively since
+# feat/pay-12-retry is a common spelling.
+TICKET_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d{1,6})\b")
+BRANCH_TICKET_KEY_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,9}-\d{1,6})(?!\d)")
+NOT_TICKET_PREFIXES = {"UTF", "ISO", "RFC", "SHA", "CVE", "HTTP", "TLS", "PEP", "GPT", "RELEASE", "HOTFIX", "V"}
+
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+
 
 def load_config() -> dict | None:
+    # Kill switch for A/B runs (scripts/claude_code_ab.py): the baseline arm
+    # gets the same machine, hooks file and MCP registration, with Prism inert.
+    if os.environ.get("PRISM_CLAUDE_CODE_DISABLED") == "1":
+        return None
     api_base = os.environ.get("PRISM_API_BASE")
     device_token = os.environ.get("PRISM_DEVICE_TOKEN")
     if device_token:
@@ -111,7 +145,10 @@ def api_request(
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 
-# --- Fix 3: per-session state (dedup + already-shown files) ---------------
+REQUEST_ERRORS = (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError)
+
+
+# --- Per-session state (dedup + already-shown files/tickets) ----------------
 
 
 def _state_path(session_id: str) -> Path:
@@ -132,32 +169,6 @@ def save_state(session_id: str, state: dict) -> None:
         _state_path(session_id).write_text(json.dumps(state), encoding="utf-8")
     except OSError:
         pass  # state is an optimization, never fatal
-
-
-def should_skip_first_prompt_fetch(session_id: str) -> bool:
-    """True (and marks it consumed) exactly once per session: when a
-    UserPromptSubmit lands within RECENT_SESSION_START_WINDOW_SECONDS of
-    SessionStart's own fetch for the same session -- avoids paying for two
-    broad fetches on the same turn. Only fires once; later prompts in a
-    long session always get their own fetch."""
-    state = load_state(session_id)
-    if state.get("first_prompt_consumed"):
-        return False
-    started_at = state.get("session_start_at")
-    if started_at is None:
-        return False
-    state["first_prompt_consumed"] = True
-    save_state(session_id, state)
-    return (time.time() - started_at) < RECENT_SESSION_START_WINDOW_SECONDS
-
-
-def mark_session_started(session_id: str) -> None:
-    # Only sets the timestamp used by should_skip_first_prompt_fetch --
-    # shown_files itself is maintained by filter_and_record_shown, called
-    # separately for every event including this one.
-    state = load_state(session_id)
-    state["session_start_at"] = time.time()
-    save_state(session_id, state)
 
 
 def _symbol_key(s: dict) -> str | None:
@@ -228,7 +239,7 @@ def _fetch_known_projects(config: dict) -> dict[str, str] | None:
             token=config["device_token"],
             timeout=10,
         )
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+    except REQUEST_ERRORS:
         return None
     projects = result if isinstance(result, list) else []
     return {p["name"]: p.get("index_status", "") for p in projects if p.get("name")}
@@ -254,18 +265,100 @@ def is_project_indexed(project_name: str, config: dict) -> bool:
     return projects.get(project_name, "") in INDEXED_STATUSES
 
 
+# --- Tickets ------------------------------------------------------------------
+
+
+def _is_ticket_key(key: str) -> bool:
+    return key.split("-", 1)[0] not in NOT_TICKET_PREFIXES
+
+
+def ticket_keys_in_prompt(prompt: str) -> list[str]:
+    return list(dict.fromkeys(k for k in TICKET_KEY_RE.findall(prompt or "") if _is_ticket_key(k)))
+
+
+def current_branch(cwd: str) -> str | None:
+    """Branch name from .git/HEAD without spawning git (hooks run on every
+    prompt; a subprocess per call adds up). Handles worktrees, where .git is
+    a file pointing at the real git dir."""
+    here = Path(cwd).resolve()
+    for d in (here, *here.parents):
+        dot_git = d / ".git"
+        try:
+            if dot_git.is_file():
+                line = dot_git.read_text(encoding="utf-8").strip()
+                if not line.startswith("gitdir:"):
+                    return None
+                git_dir = Path(line.split(":", 1)[1].strip())
+                head = (git_dir if git_dir.is_absolute() else d / git_dir) / "HEAD"
+            elif dot_git.is_dir():
+                head = dot_git / "HEAD"
+            else:
+                continue
+            ref = head.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return ref[len("ref: refs/heads/"):] if ref.startswith("ref: refs/heads/") else None
+    return None
+
+
+def ticket_key_from_branch(branch: str | None) -> str | None:
+    for match in BRANCH_TICKET_KEY_RE.findall(branch or ""):
+        key = match.upper()
+        if _is_ticket_key(key):
+            return key
+    return None
+
+
+def fetch_ticket(config: dict, project_name: str, key: str, timeout: float) -> str | None:
+    try:
+        result = api_request(
+            config["api_base"],
+            "/api/v1/extension/work/ticket",
+            method="POST",
+            body={"project_name": project_name, "work_key": key},
+            token=config["device_token"],
+            timeout=timeout,
+        )
+    except REQUEST_ERRORS:
+        return None  # not synced, no access, or slow -- never block on it
+    text = (result.get("text") or "").strip()
+    return text[:MAX_TICKET_CHARS] if text else None
+
+
+def _unseen_tickets(session_id: str, keys: list[str]) -> list[str]:
+    seen = set(load_state(session_id).get("tickets") or []) if session_id else set()
+    return [k for k in keys if k not in seen]
+
+
+def _record_tickets(session_id: str, keys: list[str]) -> None:
+    if not session_id or not keys:
+        return
+    state = load_state(session_id)
+    state["tickets"] = list(dict.fromkeys((state.get("tickets") or []) + keys))
+    save_state(session_id, state)
+
+
 # --- Formatting -------------------------------------------------------------
+
+
+def tools_note(project_name: str) -> str | None:
+    """One line telling the model the prism MCP tools exist. Factual framing,
+    not an instruction -- imperative injected text ("you must use X") reads
+    as a prompt-injection attempt and gets flagged instead of followed."""
+    if not MCP_SERVER_PATH.exists():
+        return None
+    return (
+        f"Prism has indexed {project_name}. Its MCP tools answer code questions without reading whole files: "
+        "mcp__prism__outline (a file's symbols), mcp__prism__symbol (a definition's current body), "
+        "mcp__prism__references (callers, callees, covering tests), mcp__prism__ticket (a Jira/Notion ticket). "
+        "Grep is still the fallback when they return nothing."
+    )
 
 
 def format_context(project_name: str, ctx: dict, symbols: list[dict], *, include_memories: bool) -> str:
     lines = [f"# Prism project context: {project_name}"]
     if symbols:
-        # Factual framing, not an instruction -- imperative-sounding injected
-        # text ("you must trust this") tends to read as a prompt-injection
-        # attempt and gets flagged back to the user instead of used. Stating
-        # it as a fact about where the excerpts came from gets the same
-        # effect (less redundant re-reading of files already shown here)
-        # without tripping that.
+        # Factual framing, not an instruction (see tools_note).
         lines.append(
             "Code excerpts below are pulled just now from this repository's "
             "current on-disk state, exact file:line spans."
@@ -300,56 +393,97 @@ def format_context(project_name: str, ctx: dict, symbols: list[dict], *, include
                 if text:
                     lines.append(f"- {text[:200]}")
 
-    text = "\n".join(lines)
-    if len(text) > MAX_CONTEXT_CHARS:
-        text = text[:MAX_CONTEXT_CHARS] + "\n…(truncated)"
-    return text
+    return _cut_on_line("\n".join(lines), MAX_CONTEXT_CHARS)
+
+
+def _cut_on_line(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit("\n", 1)[0] + "\n…(truncated)"
+
+
+def emit(event: str, parts: list[str | None]) -> int:
+    text = "\n\n".join(p for p in parts if p)
+    if text:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+    return 0
 
 
 # --- Hook events --------------------------------------------------------
 
 
-def handle_context_hook(event: str, payload: dict, config: dict) -> int:
+def handle_session_start(payload: dict, config: dict) -> int:
+    source = payload.get("source")
+    if source not in SESSION_START_SOURCES:
+        return 0
     session_id = payload.get("session_id") or ""
     cwd = payload.get("cwd") or os.getcwd()
     project_name = Path(cwd).name
-
-    if event == "SessionStart":
-        if payload.get("source") not in SESSION_START_SOURCES:
-            return 0
-        query = SESSION_START_QUERY
-        limit = SESSION_START_LIMIT
-        include_memories = False
-    else:  # UserPromptSubmit
-        if session_id and should_skip_first_prompt_fetch(session_id):
-            return 0
-        query = (payload.get("prompt") or "").strip()
-        if not query:
-            return 0
-        limit = USER_PROMPT_LIMIT
-        include_memories = True
-
     if not is_project_indexed(project_name, config):
         return 0
 
+    parts: list[str | None] = [tools_note(project_name)]
+    if source == "compact" and session_id:
+        parts.append(load_state(session_id).get("compact_snapshot"))
+
+    branch = current_branch(cwd)
+    key = ticket_key_from_branch(branch)
+    if key:
+        ticket = fetch_ticket(config, project_name, key, SESSION_TICKET_TIMEOUT_SECONDS)
+        if ticket:
+            parts.append(f"## Ticket for branch {branch}\n{ticket}")
+            _record_tickets(session_id, [key])
+    return emit("SessionStart", parts)
+
+
+def is_follow_up(prompt: str) -> bool:
+    text = prompt.strip().lower().rstrip("!.?")
+    if not text or text.startswith("/"):
+        return True
+    return text in FOLLOW_UP_PROMPTS or len(text.split()) < MIN_QUERY_WORDS
+
+
+def handle_user_prompt(payload: dict, config: dict) -> int:
+    session_id = payload.get("session_id") or ""
+    cwd = payload.get("cwd") or os.getcwd()
+    project_name = Path(cwd).name
+    prompt = (payload.get("prompt") or "").strip()
+
+    keys = _unseen_tickets(session_id, ticket_keys_in_prompt(prompt))
+    if (not keys and is_follow_up(prompt)) or not is_project_indexed(project_name, config):
+        return 0
+
+    parts: list[str | None] = []
+    for key in keys[:2]:
+        ticket = fetch_ticket(config, project_name, key, PROMPT_TICKET_TIMEOUT_SECONDS)
+        if ticket:
+            parts.append(ticket)
+            _record_tickets(session_id, [key])
+
+    if not is_follow_up(prompt):
+        parts.append(fetch_prompt_context(config, session_id, project_name, prompt))
+    return emit("UserPromptSubmit", parts)
+
+
+def fetch_prompt_context(config: dict, session_id: str, project_name: str, prompt: str) -> str | None:
     try:
         result = api_request(
             config["api_base"],
             "/api/v1/extension/context",
             method="POST",
-            body={"project_name": project_name, "query": query[:1000], "limit": limit},
+            body={"project_name": project_name, "query": prompt[:1000], "limit": USER_PROMPT_LIMIT},
             token=config["device_token"],
+            timeout=PROMPT_CONTEXT_TIMEOUT_SECONDS,
         )
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
-        return 0  # never block a Claude Code session on a Prism outage
+    except REQUEST_ERRORS:
+        return None  # over budget or Prism down -- the turn proceeds without it
 
     # Fix 1: confidence gate -- a weak match is closer to noise than signal.
     confidence = float(result.get("confidence") or 0.0)
     if confidence < CONFIDENCE_SKIP_BELOW:
-        if event == "SessionStart" and session_id:
-            mark_session_started(session_id)
-        return 0
+        return None
     symbols = result.get("symbols") or []
+    include_memories = True
     if confidence < CONFIDENCE_MINIMAL_BELOW:
         symbols = symbols[:1]
         include_memories = False
@@ -357,26 +491,121 @@ def handle_context_hook(event: str, payload: dict, config: dict) -> int:
     # Fix 3: don't re-show a file already surfaced earlier this session.
     if session_id:
         symbols = filter_and_record_shown(session_id, symbols)
-    if not symbols and not (result.get("work_items") or (include_memories and result.get("memories"))):
-        if event == "SessionStart" and session_id:
-            mark_session_started(session_id)
-        return 0  # nothing new to say
-
-    if session_id:
-        if event == "SessionStart":
-            mark_session_started(session_id)
         record_prism_session_id(session_id, result.get("session_id"))
+    if not symbols and not (result.get("work_items") or (include_memories and result.get("memories"))):
+        return None  # nothing new to say
+    return format_context(project_name, result, symbols, include_memories=include_memories)
 
-    additional_context = format_context(project_name, result, symbols, include_memories=include_memories)
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": additional_context}}))
+
+# --- PreCompact ---------------------------------------------------------------
+
+
+def _iter_transcript(transcript_path: str):
+    try:
+        with open(transcript_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict):
+                    yield entry
+    except OSError:
+        return
+
+
+def _user_text(entry: dict) -> str | None:
+    """A real typed prompt -- not a tool result, not injected meta text."""
+    if entry.get("type") != "user" or entry.get("isMeta"):
+        return None
+    content = (entry.get("message") or {}).get("content")
+    if isinstance(content, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            return None
+        content = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    if not isinstance(content, str):
+        return None
+    text = content.strip()
+    return text if text and not text.startswith("<") else None
+
+
+def build_compact_snapshot(transcript_path: str, cwd: str, tickets: list[str]) -> str | None:
+    """What compaction's summary tends to drop: the exact files touched and
+    the user's own words. Kept small -- it's re-injected on every
+    post-compaction SessionStart."""
+    files: list[str] = []
+    requests: list[str] = []
+    root = Path(cwd).resolve()
+    for entry in _iter_transcript(transcript_path):
+        text = _user_text(entry)
+        if text:
+            requests.append(text)
+            continue
+        if entry.get("type") != "assistant":
+            continue
+        for block in (entry.get("message") or {}).get("content") or []:
+            if not (isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") in EDIT_TOOLS):
+                continue
+            raw = (block.get("input") or {}).get("file_path") or (block.get("input") or {}).get("notebook_path")
+            if raw:
+                path = Path(raw)
+                try:
+                    raw = str(path.resolve().relative_to(root))
+                except ValueError:
+                    pass
+                files.append(raw)
+
+    files = list(dict.fromkeys(files))
+    if not (files or requests or tickets):
+        return None
+    lines = ["## Session state saved before compaction"]
+    if tickets:
+        lines.append("Tickets: " + ", ".join(tickets))
+    if files:
+        lines.append("Files changed this session:")
+        lines += [f"- {f}" for f in files[-15:]]
+    if requests:
+        lines.append("Most recent user requests (oldest first):")
+        lines += [f"- {r[:240]}" for r in requests[-3:]]
+    return _cut_on_line("\n".join(lines), MAX_COMPACT_SNAPSHOT_CHARS)
+
+
+def handle_pre_compact(payload: dict, config: dict) -> int:
+    session_id = payload.get("session_id") or ""
+    transcript_path = payload.get("transcript_path")
+    cwd = payload.get("cwd") or os.getcwd()
+    project_name = Path(cwd).name
+    if not session_id or not transcript_path or not is_project_indexed(project_name, config):
+        return 0
+
+    state = load_state(session_id)
+    snapshot = build_compact_snapshot(transcript_path, cwd, state.get("tickets") or [])
+    if not snapshot:
+        return 0
+    state["compact_snapshot"] = snapshot
+    save_state(session_id, state)
+
+    try:
+        api_request(
+            config["api_base"],
+            "/api/v1/extension/remember",
+            method="POST",
+            body={"project_name": project_name, "text": snapshot[:2000]},
+            token=config["device_token"],
+            timeout=5,
+        )
+    except REQUEST_ERRORS:
+        pass  # the local copy is what re-injection uses; memory is a bonus
     return 0
 
 
+# --- PostToolUse / Stop --------------------------------------------------------
+
+
 def handle_post_tool_use(payload: dict, config: dict) -> int:
-    """Fix 2 (capture half): report back to Prism when Claude opens a file
-    that this session's context injection actually surfaced. Pure signal
-    capture -- not yet consumed by ranking, see record_context_feedback in
-    the backend for the current scope of this."""
+    """Report back to Prism when Claude opens a file that this session's
+    context injection actually surfaced. Pure signal capture -- not yet
+    consumed by ranking, see record_context_feedback in the backend."""
     if payload.get("tool_name") != "Read":
         return 0
     session_id = payload.get("session_id") or ""
@@ -393,10 +622,6 @@ def handle_post_tool_use(payload: dict, config: dict) -> int:
         return 0  # only report opens that match something we actually injected
 
     try:
-        # PostToolUse's own external hook timeout is set short (15s, see
-        # claudecode.go) since it blocks progress after every Read -- match
-        # that here so we fail fast on our side rather than being killed
-        # externally with everything discarded.
         api_request(
             config["api_base"],
             f"/api/v1/extension/sessions/{prism_session_id}/feedback",
@@ -405,17 +630,20 @@ def handle_post_tool_use(payload: dict, config: dict) -> int:
             token=config["device_token"],
             timeout=10,
         )
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+    except REQUEST_ERRORS:
         pass  # best-effort signal, never worth surfacing an error for
     return 0
 
 
 def handle_stop(payload: dict, config: dict) -> int:
-    """Fix 4 (usage half): sum the tokens Claude Code burned this turn by
-    diffing the transcript file since the last line this hook processed, and
-    report them to Prism -- tokens + model only, no cost. Claude Code hooks
-    never expose cost or even usage directly (confirmed against Anthropic's
-    docs); it has to be derived by reading transcript_path ourselves."""
+    """Sum the tokens Claude Code burned this turn by diffing the transcript
+    file since the last line this hook processed, and report them to Prism --
+    tokens + model only, no cost.
+
+    Claude Code writes one transcript line per content block (text, each
+    tool_use), and every line of the same API message repeats that message's
+    full usage. Summing lines overcounts ~2x on tool-heavy turns, so each
+    message.id is counted once. Lines without an id are counted individually."""
     session_id = payload.get("session_id") or ""
     transcript_path = payload.get("transcript_path")
     if not session_id or not transcript_path:
@@ -437,6 +665,7 @@ def handle_stop(payload: dict, config: dict) -> int:
 
     if offset > len(lines):
         offset = 0  # transcript rotated/cleared under us -- start over
+        state.pop("last_message_id", None)
     new_lines = lines[offset:]
     if not new_lines:
         return 0
@@ -444,6 +673,9 @@ def handle_stop(payload: dict, config: dict) -> int:
     input_tokens = cache_creation_tokens = cache_read_tokens = output_tokens = 0
     model = ""
     message_count = 0
+    # Seeded with the previous turn's last id in case one message's lines
+    # straddle two Stop calls.
+    seen_ids = {state["last_message_id"]} if state.get("last_message_id") else set()
     for line in new_lines:
         line = line.strip()
         if not line:
@@ -458,6 +690,12 @@ def handle_stop(payload: dict, config: dict) -> int:
         usage = message.get("usage")
         if entry.get("type") != "assistant" or not isinstance(usage, dict):
             continue
+        message_id = message.get("id")
+        if message_id:
+            if message_id in seen_ids:
+                continue
+            seen_ids.add(message_id)
+            state["last_message_id"] = message_id
         input_tokens += int(usage.get("input_tokens") or 0)
         cache_creation_tokens += int(usage.get("cache_creation_input_tokens") or 0)
         cache_read_tokens += int(usage.get("cache_read_input_tokens") or 0)
@@ -490,7 +728,7 @@ def handle_stop(payload: dict, config: dict) -> int:
             token=config["device_token"],
             timeout=15,
         )
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+    except REQUEST_ERRORS:
         pass  # best-effort signal, never worth surfacing an error for
     return 0
 
@@ -505,14 +743,15 @@ def run_hook() -> int:
     if not config:
         return 0  # not paired for this machine — stay silent
 
-    event = payload.get("hook_event_name")
-    if event in ("SessionStart", "UserPromptSubmit"):
-        return handle_context_hook(event, payload, config)
-    if event == "PostToolUse":
-        return handle_post_tool_use(payload, config)
-    if event == "Stop":
-        return handle_stop(payload, config)
-    return 0
+    handlers = {
+        "SessionStart": handle_session_start,
+        "UserPromptSubmit": handle_user_prompt,
+        "PreCompact": handle_pre_compact,
+        "PostToolUse": handle_post_tool_use,
+        "Stop": handle_stop,
+    }
+    handler = handlers.get(payload.get("hook_event_name"))
+    return handler(payload, config) if handler else 0
 
 
 if __name__ == "__main__":
