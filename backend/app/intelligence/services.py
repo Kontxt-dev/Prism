@@ -1425,6 +1425,10 @@ class QueryService:
         self._repo = repository
         self._graph = GraphAnalysisService(repository)
 
+    @property
+    def repository(self) -> IntelligenceRepository:
+        return self._repo
+
     def get_status(self, project_id: UUID) -> dict[str, Any] | None:
         status = self._repo.get_project_index(str(project_id))
         if status is None:

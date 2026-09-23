@@ -17,19 +17,28 @@ from app.api.intelligence_dependencies import (
     get_extension_device_service,
     get_gpt_integration_service,
     get_project_repository,
+    get_project_service,
+    get_query_service,
 )
 from app.db.models.extension_device import ExtensionDevice
 from app.db.models.user import User
 from app.repositories.claude_code_usage_repository import ClaudeCodeUsageRepository
 from app.repositories.project_repository import ProjectRepository
+from app.intelligence.services import QueryService
 from app.schemas.extension import (
     ExtensionClaimRequest,
     ExtensionClaudeCodeUsageRequest,
+    ExtensionCodeOutlineRequest,
+    ExtensionCodeSymbolRequest,
     ExtensionContextRequest,
     ExtensionContextResponse,
     ExtensionDeviceDetailResponse,
     ExtensionDeviceResponse,
+    ExtensionRememberRequest,
+    ExtensionTicketRequest,
 )
+from app.services import claude_code_tools
+from app.services.project_service import ProjectService
 from app.schemas.gpt import (
     GPTCompleteSessionRequest,
     GPTContextSymbol,
@@ -229,3 +238,108 @@ async def record_claude_code_usage(
         message_count=body.message_count,
         created_at=datetime.now(UTC),
     )
+
+
+# --- Claude Code MCP bridge: symbol-level lookups + tickets -----------------
+#
+# Called by the local prism_mcp.py server that Prism Agent registers with
+# Claude Code. These answer *where* code is (the index knows definitions,
+# call edges and covering tests); the local server reads bodies from disk so
+# the agent always sees the current file, not the indexed snapshot.
+
+
+async def _code_scope(
+    device: ExtensionDevice,
+    project_name: str,
+    gpt_service: GPTIntegrationService,
+    project_service: ProjectService,
+) -> tuple[str, list[str]]:
+    project = await gpt_service.resolve_project(device.user_id, project_id=None, project_name=project_name)
+    overlay_id = await project_service.active_overlay_id(device.user_id, project.id)
+    ids = [str(overlay_id)] if overlay_id else []
+    return project.name, ids + [str(project.id)]
+
+
+@router.post("/code/outline")
+async def get_code_outline(
+    body: ExtensionCodeOutlineRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> dict:
+    root, ids = await _code_scope(device, body.project_name, gpt_service, project_service)
+    symbols = claude_code_tools.file_outline(query_service.repository, ids, body.file_path, project_root_name=root)
+    return {"file_path": body.file_path, "symbols": symbols}
+
+
+@router.post("/code/symbols")
+async def find_code_symbols(
+    body: ExtensionCodeSymbolRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> dict:
+    root, ids = await _code_scope(device, body.project_name, gpt_service, project_service)
+    matches = claude_code_tools.find_symbols(
+        query_service.repository, ids, body.name, file_path=body.file_path, project_root_name=root, limit=body.limit
+    )
+    return {"symbols": matches}
+
+
+@router.post("/code/references")
+async def get_code_references(
+    body: ExtensionCodeSymbolRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+    project_service: ProjectService = Depends(get_project_service),
+    query_service: QueryService = Depends(get_query_service),
+) -> dict:
+    root, ids = await _code_scope(device, body.project_name, gpt_service, project_service)
+    return claude_code_tools.symbol_references(
+        query_service.repository, ids, body.name, file_path=body.file_path, project_root_name=root
+    )
+
+
+@router.post("/work/ticket")
+async def get_work_ticket(
+    body: ExtensionTicketRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """One ticket (Jira key or Notion page id) with requirements, constraints
+    and likely code, permission-filtered for the device's user. 404 when the
+    key isn't synced into this project."""
+    from app.work.recall.live_snapshot import JiraLiveSnapshotService
+
+    project = await gpt_service.resolve_project(device.user_id, project_id=None, project_name=body.project_name)
+    snapshot = await JiraLiveSnapshotService(db).build_snapshot(
+        project.id, user_id=str(device.user_id), work_key=body.work_key
+    )
+    wc = snapshot.get("work_context") or {}
+    return {
+        "work_key": snapshot.get("work_key"),
+        "title": wc.get("title"),
+        "status": wc.get("status"),
+        "text": claude_code_tools.format_ticket(snapshot),
+    }
+
+
+@router.post("/remember")
+async def remember_fact(
+    body: ExtensionRememberRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+) -> dict:
+    project = await gpt_service.resolve_project(device.user_id, project_id=None, project_name=body.project_name)
+    stored = await gpt_service.remember(
+        device.user_id, project_id=project.id, text=body.text, provider=device.provider, file_path=body.file_path
+    )
+    return {"ok": True, "result": stored}

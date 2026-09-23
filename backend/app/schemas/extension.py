@@ -77,3 +77,26 @@ class ExtensionContextResponse(BaseModel):
         "Answer ONLY using the Prism evidence below. Cite file paths and line ranges. "
         "If evidence is thin or missing, say so — do not invent modules or APIs."
     )
+
+
+class ExtensionCodeOutlineRequest(BaseModel):
+    project_name: str = Field(..., min_length=1, max_length=255)
+    file_path: str = Field(..., min_length=1, max_length=1024)
+
+
+class ExtensionCodeSymbolRequest(BaseModel):
+    project_name: str = Field(..., min_length=1, max_length=255)
+    name: str = Field(..., min_length=1, max_length=255)
+    file_path: str | None = Field(default=None, max_length=1024)
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class ExtensionTicketRequest(BaseModel):
+    project_name: str = Field(..., min_length=1, max_length=255)
+    work_key: str = Field(..., min_length=1, max_length=128)
+
+
+class ExtensionRememberRequest(BaseModel):
+    project_name: str = Field(..., min_length=1, max_length=255)
+    text: str = Field(..., min_length=1, max_length=2000)
+    file_path: str | None = Field(default=None, max_length=1024)
