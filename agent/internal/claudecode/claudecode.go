@@ -1,8 +1,9 @@
 // Package claudecode installs and manages the Prism <-> Claude Code CLI
 // bridge: a hook script (embedded below, kept in sync with
-// extension-claude/claude-code/prism_context_hook.py) that feeds indexed
-// project context into Claude Code sessions via the SessionStart and
-// UserPromptSubmit hooks, plus the pairing needed to authorize it.
+// extension-claude/claude-code/prism_context_hook.py) that feeds tickets and
+// indexed project context into Claude Code sessions, a stdio MCP server
+// (prism_mcp.py) exposing symbol-level lookups, the prism-build skill, and
+// the pairing needed to authorize all of it.
 package claudecode
 
 import (
@@ -20,7 +21,19 @@ import (
 //go:embed assets/prism_context_hook.py
 var hookScript []byte
 
-const hookMarker = "prism_context_hook.py"
+// prism_mcp.py imports prism_context_hook.py from its own directory, so the
+// two are always written side by side.
+//
+//go:embed assets/prism_mcp.py
+var mcpScript []byte
+
+const (
+	hookMarker = "prism_context_hook.py"
+	mcpMarker  = "prism_mcp.py"
+)
+
+// hookEvents is every event Enable() wires; Disable() removes the same set.
+var hookEvents = []string{"SessionStart", "UserPromptSubmit", "PreCompact", "PostToolUse", "Stop"}
 
 type Config struct {
 	APIBase     string `json:"api_base"`
@@ -145,6 +158,14 @@ func hookCommand(scriptPath string) string {
 	return fmt.Sprintf("%s %q", pythonExecutable(), scriptPath)
 }
 
+func mcpScriptPath() (string, error) {
+	hookPath, err := ScriptPath()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(hookPath), mcpMarker), nil
+}
+
 // IsInstalled reports whether our hook command is currently wired into the
 // user's global Claude Code settings.
 func IsInstalled() bool {
@@ -155,9 +176,11 @@ func IsInstalled() bool {
 	return hasOurHook(settings, "SessionStart") || hasOurHook(settings, "UserPromptSubmit")
 }
 
-// Enable writes the hook script to ~/.prism/hooks and wires SessionStart +
-// UserPromptSubmit + PostToolUse(Read) entries into ~/.claude/settings.json,
-// without disturbing any other hooks or settings already there.
+// Enable writes the hook and MCP scripts to ~/.prism/hooks, wires the hook
+// events into ~/.claude/settings.json, registers the MCP server in
+// ~/.claude.json and installs the prism-build skill -- without disturbing
+// any other hooks, servers or settings already there. Re-running it
+// replaces our entries, so upgrades pick up new matchers and timeouts.
 func Enable() error {
 	if !IsPaired() {
 		return fmt.Errorf("pair Claude Code with Prism first")
@@ -169,22 +192,38 @@ func Enable() error {
 	if err := os.WriteFile(scriptPath, hookScript, 0o755); err != nil {
 		return err
 	}
+	mcpPath, err := mcpScriptPath()
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(mcpPath, mcpScript, 0o755); err != nil {
+		return err
+	}
+	if err := registerMCPServer(pythonExecutable(), mcpPath); err != nil {
+		return err
+	}
+	if err := writeSkill(buildSkillName, buildSkillFile); err != nil {
+		return err
+	}
 
 	settings, err := readSettings()
 	if err != nil {
 		return err
 	}
+	for _, event := range hookEvents {
+		removeHook(settings, event)
+	}
 	cmd := hookCommand(scriptPath)
-	// Claude Code's own default hook timeout is 30s on UserPromptSubmit
-	// (600s on SessionStart/PostToolUse) and discards the hook's entire
-	// output on timeout, not just the slow part. A cold /extension/context
-	// call measured ~24s in practice -- uncomfortably close to that 30s
-	// default -- so every entry gets an explicit timeout matching the
-	// hook script's own REQUEST_TIMEOUT_SECONDS, making the script's
-	// timeout the one that actually governs instead of a tighter one
-	// silently overriding it.
-	addHook(settings, "SessionStart", "startup|resume|clear", cmd, 300)
-	addHook(settings, "UserPromptSubmit", "", cmd, 300)
+	// Claude Code discards a hook's entire output when it times out, so each
+	// timeout sits just above the script's own budget for that event: the
+	// script gives up and fails open first. SessionStart fetches the branch's
+	// ticket (12s budget); UserPromptSubmit blocks the user's turn, so its
+	// retrieval gets 4s and a ticket named in the prompt 6s.
+	addHook(settings, "SessionStart", "startup|resume|clear|compact", cmd, 20)
+	addHook(settings, "UserPromptSubmit", "", cmd, 15)
+	// Saves ticket, files changed and recent requests before compaction, for
+	// SessionStart(compact) to re-inject. Local work plus one 5s POST.
+	addHook(settings, "PreCompact", "", cmd, 15)
 	// Reports back which injected files actually got read -- a relevance
 	// signal captured for future ranking work, see run_hook's PostToolUse
 	// branch and GPTIntegrationService.record_context_feedback. Short
@@ -196,21 +235,28 @@ func Enable() error {
 	// the transcript file -- Claude Code hooks never expose cost or usage
 	// directly. Short timeout: local file read plus one small POST.
 	addHook(settings, "Stop", "", cmd, 30)
+	removeSkillOverride(settings, buildSkillName)
 	return writeSettings(settings)
 }
 
-// Disable removes our entries from ~/.claude/settings.json, leaving every
-// other hook and setting intact. The dropped-out hook script file is left in
-// place (harmless, and Enable() will just overwrite it again).
+// Disable removes our hook entries and MCP server registration and turns
+// prism-build off, leaving every other hook, server and setting intact. The
+// scripts and skill file are left in place (harmless, and Enable() just
+// overwrites them again).
 func Disable() error {
+	if err := unregisterMCPServer(); err != nil {
+		return err
+	}
 	settings, err := readSettings()
 	if err != nil {
 		return err
 	}
-	removeHook(settings, "SessionStart")
-	removeHook(settings, "UserPromptSubmit")
-	removeHook(settings, "PostToolUse")
-	removeHook(settings, "Stop")
+	for _, event := range hookEvents {
+		removeHook(settings, event)
+	}
+	if skillFileExists(buildSkillName) {
+		setSkillOverride(settings, buildSkillName, "off")
+	}
 	return writeSettings(settings)
 }
 

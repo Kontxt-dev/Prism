@@ -85,7 +85,7 @@ func TestEnableWritesScriptAndSettings(t *testing.T) {
 	}
 
 	settings := readSettingsFile(t, home)
-	for _, event := range []string{"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"} {
+	for _, event := range hookEvents {
 		cmds := hookCommands(t, settings, event)
 		if len(cmds) != 1 || !containsMarker(cmds[0]) {
 			t.Errorf("%s: expected exactly one prism hook command, got %v", event, cmds)
