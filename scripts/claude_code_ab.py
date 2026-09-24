@@ -63,25 +63,49 @@ def find_transcript(session_id: str) -> Path | None:
     return matches[0] if matches else None
 
 
-def tool_counts(transcript: Path | None) -> dict[str, int]:
-    """Tool calls by name, each tool_use id counted once (a message's lines
-    repeat across content blocks)."""
-    counts: dict[str, int] = {}
-    if not transcript:
-        return counts
-    seen: set[str] = set()
-    for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+def subagent_transcripts(transcript: Path | None) -> list[Path]:
+    """Subagents (Agent/Explore) write their own transcripts next to the
+    session's; their tokens are in total_cost_usd but not in `usage`."""
+    return sorted(transcript.with_suffix("").joinpath("subagents").glob("*.jsonl")) if transcript else []
+
+
+def _assistant_entries(path: Path):
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if entry.get("type") != "assistant":
-            continue
-        for block in (entry.get("message") or {}).get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") not in seen:
-                seen.add(block.get("id"))
-                counts[block.get("name", "?")] = counts.get(block.get("name", "?"), 0) + 1
+        if entry.get("type") == "assistant" and isinstance(entry.get("message"), dict):
+            yield entry["message"]
+
+
+def tool_counts(transcripts: list[Path]) -> dict[str, int]:
+    """Tool calls by name, each tool_use id counted once (a message's lines
+    repeat across content blocks)."""
+    counts: dict[str, int] = {}
+    seen: set[str] = set()
+    for path in transcripts:
+        for message in _assistant_entries(path):
+            for block in message.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") not in seen:
+                    seen.add(block.get("id"))
+                    counts[block.get("name", "?")] = counts.get(block.get("name", "?"), 0) + 1
     return counts
+
+
+def subagent_usage(paths: list[Path]) -> dict[str, int]:
+    """Token usage across subagent transcripts, each message.id counted once."""
+    totals = {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}
+    seen: set[str] = set()
+    for path in paths:
+        for message in _assistant_entries(path):
+            usage = message.get("usage")
+            if not isinstance(usage, dict) or message.get("id") in seen:
+                continue
+            seen.add(message.get("id"))
+            for key in totals:
+                totals[key] += int(usage.get(key) or 0)
+    return totals
 
 
 def diff_lines(worktree: Path) -> int:
@@ -114,8 +138,12 @@ def run_once(args: argparse.Namespace, task: dict, arm: str, run: int, scratch: 
         except json.JSONDecodeError:
             result = {"is_error": True, "result": (proc.stderr or proc.stdout)[-500:]}
 
-        usage = result.get("usage") or {}
-        tools = tool_counts(find_transcript(result.get("session_id", "")))
+        usage = dict(result.get("usage") or {})
+        transcript = find_transcript(result.get("session_id", ""))
+        subagents = subagent_transcripts(transcript)
+        for key, n in subagent_usage(subagents).items():
+            usage[key] = (usage.get(key) or 0) + n
+        tools = tool_counts(([transcript] if transcript else []) + subagents)
         check_passed = None
         if task.get("check"):
             check = subprocess.run(task["check"], shell=True, cwd=worktree, capture_output=True, text=True, timeout=args.timeout)
