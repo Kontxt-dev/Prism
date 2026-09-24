@@ -35,6 +35,7 @@ def charge(amount):
 class FakePrism(BaseHTTPRequestHandler):
     indexed: dict[str, str] = {}
     requests: list[tuple[str, dict]] = []
+    no_callers = False
 
     def log_message(self, *args) -> None:  # keep test output clean
         pass
@@ -68,7 +69,7 @@ class FakePrism(BaseHTTPRequestHandler):
             "/api/v1/extension/code/symbols": {"symbols": [charge] if body.get("name") == "charge" else []},
             "/api/v1/extension/code/references": {
                 "symbol": charge, "ambiguous": [],
-                "callers": [{"qualified_name": "cart.checkout", "file_path": "cart.py", "start_line": 3}],
+                "callers": [] if FakePrism.no_callers else [{"qualified_name": "cart.checkout", "file_path": "cart.py", "start_line": 3}],
                 "callees": [], "tests": [{"qualified_name": "test_charge", "file_path": "tests/test_billing.py", "start_line": 1}],
             },
         }
@@ -100,6 +101,7 @@ class McpServerTests(unittest.TestCase):
         (self.repo / "billing.py").write_text(BILLING)
         FakePrism.indexed = {"shop": "ready_semantic"}
         FakePrism.requests = []
+        FakePrism.no_callers = False
 
     def session(self, *messages: dict) -> list[dict]:
         env = {
@@ -162,6 +164,17 @@ class McpServerTests(unittest.TestCase):
         self.assertIn("Callers (1):\n- cart.checkout — cart.py:3", refs)
         self.assertIn("Callees: none in the graph", refs)
         self.assertIn("- test_charge — tests/test_billing.py:1", refs)
+
+    def test_no_graph_callers_falls_back_to_text_matches(self) -> None:
+        # A function registered as a callback has no call edges in the graph.
+        FakePrism.no_callers = True
+        (self.repo / "server.py").write_text("handlers = {'pay': charge}\n")
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
+        refs = self.call("references", name="charge")["content"][0]["text"]
+        self.assertIn("Callers: none in the graph", refs)
+        self.assertIn("Text matches for `charge`, not in the call graph:", refs)
+        self.assertIn("- server.py:1 handlers = {'pay': charge}", refs)
 
     def test_backend_404_is_a_tool_error_not_a_crash(self) -> None:
         result = self.call("ticket", key="PAY-404")

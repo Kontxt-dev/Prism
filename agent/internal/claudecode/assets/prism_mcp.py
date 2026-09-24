@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -254,10 +255,35 @@ class Server:
             rows = res.get(key) or []
             out.append(f"{title} ({len(rows)}):" if rows else f"{title}: none in the graph")
             out += fmt(rows)
+            if key == "callers" and not rows:
+                # The graph only has direct calls; a function passed as a value
+                # (callback, handler registration) shows no callers at all.
+                out += self.text_references(sym.get("name") or name, sym.get("file_path"), sym.get("start_line"))
         if res.get("ambiguous"):
             out.append("Other symbols with this name (pass file_path to pick one):")
             out += [f"- {a.get('qualified_name')} — {a.get('file_path')}:{a.get('start_line')}" for a in res["ambiguous"]]
         return "\n".join(out)
+
+    def text_references(self, name: str, def_path: str | None, def_line: int | None, limit: int = 15) -> list[str]:
+        bare = name.rsplit(".", 1)[-1]
+        try:
+            proc = subprocess.run(
+                ["git", "grep", "-n", "-w", "-I", "--", bare],
+                cwd=self.root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        hits = []
+        for line in proc.stdout.splitlines():
+            path, _, rest = line.partition(":")
+            lineno, _, text = rest.partition(":")
+            if path == def_path and lineno == str(def_line):
+                continue
+            hits.append(f"- {path}:{lineno} {text.strip()[:120]}")
+        if not hits:
+            return []
+        more = f" (first {limit} of {len(hits)})" if len(hits) > limit else ""
+        return [f"Text matches for `{bare}`, not in the call graph{more}:"] + hits[:limit]
 
     def ticket(self, key: str) -> str:
         return self._post("/work/ticket", {"work_key": key.strip()}, timeout=30).get("text") or f"{key}: empty ticket"
