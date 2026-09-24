@@ -191,7 +191,9 @@ class Server:
         symbols = self._post("/code/outline", {"file_path": rel_path}).get("symbols") or []
         if not symbols:
             return f"No indexed symbols in {rel_path} (unindexed file or unsupported language). Read it directly."
-        out = [f"{rel_path} ({len(symbols)} symbols)"]
+        lines = self.read_lines(rel_path)
+        size = f"{len(lines)} lines, " if lines is not None else ""
+        out = [f"{rel_path} ({size}{len(symbols)} symbols). Read only the L-range you need, not the whole file."]
         for s in symbols:
             sig = (s.get("signature") or s.get("name") or "").strip().splitlines()[0][:160]
             doc = f"  # {s['doc']}" if s.get("doc") else ""

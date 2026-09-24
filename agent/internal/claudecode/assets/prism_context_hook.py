@@ -360,10 +360,12 @@ def tools_note(project_name: str) -> str | None:
     if not MCP_SERVER_PATH.exists():
         return None
     return (
-        f"Prism has indexed {project_name}. Its MCP tools answer code questions without reading whole files: "
-        "mcp__prism__outline (a file's symbols), mcp__prism__symbol (a definition's current body), "
-        "mcp__prism__references (callers, callees, covering tests), mcp__prism__ticket (a Jira/Notion ticket). "
-        "Grep is still the fallback when they return nothing."
+        f"Prism has indexed {project_name}. Its MCP tools replace grep-then-read: "
+        "mcp__prism__search to locate code for a question (one call, then use the spans it returns), "
+        "mcp__prism__symbol for one function's body (instead of reading its file), "
+        "mcp__prism__references for callers and covering tests (instead of grepping for the name), "
+        "mcp__prism__outline for a large file's layout, then Read only that line range. "
+        "mcp__prism__ticket loads a ticket. Grep/Read are the fallback when a tool returns nothing."
     )
 
 
