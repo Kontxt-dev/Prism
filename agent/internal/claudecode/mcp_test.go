@@ -58,6 +58,9 @@ func TestEnableRegistersMCPAndPreservesClaudeState(t *testing.T) {
 	if !ok {
 		t.Fatalf("prism server not registered: %v", servers)
 	}
+	if prism["alwaysLoad"] != true {
+		t.Error("prism server must set alwaysLoad, or Claude Code defers its tools behind ToolSearch")
+	}
 	args := prism["args"].([]any)
 	if len(args) != 1 || !strings.HasSuffix(args[0].(string), mcpMarker) {
 		t.Errorf("prism server args = %v, want the prism_mcp.py path", args)

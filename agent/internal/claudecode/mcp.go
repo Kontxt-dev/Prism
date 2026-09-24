@@ -128,11 +128,14 @@ func registerMCPServer(python, scriptPath string) error {
 	if existing, ok := servers[mcpServerName]; ok && !isOurServer(existing) {
 		return fmt.Errorf("an MCP server named %q already exists in ~/.claude.json; rename it to enable Prism's", mcpServerName)
 	}
+	// alwaysLoad: without it Claude Code defers the tools behind ToolSearch,
+	// and in the owncast A/B the model never loaded them (0 prism calls).
 	entry, err := rawJSON(map[string]any{
-		"type":    "stdio",
-		"command": python,
-		"args":    []string{scriptPath},
-		"env":     map[string]string{},
+		"type":       "stdio",
+		"command":    python,
+		"args":       []string{scriptPath},
+		"env":        map[string]string{},
+		"alwaysLoad": true,
 	})
 	if err != nil {
 		return err
