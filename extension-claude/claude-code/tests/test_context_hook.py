@@ -58,6 +58,13 @@ class _HookTestCase(unittest.TestCase):
         (self.repo / ".git" / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
 
 
+class ApiBaseTests(unittest.TestCase):
+    def test_localhost_is_pinned_to_ipv4(self) -> None:
+        self.assertEqual(hook._ipv4_loopback("http://localhost:8000"), "http://127.0.0.1:8000")
+        self.assertEqual(hook._ipv4_loopback("http://localhost/"), "http://127.0.0.1/")
+        self.assertEqual(hook._ipv4_loopback("https://prism.example.com"), "https://prism.example.com")
+
+
 class TicketKeyTests(unittest.TestCase):
     def test_prompt_keys_are_uppercase_and_skip_non_tickets(self) -> None:
         self.assertEqual(hook.ticket_keys_in_prompt("fix PAY-12 and PAY-12, see OPS-3; utf-8, UTF-8, RFC-7231"), ["PAY-12", "OPS-3"])

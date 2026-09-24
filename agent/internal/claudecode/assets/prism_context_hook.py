@@ -35,6 +35,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -125,6 +126,17 @@ def load_config() -> dict | None:
     return None
 
 
+def _ipv4_loopback(api_base: str) -> str:
+    """localhost -> 127.0.0.1. Windows resolves localhost to ::1 first, and
+    Docker Desktop's published ports don't answer there, so urllib waits out
+    the whole timeout before trying IPv4 -- measured +4s on every prompt."""
+    parts = urllib.parse.urlsplit(api_base)
+    if parts.hostname != "localhost":
+        return api_base
+    netloc = "127.0.0.1" + (f":{parts.port}" if parts.port else "")
+    return urllib.parse.urlunsplit(parts._replace(netloc=netloc))
+
+
 def api_request(
     api_base: str,
     path: str,
@@ -134,7 +146,7 @@ def api_request(
     token: str | None = None,
     timeout: float = REQUEST_TIMEOUT_SECONDS,
 ) -> dict:
-    url = f"{api_base.rstrip('/')}{path}"
+    url = f"{_ipv4_loopback(api_base).rstrip('/')}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Content-Type", "application/json")
