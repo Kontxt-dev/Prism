@@ -291,7 +291,7 @@ class Server:
     def search(self, query: str) -> str:
         res = self._post("/context", {"query": query[:1000], "limit": 8}, timeout=45)
         symbols = res.get("symbols") or []
-        out = [f"confidence {float(res.get('confidence') or 0):.2f}"]
+        out = [f"confidence {float(res.get('confidence') or 0):.2f}; paths relative to {self.root}"]
         for s in symbols[:8]:
             code = (s.get("code") or "").strip().splitlines()
             first = f" — {code[0][:120]}" if code else ""

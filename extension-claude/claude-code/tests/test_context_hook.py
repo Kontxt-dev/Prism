@@ -104,6 +104,7 @@ class SessionStartTests(_HookTestCase):
         self.assertEqual(api.call_args.args[1], "/api/v1/extension/work/ticket")
         self.assertEqual(api.call_args.kwargs["body"]["work_key"], "PAY-12")
         self.assertIn("mcp__prism__symbol", ctx)
+        self.assertIn(f"relative to {self.repo.resolve()}", ctx)  # Read needs absolute paths
         self.assertIn("# PAY-12: Retry", ctx)
         self.assertEqual(hook.load_state("s1")["tickets"], ["PAY-12"])
 

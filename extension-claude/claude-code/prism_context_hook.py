@@ -353,7 +353,7 @@ def _record_tickets(session_id: str, keys: list[str]) -> None:
 # --- Formatting -------------------------------------------------------------
 
 
-def tools_note(project_name: str) -> str | None:
+def tools_note(project_name: str, root: str) -> str | None:
     """One line telling the model the prism MCP tools exist. Factual framing,
     not an instruction -- imperative injected text ("you must use X") reads
     as a prompt-injection attempt and gets flagged instead of followed."""
@@ -365,7 +365,10 @@ def tools_note(project_name: str) -> str | None:
         "mcp__prism__symbol for one function's body (instead of reading its file), "
         "mcp__prism__references for callers and covering tests (instead of grepping for the name), "
         "mcp__prism__outline for a large file's layout, then Read only that line range. "
-        "mcp__prism__ticket loads a ticket. Grep/Read are the fallback when a tool returns nothing."
+        "mcp__prism__ticket loads a ticket. Grep/Read are the fallback when a tool returns nothing. "
+        # Prism paths are repo-relative and Read needs an absolute path; without
+        # the root the model guessed one and half the reads failed (owncast A/B v2).
+        f"Paths Prism returns are relative to {root}."
     )
 
 
@@ -436,7 +439,7 @@ def handle_session_start(payload: dict, config: dict) -> int:
     if not is_project_indexed(project_name, config):
         return 0
 
-    parts: list[str | None] = [tools_note(project_name)]
+    parts: list[str | None] = [tools_note(project_name, str(Path(cwd).resolve()))]
     if source == "compact" and session_id:
         parts.append(load_state(session_id).get("compact_snapshot"))
 
