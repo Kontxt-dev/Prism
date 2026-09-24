@@ -82,6 +82,7 @@ class GPTIntegrationService:
         provider: str = "chatgpt",
         cache_ttl_seconds: float = 0,
         auto_gate_channels: bool = False,
+        fast: bool = False,
     ) -> dict[str, Any]:
         project = await self.resolve_project(
             user_id, project_id=project_id, project_name=project_name
@@ -124,6 +125,7 @@ class GPTIntegrationService:
                 include_memory=include_memory,
                 include_work=include_work,
                 db_session=self._db,
+                fast=fast,
             )
             if cache_key is not None:
                 set_cached_context_result(cache_key, assembled)

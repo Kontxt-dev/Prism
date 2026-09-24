@@ -44,7 +44,16 @@ class JiraLiveSnapshotService:
         user_id: str,
         work_key: str | None = None,
         message: str | None = None,
+        fast: bool = False,
+        code_cache_ttl_seconds: float = 0,
+        index_generation: int | None = None,
     ) -> dict[str, Any]:
+        """``fast`` runs the code-target retrieval without LLM round-trips (see
+        ``ContextAssembler.assemble``). With ``code_cache_ttl_seconds`` > 0 the
+        code targets -- the only expensive part -- are cached per (project,
+        index generation, viewer, ticket-derived query text): an edited ticket
+        or a reindex yields a new key. The ticket itself, its expansion and
+        permission filtering are always recomputed live."""
         viewer_jira_account_id = await self._viewer_jira_account_id(UUID(user_id))
         entity, _ = await self._anchor.resolve(
             project_id,
@@ -77,17 +86,45 @@ class JiraLiveSnapshotService:
         code_targets: list[dict[str, Any]] = []
         overall_confidence = 0.0
         if query_text:
-            assembled = await self._assembler.assemble(
-                user_id=UUID(user_id),
-                project_id=project_id,
-                query=query_text,
-                limit=12,
-                include_memory=False,
-                include_work=False,
-                db_session=self._session,
-            )
-            code_targets = [self._to_code_target(s) for s in assembled.symbols]
-            overall_confidence = assembled.confidence
+            cache_key = None
+            cached = None
+            if code_cache_ttl_seconds > 0 and index_generation is not None:
+                from app.intelligence.artifact_cache import (
+                    context_result_key,
+                    get_cached_context_result,
+                )
+
+                cache_key = context_result_key(
+                    str(project_id),
+                    index_generation,
+                    f"ticket-code-targets:{user_id}:{int(fast)}:{query_text}",
+                    12,
+                    include_memory=False,
+                    include_work=False,
+                )
+                cached = get_cached_context_result(cache_key, code_cache_ttl_seconds)
+            if cached is not None:
+                code_targets, overall_confidence = cached
+                code_targets = [dict(t) for t in code_targets]
+            else:
+                assembled = await self._assembler.assemble(
+                    user_id=UUID(user_id),
+                    project_id=project_id,
+                    query=query_text,
+                    limit=12,
+                    include_memory=False,
+                    include_work=False,
+                    db_session=self._session,
+                    fast=fast,
+                )
+                code_targets = [self._to_code_target(s) for s in assembled.symbols]
+                overall_confidence = assembled.confidence
+                if cache_key is not None:
+                    from app.intelligence.artifact_cache import set_cached_context_result
+
+                    set_cached_context_result(
+                        cache_key, ([dict(t) for t in code_targets], overall_confidence)
+                    )
 
         timeline = work_context.get("timeline") or []
         timeline_payload = [

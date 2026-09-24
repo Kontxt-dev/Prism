@@ -144,6 +144,10 @@ async def get_extension_context(
         # or work-item retrieval channels running at all -- skip them rather
         # than fetch content the query class makes irrelevant.
         auto_gate_channels=True,
+        # Hook callers have a hard few-second budget (the Claude Code prompt
+        # hook gives up after 4s): keep LLM round-trips (obligation planning,
+        # answerability judge + self-correction rounds) off this path.
+        fast=True,
     )
     return ExtensionContextResponse(
         session_id=result["session"].id,
@@ -320,7 +324,15 @@ async def get_work_ticket(
 
     project = await gpt_service.resolve_project(device.user_id, project_id=None, project_name=body.project_name)
     snapshot = await JiraLiveSnapshotService(db).build_snapshot(
-        project.id, user_id=str(device.user_id), work_key=body.work_key
+        project.id,
+        user_id=str(device.user_id),
+        work_key=body.work_key,
+        # Called from Claude Code hooks with 6s/12s budgets: no LLM calls in
+        # the code-target retrieval, and reuse code targets until the ticket
+        # text changes or the project reindexes.
+        fast=True,
+        code_cache_ttl_seconds=3600,
+        index_generation=project.index_generation,
     )
     wc = snapshot.get("work_context") or {}
     return {
