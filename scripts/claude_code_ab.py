@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import statistics
@@ -118,27 +119,55 @@ def diff_lines(worktree: Path) -> int:
     return total
 
 
+def memory_dir(repo: Path) -> Path:
+    """Claude Code's auto-memory folder for a repo. Worktrees share the main
+    checkout's, so a memory one run saves is read by every later run."""
+    projects = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    return projects / re.sub(r"[^A-Za-z0-9]", "-", str(repo)) / "memory"
+
+
 def run_once(args: argparse.Namespace, task: dict, arm: str, run: int, scratch: Path) -> dict:
     worktree = scratch / f"{task['id']}-{arm}-{run}" / args.repo.name
     worktree.parent.mkdir(parents=True)
     git(args.repo, "worktree", "add", "--detach", str(worktree), "HEAD")
+    memories = memory_dir(args.repo)
+    memories_before = set(memories.rglob("*")) if memories.exists() else set()
     try:
         env, extra = arm_env_and_args(arm)
-        cmd = [args.claude, "-p", task["prompt"], "--output-format", "json", "--permission-mode", args.permission_mode, *extra]
-        if args.model:
-            cmd += ["--model", args.model]
-        if args.max_budget_usd:
-            cmd += ["--max-budget-usd", str(args.max_budget_usd)]
-        cmd += args.claude_args
-        started = time.monotonic()
-        proc = subprocess.run(cmd, cwd=worktree, env=env, capture_output=True, text=True, timeout=args.timeout)
-        wall = time.monotonic() - started
-        try:
-            result = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            result = {"is_error": True, "result": (proc.stderr or proc.stdout)[-500:]}
+        # A multi-turn task ("prompts") is one session: every turn after the
+        # first resumes it. Each claude -p call reports only its own turn's
+        # cost and usage, so they are summed.
+        prompts = task.get("prompts") or [task["prompt"]]
+        usage: dict[str, int] = {}
+        cost, num_turns, wall, error = 0.0, 0, 0.0, None
+        result: dict = {}
+        ok = True
+        for i, prompt in enumerate(prompts):
+            cmd = [args.claude, "-p", prompt, "--output-format", "json", "--permission-mode", args.permission_mode, *extra]
+            if i:
+                cmd += ["--resume", result["session_id"]]
+            if args.model:
+                cmd += ["--model", args.model]
+            if args.max_budget_usd:
+                cmd += ["--max-budget-usd", str(args.max_budget_usd)]
+            cmd += args.claude_args
+            started = time.monotonic()
+            proc = subprocess.run(cmd, cwd=worktree, env=env, capture_output=True, text=True, timeout=args.timeout)
+            wall += time.monotonic() - started
+            try:
+                result = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                result = {"is_error": True, "result": (proc.stderr or proc.stdout)[-500:]}
+            cost += result.get("total_cost_usd") or 0.0
+            num_turns += result.get("num_turns") or 0
+            for key, n in (result.get("usage") or {}).items():
+                if isinstance(n, int):
+                    usage[key] = usage.get(key, 0) + n
+            if result.get("is_error") or proc.returncode != 0 or not result.get("session_id"):
+                ok = False
+                error = f"turn {i + 1}: " + (proc.stderr or str(result.get("result")) or "")[-300:]
+                break
 
-        usage = dict(result.get("usage") or {})
         transcript = find_transcript(result.get("session_id", ""))
         subagents = subagent_transcripts(transcript)
         for key, n in subagent_usage(subagents).items():
@@ -150,24 +179,28 @@ def run_once(args: argparse.Namespace, task: dict, arm: str, run: int, scratch: 
             check_passed = check.returncode == 0
         return {
             "task": task["id"], "arm": arm, "run": run,
-            "ok": not result.get("is_error") and proc.returncode == 0,
+            "ok": ok,
             "check_passed": check_passed,
-            "cost_usd": result.get("total_cost_usd"),
+            "cost_usd": cost,
             "input_tokens": usage.get("input_tokens", 0),
             "cache_creation_tokens": usage.get("cache_creation_input_tokens", 0),
             "cache_read_tokens": usage.get("cache_read_input_tokens", 0),
             "output_tokens": usage.get("output_tokens", 0),
-            "turns": result.get("num_turns"),
+            "turns": num_turns,
+            "user_turns": len(prompts),
             "seconds": round(wall, 1),
             "search_calls": sum(n for name, n in tools.items() if name in SEARCH_TOOLS),
             "prism_calls": sum(n for name, n in tools.items() if name.startswith("mcp__prism__")),
             "tool_calls": tools,
             "diff_lines": diff_lines(worktree),
             "session_id": result.get("session_id"),
-            "error": None if proc.returncode == 0 else (proc.stderr or result.get("result") or "")[-300:],
+            "error": error,
         }
     finally:
         git(args.repo, "worktree", "remove", "--force", str(worktree))
+        # Runs must not leak into each other through auto-memory.
+        for path in sorted(set(memories.rglob("*")) - memories_before, reverse=True) if memories.exists() else []:
+            path.unlink() if path.is_file() else path.rmdir()
 
 
 METRICS = (
@@ -252,7 +285,7 @@ def main() -> int:
             for task in tasks:
                 order = arms if (run % 2 == 0) else list(reversed(arms))
                 for arm in order:
-                    print(f"[{task['id']}] {arm} run {run + 1}/{args.runs}: {shlex.quote(task['prompt'][:60])}", file=sys.stderr)
+                    print(f"[{task['id']}] {arm} run {run + 1}/{args.runs}: {shlex.quote((task.get('prompts') or [task.get('prompt', '')])[0][:60])}", file=sys.stderr)
                     row = run_once(args, task, arm, run, Path(scratch))
                     rows.append(row)
                     out.write(json.dumps(row) + "\n")
