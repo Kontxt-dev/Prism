@@ -21,6 +21,12 @@ a result of understanding the problem, never a substitute for it.
 
 Work through five steps. Skip none; each one is short when the change is small.
 
+**Small change** (one file, a few lines, the location is obvious from the
+request or one lookup): locate with one Prism call, make the edit, run that
+package's existing tests once, report in two lines. No new test file, no
+`remember`, no re-reading files you already have. Everything below still
+applies the moment the change grows past that.
+
 ## 1. Spec — what exactly is being asked
 
 - A ticket in context (injected at session start, or named in the prompt) is the
