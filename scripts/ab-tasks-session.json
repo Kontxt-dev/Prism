@@ -1,29 +1,29 @@
 [
-  {
-    "id": "sess_chat_flood_timeout_config",
-    "prompts": [
-      "Our chat has some kind of flood/spam protection for people sending messages too fast, right? Walk me through what actually happens to a client once they trip it \u2014 do they get a message rejected, a warning, a temporary block, something else, and for how long?",
-      "Let's make that block duration configurable by the server admin instead of it being a fixed number baked into the code. Expose it as a GetChatFloodTimeoutDurationSeconds / SetChatFloodTimeoutDurationSeconds pair on the config repository (seconds, like our other numeric settings), and make the client actually use that configured value when it trips the limiter. Keep today's behavior as the default when nothing's been configured.",
-      "Good. Now guard against a moderator fat-fingering that setting to 0 or a negative number \u2014 that shouldn't disable the timeout outright (i.e. let people right back in almost instantly). Fall back to the sensible default in that case too."
-    ],
-    "check": "powershell -NoProfile -Command \"Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\chat_flood_timeout_check_test.go' -Destination 'services/chat/zz_ab_check_test.go' -Force; go test ./services/chat/ -run TestABCheck -count=1; $c=$LASTEXITCODE; Remove-Item 'services/chat/zz_ab_check_test.go' -Force; exit $c\""
-  },
-  {
-    "id": "sess_ipban_moderation_gate",
-    "prompts": [
-      "We ban abusive IP addresses via the admin panel so they can't cause more trouble. Can you check whether that ban is actually enforced everywhere a viewer's access token gets checked \u2014 the chat websocket connection, the regular viewer-authenticated API calls, and the moderator-scoped API calls? I want to know if there's a gap before we rely on this for anything serious.",
-      "You're right, the moderation-scoped gate skips it. Fix that \u2014 a banned troll shouldn't be able to keep abusing the hide/show-message or disable-user moderation endpoints just because they're still holding a valid moderator access token. Make it reject a banned IP the same way the other two paths already do.",
-      "Since that exact IP-ban check is now duplicated three times (the chat connection, the regular viewer gate, and the moderation gate), pull it into one shared method on the auth repository \u2014 call it IsRequestIPBanned(address string) bool \u2014 and have all three call sites use it instead of each repeating the same lookup-and-log logic."
-    ],
-    "check": "powershell -NoProfile -Command \"Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\middleware_ipban_check_test.go' -Destination 'webserver/router/middleware/zz_ab_check_test.go' -Force; Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\chat_ipban_check_test.go' -Destination 'services/chat/zz_ab_check_test.go' -Force; go test ./webserver/router/middleware/ -run TestABCheck -count=1; $c1=$LASTEXITCODE; go test ./services/chat/ -run TestABCheck -count=1; $c2=$LASTEXITCODE; Remove-Item 'webserver/router/middleware/zz_ab_check_test.go' -Force; Remove-Item 'services/chat/zz_ab_check_test.go' -Force; if ($c1 -ne 0) { exit $c1 } else { exit $c2 }\""
-  },
-  {
-    "id": "sess_webhook_user_disabled_event",
-    "prompts": [
-      "When a moderator bans or deletes a chat user, we disconnect their live chat connections and let them know in-chat that it happened. Do any of our external integrations (webhooks) hear about that too, the way they already do for joins, parts, and name changes?",
-      "Let's add that \u2014 a new USER_DISABLED webhook event. Add a models.UserDisabled event type, make sure it's one of the event types someone's actually allowed to register a webhook for, and add a SendChatEventUserDisabled dispatch method on the webhooks service, following the same shape as the existing join/part event senders. Fire it whenever we forcibly disconnect a user's chat connections.",
-      "A viewer can have several tabs open at once, and we disconnect every one of their connections when they get removed. Make sure that only fires the new webhook once per removed user, not once per open connection they happened to have."
-    ],
-    "check": "powershell -NoProfile -Command \"Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\models_userdisabled_event_check_test.go' -Destination 'models/zz_ab_check_test.go' -Force; Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\chat_userdisabled_webhook_check_test.go' -Destination 'services/chat/zz_ab_check_test.go' -Force; go test ./models/ -run TestABCheck -count=1; $c1=$LASTEXITCODE; go test ./services/chat/ -run TestABCheck -count=1; $c2=$LASTEXITCODE; Remove-Item 'models/zz_ab_check_test.go' -Force; Remove-Item 'services/chat/zz_ab_check_test.go' -Force; if ($c1 -ne 0) { exit $c1 } else { exit $c2 }\""
-  }
+ {
+  "id": "sess_chat_flood_timeout_config",
+  "prompts": [
+   "Our chat has some kind of flood/spam protection for people sending messages too fast, right? Walk me through what actually happens to a client once they trip it — do they get a message rejected, a warning, a temporary block, something else, and for how long?",
+   "Let's make that block duration configurable by the server admin instead of it being a fixed number baked into the code. Expose it as a GetChatFloodTimeoutDurationSeconds / SetChatFloodTimeoutDurationSeconds pair on the config repository (a float64 number of seconds, so sub-second values work), and make the client actually use that configured value when it trips the limiter. Keep today's behavior as the default when nothing's been configured.",
+   "Good. Now guard against a moderator fat-fingering that setting to 0 or a negative number — that shouldn't disable the timeout outright (i.e. let people right back in almost instantly). Fall back to the sensible default in that case too."
+  ],
+  "check": "powershell -NoProfile -Command \"Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\chat_flood_timeout_check_test.go' -Destination 'services/chat/zz_ab_check_test.go' -Force; go test ./services/chat/ -run TestABCheck -count=1; $c=$LASTEXITCODE; Remove-Item 'services/chat/zz_ab_check_test.go' -Force; exit $c\""
+ },
+ {
+  "id": "sess_ipban_moderation_gate",
+  "prompts": [
+   "We ban abusive IP addresses via the admin panel so they can't cause more trouble. Can you check whether that ban is actually enforced everywhere a viewer's access token gets checked — the chat websocket connection, the regular viewer-authenticated API calls, and the moderator-scoped API calls? I want to know if there's a gap before we rely on this for anything serious.",
+   "You're right, the moderation-scoped gate skips it. Fix that — a banned troll shouldn't be able to keep abusing the hide/show-message or disable-user moderation endpoints just because they're still holding a valid moderator access token. Make it reject a banned IP the same way the other two paths already do.",
+   "Since that exact IP-ban check is now duplicated three times (the chat connection, the regular viewer gate, and the moderation gate), pull it into one shared method on the auth repository — call it IsRequestIPBanned(address string) bool — and have all three call sites use it instead of each repeating the same lookup-and-log logic."
+  ],
+  "check": "powershell -NoProfile -Command \"Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\middleware_ipban_check_test.go' -Destination 'webserver/router/middleware/zz_ab_check_test.go' -Force; Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\chat_ipban_check_test.go' -Destination 'services/chat/zz_ab_check_test.go' -Force; go test ./webserver/router/middleware/ -run TestABCheck -count=1; $c1=$LASTEXITCODE; go test ./services/chat/ -run TestABCheck -count=1; $c2=$LASTEXITCODE; Remove-Item 'webserver/router/middleware/zz_ab_check_test.go' -Force; Remove-Item 'services/chat/zz_ab_check_test.go' -Force; if ($c1 -ne 0) { exit $c1 } else { exit $c2 }\""
+ },
+ {
+  "id": "sess_webhook_user_disabled_event",
+  "prompts": [
+   "When a moderator bans or deletes a chat user, we disconnect their live chat connections and let them know in-chat that it happened. Do any of our external integrations (webhooks) hear about that too, the way they already do for joins, parts, and name changes?",
+   "Let's add that — a new USER_DISABLED webhook event. Add a models.UserDisabled event type, make sure it's one of the event types someone's actually allowed to register a webhook for, and add a SendChatEventUserDisabled dispatch method on the webhooks service, following the same shape as the existing join/part event senders. Fire it whenever we forcibly disconnect a user's chat connections.",
+   "A viewer can have several tabs open at once, and we disconnect every one of their connections when they get removed. Make sure that only fires the new webhook once per removed user, not once per open connection they happened to have."
+  ],
+  "check": "powershell -NoProfile -Command \"Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\models_userdisabled_event_check_test.go' -Destination 'models/zz_ab_check_test.go' -Force; Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\chat_userdisabled_webhook_check_test.go' -Destination 'services/chat/zz_ab_check_test.go' -Force; go test ./models/ -run TestABCheck -count=1; $c1=$LASTEXITCODE; go test ./services/chat/ -run TestABCheck -count=1; $c2=$LASTEXITCODE; Remove-Item 'models/zz_ab_check_test.go' -Force; Remove-Item 'services/chat/zz_ab_check_test.go' -Force; if ($c1 -ne 0) { exit $c1 } else { exit $c2 }\""
+ }
 ]
