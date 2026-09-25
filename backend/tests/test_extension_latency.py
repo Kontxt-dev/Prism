@@ -276,3 +276,54 @@ async def test_ticket_snapshot_without_cache_always_recomputes(monkeypatch, tmp_
     await svc.build_snapshot(project_id, user_id=user_id, work_key="X-1")
     assert len(calls) == 2
     assert calls[0]["fast"] is False
+
+
+@pytest.mark.asyncio
+async def test_ticket_snapshot_over_budget_returns_ticket_and_fills_cache_in_background(
+    monkeypatch, tmp_path
+) -> None:
+    import asyncio
+    import contextlib
+
+    from app.db import session as db_session
+    from app.work.recall import live_snapshot
+
+    svc, _entity, calls = _snapshot_service(monkeypatch, tmp_path)
+    fast_assemble = svc._assembler.assemble  # noqa: SLF001
+
+    async def slow_assemble(**kwargs):
+        await asyncio.sleep(0.2)
+        return await fast_assemble(**kwargs)
+
+    monkeypatch.setattr(svc._assembler, "assemble", slow_assemble)  # noqa: SLF001
+
+    @contextlib.asynccontextmanager
+    async def fake_session():
+        yield "background-session"
+
+    monkeypatch.setattr(db_session, "async_session_factory", fake_session)
+    project_id, user_id = uuid4(), str(uuid4())
+    kwargs = dict(
+        user_id=user_id, work_key="X-1", fast=True, code_cache_ttl_seconds=60,
+        index_generation=3, code_budget_seconds=0.01,
+    )
+
+    first = await svc.build_snapshot(project_id, **kwargs)
+    assert first["code_targets"] == []
+    assert first["code_targets_pending"] is True
+    assert first["work_context"]["title"] == "Fix stream key check"
+
+    await asyncio.gather(*live_snapshot._BACKGROUND)  # noqa: SLF001
+    assert calls[0]["db_session"] == "background-session"  # not the request's session
+
+    second = await svc.build_snapshot(project_id, **kwargs)
+    assert second["code_targets_pending"] is False
+    assert second["code_targets"][0]["file_path"] == "core/rtmp.go"
+    assert len(calls) == 1  # cache hit, no second retrieval
+
+
+def test_format_ticket_says_when_code_targets_are_pending() -> None:
+    from app.services.claude_code_tools import format_ticket
+
+    text = format_ticket({"work_key": "X-1", "work_context": {"title": "T"}, "code_targets": [], "code_targets_pending": True})
+    assert "still being located" in text

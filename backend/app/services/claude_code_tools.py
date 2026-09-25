@@ -141,6 +141,8 @@ def format_ticket(snapshot: dict[str, Any], *, max_chars: int = 2500) -> str:
     targets = list(dict.fromkeys(targets))
     if targets:
         lines += ["", "Likely code (from Prism's index, verify before editing):"] + [f"- {p}" for p in targets[:6]]
+    elif snapshot.get("code_targets_pending"):
+        lines += ["", "Likely code: still being located (ask again in a few seconds, or search for it)."]
 
     text = "\n".join(lines)
     if len(text) > max_chars:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from uuid import UUID
 
@@ -14,6 +15,9 @@ from app.work.recall.anchor import AnchorResolver
 from app.work.recall.expander import ContextExpander
 
 _QUERY_BODY_CHARS = 600
+# Strong refs to code-target retrievals still running after their request
+# returned (see code_budget_seconds); the event loop only keeps weak ones.
+_BACKGROUND: set[asyncio.Task] = set()
 
 
 class JiraLiveSnapshotService:
@@ -47,13 +51,18 @@ class JiraLiveSnapshotService:
         fast: bool = False,
         code_cache_ttl_seconds: float = 0,
         index_generation: int | None = None,
+        code_budget_seconds: float | None = None,
     ) -> dict[str, Any]:
         """``fast`` runs the code-target retrieval without LLM round-trips (see
         ``ContextAssembler.assemble``). With ``code_cache_ttl_seconds`` > 0 the
         code targets -- the only expensive part -- are cached per (project,
         index generation, viewer, ticket-derived query text): an edited ticket
         or a reindex yields a new key. The ticket itself, its expansion and
-        permission filtering are always recomputed live."""
+        permission filtering are always recomputed live.
+
+        ``code_budget_seconds`` (needs the cache) caps how long a cache miss
+        waits for code targets; past it the snapshot has none and
+        ``code_targets_pending`` is True while they finish in the background."""
         viewer_jira_account_id = await self._viewer_jira_account_id(UUID(user_id))
         entity, _ = await self._anchor.resolve(
             project_id,
@@ -85,6 +94,7 @@ class JiraLiveSnapshotService:
         query_text = self._build_query(entity, derived)
         code_targets: list[dict[str, Any]] = []
         overall_confidence = 0.0
+        code_targets_pending = False
         if query_text:
             cache_key = None
             cached = None
@@ -106,25 +116,26 @@ class JiraLiveSnapshotService:
             if cached is not None:
                 code_targets, overall_confidence = cached
                 code_targets = [dict(t) for t in code_targets]
-            else:
-                assembled = await self._assembler.assemble(
-                    user_id=UUID(user_id),
-                    project_id=project_id,
-                    query=query_text,
-                    limit=12,
-                    include_memory=False,
-                    include_work=False,
-                    db_session=self._session,
-                    fast=fast,
+            elif code_budget_seconds and cache_key is not None:
+                # Over budget -> answer with the ticket alone and let the
+                # retrieval finish in the background, so the next lookup of
+                # this ticket is a cache hit. It gets its own DB session: the
+                # request's session closes when the response is sent.
+                task = asyncio.ensure_future(
+                    self._code_targets(project_id, user_id, query_text, fast, cache_key, own_session=True)
                 )
-                code_targets = [self._to_code_target(s) for s in assembled.symbols]
-                overall_confidence = assembled.confidence
-                if cache_key is not None:
-                    from app.intelligence.artifact_cache import set_cached_context_result
-
-                    set_cached_context_result(
-                        cache_key, ([dict(t) for t in code_targets], overall_confidence)
+                _BACKGROUND.add(task)
+                task.add_done_callback(_BACKGROUND.discard)
+                try:
+                    code_targets, overall_confidence = await asyncio.wait_for(
+                        asyncio.shield(task), code_budget_seconds
                     )
+                except asyncio.TimeoutError:
+                    code_targets_pending = True
+            else:
+                code_targets, overall_confidence = await self._code_targets(
+                    project_id, user_id, query_text, fast, cache_key, own_session=False
+                )
 
         timeline = work_context.get("timeline") or []
         timeline_payload = [
@@ -166,6 +177,7 @@ class JiraLiveSnapshotService:
             },
             "inferred_context": [],
             "code_targets": code_targets,
+            "code_targets_pending": code_targets_pending,
             "related_tests": [],
             "gaps": [],
             "contradictions": [],
@@ -174,6 +186,42 @@ class JiraLiveSnapshotService:
             "pending_relations": [],
             "timeline": timeline_payload,
         }
+
+    async def _code_targets(
+        self,
+        project_id: UUID,
+        user_id: str,
+        query_text: str,
+        fast: bool,
+        cache_key: str | None,
+        *,
+        own_session: bool,
+    ) -> tuple[list[dict[str, Any]], float]:
+        async def run(session: AsyncSession) -> tuple[list[dict[str, Any]], float]:
+            assembled = await self._assembler.assemble(
+                user_id=UUID(user_id),
+                project_id=project_id,
+                query=query_text,
+                limit=12,
+                include_memory=False,
+                include_work=False,
+                db_session=session,
+                fast=fast,
+            )
+            return [self._to_code_target(s) for s in assembled.symbols], assembled.confidence
+
+        if own_session:
+            from app.db.session import async_session_factory
+
+            async with async_session_factory() as session:
+                code_targets, confidence = await run(session)
+        else:
+            code_targets, confidence = await run(self._session)
+        if cache_key is not None:
+            from app.intelligence.artifact_cache import set_cached_context_result
+
+            set_cached_context_result(cache_key, ([dict(t) for t in code_targets], confidence))
+        return code_targets, confidence
 
     async def _viewer_jira_account_id(self, user_id: UUID) -> str | None:
         conn = await self._oauth.get_by_provider(user_id, "jira")

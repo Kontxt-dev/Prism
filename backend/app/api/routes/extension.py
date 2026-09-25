@@ -333,6 +333,9 @@ async def get_work_ticket(
         fast=True,
         code_cache_ttl_seconds=3600,
         index_generation=project.index_generation,
+        # Uncached code targets take ~6s; the prompt hook allows 6s in total.
+        # Past 3s the ticket goes out alone and the targets land in the cache.
+        code_budget_seconds=3.0,
     )
     wc = snapshot.get("work_context") or {}
     return {
