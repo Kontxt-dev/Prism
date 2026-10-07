@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -143,8 +144,15 @@ async def rerank_per_obligation(
 
     limit = top_k or plan.rerank_budget
     merged: dict[str, dict[str, Any]] = {}
+
+    async def _score(local_query: str, shortlist: list[dict[str, Any]]):
+        try:
+            return await voyage_rerank(local_query, shortlist, top_k=len(shortlist))
+        except Exception:
+            return [(_evidence_key(r), float(r.get("score") or 0.0)) for r in shortlist]
+
+    jobs: list[tuple[Any, list[dict[str, Any]], dict[str, dict[str, Any]]]] = []
     for obl in plan.obligations:
-        local_query = f"{query}\nObligation: {obl.description}"
         shortlist = _prefer_terms(candidates, obl.search_terms, limit=max(20, limit))
         by_any_key: dict[str, dict[str, Any]] = {}
         for i, row in enumerate(shortlist):
@@ -156,10 +164,18 @@ async def rerank_per_obligation(
                 by_any_key[str(row["hit_id"])] = row
             if row.get("chunk_id"):
                 by_any_key[str(row["chunk_id"])] = row
-        try:
-            scored = await voyage_rerank(local_query, shortlist, top_k=len(shortlist))
-        except Exception:
-            scored = [(_evidence_key(r), float(r.get("score") or 0.0)) for r in shortlist]
+        jobs.append((obl, shortlist, by_any_key))
+
+    # The per-obligation rerank calls are independent network round-trips;
+    # issue them concurrently instead of one after another. Results are merged
+    # in plan order below, so the outcome is identical to the serial version.
+    scored_lists = await asyncio.gather(
+        *(
+            _score(f"{query}\nObligation: {obl.description}", shortlist)
+            for obl, shortlist, _ in jobs
+        )
+    )
+    for (obl, _shortlist, by_any_key), scored in zip(jobs, scored_lists):
         for rank, (key, score) in enumerate(scored):
             row = by_any_key.get(str(key))
             if row is None:

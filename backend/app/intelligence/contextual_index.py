@@ -34,7 +34,6 @@ def build_contextual_embed_text(
     start_line: int | None,
     end_line: int | None,
     body: str,
-    optional_model_context: str | None = None,
 ) -> str:
     """Deterministic contextual header + body for dense and BM25 indexes."""
     parts = [
@@ -51,8 +50,6 @@ def build_contextual_embed_text(
     ]
     header = "\n".join(p for p in parts if p)
     chunks = [header]
-    if optional_model_context:
-        chunks.append(f"Context: {optional_model_context.strip()[:400]}")
     if body:
         chunks.append(body)
     return "\n".join(chunks)
@@ -72,7 +69,6 @@ def bm25_document_from_evidence(row: dict[str, Any]) -> str:
         start_line=row.get("start_line"),
         end_line=row.get("end_line"),
         body=str(row.get("text") or row.get("body") or ""),
-        optional_model_context=row.get("model_context"),
     )
 
 

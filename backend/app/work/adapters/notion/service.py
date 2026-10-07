@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import secrets
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlencode
@@ -297,6 +298,7 @@ class NotionService:
         cursor: str | None,
         cold: bool = False,
         work_database_ids: list[str] | None = None,
+        on_progress: Callable[[int, int | None], Awaitable[None]] | None = None,
     ) -> tuple[list[NormalizedWorkEntity], str | None]:
         """Incremental sync via client-side timestamp comparison rather than
         a server-side date filter string — Notion's search API only supports
@@ -363,6 +365,8 @@ class NotionService:
                         as_work_item=as_work_item,
                     )
                 )
+                if on_progress:
+                    await on_progress(len(entities), None)
 
             if stop or not data.get("has_more") or not data.get("next_cursor"):
                 break

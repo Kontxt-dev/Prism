@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -266,6 +267,7 @@ class IntelligenceRepository:
         source_stream: str = "default",
         chunks: list[dict[str, Any]] | None = None,
         replace_snapshot: bool = False,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[int, int]:
         if self.is_batch_applied(project_id, batch_seq, source_stream=source_stream):
             existing = self.get_project_index(project_id)
@@ -398,7 +400,8 @@ class IntelligenceRepository:
                     (RecordStatus.TOMBSTONED, sid, sid),
                 )
 
-            for file_row in files:
+            files_total = len(files)
+            for file_idx, file_row in enumerate(files, start=1):
                 fid = file_id(project_id, file_row["path"])
                 stream = file_row.get("source_stream", "remote")
                 remote_hash = file_row.get("remote_hash")
@@ -456,8 +459,11 @@ class IntelligenceRepository:
                         _now_iso(),
                     ),
                 )
+                if on_progress and (file_idx % 500 == 0 or file_idx == files_total):
+                    on_progress(file_idx, 0)
 
-            for sym in symbols:
+            symbols_total = len(symbols)
+            for symbol_idx, sym in enumerate(symbols, start=1):
                 fid = file_id(project_id, sym["file_path"])
                 sid = sym.get("symbol_id") or symbol_id(
                     project_id,
@@ -589,6 +595,8 @@ class IntelligenceRepository:
                         (stored_summary[0] if stored_summary else None) or "",
                     ),
                 )
+                if on_progress and (symbol_idx % 500 == 0 or symbol_idx == symbols_total):
+                    on_progress(files_total, symbol_idx)
 
             for chunk in chunk_rows:
                 cid = chunk.get("chunk_id") or chunk_id(
@@ -640,18 +648,6 @@ class IntelligenceRepository:
                         vector_status = CASE
                             WHEN excluded.content_hash != code_chunks.content_hash THEN 'pending'
                             ELSE code_chunks.vector_status
-                        END,
-                        context_status = CASE
-                            WHEN excluded.content_hash != code_chunks.content_hash THEN 'pending'
-                            ELSE COALESCE(code_chunks.context_status, 'pending')
-                        END,
-                        model_context = CASE
-                            WHEN excluded.content_hash != code_chunks.content_hash THEN NULL
-                            ELSE code_chunks.model_context
-                        END,
-                        context_hash = CASE
-                            WHEN excluded.content_hash != code_chunks.content_hash THEN NULL
-                            ELSE code_chunks.context_hash
                         END,
                         status = 'active',
                         index_generation = excluded.index_generation,
@@ -1987,7 +1983,7 @@ class IntelligenceRepository:
             """
             SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status, model_context, context_status, context_hash
+                   embed_text_hash, vector_status
             FROM code_chunks
             WHERE project_id = ? AND status = 'active'
             ORDER BY file_path, chunk_index
@@ -2037,7 +2033,7 @@ class IntelligenceRepository:
             f"""
             SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status, model_context, context_status, context_hash
+                   embed_text_hash, vector_status
             FROM code_chunks
             WHERE project_id = ? AND status = 'active'
               AND chunk_id IN ({placeholders})
@@ -2051,8 +2047,7 @@ class IntelligenceRepository:
             """
             SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status, evidence_id, evidence_json,
-                   model_context, context_status, context_hash
+                   embed_text_hash, vector_status, evidence_id, evidence_json
             FROM code_chunks
             WHERE project_id = ? AND status = 'active' AND chunk_id = ?
             """,

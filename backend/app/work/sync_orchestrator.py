@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -28,6 +29,8 @@ from app.work.work_intelligence_repository import WorkIntelligenceRepository
 
 logger = get_logger(__name__)
 
+ProgressCallback = Callable[[int, int | None], Awaitable[None]]
+
 
 def _parse_status_at(value: str | None) -> datetime | None:
     if not value:
@@ -54,6 +57,7 @@ class SyncOrchestrator:
         normalized: list[NormalizedWorkEntity],
         *,
         reconcile_tombstones: bool = False,
+        on_progress: ProgressCallback | None = None,
     ) -> int:
         valid_types = {e.value for e in WorkEntityType}
         items = [n for n in normalized if n.entity_type in valid_types]
@@ -63,6 +67,9 @@ class SyncOrchestrator:
             # legitimately-empty incremental diff.
             binding.entity_count = await self._entities.count_for_project(binding.project_id)
             binding.sync_status = SyncStatus.READY.value
+            binding.sync_stage = None
+            binding.sync_progress_completed = None
+            binding.sync_progress_total = None
             binding.last_synced_at = datetime.now(UTC)
             binding.last_error = None
             await self._session.flush()
@@ -72,6 +79,8 @@ class SyncOrchestrator:
         entity_id_map: dict[str, UUID] = {}
         changed_count = 0
         seen_external_ids: set[str] = set()
+        total_items = len(items)
+        processed = 0
 
         # Pass 1: persist comments, documents, and other non-work/epic items
         for item in items:
@@ -85,6 +94,9 @@ class SyncOrchestrator:
                 await self._record_timeline(saved, binding, item, was_new=was_new)
                 if item.entity_type in {"comment", "document"}:
                     await self._index_entity(binding, saved)
+            processed += 1
+            if on_progress:
+                await on_progress(processed, total_items)
 
         # Pass 2: work items + epics with comment-aware enrichment
         for item in items:
@@ -108,6 +120,9 @@ class SyncOrchestrator:
                 await self._index_entity(binding, saved)
                 await LinkerOrchestrator(self._session).link_entity(saved)
                 await self._materialize_derived_entities(binding, saved)
+            processed += 1
+            if on_progress:
+                await on_progress(processed, total_items)
 
         # Pass 3: relations (after all entities exist)
         for item in items:
@@ -123,6 +138,9 @@ class SyncOrchestrator:
 
         binding.entity_count = await self._entities.count_for_project(binding.project_id)
         binding.sync_status = SyncStatus.READY.value
+        binding.sync_stage = None
+        binding.sync_progress_completed = None
+        binding.sync_progress_total = None
         binding.last_synced_at = datetime.now(UTC)
         binding.last_error = None
         await self._session.flush()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -37,6 +38,40 @@ def _indexing_disabled() -> bool:
     return os.getenv("PRISM_DISABLE_BACKGROUND_SCAN") == "1"
 
 
+async def _apply_partial_counts(project_id: UUID, files_done: int, symbols_done: int) -> None:
+    async with async_session_factory() as session:
+        projects = ProjectRepository(session)
+        project = await projects.get_by_id(project_id)
+        if project is None or project.index_status == IndexStatus.CANCELLED.value:
+            return
+        project.file_count = files_done
+        project.symbol_count = symbols_done
+        await session.commit()
+
+
+def _make_structural_progress_reporter(
+    project_id: UUID, loop: asyncio.AbstractEventLoop
+) -> Callable[[int, int], None]:
+    """Best-effort progress beacon: lets the UI see file/symbol counts climb
+    while apply_structural_batch is still mid-transaction, instead of jumping
+    from 0 to final only once the whole batch commits."""
+
+    def _on_progress(files_done: int, symbols_done: int) -> None:
+        future = asyncio.run_coroutine_threadsafe(
+            _apply_partial_counts(project_id, files_done, symbols_done), loop
+        )
+        future.add_done_callback(
+            lambda f: f.exception() is not None
+            and logger.warning(
+                "project.scan_progress_report_failed",
+                project_id=str(project_id),
+                error=str(f.exception()),
+            )
+        )
+
+    return _on_progress
+
+
 async def run_initial_scan(
     project_id: UUID,
     root_path: str,
@@ -61,6 +96,9 @@ async def run_initial_scan(
                 str(project_id), source_stream="local"
             )
             ingest = IngestService(intel_repo)
+            progress_reporter = _make_structural_progress_reporter(
+                project_id, asyncio.get_running_loop()
+            )
             file_count, symbol_count = await asyncio.to_thread(
                 ingest.apply_structural_batch,
                 project_id=project_id,
@@ -79,6 +117,7 @@ async def run_initial_scan(
                 precise_symbols=payload.get("precise_symbols"),
                 precise_occurrences=payload.get("precise_occurrences"),
                 replace_snapshot=True,
+                on_progress=progress_reporter,
             )
             if ingest.last_retired_symbol_ids:
                 await ingest._delete_vectors(ingest.last_retired_symbol_ids)

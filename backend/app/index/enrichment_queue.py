@@ -67,8 +67,10 @@ def _compute_enrichment_total(
     symbol_count: int,
     chunk_count: int,
 ) -> int:
-    """Absolute work units: each summarized/embedded item + 1 for graph."""
-    return max(need_summary + symbol_count + chunk_count + 1, 1)
+    """Absolute work units: each summarized/embedded item. Graph/finalize are
+    unsized follow-up stages, not extra units, so they never hold the bar
+    below 100% while they run."""
+    return max(need_summary + symbol_count + chunk_count, 1)
 
 
 def _dedup_key(project_id: UUID, index_generation: int) -> str:
@@ -508,11 +510,9 @@ async def _sync_progress_denominator(
     symbol_count = len(intel.list_active_symbols_detailed(str(project_id)))
     chunk_count = len(intel.list_active_code_chunks(str(project_id)))
     if stage == "embeddings":
-        remaining = max(0, symbol_count - max(0, offset)) + chunk_count + 1
+        remaining = max(0, symbol_count - max(0, offset)) + chunk_count
     elif stage == "chunk_embeddings":
-        remaining = max(0, chunk_count - max(0, offset)) + 1
-    elif stage == "graph":
-        remaining = 1
+        remaining = max(0, chunk_count - max(0, offset))
     else:
         return
 
@@ -625,7 +625,7 @@ async def _run_graph_step(
             project_id=str(project_id),
             error=str(exc),
         )
-    await progress(stage="graph", delta=1, offset=0)
+    await progress(stage="graph", offset=0)
 
     from app.work.code_relink import trigger_work_relink_background
 
@@ -1208,7 +1208,7 @@ async def _process_graph_job(payload: dict) -> None:
                 project_id, current_generation, batch_seq=batch_seq
             )
         return
-    await update_enrichment_progress(project_id, stage="graph", delta=1, offset=0)
+    await update_enrichment_progress(project_id, stage="graph", offset=0)
     finalized = await _finalize_enrichment(
         project_id,
         expected_generation=expected_generation if expected_generation else None,

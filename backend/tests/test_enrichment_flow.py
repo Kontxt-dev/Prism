@@ -236,7 +236,7 @@ async def test_reconcile_resumes_chunk_embeddings_stage():
 def test_compute_enrichment_total_covers_symbols_and_chunks():
     from app.index.enrichment_queue import _compute_enrichment_total
 
-    assert _compute_enrichment_total(need_summary=2, symbol_count=100, chunk_count=50) == 153
+    assert _compute_enrichment_total(need_summary=2, symbol_count=100, chunk_count=50) == 152
     assert _compute_enrichment_total(need_summary=0, symbol_count=0, chunk_count=0) == 1
 
 

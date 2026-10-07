@@ -66,6 +66,9 @@ class ConnectorService:
     async def claude_status(self, user_id: UUID) -> dict:
         return await self._extension_status(user_id, "claude")
 
+    async def claude_code_status(self, user_id: UUID) -> dict:
+        return await self._extension_status(user_id, "claude-code")
+
     async def jira_status(self, user_id: UUID) -> dict:
         if self._jira is None:
             return {"provider": "jira", "configured": False, "connected": False}
@@ -106,6 +109,7 @@ class ConnectorService:
         github = await self.github_status(user_id)
         chatgpt = await self.chatgpt_status(user_id)
         claude = await self.claude_status(user_id)
+        claude_code = await self.claude_code_status(user_id)
         jira = await self.jira_status(user_id)
         notion = await self.notion_status(user_id)
         linear = await self.linear_status(user_id)
@@ -113,6 +117,7 @@ class ConnectorService:
             github,
             chatgpt,
             claude,
+            claude_code,
             jira,
             notion,
             linear,

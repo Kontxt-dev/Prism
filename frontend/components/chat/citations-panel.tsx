@@ -9,7 +9,14 @@ export interface RetrievedContext {
   pack?: { definitions?: { qualified_name?: string; file_path?: string; start_line?: number; end_line?: number }[] };
   confidence?: number;
   confidence_breakdown?: { anchor?: number; code_relevance?: number; coverage?: number };
-  work_items?: Array<{ key?: string; title?: string; status?: string; url?: string; code_targets?: any[] }>;
+  work_items?: Array<{
+    work_key?: string;
+    title?: string;
+    status?: string;
+    url?: string;
+    provider?: string;
+    code_targets?: any[];
+  }>;
   work_source?: string;
   anchor_alternatives?: Array<{ work_key: string; title: string; score: number }>;
   retrieval_strategy?: string;
@@ -190,7 +197,12 @@ export function CitationsPanel({ context }: { context: RetrievedContext }) {
                 {workItems.map((item, i) => (
                   <div key={i} className="rounded border border-line p-2">
                     <p className="font-medium text-ink">
-                      {item.key || "Work"}: {item.title}
+                      {item.work_key || "Work"}: {item.title}
+                      {item.provider && (
+                        <span className="ml-1.5 font-normal text-ink-faint">
+                          [{item.provider}]
+                        </span>
+                      )}
                     </p>
                     {item.status && <p className="text-ink-muted">Status: {item.status}</p>}
                     {item.url && (

@@ -14,6 +14,5 @@ def chunk_embed_document(chunk: dict[str, Any]) -> str:
             "start_line": chunk.get("start_line"),
             "end_line": chunk.get("end_line"),
             "text": chunk.get("text"),
-            "model_context": chunk.get("model_context"),
         }
     )

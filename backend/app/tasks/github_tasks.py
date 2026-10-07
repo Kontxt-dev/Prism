@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -78,6 +79,40 @@ async def _is_cancelled(project_id: UUID) -> bool:
         if project is None:
             return True
         return project.index_status == IndexStatus.CANCELLED.value
+
+
+async def _apply_partial_counts(project_id: UUID, files_done: int, symbols_done: int) -> None:
+    async with async_session_factory() as session:
+        projects = ProjectRepository(session)
+        project = await projects.get_by_id(project_id)
+        if project is None or project.index_status == IndexStatus.CANCELLED.value:
+            return
+        project.file_count = files_done
+        project.symbol_count = symbols_done
+        await session.commit()
+
+
+def _make_structural_progress_reporter(
+    project_id: UUID, loop: asyncio.AbstractEventLoop
+) -> Callable[[int, int], None]:
+    """Best-effort progress beacon: lets the UI see file/symbol counts climb
+    while apply_structural_batch is still mid-transaction, instead of jumping
+    from 0 to final only once the whole batch commits."""
+
+    def _on_progress(files_done: int, symbols_done: int) -> None:
+        future = asyncio.run_coroutine_threadsafe(
+            _apply_partial_counts(project_id, files_done, symbols_done), loop
+        )
+        future.add_done_callback(
+            lambda f: f.exception() is not None
+            and logger.warning(
+                "github.scan_progress_report_failed",
+                project_id=str(project_id),
+                error=str(f.exception()),
+            )
+        )
+
+    return _on_progress
 
 
 def collect_matching_overlay_paths(
@@ -290,6 +325,9 @@ async def run_github_index(
             str(project_id), source_stream="github"
         )
         ingest = IngestService(intel_repo)
+        progress_reporter = _make_structural_progress_reporter(
+            project_id, asyncio.get_running_loop()
+        )
         file_count, symbol_count = await asyncio.to_thread(
             ingest.apply_structural_batch,
             project_id=project_id,
@@ -308,6 +346,7 @@ async def run_github_index(
             precise_symbols=payload.get("precise_symbols"),
             precise_occurrences=payload.get("precise_occurrences"),
             replace_snapshot=parsed_files is None,
+            on_progress=progress_reporter,
         )
         if ingest.last_retired_symbol_ids:
             await ingest._delete_vectors(ingest.last_retired_symbol_ids)

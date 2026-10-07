@@ -256,8 +256,16 @@ class ContextAssembler:
         prefer_scaffold: bool = False,
         pinned_work_key: str | None = None,
         auto_read: bool = False,
+        fast: bool = False,
     ) -> AssembledContext:
+        """``fast=True`` is for latency-bound callers (editor hooks with a hard
+        few-second budget): no LLM calls on the request path -- the obligation
+        plan stays heuristic and answerability is judged heuristically, which
+        also disables the LLM-driven self-correction rounds. Retrieval channels
+        and Voyage reranking are unchanged."""
         started = time.perf_counter()
+        if fast:
+            self_correct = False
         _overlay_pid = overlay_project_id
         if _overlay_pid is None and user_id and db_session is not None:
             try:
@@ -422,6 +430,7 @@ class ContextAssembler:
                 query=search_query,
                 limit=max(limit, 12),
                 mode="hybrid",
+                llm_plan=not fast,
             )
             raw_hits = list(orch_result.hits)
             orch_plan = orch_result.plan

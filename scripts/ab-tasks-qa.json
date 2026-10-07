@@ -1,0 +1,5 @@
+[
+ {"id": "qa_stream_key_validation", "prompt": "When an OBS client connects over RTMP, how does Owncast decide the stream key is valid (including the temporary CLI override), and what happens if a second broadcaster connects while a stream is already live? Cite files and functions.", "check": null},
+ {"id": "qa_stream_key_regex_ui", "prompt": "Where does Owncast validate stream key complexity in the admin UI? Cite files and functions.", "check": null},
+ {"id": "qa_rtmp_to_hls", "prompt": "How does an inbound RTMP stream get from the RTMP server to HLS output? Cite files and functions.", "check": null}
+]

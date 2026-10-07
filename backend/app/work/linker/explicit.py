@@ -67,8 +67,23 @@ class ExplicitLinker:
             )
 
         current_key = (metadata or {}).get("issue_key")
-        for key in issue_keys + branch_keys:
-            if key == current_key:
+        structured_key = (metadata or {}).get("jira_key")
+        mentioned_keys = list(dict.fromkeys(issue_keys + branch_keys))
+
+        if structured_key and structured_key != current_key:
+            links.append(
+                {
+                    "to_target_type": "work_reference",
+                    "to_target_id": f"jira:{structured_key}",
+                    "relation_type": "relates_to",
+                    "confidence": 0.95,
+                    "source": "explicit",
+                    "evidence": {"issue_key": structured_key, "field": "jira_key"},
+                }
+            )
+
+        for key in mentioned_keys:
+            if key == current_key or key == structured_key:
                 continue
             links.append(
                 {

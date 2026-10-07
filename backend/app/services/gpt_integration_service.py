@@ -80,17 +80,55 @@ class GPTIntegrationService:
         limit: int = 12,
         external_conversation_id: str | None = None,
         provider: str = "chatgpt",
+        cache_ttl_seconds: float = 0,
+        auto_gate_channels: bool = False,
+        fast: bool = False,
     ) -> dict[str, Any]:
         project = await self.resolve_project(
             user_id, project_id=project_id, project_name=project_name
         )
-        assembled = await self._assembler.assemble(
-            user_id=user_id,
-            project_id=project.id,
-            query=query,
-            limit=limit,
-            db_session=self._db,
-        )
+
+        include_memory, include_work = True, True
+        if auto_gate_channels:
+            from app.intelligence.query_classify import QueryClass, classify_query
+
+            # A stack-trace/identifier/config lookup is a pure-code question —
+            # running the memory and work-item retrieval channels for it burns
+            # latency and (when the extras get surfaced) tokens for content
+            # that's never relevant to that kind of query. Broader questions
+            # keep every channel, same as before this was opt-in.
+            narrow_classes = {QueryClass.STACK_TRACE, QueryClass.IDENTIFIER, QueryClass.CONFIG}
+            if classify_query(query).query_class in narrow_classes:
+                include_memory, include_work = False, False
+
+        cache_key = None
+        assembled = None
+        if cache_ttl_seconds > 0:
+            from app.intelligence.artifact_cache import (
+                context_result_key,
+                get_cached_context_result,
+                set_cached_context_result,
+            )
+
+            cache_key = context_result_key(
+                str(project.id), project.index_generation, query, limit,
+                include_memory=include_memory, include_work=include_work,
+            )
+            assembled = get_cached_context_result(cache_key, cache_ttl_seconds)
+
+        if assembled is None:
+            assembled = await self._assembler.assemble(
+                user_id=user_id,
+                project_id=project.id,
+                query=query,
+                limit=limit,
+                include_memory=include_memory,
+                include_work=include_work,
+                db_session=self._db,
+                fast=fast,
+            )
+            if cache_key is not None:
+                set_cached_context_result(cache_key, assembled)
 
         session = await self._sessions.add(
             ChatbotSession(
@@ -160,6 +198,27 @@ class GPTIntegrationService:
             if hasattr(self._memory, "extract_and_store_facts"):
                 await self._memory.extract_and_store_facts(session)
         return session
+
+    async def record_context_feedback(
+        self,
+        user_id: UUID,
+        session_id: UUID,
+        file_path: str,
+    ) -> None:
+        """Capture-only: records which injected file a caller actually opened,
+        against the session's stored retrieved_context. Not yet consumed by
+        ranking -- this is the signal-capture half of a future feedback loop,
+        landed separately from teaching retrieval to use it."""
+        session = await self._sessions.get_by_id_for_user(session_id, user_id)
+        if session is None:
+            raise NotFoundError("ChatbotSession", str(session_id))
+        ctx = dict(session.retrieved_context or {})
+        opened = list(ctx.get("opened_files") or [])
+        if file_path not in opened:
+            opened.append(file_path)
+        ctx["opened_files"] = opened
+        session.retrieved_context = ctx
+        await self._sessions.session.flush()
 
     async def list_sessions(
         self,

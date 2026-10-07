@@ -77,12 +77,18 @@ class RetrievalOrchestrator:
         limit: int = 12,
         mode: str = "hybrid",
         disabled_channels: set[str] | None = None,
+        llm_plan: bool = True,
     ) -> OrchestratorResult:
+        """``llm_plan=False`` keeps the rerank-stage plan heuristic, skipping the
+        LLM decomposition round-trip (~1-4s) for latency-bound callers."""
         started = time.perf_counter()
         retrieval_plan = await plan_obligations_async(
             query, self._gateway, stage="retrieval"
         )
-        rerank_plan = await plan_obligations_async(query, self._gateway, stage="rerank")
+        if llm_plan:
+            rerank_plan = await plan_obligations_async(query, self._gateway, stage="rerank")
+        else:
+            rerank_plan = plan_obligations(query)
         # Default path never hits plan_obligations_heuristic's obligation loop.
         # Copy the soft callers sweep onto both plans so CHANGE queries still
         # fan out to call sites under the orchestrator.
@@ -120,11 +126,10 @@ class RetrievalOrchestrator:
             else nullcontext()
         )
         with span_cm:
-            # Primary hybrid pass.
-            primary = await _one_search(query)
-            collected.extend(primary)
-
-            # Parallel obligation deepeners (capped).
+            # Primary hybrid pass + parallel obligation deepeners (capped). The
+            # deepeners don't depend on the primary results, so all searches
+            # run concurrently; hits are collected primary-first, in the same
+            # order as a sequential run.
             obligation_queries: list[str] = []
             for obl in retrieval_plan.obligations:
                 terms = [t for t in obl.search_terms if t][:3]
@@ -137,12 +142,18 @@ class RetrievalOrchestrator:
                 if len(obligation_queries) >= self._budget.max_obligation_searches:
                     break
 
-            if obligation_queries and search_calls < self._budget.max_search_calls:
-                remaining = self._budget.max_search_calls - search_calls
-                batch = obligation_queries[:remaining]
-                results = await asyncio.gather(
-                    *[_one_search(q) for q in batch], return_exceptions=True
-                )
+            # The primary search counts against the budget before the batch.
+            remaining = max(0, self._budget.max_search_calls - 1)
+            batch = obligation_queries[:remaining]
+            primary, *results = await asyncio.gather(
+                _one_search(query),
+                *[_one_search(q) for q in batch],
+                return_exceptions=True,
+            )
+            if isinstance(primary, BaseException):
+                raise primary
+            collected.extend(primary)
+            if batch:
                 for result in results:
                     if isinstance(result, list):
                         for hit in result:

@@ -39,7 +39,6 @@ from app.intelligence.task_kind import (
     looks_like_stack_setup,
     prefer_scaffold_for_kind,
     refine_task_kind,
-    should_skip_drill,
     should_skip_verification,
 )
 from app.observability.usage_context import (
@@ -65,7 +64,6 @@ from app.services.chat_grounding import (
     make_listing_cache_key,
     make_read_cache_key,
     pinned_work_key_from_conversation,
-    run_prepack,
 )
 from app.services.work_formatter import format_work_search_results, format_work_snapshot
 
@@ -75,7 +73,7 @@ _TITLE_MAX = 80
 _CHAT_CONTEXT_BLOCK_MAX_CHARS = 9000
 _CHAT_HISTORY_MAX_MESSAGES = 20
 _CHAT_HISTORY_MAX_CHARS = 24000
-_MAX_TOOL_ROUNDS = 30
+_MAX_TOOL_ROUNDS = 15
 _MAX_CANVAS_HISTORY = 20
 # Keep chat evidence density aligned with MCP/assembler defaults (not a thin top-6).
 _TOOL_SEARCH_LIMIT = 12
@@ -171,6 +169,14 @@ _CANVAS_INVESTIGATE_PROMPT = (
     "(not just its presence near other relevant-looking code) explain it? If two rounds of "
     "investigation still leave that link unproven, stop trying to force a confident cause and "
     "plan to surface it as an open question instead.\n\n"
+    "If a fetched ticket's status is Done/Resolved/Closed but the request still asks you to "
+    "'fix' it: that is a contradiction, not evidence of a live defect. One search to confirm "
+    "the implementation it describes actually exists is enough. Do not keep searching for "
+    "'why it doesn't work' without a concrete symptom to chase — an error message, a log line, "
+    "reproduction steps. Static code alone rarely proves something that already shipped is "
+    "still broken. Report what you found, and put the Done-vs-fix discrepancy itself in Open "
+    "Questions rather than continuing to search for a bug the evidence gives no reason to "
+    "believe exists.\n\n"
     "Library or prebuilt-option claims require a retrieved manifest span."
 )
 
@@ -206,7 +212,12 @@ _ROUND_CHECKPOINT_PROMPT = (
     "the user's question end-to-end from the evidence gathered so far, with a citation for "
     "every claim you intend to make? If yes, stop calling tools and write the answer now. "
     "If no, name to yourself the one specific thing still missing and make the next call go "
-    "get exactly that \u2014 new arguments, not a repeat of a call already made."
+    "get exactly that \u2014 new arguments, not a repeat of a call already made. "
+    "Two patterns mean you should stop, not keep going: (1) your last search returned nothing "
+    "useful and your next call is the same query reworded, or (2) a file/symbol lookup just "
+    "failed and your next call is a guessed alternate path or name for that same target. "
+    "In both cases you already have your answer \u2014 write it now and say plainly what you "
+    "could not confirm, instead of guessing again."
 )
 
 _NO_PROGRESS_PROMPT = (
@@ -238,7 +249,11 @@ _TOOL_SYSTEM_PROMPT = (
     "about this project comes from the tools below.\n\n"
     "**Your tools**\n"
     "- **search_codebase**: Semantic + keyword search over the indexed code. Returns ranked "
-    "snippets with file paths and line ranges (citable but often thin).\n"
+    "snippets with file paths and line ranges (citable but often thin). It searches code, not "
+    "ticket or git metadata — a commit hash, a PR/issue number like '#63', or a ticket key is "
+    "not a code identifier and will not match anything. If a ticket references a commit, search "
+    "for the BEHAVIOR it implements instead (what it does, in plain terms), not the commit hash "
+    "or issue number itself.\n"
     "- **list_files**: Lists indexed folders/files, or globs for files by name. Returns paths "
     "only, no code — not citable. Use it to find files search ranks poorly — entrypoints, "
     "manifests, config, routing — and to check whether a file exists before saying it doesn't.\n"
@@ -252,7 +267,10 @@ _TOOL_SYSTEM_PROMPT = (
     "place it appears: all call sites, all definitions, all references. Not citable — it shows a "
     "bare line with no verified context, so read_file the hits that matter before citing them.\n"
     "- **get_work_item**: Fetch a specific Jira ticket or Notion page by key (e.g. KAN-115) or "
-    "URL. Returns requirements, description, status, and linked code files.\n"
+    "URL. Returns requirements, description, status, and linked code files. One-shot: the same "
+    "key always returns the same snapshot, so call it once per key and never again for that key "
+    "in this turn — calling it again does not refresh or add anything (use `live: true` only if "
+    "the user explicitly asks for the current live state, not as a retry).\n"
     "- **search_work**: Search Jira tickets and Notion pages by natural language, for "
     "work-related questions with no specific key ('the auth migration bug', 'the design doc').\n"
     "- **inspect_context**: Full context snapshot for a work item — requirements, decisions, "
@@ -272,12 +290,30 @@ _TOOL_SYSTEM_PROMPT = (
     "end-to-end, not just until the first plausible hit.\n"
     "5. Stop when you actually have it — when further searching would not change your answer. "
     "Do not pad with redundant calls, and do not stop early on a partial picture.\n"
+    "Never tell the user you could not find something, or suggest terms for THEM to search, "
+    "unless you actually called a tool for it and it failed or came back empty. If a ticket's "
+    "requirements, comments, or description hand you concrete technical terms (an error message, "
+    "a config key, a header name, a function/class name) and you have not yet searched for them, "
+    "search for them yourself before answering — that is what search_codebase is for. Reporting "
+    "an inability you never tried to resolve is worse than not mentioning it.\n"
+    "If a fetched ticket's status is Done/Resolved/Closed but the user is asking you to 'fix' "
+    "it: that status is itself evidence, not something to search past. Confirm the implementation "
+    "it describes exists (usually one search), then say so. Do not keep re-searching for 'why "
+    "it's broken' without a concrete symptom to chase — an error message, a log line, "
+    "reproduction steps the user gave you. Static code rarely proves something already shipped "
+    "is still failing; ask the user what's actually going wrong instead of guessing.\n"
     "Vary your queries between rounds: an identical repeat just returns the same cached "
     "result and teaches you nothing. If a search comes back weak, change the terms — try a filename, a symbol "
-    "name, an error string, or a path you saw in a listing.\n\n"
+    "name, an error string, or a path you saw in a listing. The same applies to get_work_item, "
+    "search_work, and inspect_context — once you've fetched a ticket or page, its data does not "
+    "change mid-turn; re-calling it with the same key/query wastes a round and gets you nothing "
+    "new.\n\n"
     "**Routing**\n"
-    "- User names a ticket key or pastes a Jira/Notion URL → get_work_item first, then "
-    "search_codebase for the code it points at.\n"
+    "- User names a ticket key or pastes a Jira/Notion URL → get_work_item first. If the "
+    "question asks about the code, or the ticket's own requirements/description name specific "
+    "technical terms (an error, a config key, a header, a function name), follow up with "
+    "search_codebase for those terms — the linked-files list in the ticket is a hint, not the "
+    "only path to the real implementation.\n"
     "- User refers to work without a key ('the auth bug') → search_work first.\n"
     "- User wants everything known about a ticket → inspect_context.\n"
     "- User asks about code, architecture, or wants documentation written for a system in this "
@@ -674,7 +710,9 @@ _SEARCH_TOOL = {
         "name": "search_codebase",
         "description": (
             "Search this project's indexed codebase for relevant code, symbols, "
-            "architecture, or conventions. Returns cited evidence."
+            "architecture, or conventions. Returns cited evidence. Searches code only — a "
+            "commit hash, issue/PR number, or ticket key is not a code identifier and will not "
+            "match; search for the behavior instead."
         ),
         "parameters": {
             "type": "object",
@@ -837,7 +875,10 @@ _GET_WORK_TOOL = {
         "name": "get_work_item",
         "description": (
             "Fetch a specific Jira ticket or Notion page by key/URL/ID. Returns requirements, "
-            "description, status, and linked code files."
+            "description, status, and linked code files. One-shot: the same key always returns "
+            "the same snapshot within this turn, so call it once per key and never again for "
+            "that key. Use live=true only if the user explicitly asks for current/live state, "
+            "not as a retry."
         ),
         "parameters": {
             "type": "object",
@@ -1148,6 +1189,15 @@ def _merge_retrieved_context(base: dict[str, Any], new: dict[str, Any]) -> dict[
             symbols.append(s)
             seen.add(key)
     merged["symbols"] = symbols
+    work_items = list(base.get("work_items") or [])
+    seen_work = {(w.get("work_key") or w.get("key"), w.get("title")) for w in work_items}
+    for w in new.get("work_items") or []:
+        wkey = (w.get("work_key") or w.get("key"), w.get("title"))
+        if wkey not in seen_work:
+            work_items.append(w)
+            seen_work.add(wkey)
+    if work_items:
+        merged["work_items"] = work_items
     merged["warnings"] = list(
         dict.fromkeys((base.get("warnings") or []) + (new.get("warnings") or []))
     )
@@ -1418,10 +1468,20 @@ class ChatService:
         project: Any,
         user_id: UUID,
         context_data: dict[str, Any],
-        result_box: dict[str, str],
+        result_box: dict[str, Any],
+        seen_work_items: dict[str, dict[str, Any]],
+        tool_rounds: int,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Shared Jira/Notion tool execution for chat and canvas loops."""
+        """Shared Jira/Notion tool execution for chat and canvas loops.
+
+        All three tools are deterministic within a turn (same key/query always
+        returns the same snapshot), so every branch checks `seen_work_items`
+        before doing real work and writes `result_box["cache_hit"] = True` on
+        a repeat, so the caller can end the tool loop immediately instead of
+        waiting for the generic stall-round counter.
+        """
         tool_result = ""
+        cache_hit = False
         if call_name == "get_work_item":
             work_key = (args.get("work_key") or "").strip()
             live = args.get("live", False)
@@ -1441,63 +1501,83 @@ class ChatService:
                     "dynamic": True,
                 }
             else:
-                yield _status("fetching work item" + (" (live)" if live else ""))
-                try:
-                    recall = self._assembler._work_recall_factory(self._db)
-                    snapshot = await recall.build_snapshot(
-                        project.id,
-                        user_id=str(user_id),
-                        work_key=work_key,
-                        live=live,
-                    )
-                    tool_result = format_work_snapshot(snapshot, mode="compact")
-                    context_data.setdefault("work_items", []).append(
-                        {
+                cache_key = f"{work_key.lower()}|{bool(live)}"
+                cached = seen_work_items.get(cache_key)
+                if cached is not None and not live:
+                    cache_hit = True
+                    tool_result = _cached_tool_result(cached, "get_work_item", tool_rounds)
+                    yield {
+                        "type": "tool-output-available",
+                        "toolCallId": call_id,
+                        "output": {**cached["output"], "cached": True},
+                        "dynamic": True,
+                    }
+                else:
+                    yield _status("fetching work item" + (" (live)" if live else ""))
+                    try:
+                        recall = self._assembler._work_recall_factory(self._db)
+                        snapshot = await recall.build_snapshot(
+                            project.id,
+                            user_id=str(user_id),
+                            work_key=work_key,
+                            live=live,
+                        )
+                        tool_result = format_work_snapshot(snapshot, mode="compact")
+                        context_data.setdefault("work_items", []).append(
+                            {
+                                "work_key": snapshot.get("work_key"),
+                                "title": snapshot.get("title"),
+                                "status": snapshot.get("status"),
+                                "url": snapshot.get("url"),
+                                "provider": snapshot.get("provider"),
+                            }
+                        )
+                        output = {
                             "work_key": snapshot.get("work_key"),
                             "title": snapshot.get("title"),
                             "status": snapshot.get("status"),
-                            "url": snapshot.get("url"),
                             "provider": snapshot.get("provider"),
                         }
-                    )
-                    yield {
-                        "type": "tool-output-available",
-                        "toolCallId": call_id,
-                        "output": {
-                            "work_key": snapshot.get("work_key"),
-                            "title": snapshot.get("title"),
-                            "status": snapshot.get("status"),
-                        },
-                        "dynamic": True,
-                    }
-                except AnchorAmbiguousError as exc:
-                    candidates_text = "\n".join(
-                        f"- {c['work_key']}: {c['title']}" for c in exc.candidates
-                    )
-                    tool_result = f"{exc.message}\n\nDid you mean:\n{candidates_text}"
-                    yield {
-                        "type": "tool-output-available",
-                        "toolCallId": call_id,
-                        "output": {"ambiguous": True, "candidates": exc.candidates},
-                        "dynamic": True,
-                    }
-                except NotFoundError as exc:
-                    tool_result = f"Work item '{work_key}' not found. {str(exc)}"
-                    yield {
-                        "type": "tool-output-error",
-                        "toolCallId": call_id,
-                        "errorText": tool_result,
-                        "dynamic": True,
-                    }
-                except Exception as exc:
-                    logger.warning("chat.get_work_item_failed", error=str(exc))
-                    tool_result = f"Failed to fetch work item: {str(exc)}"
-                    yield {
-                        "type": "tool-output-error",
-                        "toolCallId": call_id,
-                        "errorText": tool_result,
-                        "dynamic": True,
-                    }
+                        if not live:
+                            seen_work_items[cache_key] = {
+                                "result": tool_result,
+                                "output": output,
+                                "round": tool_rounds,
+                            }
+                        yield {
+                            "type": "tool-output-available",
+                            "toolCallId": call_id,
+                            "output": output,
+                            "dynamic": True,
+                        }
+                    except AnchorAmbiguousError as exc:
+                        candidates_text = "\n".join(
+                            f"- {c['work_key']}: {c['title']}" for c in exc.candidates
+                        )
+                        tool_result = f"{exc.message}\n\nDid you mean:\n{candidates_text}"
+                        yield {
+                            "type": "tool-output-available",
+                            "toolCallId": call_id,
+                            "output": {"ambiguous": True, "candidates": exc.candidates},
+                            "dynamic": True,
+                        }
+                    except NotFoundError as exc:
+                        tool_result = f"Work item '{work_key}' not found. {str(exc)}"
+                        yield {
+                            "type": "tool-output-error",
+                            "toolCallId": call_id,
+                            "errorText": tool_result,
+                            "dynamic": True,
+                        }
+                    except Exception as exc:
+                        logger.warning("chat.get_work_item_failed", error=str(exc))
+                        tool_result = f"Failed to fetch work item: {str(exc)}"
+                        yield {
+                            "type": "tool-output-error",
+                            "toolCallId": call_id,
+                            "errorText": tool_result,
+                            "dynamic": True,
+                        }
         elif call_name == "search_work":
             search_query = (args.get("query") or "").strip()
             limit = args.get("limit", 5)
@@ -1517,58 +1597,78 @@ class ChatService:
                     "dynamic": True,
                 }
             else:
-                yield _status("searching work items")
-                try:
-                    from app.work.recall.anchor import AnchorResolver
-
-                    resolver = AnchorResolver(self._db)
-                    entity, score, candidates = await resolver._resolve_from_message(
-                        project.id,
-                        search_query,
-                        viewer_jira_account_id=None,
-                        return_candidates=True,
-                    )
-                    results = []
-                    for ent, sc in (candidates or [])[:limit]:
-                        meta = ent.metadata_json or {}
-                        results.append(
-                            {
-                                "work_key": meta.get("issue_key") or ent.external_id,
-                                "title": ent.title,
-                                "status": ent.status,
-                                "score": sc,
-                            }
-                        )
-                    if not results and entity is not None:
-                        meta = entity.metadata_json or {}
-                        results.append(
-                            {
-                                "work_key": meta.get("issue_key") or entity.external_id,
-                                "title": entity.title,
-                                "status": entity.status,
-                                "score": score,
-                            }
-                        )
-                    tool_result = format_work_search_results(results)
+                cache_key = f"search_work:{search_query.strip().lower()}"
+                cached = seen_work_items.get(cache_key)
+                if cached is not None:
+                    cache_hit = True
+                    tool_result = _cached_tool_result(cached, "search_work", tool_rounds)
                     yield {
                         "type": "tool-output-available",
                         "toolCallId": call_id,
-                        "output": {
+                        "output": {**cached["output"], "cached": True},
+                        "dynamic": True,
+                    }
+                else:
+                    yield _status("searching work items")
+                    try:
+                        from app.work.recall.anchor import AnchorResolver
+
+                        resolver = AnchorResolver(self._db)
+                        entity, score, candidates = await resolver._resolve_from_message(
+                            project.id,
+                            search_query,
+                            viewer_jira_account_id=None,
+                            return_candidates=True,
+                        )
+                        results = []
+                        for ent, sc in (candidates or [])[:limit]:
+                            meta = ent.metadata_json or {}
+                            results.append(
+                                {
+                                    "work_key": meta.get("issue_key") or ent.external_id,
+                                    "title": ent.title,
+                                    "status": ent.status,
+                                    "provider": ent.provider,
+                                    "score": sc,
+                                }
+                            )
+                        if not results and entity is not None:
+                            meta = entity.metadata_json or {}
+                            results.append(
+                                {
+                                    "work_key": meta.get("issue_key") or entity.external_id,
+                                    "title": entity.title,
+                                    "status": entity.status,
+                                    "provider": entity.provider,
+                                    "score": score,
+                                }
+                            )
+                        tool_result = format_work_search_results(results)
+                        output = {
                             "query": search_query,
                             "result_count": len(results),
                             "top_result": results[0] if results else None,
-                        },
-                        "dynamic": True,
-                    }
-                except Exception as exc:
-                    logger.warning("chat.search_work_failed", error=str(exc))
-                    tool_result = f"Failed to search work items: {str(exc)}"
-                    yield {
-                        "type": "tool-output-error",
-                        "toolCallId": call_id,
-                        "errorText": tool_result,
-                        "dynamic": True,
-                    }
+                        }
+                        seen_work_items[cache_key] = {
+                            "result": tool_result,
+                            "output": output,
+                            "round": tool_rounds,
+                        }
+                        yield {
+                            "type": "tool-output-available",
+                            "toolCallId": call_id,
+                            "output": output,
+                            "dynamic": True,
+                        }
+                    except Exception as exc:
+                        logger.warning("chat.search_work_failed", error=str(exc))
+                        tool_result = f"Failed to search work items: {str(exc)}"
+                        yield {
+                            "type": "tool-output-error",
+                            "toolCallId": call_id,
+                            "errorText": tool_result,
+                            "dynamic": True,
+                        }
         else:
             work_key = (args.get("work_key") or "").strip()
             yield {
@@ -1587,54 +1687,74 @@ class ChatService:
                     "dynamic": True,
                 }
             else:
-                yield _status("inspecting context")
-                try:
-                    recall = self._assembler._work_recall_factory(self._db)
-                    snapshot = await recall.build_snapshot(
-                        project.id,
-                        user_id=str(user_id),
-                        work_key=work_key,
-                    )
-                    tool_result = format_work_snapshot(snapshot, mode="full")
-                    context_data.setdefault("work_items", []).append(
-                        {
-                            "work_key": snapshot.get("work_key"),
-                            "title": snapshot.get("title"),
-                            "status": snapshot.get("status"),
-                            "url": snapshot.get("url"),
-                            "provider": snapshot.get("provider"),
-                            "code_targets": snapshot.get("code_targets", []),
-                        }
-                    )
+                cache_key = f"inspect:{work_key.lower()}"
+                cached = seen_work_items.get(cache_key)
+                if cached is not None:
+                    cache_hit = True
+                    tool_result = _cached_tool_result(cached, "inspect_context", tool_rounds)
                     yield {
                         "type": "tool-output-available",
                         "toolCallId": call_id,
-                        "output": {
+                        "output": {**cached["output"], "cached": True},
+                        "dynamic": True,
+                    }
+                else:
+                    yield _status("inspecting context")
+                    try:
+                        recall = self._assembler._work_recall_factory(self._db)
+                        snapshot = await recall.build_snapshot(
+                            project.id,
+                            user_id=str(user_id),
+                            work_key=work_key,
+                        )
+                        tool_result = format_work_snapshot(snapshot, mode="full")
+                        context_data.setdefault("work_items", []).append(
+                            {
+                                "work_key": snapshot.get("work_key"),
+                                "title": snapshot.get("title"),
+                                "status": snapshot.get("status"),
+                                "url": snapshot.get("url"),
+                                "provider": snapshot.get("provider"),
+                                "code_targets": snapshot.get("code_targets", []),
+                            }
+                        )
+                        output = {
                             "work_key": snapshot.get("work_key"),
                             "title": snapshot.get("title"),
+                            "provider": snapshot.get("provider"),
                             "requirements_count": len(snapshot.get("requirements", [])),
                             "code_files_count": len(snapshot.get("code_targets", [])),
-                        },
-                        "dynamic": True,
-                    }
-                except NotFoundError as exc:
-                    tool_result = f"Work item '{work_key}' not found. {str(exc)}"
-                    yield {
-                        "type": "tool-output-error",
-                        "toolCallId": call_id,
-                        "errorText": tool_result,
-                        "dynamic": True,
-                    }
-                except Exception as exc:
-                    logger.warning("chat.inspect_context_failed", error=str(exc))
-                    tool_result = f"Failed to inspect context: {str(exc)}"
-                    yield {
-                        "type": "tool-output-error",
-                        "toolCallId": call_id,
-                        "errorText": tool_result,
-                        "dynamic": True,
-                    }
+                        }
+                        seen_work_items[cache_key] = {
+                            "result": tool_result,
+                            "output": output,
+                            "round": tool_rounds,
+                        }
+                        yield {
+                            "type": "tool-output-available",
+                            "toolCallId": call_id,
+                            "output": output,
+                            "dynamic": True,
+                        }
+                    except NotFoundError as exc:
+                        tool_result = f"Work item '{work_key}' not found. {str(exc)}"
+                        yield {
+                            "type": "tool-output-error",
+                            "toolCallId": call_id,
+                            "errorText": tool_result,
+                            "dynamic": True,
+                        }
+                    except Exception as exc:
+                        logger.warning("chat.inspect_context_failed", error=str(exc))
+                        tool_result = f"Failed to inspect context: {str(exc)}"
+                        yield {
+                            "type": "tool-output-error",
+                            "toolCallId": call_id,
+                            "errorText": tool_result,
+                            "dynamic": True,
+                        }
         result_box["text"] = tool_result
+        result_box["cache_hit"] = cache_hit
 
     async def _emit_list_files_tool(
         self,
@@ -2152,59 +2272,9 @@ class ChatService:
                 seen_listings: dict[str, dict[str, Any]] = {}
                 seen_reads: dict[str, dict[str, Any]] = {}
                 seen_greps: dict[str, dict[str, Any]] = {}
-                prepack_query = _merge_user_constraints_into_query(user_text, user_text)
-                grounding = await run_prepack(
-                    assembler=self._assembler,
-                    user_id=user_id,
-                    project_id=project.id,
-                    query=prepack_query,
-                    task_kind=task_kind,
-                    payload=chat_messages_payload,
-                    db_session=self._db,
-                    overlay_project_id=overlay_pid,
-                    prefer_scaffold=prefer_scaffold,
-                    pinned_work_key=pin_key,
-                    include_work=True,
-                    project_name=project.name,
-                    enhance_open_questions=(
-                        mode == "enhance"
-                        and bool(conversation.canvas_content)
-                        and "## Open Questions" in (conversation.canvas_content or "")
-                    ),
-                )
-                did_prepack = grounding.did_prepack
-                assemble_failed = grounding.assemble_failed
-                for event in grounding.events:
-                    yield event
-                    await asyncio.sleep(0)
-                seen_search_queries.update(grounding.seen_search_queries)
-                seen_reads.update(grounding.seen_reads)
-                seen_listings.update(grounding.seen_listings)
-                if grounding.context_data:
-                    context_data = _merge_retrieved_context(
-                        context_data, grounding.context_data
-                    )
-                task_kind = refine_task_kind(task_kind, context_data, mode=mode)
-                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode=mode)
+                seen_work_items: dict[str, dict[str, Any]] = {}
                 context_data["task_kind"] = task_kind
                 context_data.setdefault("query", user_text)
-                content_spans = content_span_count(context_data.get("symbols"))
-                if grounding.assemble_failed:
-                    skip_drill = True
-                elif should_skip_drill(
-                    task_kind,
-                    content_spans=content_spans,
-                    query=context_data.get("query") or user_text,
-                    symbols=context_data.get("symbols") or [],
-                    missing_obligations=_missing_obligations(context_data),
-                    hop_pending=bool(context_data.get("hop_pending")),
-                ):
-                    skip_drill = True
-                else:
-                    skip_drill = False
-                if did_prepack:
-                    tool_rounds = 1
-                    prepack_base = 1
                 max_tool_rounds = tool_rounds + _post_prepack_max_rounds(did_prepack)
                 decision = None
                 if not skip_drill:
@@ -2369,74 +2439,97 @@ class ChatService:
                                     "dynamic": True,
                                 }
                             else:
-                                yield _status("fetching work item" + (" (live)" if live else ""))
-                                await asyncio.sleep(0)
-                                try:
-                                    recall = self._assembler._work_recall_factory(self._db)
-                                    snapshot = await recall.build_snapshot(
-                                        project.id,
-                                        user_id=str(user_id),
-                                        work_key=work_key,
-                                        live=live,
+                                cache_key = f"{work_key.lower()}|{bool(live)}"
+                                cached_work_item = seen_work_items.get(cache_key)
+                                if cached_work_item is not None and not live:
+                                    round_cache_hits += 1
+                                    tool_result = _cached_tool_result(
+                                        cached_work_item, "get_work_item", tool_rounds
                                     )
-                                    tool_result = format_work_snapshot(snapshot, mode="compact")
-                                
-                                    # Store work item in context for citations
-                                    work_item_data = {
-                                        "work_key": snapshot.get("work_key"),
-                                        "title": snapshot.get("title"),
-                                        "status": snapshot.get("status"),
-                                        "url": snapshot.get("url"),
-                                        "provider": snapshot.get("provider"),
-                                    }
-                                    context_data.setdefault("work_items", []).append(work_item_data)
-                                
                                     yield {
                                         "type": "tool-output-available",
                                         "toolCallId": call_id,
-                                        "output": {
+                                        "output": {**cached_work_item["output"], "cached": True},
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                                else:
+                                    yield _status("fetching work item" + (" (live)" if live else ""))
+                                    await asyncio.sleep(0)
+                                    try:
+                                        recall = self._assembler._work_recall_factory(self._db)
+                                        snapshot = await recall.build_snapshot(
+                                            project.id,
+                                            user_id=str(user_id),
+                                            work_key=work_key,
+                                            live=live,
+                                        )
+                                        tool_result = format_work_snapshot(snapshot, mode="compact")
+
+                                        # Store work item in context for citations
+                                        work_item_data = {
                                             "work_key": snapshot.get("work_key"),
                                             "title": snapshot.get("title"),
                                             "status": snapshot.get("status"),
-                                        },
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except AnchorAmbiguousError as exc:
-                                    # Multiple matches - ask user to clarify
-                                    candidates_text = "\n".join(
-                                        f"- {c['work_key']}: {c['title']}" for c in exc.candidates
-                                    )
-                                    tool_result = f"{exc.message}\n\nDid you mean:\n{candidates_text}"
-                                    yield {
-                                        "type": "tool-output-available",
-                                        "toolCallId": call_id,
-                                        "output": {
-                                            "ambiguous": True,
-                                            "candidates": exc.candidates,
-                                        },
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except NotFoundError as exc:
-                                    tool_result = f"Work item '{work_key}' not found. {str(exc)}"
-                                    yield {
-                                        "type": "tool-output-error",
-                                        "toolCallId": call_id,
-                                        "errorText": tool_result,
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except Exception as exc:
-                                    logger.warning("chat.get_work_item_failed", error=str(exc))
-                                    tool_result = f"Failed to fetch work item: {str(exc)}"
-                                    yield {
-                                        "type": "tool-output-error",
-                                        "toolCallId": call_id,
-                                        "errorText": tool_result,
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
+                                            "url": snapshot.get("url"),
+                                            "provider": snapshot.get("provider"),
+                                        }
+                                        context_data.setdefault("work_items", []).append(work_item_data)
+
+                                        output = {
+                                            "work_key": snapshot.get("work_key"),
+                                            "title": snapshot.get("title"),
+                                            "status": snapshot.get("status"),
+                                            "provider": snapshot.get("provider"),
+                                        }
+                                        if not live:
+                                            seen_work_items[cache_key] = {
+                                                "result": tool_result,
+                                                "output": output,
+                                                "round": tool_rounds,
+                                            }
+                                        yield {
+                                            "type": "tool-output-available",
+                                            "toolCallId": call_id,
+                                            "output": output,
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
+                                    except AnchorAmbiguousError as exc:
+                                        # Multiple matches - ask user to clarify
+                                        candidates_text = "\n".join(
+                                            f"- {c['work_key']}: {c['title']}" for c in exc.candidates
+                                        )
+                                        tool_result = f"{exc.message}\n\nDid you mean:\n{candidates_text}"
+                                        yield {
+                                            "type": "tool-output-available",
+                                            "toolCallId": call_id,
+                                            "output": {
+                                                "ambiguous": True,
+                                                "candidates": exc.candidates,
+                                            },
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
+                                    except NotFoundError as exc:
+                                        tool_result = f"Work item '{work_key}' not found. {str(exc)}"
+                                        yield {
+                                            "type": "tool-output-error",
+                                            "toolCallId": call_id,
+                                            "errorText": tool_result,
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
+                                    except Exception as exc:
+                                        logger.warning("chat.get_work_item_failed", error=str(exc))
+                                        tool_result = f"Failed to fetch work item: {str(exc)}"
+                                        yield {
+                                            "type": "tool-output-error",
+                                            "toolCallId": call_id,
+                                            "errorText": tool_result,
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
                         elif call_name == "search_work":
                             search_query = (args.get("query") or "").strip()
                             limit = args.get("limit", 5)
@@ -2458,61 +2551,84 @@ class ChatService:
                                     "dynamic": True,
                                 }
                             else:
-                                yield _status("searching work items")
-                                await asyncio.sleep(0)
-                                try:
-                                    recall = self._assembler._work_recall_factory(self._db)
-                                    # Resolve via message search; collect top candidates
-                                    from app.work.recall.anchor import AnchorResolver
-
-                                    resolver = AnchorResolver(self._db)
-                                    entity, score, candidates = await resolver._resolve_from_message(
-                                        project.id,
-                                        search_query,
-                                        viewer_jira_account_id=None,
-                                        return_candidates=True,
+                                search_cache_key = f"search_work:{search_query.strip().lower()}"
+                                cached_search_work = seen_work_items.get(search_cache_key)
+                                if cached_search_work is not None:
+                                    round_cache_hits += 1
+                                    tool_result = _cached_tool_result(
+                                        cached_search_work, "search_work", tool_rounds
                                     )
-                                    results = []
-                                    for ent, sc in (candidates or [])[:limit]:
-                                        meta = ent.metadata_json or {}
-                                        results.append({
-                                            "work_key": meta.get("issue_key") or ent.external_id,
-                                            "title": ent.title,
-                                            "status": ent.status,
-                                            "score": sc,
-                                        })
-                                    if not results and entity is not None:
-                                        meta = entity.metadata_json or {}
-                                        results.append({
-                                            "work_key": meta.get("issue_key") or entity.external_id,
-                                            "title": entity.title,
-                                            "status": entity.status,
-                                            "score": score,
-                                        })
-
-                                    tool_result = format_work_search_results(results)
-                                
                                     yield {
                                         "type": "tool-output-available",
                                         "toolCallId": call_id,
-                                        "output": {
+                                        "output": {**cached_search_work["output"], "cached": True},
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                                else:
+                                    yield _status("searching work items")
+                                    await asyncio.sleep(0)
+                                    try:
+                                        recall = self._assembler._work_recall_factory(self._db)
+                                        # Resolve via message search; collect top candidates
+                                        from app.work.recall.anchor import AnchorResolver
+
+                                        resolver = AnchorResolver(self._db)
+                                        entity, score, candidates = await resolver._resolve_from_message(
+                                            project.id,
+                                            search_query,
+                                            viewer_jira_account_id=None,
+                                            return_candidates=True,
+                                        )
+                                        results = []
+                                        for ent, sc in (candidates or [])[:limit]:
+                                            meta = ent.metadata_json or {}
+                                            results.append({
+                                                "work_key": meta.get("issue_key") or ent.external_id,
+                                                "title": ent.title,
+                                                "status": ent.status,
+                                                "provider": ent.provider,
+                                                "score": sc,
+                                            })
+                                        if not results and entity is not None:
+                                            meta = entity.metadata_json or {}
+                                            results.append({
+                                                "work_key": meta.get("issue_key") or entity.external_id,
+                                                "title": entity.title,
+                                                "status": entity.status,
+                                                "provider": entity.provider,
+                                                "score": score,
+                                            })
+
+                                        tool_result = format_work_search_results(results)
+
+                                        search_output = {
                                             "query": search_query,
                                             "result_count": len(results),
                                             "top_result": results[0] if results else None,
-                                        },
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except Exception as exc:
-                                    logger.warning("chat.search_work_failed", error=str(exc))
-                                    tool_result = f"Failed to search work items: {str(exc)}"
-                                    yield {
-                                        "type": "tool-output-error",
-                                        "toolCallId": call_id,
-                                        "errorText": tool_result,
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
+                                        }
+                                        seen_work_items[search_cache_key] = {
+                                            "result": tool_result,
+                                            "output": search_output,
+                                            "round": tool_rounds,
+                                        }
+                                        yield {
+                                            "type": "tool-output-available",
+                                            "toolCallId": call_id,
+                                            "output": search_output,
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
+                                    except Exception as exc:
+                                        logger.warning("chat.search_work_failed", error=str(exc))
+                                        tool_result = f"Failed to search work items: {str(exc)}"
+                                        yield {
+                                            "type": "tool-output-error",
+                                            "toolCallId": call_id,
+                                            "errorText": tool_result,
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
                         elif call_name == "inspect_context":
                             work_key = (args.get("work_key") or "").strip()
                             yield {
@@ -2533,59 +2649,80 @@ class ChatService:
                                     "dynamic": True,
                                 }
                             else:
-                                yield _status("inspecting context")
-                                await asyncio.sleep(0)
-                                try:
-                                    recall = self._assembler._work_recall_factory(self._db)
-                                    snapshot = await recall.build_snapshot(
-                                        project.id,
-                                        user_id=str(user_id),
-                                        work_key=work_key,
+                                inspect_cache_key = f"inspect:{work_key.lower()}"
+                                cached_inspect = seen_work_items.get(inspect_cache_key)
+                                if cached_inspect is not None:
+                                    round_cache_hits += 1
+                                    tool_result = _cached_tool_result(
+                                        cached_inspect, "inspect_context", tool_rounds
                                     )
-                                    tool_result = format_work_snapshot(snapshot, mode="full")
-                                
-                                    # Store work item in context
-                                    work_item_data = {
-                                        "work_key": snapshot.get("work_key"),
-                                        "title": snapshot.get("title"),
-                                        "status": snapshot.get("status"),
-                                        "url": snapshot.get("url"),
-                                        "provider": snapshot.get("provider"),
-                                        "code_targets": snapshot.get("code_targets", []),
-                                    }
-                                    context_data.setdefault("work_items", []).append(work_item_data)
-                                
                                     yield {
                                         "type": "tool-output-available",
                                         "toolCallId": call_id,
-                                        "output": {
+                                        "output": {**cached_inspect["output"], "cached": True},
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
+                                else:
+                                    yield _status("inspecting context")
+                                    await asyncio.sleep(0)
+                                    try:
+                                        recall = self._assembler._work_recall_factory(self._db)
+                                        snapshot = await recall.build_snapshot(
+                                            project.id,
+                                            user_id=str(user_id),
+                                            work_key=work_key,
+                                        )
+                                        tool_result = format_work_snapshot(snapshot, mode="full")
+
+                                        work_item_data = {
                                             "work_key": snapshot.get("work_key"),
                                             "title": snapshot.get("title"),
+                                            "status": snapshot.get("status"),
+                                            "url": snapshot.get("url"),
+                                            "provider": snapshot.get("provider"),
+                                            "code_targets": snapshot.get("code_targets", []),
+                                        }
+                                        context_data.setdefault("work_items", []).append(work_item_data)
+
+                                        inspect_output = {
+                                            "work_key": snapshot.get("work_key"),
+                                            "title": snapshot.get("title"),
+                                            "provider": snapshot.get("provider"),
                                             "requirements_count": len(snapshot.get("requirements", [])),
                                             "code_files_count": len(snapshot.get("code_targets", [])),
-                                        },
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except NotFoundError as exc:
-                                    tool_result = f"Work item '{work_key}' not found. {str(exc)}"
-                                    yield {
-                                        "type": "tool-output-error",
-                                        "toolCallId": call_id,
-                                        "errorText": tool_result,
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
-                                except Exception as exc:
-                                    logger.warning("chat.inspect_context_failed", error=str(exc))
-                                    tool_result = f"Failed to inspect context: {str(exc)}"
-                                    yield {
-                                        "type": "tool-output-error",
-                                        "toolCallId": call_id,
-                                        "errorText": tool_result,
-                                        "dynamic": True,
-                                    }
-                                    await asyncio.sleep(0)
+                                        }
+                                        seen_work_items[inspect_cache_key] = {
+                                            "result": tool_result,
+                                            "output": inspect_output,
+                                            "round": tool_rounds,
+                                        }
+                                        yield {
+                                            "type": "tool-output-available",
+                                            "toolCallId": call_id,
+                                            "output": inspect_output,
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
+                                    except NotFoundError as exc:
+                                        tool_result = f"Work item '{work_key}' not found. {str(exc)}"
+                                        yield {
+                                            "type": "tool-output-error",
+                                            "toolCallId": call_id,
+                                            "errorText": tool_result,
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
+                                    except Exception as exc:
+                                        logger.warning("chat.inspect_context_failed", error=str(exc))
+                                        tool_result = f"Failed to inspect context: {str(exc)}"
+                                        yield {
+                                            "type": "tool-output-error",
+                                            "toolCallId": call_id,
+                                            "errorText": tool_result,
+                                            "dynamic": True,
+                                        }
+                                        await asyncio.sleep(0)
                         elif call_name == "search_codebase":
                             search_query = (args.get("query") or "").strip() or user_text
                             search_query = _merge_user_constraints_into_query(user_text, search_query)
@@ -2909,6 +3046,13 @@ class ChatService:
                     )
 
                     content_rows = _content_evidence_rows(context_data)
+                    if (
+                        task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING}
+                        and not content_rows
+                        and context_data.get("work_items")
+                    ):
+                        context_data["task_kind"] = task_kind
+                        raise _SkipVerification
                     if task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING} and not content_rows:
                         answer = (
                             "Insufficient evidence in the indexed codebase to answer "
@@ -3199,70 +3343,14 @@ class ChatService:
                 seen_listings: dict[str, dict[str, Any]] = {}
                 seen_reads: dict[str, dict[str, Any]] = {}
                 seen_greps: dict[str, dict[str, Any]] = {}
+                seen_work_items: dict[str, dict[str, Any]] = {}
                 did_prepack = False
                 assemble_failed = False
                 skip_drill = False
                 prepack_base = 0
                 content_spans = 0
-                prepack_query = _merge_user_constraints_into_query(draft_text, draft_text)
-                grounding = await run_prepack(
-                    assembler=self._assembler,
-                    user_id=user_id,
-                    project_id=project.id,
-                    query=prepack_query,
-                    task_kind=task_kind,
-                    payload=canvas_messages,
-                    db_session=self._db,
-                    overlay_project_id=overlay_pid,
-                    prefer_scaffold=prefer_scaffold,
-                    pinned_work_key=pin_key,
-                    include_work=True,
-                    project_name=project.name,
-                    enhance_open_questions=bool(
-                        conversation.canvas_content
-                        and "## Open Questions" in (conversation.canvas_content or "")
-                    ),
-                )
-                did_prepack = grounding.did_prepack
-                assemble_failed = grounding.assemble_failed
-                for event in grounding.events:
-                    yield event
-                    await asyncio.sleep(0)
-                seen_search_queries.update(grounding.seen_search_queries)
-                seen_reads.update(grounding.seen_reads)
-                seen_listings.update(grounding.seen_listings)
-                if grounding.context_data:
-                    context_data = _merge_retrieved_context(
-                        context_data, grounding.context_data
-                    )
-                task_kind = refine_task_kind(task_kind, context_data, mode="enhance")
-                prefer_scaffold = prefer_scaffold_for_kind(task_kind, mode="enhance")
                 context_data["task_kind"] = task_kind
                 context_data.setdefault("query", draft_text)
-                content_spans = content_span_count(context_data.get("symbols"))
-                canvas_system_prompt = _build_canvas_system_prompt(
-                    target_agent, task_kind=task_kind
-                )
-                if canvas_messages and canvas_messages[0].get("role") == "system":
-                    canvas_messages[0]["content"] = (
-                        f"{canvas_system_prompt}\n\n{project_preamble}\n\n{_CANVAS_INVESTIGATE_PROMPT}"
-                    )
-                if grounding.assemble_failed:
-                    skip_drill = True
-                elif should_skip_drill(
-                    task_kind,
-                    content_spans=content_spans,
-                    query=context_data.get("query") or draft_text,
-                    symbols=context_data.get("symbols") or [],
-                    missing_obligations=_missing_obligations(context_data),
-                    hop_pending=bool(context_data.get("hop_pending")),
-                ):
-                    skip_drill = True
-                else:
-                    skip_drill = False
-                if did_prepack:
-                    tool_rounds = 1
-                    prepack_base = 1
                 max_tool_rounds = tool_rounds + _post_prepack_max_rounds(did_prepack)
                 decision = None
                 if not skip_drill:
@@ -3321,7 +3409,7 @@ class ChatService:
                         await asyncio.sleep(0)
 
                         if call_name in {"get_work_item", "search_work", "inspect_context"}:
-                            result_box: dict[str, str] = {"text": ""}
+                            result_box: dict[str, Any] = {"text": ""}
                             async for event in self._emit_work_tool(
                                 call_name=call_name,
                                 args=args,
@@ -3330,10 +3418,14 @@ class ChatService:
                                 user_id=user_id,
                                 context_data=context_data,
                                 result_box=result_box,
+                                seen_work_items=seen_work_items,
+                                tool_rounds=tool_rounds,
                             ):
                                 yield event
                                 await asyncio.sleep(0)
                             tool_result = result_box.get("text") or ""
+                            if result_box.get("cache_hit"):
+                                round_cache_hits += 1
                         elif call_name == "search_codebase":
                             search_query = (args.get("query") or "").strip() or draft_text
                             search_query = _merge_user_constraints_into_query(

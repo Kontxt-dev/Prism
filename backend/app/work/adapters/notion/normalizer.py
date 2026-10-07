@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 from app.work.adapters.base import NormalizedWorkEntity
+
+_JIRA_KEY_RE = re.compile(r"([A-Z][A-Z0-9]+-\d+)")
 
 # Block types whose primary content lives in a `rich_text` array under a key
 # matching the block's own `type` (covers the vast majority of Notion content:
@@ -106,8 +109,16 @@ def _extract_properties(page: dict[str, Any]) -> dict[str, Any]:
                 if people:
                     extracted["assignee"] = people[0].get("name")
                     extracted["assignee_id"] = people[0].get("id")
-        elif prop_type == "rich_text" and key.lower() in ("jira key", "jira", "issue key"):
-            extracted["jira_key"] = _rich_text_to_plain(prop.get("rich_text"))
+        elif prop_type == "rich_text" and key.lower() in (
+            "jira key",
+            "jira",
+            "issue key",
+            "jira ticket",
+        ):
+            raw = _rich_text_to_plain(prop.get("rich_text"))
+            match = _JIRA_KEY_RE.search(raw or "")
+            if match:
+                extracted["jira_key"] = match.group(1)
     
     return extracted
 

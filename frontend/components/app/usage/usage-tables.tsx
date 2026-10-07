@@ -1,6 +1,6 @@
 "use client";
 
-import type { TeamUsageMemberRow, UsageBreakdownRow } from "@/lib/api";
+import type { ClaudeCodeUsageBreakdownRow, TeamUsageMemberRow, UsageBreakdownRow } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { formatTokens, formatUsd, operationColor } from "./usage-charts";
 
@@ -110,6 +110,73 @@ export function TokenBreakdownTable({
               </Td>
               <Td numeric muted>
                 {totalCost > 0 ? `${((row.cost_usd / totalCost) * 100).toFixed(1)}%` : "—"}
+              </Td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/**
+ * Claude Code CLI usage — tokens and model only, no cost column: Claude
+ * Code hooks never expose pricing, only token counts read from the
+ * transcript file (see ClaudeCodeUsageEvent on the backend).
+ */
+export function ClaudeCodeUsageTable({
+  rows,
+  emptyMessage = "No Claude Code usage recorded yet.",
+}: {
+  rows: ClaudeCodeUsageBreakdownRow[];
+  emptyMessage?: string;
+}) {
+  if (!rows.length) {
+    return <p className="px-5 py-6 text-[13px] text-ink-muted">{emptyMessage}</p>;
+  }
+  const totalTokens = rows.reduce((sum, row) => sum + row.total_tokens, 0);
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[720px] border-collapse">
+        <thead className="border-b border-line">
+          <tr>
+            <Th>Model</Th>
+            <Th numeric>Messages</Th>
+            <Th numeric>Input</Th>
+            <Th numeric>Cache write</Th>
+            <Th numeric>Cache read</Th>
+            <Th numeric>Output</Th>
+            <Th numeric>Total tokens</Th>
+            <Th numeric>Share</Th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line">
+          {rows.map((row) => (
+            <tr key={row.key || "unknown"} className="hover:bg-surface-muted/40">
+              <Td>
+                <span className="font-medium">{row.key || "Unknown"}</span>
+              </Td>
+              <Td numeric muted>
+                {row.message_count.toLocaleString()}
+              </Td>
+              <Td numeric muted>
+                {formatTokens(row.input_tokens)}
+              </Td>
+              <Td numeric muted>
+                {row.cache_creation_tokens ? formatTokens(row.cache_creation_tokens) : "—"}
+              </Td>
+              <Td numeric muted>
+                {row.cache_read_tokens ? formatTokens(row.cache_read_tokens) : "—"}
+              </Td>
+              <Td numeric muted>
+                {formatTokens(row.output_tokens)}
+              </Td>
+              <Td numeric>
+                <span className="font-medium">{formatTokens(row.total_tokens)}</span>
+              </Td>
+              <Td numeric muted>
+                {totalTokens > 0 ? `${((row.total_tokens / totalTokens) * 100).toFixed(1)}%` : "—"}
               </Td>
             </tr>
           ))}
