@@ -1,0 +1,8 @@
+{
+  "name": "prism-concise",
+  "version": "2.0.0",
+  "description": "Minimizes output tokens: finds the shortest level of detail that resolves the question and stops there. No preamble/recap/filler, points at code with file:line instead of re-pasting it, never drops a fact or caveat.",
+  "author": {
+    "name": "Prism"
+  }
+}

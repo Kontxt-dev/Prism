@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -12,6 +13,10 @@ class IntelligenceStore:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        # One reusable read connection per thread. Opening a fresh connection
+        # per query costs ~0.25ms (plus schema re-parse), and the retrieval
+        # path issues thousands of point reads per request.
+        self._local = threading.local()
         self._init_schema()
 
     @property
@@ -22,6 +27,13 @@ class IntelligenceStore:
         conn = sqlite3.connect(self._db_path, check_same_thread=False, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+
+    def _read_conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._connect()
+            self._local.conn = conn
         return conn
 
     def _init_schema(self) -> None:
@@ -92,6 +104,13 @@ class IntelligenceStore:
             "edge_count INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))"
             ")"
         )
+        # Point lookups by (project_id, file_path, status) otherwise pick
+        # idx_symbols_status and scan every symbol of the project (~100x
+        # slower on a mid-sized repo); this is on the hot retrieval path.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_symbols_path_status ON "
+            "symbols(project_id, file_path, status)"
+        )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_manifest_project ON "
             "index_manifests(project_id, source_stream, index_generation)"
@@ -132,14 +151,6 @@ class IntelligenceStore:
             conn.execute("ALTER TABLE code_chunks ADD COLUMN evidence_id TEXT")
         if "evidence_json" not in chunk_cols:
             conn.execute("ALTER TABLE code_chunks ADD COLUMN evidence_json TEXT")
-        if "model_context" not in chunk_cols:
-            conn.execute("ALTER TABLE code_chunks ADD COLUMN model_context TEXT")
-        if "context_status" not in chunk_cols:
-            conn.execute(
-                "ALTER TABLE code_chunks ADD COLUMN context_status TEXT NOT NULL DEFAULT 'pending'"
-            )
-        if "context_hash" not in chunk_cols:
-            conn.execute("ALTER TABLE code_chunks ADD COLUMN context_hash TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_code_chunks_project ON code_chunks(project_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_code_chunks_symbol ON code_chunks(symbol_id)")
         conn.execute(
@@ -287,11 +298,17 @@ class IntelligenceStore:
             conn.execute(sql, params)
 
     def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Row | None:
-        with self._connect() as conn:
-            cur = conn.execute(sql, params)
+        cur = self._read_conn().execute(sql, params)
+        try:
             return cur.fetchone()
+        finally:
+            # Reset the statement so the reused connection never pins a WAL
+            # read snapshot between calls.
+            cur.close()
 
     def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
-        with self._connect() as conn:
-            cur = conn.execute(sql, params)
+        cur = self._read_conn().execute(sql, params)
+        try:
             return list(cur.fetchall())
+        finally:
+            cur.close()

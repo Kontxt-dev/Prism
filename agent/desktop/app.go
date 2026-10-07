@@ -9,6 +9,7 @@ import (
 
 	"github.com/prism-app/prism-agent/internal/agent"
 	"github.com/prism-app/prism-agent/internal/autostart"
+	"github.com/prism-app/prism-agent/internal/claudecode"
 	"github.com/prism-app/prism-agent/internal/repos"
 	"github.com/prism-app/prism-agent/internal/store"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -231,4 +232,72 @@ func repoListToMaps(list []repos.Repo) []map[string]string {
 // LoadConfig exposes config for tests.
 func (a *App) LoadConfig() (store.Config, error) {
 	return store.LoadConfig()
+}
+
+type ClaudeCodeStatus struct {
+	Paired  bool `json:"paired"`
+	Enabled bool `json:"enabled"`
+}
+
+func (a *App) ClaudeCodeStatus() ClaudeCodeStatus {
+	return ClaudeCodeStatus{
+		Paired:  claudecode.IsPaired(),
+		Enabled: claudecode.IsInstalled(),
+	}
+}
+
+// PairClaudeCode claims a pairing code (from Prism's Connections page) as a
+// claude-code extension device, scoped separately from the agent's own
+// device and from any claude.ai browser extension device.
+func (a *App) PairClaudeCode(code string) error {
+	normalized := strings.ToUpper(strings.TrimSpace(code))
+	if len(normalized) < 5 {
+		return fmt.Errorf("enter the pairing code from Prism's Connections page")
+	}
+	apiURL := a.rt.GetAPIURL()
+	if apiURL == "" {
+		return fmt.Errorf("set your Prism API URL first")
+	}
+	return claudecode.Pair(strings.TrimRight(apiURL, "/"), normalized)
+}
+
+func (a *App) UnpairClaudeCode() error {
+	if err := claudecode.Disable(); err != nil {
+		return err
+	}
+	return claudecode.Unpair()
+}
+
+// SetClaudeCodeHookEnabled wires (or removes) the SessionStart /
+// UserPromptSubmit hooks in ~/.claude/settings.json.
+func (a *App) SetClaudeCodeHookEnabled(enabled bool) error {
+	if enabled {
+		return claudecode.Enable()
+	}
+	return claudecode.Disable()
+}
+
+type ClaudeCodeSkillStatus struct {
+	Installed bool `json:"installed"`
+	Enabled   bool `json:"enabled"`
+}
+
+// ClaudeCodeSkillStatus reports whether the prism-concise skill has been
+// installed to ~/.claude/skills and whether it's currently enabled. Unlike
+// the context hook, this needs no pairing -- it's a local file + settings
+// toggle only.
+func (a *App) ClaudeCodeSkillStatus() ClaudeCodeSkillStatus {
+	return ClaudeCodeSkillStatus{
+		Installed: claudecode.SkillInstalled(),
+		Enabled:   claudecode.SkillEnabled(),
+	}
+}
+
+// SetClaudeCodeSkillEnabled installs (if needed) and enables, or disables,
+// the prism-concise skill.
+func (a *App) SetClaudeCodeSkillEnabled(enabled bool) error {
+	if enabled {
+		return claudecode.EnableSkill()
+	}
+	return claudecode.DisableSkill()
 }

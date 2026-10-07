@@ -983,6 +983,38 @@ export interface UsageSeries {
   stacked: UsageStackPoint[];
 }
 
+/** Claude Code CLI usage: tokens + model only, never cost — Claude Code
+ * hooks don't expose pricing, only token counts read from the transcript. */
+export interface ClaudeCodeUsageTotals {
+  input_tokens: number;
+  cache_creation_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  message_count: number;
+}
+
+export interface ClaudeCodeUsageBreakdownRow extends ClaudeCodeUsageTotals {
+  key: string;
+}
+
+export interface ClaudeCodeUsageDayRow extends ClaudeCodeUsageTotals {
+  day: string;
+}
+
+export interface ClaudeCodeUsageSummary {
+  start: string;
+  end: string;
+  totals: ClaudeCodeUsageTotals;
+  by_model: ClaudeCodeUsageBreakdownRow[];
+}
+
+export interface ClaudeCodeUsageSeries {
+  start: string;
+  end: string;
+  series: ClaudeCodeUsageDayRow[];
+}
+
 export interface UsageEvent {
   id: string;
   created_at: string;
@@ -1098,6 +1130,28 @@ export async function getTeamUsage(
     cache: "no-store",
   });
   return parseResponse<TeamUsage>(res);
+}
+
+export async function getClaudeCodeUsageSummary(
+  accessToken: string,
+  range: UsageRange = {},
+): Promise<ClaudeCodeUsageSummary> {
+  const res = await fetch(apiUrl(`/api/v1/usage/claude-code/summary${usageQuery(range)}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ClaudeCodeUsageSummary>(res);
+}
+
+export async function getClaudeCodeUsageSeries(
+  accessToken: string,
+  range: UsageRange = {},
+): Promise<ClaudeCodeUsageSeries> {
+  const res = await fetch(apiUrl(`/api/v1/usage/claude-code/series${usageQuery(range)}`), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<ClaudeCodeUsageSeries>(res);
 }
 
 /** Downloads rather than returns: the CSV is streamed straight to the browser. */

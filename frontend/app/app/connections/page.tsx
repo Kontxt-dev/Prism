@@ -56,6 +56,11 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
     blurb: "Pair the Kontxt extension for project-aware Claude answers.",
     logo: "/connectors/claude.svg",
   },
+  "claude-code": {
+    label: "Claude Code",
+    blurb: "Pair the Claude Code CLI hook so sessions start with indexed project context.",
+    logo: "/connectors/claude.svg",
+  },
   jira: {
     label: "Jira",
     blurb: "Connect Atlassian, then link a board on Projects and Sync so chat can cite tickets.",
@@ -302,7 +307,7 @@ function ExtensionDetail({
   label,
   accessToken,
 }: {
-  provider: "chatgpt" | "claude";
+  provider: "chatgpt" | "claude" | "claude-code";
   label: string;
   accessToken: string;
 }) {
@@ -372,7 +377,11 @@ function ExtensionDetail({
         </>
       ) : code ? (
         <>
-          <p className="text-[12px] text-ink-muted">Enter this code in the Kontxt extension:</p>
+          <p className="text-[12px] text-ink-muted">
+            {provider === "claude-code"
+              ? "Open Prism Agent → Claude Code, and enter this code:"
+              : "Enter this code in the Kontxt extension:"}
+          </p>
           <div className="rounded-xl border border-line bg-elevated px-3 py-3 text-center font-mono text-xl tracking-[0.2em] text-brand shadow-card">
             {code}
           </div>
@@ -918,7 +927,8 @@ export default function ConnectionsPage() {
                         </>
                       )}
                     </div>
-                  ) : (active === "chatgpt" || active === "claude") && accessToken ? (
+                  ) : (active === "chatgpt" || active === "claude" || active === "claude-code") &&
+                    accessToken ? (
                     <ExtensionDetail
                       provider={active}
                       label={activeMeta.label}

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "prism-claude-code",
+  "description": "Prism's Claude Code integration: context-injection hooks and companion skills.",
+  "owner": {
+    "name": "Prism"
+  },
+  "plugins": [
+    {
+      "name": "prism-concise",
+      "description": "Minimizes output tokens — finds the shortest level of detail that resolves the question and stops there. Never drops a fact or caveat.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

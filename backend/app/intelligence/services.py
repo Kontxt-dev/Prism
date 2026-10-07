@@ -1425,6 +1425,10 @@ class QueryService:
         self._repo = repository
         self._graph = GraphAnalysisService(repository)
 
+    @property
+    def repository(self) -> IntelligenceRepository:
+        return self._repo
+
     def get_status(self, project_id: UUID) -> dict[str, Any] | None:
         status = self._repo.get_project_index(str(project_id))
         if status is None:
@@ -1722,6 +1726,15 @@ class QueryService:
         if "sparse" in disabled:
             disabled.add("bm25")
 
+        # Start the query embedding now: it's a network call run in a worker
+        # thread, so it overlaps with the synchronous lexical/path/zoekt
+        # channels below instead of starting only after all of them finish.
+        vector_store = get_vector_store()
+        embed_task: asyncio.Task | None = None
+        if mode != "lexical" and plan.run_dense and vector_store is not None:
+            embed_task = asyncio.ensure_future(embed_texts_async([query], purpose="query"))
+            await asyncio.sleep(0)  # let the task hand the request to its thread
+
         exact_rows = []
         if "exact" not in disabled:
             exact_rows = self._repo.search_exact_identifiers(
@@ -1960,11 +1973,10 @@ class QueryService:
             fused = diversify_hits(fused, limit=select_limit, reserved_pins=pin_slots)
             return [_format_symbol_hit(row, "lexical", classification.query_class.value) for row in fused]
 
-        vector_store = get_vector_store()
         semantic_rows: list[dict[str, Any]] = []
-        if plan.run_dense and vector_store is not None:
+        if embed_task is not None:
             try:
-                vectors = await embed_texts_async([query], purpose="query")
+                vectors = await embed_task
             except EmbeddingUnavailable as exc:
                 logger.warning("index.search.embedding_unavailable", error=str(exc))
                 vectors = []

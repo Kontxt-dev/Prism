@@ -4,16 +4,22 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Download, RefreshCw } from "lucide-react";
 import { PageHeader } from "@/components/app/app-shell";
 import { StackedBars, formatTokens, formatUsd } from "@/components/app/usage/usage-charts";
-import { TeamUsageTable, TokenBreakdownTable } from "@/components/app/usage/usage-tables";
+import {
+  ClaudeCodeUsageTable,
+  TeamUsageTable,
+  TokenBreakdownTable,
+} from "@/components/app/usage/usage-tables";
 import { useAuth } from "@/components/providers/auth-provider";
 import { Button } from "@/components/ui/button";
 import { Container } from "@/components/ui/container";
 import {
   downloadUsageCsv,
   formatApiError,
+  getClaudeCodeUsageSummary,
   getTeamUsage,
   getUsageSeries,
   getUsageSummary,
+  type ClaudeCodeUsageSummary,
   type TeamUsage,
   type UsageRange,
   type UsageSeries,
@@ -94,6 +100,7 @@ export default function UsagePage() {
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [series, setSeries] = useState<UsageSeries | null>(null);
   const [team, setTeam] = useState<TeamUsage | null>(null);
+  const [claudeCode, setClaudeCode] = useState<ClaudeCodeUsageSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -117,6 +124,13 @@ export default function UsagePage() {
       ]);
       setSummary(nextSummary);
       setSeries(nextSeries);
+      // Independent panel, own failure mode: a Claude Code read failing
+      // must not blank out the Gemini usage view above it.
+      try {
+        setClaudeCode(await getClaudeCodeUsageSummary(session.accessToken, range));
+      } catch {
+        setClaudeCode(null);
+      }
       if (canSeeTeam) {
         // A team read failing must not blank out the personal view.
         try {
@@ -309,6 +323,20 @@ export default function UsagePage() {
             />
           </Panel>
         </div>
+      )}
+
+      {tab === "me" && claudeCode && claudeCode.by_model.length > 0 && (
+        <Panel
+          title="Claude Code"
+          description="Tokens burned by your Claude Code CLI sessions, by model. No cost: Claude Code hooks don't expose pricing, only token counts."
+        >
+          <section className="grid grid-cols-2 divide-line border-b border-line sm:grid-cols-3">
+            <Kpi label="Total tokens" value={formatTokens(claudeCode.totals.total_tokens)} hint={`last ${days} days`} />
+            <Kpi label="Messages" value={claudeCode.totals.message_count.toLocaleString()} />
+            <Kpi label="Output tokens" value={formatTokens(claudeCode.totals.output_tokens)} />
+          </section>
+          <ClaudeCodeUsageTable rows={claudeCode.by_model} />
+        </Panel>
       )}
 
       {summary && (

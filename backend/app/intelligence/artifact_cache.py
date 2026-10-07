@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections import OrderedDict
 from typing import Any
 
@@ -57,3 +58,41 @@ def get_literal_cache(key: str) -> Any | None:
 
 def set_literal_cache(key: str, value: Any) -> None:
     _LITERAL.set(key, value)
+
+
+# Short-TTL cache for full assembled-context results, for callers that repeat
+# near-identical queries in quick succession (e.g. a hook re-issuing the same
+# fixed onboarding query every session). Opt-in per caller — see
+# GPTIntegrationService.get_context's cache_ttl_seconds param.
+_CONTEXT_RESULT: LRUCache = LRUCache(256)
+
+
+def context_result_key(
+    project_id: str,
+    index_generation: int | str,
+    query: str,
+    limit: int,
+    *,
+    include_memory: bool = True,
+    include_work: bool = True,
+) -> str:
+    # index_generation makes a cache entry unreachable the moment the project
+    # reindexes, so a long TTL is safe here -- correctness rides on the key,
+    # not the clock. Whichever caller hits an uncached (project, generation,
+    # query) combination first pays the full retrieval cost once; everyone
+    # else within the same generation gets the cached result.
+    return f"{project_id}:{index_generation}:{limit}:{include_memory}:{include_work}:{query.strip().lower()}"
+
+
+def get_cached_context_result(key: str, ttl_seconds: float) -> Any | None:
+    entry = _CONTEXT_RESULT.get(key)
+    if entry is None:
+        return None
+    cached_at, value = entry
+    if (time.monotonic() - cached_at) > ttl_seconds:
+        return None
+    return value
+
+
+def set_cached_context_result(key: str, value: Any) -> None:
+    _CONTEXT_RESULT.set(key, (time.monotonic(), value))

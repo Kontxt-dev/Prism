@@ -1,0 +1,17 @@
+[
+ {
+  "id": "code_rtmp_empty_streamkey_matches",
+  "prompt": "We just noticed something concerning with our RTMP ingest: if an admin accidentally leaves the configured stream key blank (an empty string) in their settings, our server will accept a broadcast from anyone connecting to the base /live/ path with no key at all - it's treating 'no key configured' as 'anything matches'. Can you make sure an empty or unset stream key never grants access to start a stream, while normal non-empty stream keys keep matching exactly as they do today?",
+  "check": "powershell -NoProfile -Command \"Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\rtmp_secretmatch_check_test.go' -Destination 'services/rtmp/zz_ab_check_test.go' -Force; go test ./services/rtmp/ -run TestABCheck -count=1; $c=$LASTEXITCODE; Remove-Item 'services/rtmp/zz_ab_check_test.go' -Force; exit $c\""
+ },
+ {
+  "id": "code_viewer_analytics_roku_chromecast",
+  "prompt": "While digging into our viewer analytics, we noticed that people watching via a Roku channel or by casting to a Chromecast are being counted as ordinary page views instead of media player connections, which throws off our real viewer counts. Can you update the logic that decides whether an incoming request is coming from a video player so it also recognizes Roku and Chromecast (CrKey) user agents, without breaking detection of the players we already support (mpv, VLC, AppleCoreMedia, etc.)?",
+  "check": "powershell -NoProfile -Command \"Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\utils_playerua_check_test.go' -Destination 'utils/zz_ab_check_test.go' -Force; go test ./utils/ -run TestABCheck -count=1; $c=$LASTEXITCODE; Remove-Item 'utils/zz_ab_check_test.go' -Force; exit $c\""
+ },
+ {
+  "id": "code_rtmp_ingest_crash_on_odd_codec_metadata",
+  "prompt": "We've had a couple of crash reports from people running their own server: the RTMP ingest service dies completely right after a broadcaster connects, and it only seems to happen with certain encoders/broadcasting apps. It looks like it's tied to the audio/video codec information sent in the stream's metadata - some encoders apparently send something other than a plain number for the codec field, and it's currently crashing the whole server instead of just being logged as an unrecognized codec. Can you track down where the inbound stream metadata's codec values get turned into human-readable codec names and make it degrade gracefully (fall back to an 'Unknown' codec) instead of crashing, no matter what type of value shows up there?",
+  "check": "powershell -NoProfile -Command \"Copy-Item -Path 'D:\\VSCode-V2\\Prism\\scripts\\ab-checks\\rtmp_codecpanic_check_test.go' -Destination 'services/rtmp/zz_ab_check_test.go' -Force; go test ./services/rtmp/ -run TestABCheck -count=1; $c=$LASTEXITCODE; Remove-Item 'services/rtmp/zz_ab_check_test.go' -Force; exit $c\""
+ }
+]

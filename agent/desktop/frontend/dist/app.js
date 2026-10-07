@@ -174,6 +174,34 @@ async function saveURL() {
   }
 }
 
+function showClaudeCodeHint(msg) {
+  const el = $("claude-code-hint");
+  if (!el) return;
+  el.textContent = msg || "";
+  if (msg) setTimeout(() => { if (el.textContent === msg) el.textContent = ""; }, 3000);
+}
+
+async function refreshClaudeCode() {
+  const api = app();
+  const section = $("claude-code-section");
+  if (!api?.ClaudeCodeStatus || !section) return;
+  try {
+    const status = await api.ClaudeCodeStatus();
+    $("claude-code-pair").classList.toggle("hidden", !!status.paired);
+    $("claude-code-connected").classList.toggle("hidden", !status.paired);
+    if (status.paired) {
+      $("claude-code-toggle").checked = !!status.enabled;
+    }
+    if (api.ClaudeCodeSkillStatus) {
+      const skillStatus = await api.ClaudeCodeSkillStatus();
+      $("claude-code-skill-toggle").checked = !!skillStatus.installed && !!skillStatus.enabled;
+    }
+    section.classList.remove("hidden");
+  } catch (err) {
+    showError(String(err));
+  }
+}
+
 async function init() {
   const api = app();
   if (!api) {
@@ -187,6 +215,7 @@ async function init() {
     await refresh();
     await refreshManualRepos();
     await refreshStartupSettings();
+    await refreshClaudeCode();
     watchContentHeight();
     setInterval(refresh, 5000);
   } catch (err) {
@@ -314,6 +343,72 @@ $("run-background").addEventListener("change", async (e) => {
     showError(String(err));
   } finally {
     toggle.disabled = false;
+  }
+});
+
+$("claude-code-pair-btn").addEventListener("click", async () => {
+  showError("");
+  const api = app();
+  if (!api?.PairClaudeCode) return;
+  const btn = $("claude-code-pair-btn");
+  btn.disabled = true;
+  try {
+    await api.PairClaudeCode($("claude-code-code").value.trim());
+    $("claude-code-code").value = "";
+    await refreshClaudeCode();
+    showClaudeCodeHint("Paired");
+  } catch (err) {
+    showError(String(err));
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("claude-code-toggle").addEventListener("change", async (e) => {
+  showError("");
+  const api = app();
+  const toggle = e.target;
+  if (!api?.SetClaudeCodeHookEnabled) return;
+  const wanted = toggle.checked;
+  toggle.disabled = true;
+  try {
+    await api.SetClaudeCodeHookEnabled(wanted);
+    showClaudeCodeHint(wanted ? "Enabled — new Claude Code sessions will use Prism context" : "Disabled");
+  } catch (err) {
+    toggle.checked = !wanted;
+    showError(String(err));
+  } finally {
+    toggle.disabled = false;
+  }
+});
+
+$("claude-code-skill-toggle").addEventListener("change", async (e) => {
+  showError("");
+  const api = app();
+  const toggle = e.target;
+  if (!api?.SetClaudeCodeSkillEnabled) return;
+  const wanted = toggle.checked;
+  toggle.disabled = true;
+  try {
+    await api.SetClaudeCodeSkillEnabled(wanted);
+    showClaudeCodeHint(wanted ? "Prism Concise enabled — use /prism-concise in a session" : "Prism Concise disabled");
+  } catch (err) {
+    toggle.checked = !wanted;
+    showError(String(err));
+  } finally {
+    toggle.disabled = false;
+  }
+});
+
+$("claude-code-unpair-btn").addEventListener("click", async () => {
+  showError("");
+  const api = app();
+  if (!api?.UnpairClaudeCode) return;
+  try {
+    await api.UnpairClaudeCode();
+    await refreshClaudeCode();
+  } catch (err) {
+    showError(String(err));
   }
 });
 

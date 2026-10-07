@@ -649,18 +649,6 @@ class IntelligenceRepository:
                             WHEN excluded.content_hash != code_chunks.content_hash THEN 'pending'
                             ELSE code_chunks.vector_status
                         END,
-                        context_status = CASE
-                            WHEN excluded.content_hash != code_chunks.content_hash THEN 'pending'
-                            ELSE COALESCE(code_chunks.context_status, 'pending')
-                        END,
-                        model_context = CASE
-                            WHEN excluded.content_hash != code_chunks.content_hash THEN NULL
-                            ELSE code_chunks.model_context
-                        END,
-                        context_hash = CASE
-                            WHEN excluded.content_hash != code_chunks.content_hash THEN NULL
-                            ELSE code_chunks.context_hash
-                        END,
                         status = 'active',
                         index_generation = excluded.index_generation,
                         last_seen_at = excluded.last_seen_at
@@ -1995,7 +1983,7 @@ class IntelligenceRepository:
             """
             SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status, model_context, context_status, context_hash
+                   embed_text_hash, vector_status
             FROM code_chunks
             WHERE project_id = ? AND status = 'active'
             ORDER BY file_path, chunk_index
@@ -2045,7 +2033,7 @@ class IntelligenceRepository:
             f"""
             SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status, model_context, context_status, context_hash
+                   embed_text_hash, vector_status
             FROM code_chunks
             WHERE project_id = ? AND status = 'active'
               AND chunk_id IN ({placeholders})
@@ -2059,8 +2047,7 @@ class IntelligenceRepository:
             """
             SELECT chunk_id, file_path, symbol_id, chunk_index, kind, language, source_stream,
                    start_line, end_line, content_hash, text, index_generation,
-                   embed_text_hash, vector_status, evidence_id, evidence_json,
-                   model_context, context_status, context_hash
+                   embed_text_hash, vector_status, evidence_id, evidence_json
             FROM code_chunks
             WHERE project_id = ? AND status = 'active' AND chunk_id = ?
             """,
