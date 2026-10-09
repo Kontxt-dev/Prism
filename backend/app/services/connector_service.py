@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
+from app.config import settings
 from app.core.enums import IndexStatus, ProjectMode, ProjectSource
 from app.core.logging import get_logger
 from app.db.models.project import Project
@@ -135,6 +136,17 @@ class ConnectorService:
             "scopes": conn.scopes if conn else None,
         }
 
+    async def grafana_status(self, user_id: UUID) -> dict:
+        _ = user_id
+        configured = bool(settings.grafana_webhook_secret)
+        return {
+            "provider": "grafana",
+            "configured": configured,
+            "connected": configured,
+            "login": "webhook" if configured else None,
+            "scopes": None,
+        }
+
     async def list_connectors(self, user_id: UUID) -> list[dict]:
         github = await self.github_status(user_id)
         chatgpt = await self.chatgpt_status(user_id)
@@ -145,6 +157,7 @@ class ConnectorService:
         elasticsearch = await self.elasticsearch_status(user_id)
         splunk = await self.splunk_status(user_id)
         linear = await self.linear_status(user_id)
+        grafana = await self.grafana_status(user_id)
         return [
             github,
             chatgpt,
@@ -154,6 +167,7 @@ class ConnectorService:
             notion,
             elasticsearch,
             splunk,
+            grafana,
             linear,
             {"provider": "sentry", "configured": False, "connected": False},
             {"provider": "cursor", "configured": False, "connected": False},

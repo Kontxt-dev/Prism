@@ -2412,6 +2412,10 @@ def _looks_like_work_query(query: str) -> bool:
         "runbook",
         "design doc",
         "doc page",
+        "grafana",
+        "prometheus",
+        "alert",
+        "alerting",
     )
     return any(n in q for n in needles)
 

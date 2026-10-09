@@ -400,3 +400,38 @@ async def linear_webhook(
     result = await handler.handle(payload)
     await session.commit()
     return result
+
+
+async def process_grafana_webhook_bg(payload: dict) -> None:
+    from app.db.session import async_session_factory
+    from app.services.grafana_webhook import GrafanaWebhookHandler
+
+    try:
+        async with async_session_factory() as session:
+            handler = GrafanaWebhookHandler(session)
+            await handler.handle_event(payload)
+            await session.commit()
+    except Exception as exc:
+        logger.exception("grafana.webhook.background_failed", error=str(exc))
+
+
+@webhooks_router.post("/grafana", status_code=status.HTTP_202_ACCEPTED)
+async def grafana_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_db),
+) -> dict:
+    from app.core.exceptions import ForbiddenError
+    from app.services.grafana_webhook import GrafanaWebhookHandler
+
+    auth_header = request.headers.get("Authorization")
+    handler = GrafanaWebhookHandler(session)
+    if not handler.verify_signature(auth_header):
+        raise ForbiddenError("Invalid Grafana webhook authorization header")
+
+    import json
+
+    raw = await request.body()
+    payload = json.loads(raw.decode("utf-8") or "{}")
+    background_tasks.add_task(process_grafana_webhook_bg, payload)
+    return {"status": "accepted"}

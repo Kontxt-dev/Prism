@@ -74,6 +74,7 @@ class WorkEntityType(StrEnum):
     MILESTONE = "milestone"
     PERSON = "person"
     LOG = "log"
+    ALERT = "alert"
 
 
 class WorkRelationType(StrEnum):
@@ -152,3 +153,4 @@ class WorkProvider(StrEnum):
     NOTION = "notion"
     ELASTICSEARCH = "elasticsearch"
     SPLUNK = "splunk"
+    GRAFANA = "grafana"

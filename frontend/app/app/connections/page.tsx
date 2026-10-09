@@ -83,6 +83,11 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
     blurb: "Search live Splunk indexes for incident context; digests cache when Splunk is down.",
     logo: "/connectors/splunk.svg",
   },
+  grafana: {
+    label: "Grafana",
+    blurb: "Ingest Grafana/Prometheus alert webhooks for incident context in chat.",
+    logo: "/connectors/grafana.svg",
+  },
   linear: {
     label: "Linear",
     blurb: "Connect Linear so chat can cite issues from your team workspace.",
@@ -1016,6 +1021,45 @@ export default function ConnectionsPage() {
                         </div>
                       )}
                         </>
+                      )}
+                    </div>
+                  ) : active === "grafana" && activeConnector ? (
+                    <div className="space-y-4">
+                      {!activeConnector.configured ? (
+                        <p className="text-[13px] text-ink-muted">
+                          Set <code className="text-[12px]">GRAFANA_WEBHOOK_SECRET</code> on the
+                          API, then point a Grafana Alerting contact point (including Prometheus
+                          rules managed in Grafana) at the webhook URL below.
+                        </p>
+                      ) : (
+                        <div>
+                          <p className="mb-2 text-[12px] font-medium text-ink">
+                            Webhook contact point
+                          </p>
+                          <p className="mb-3 text-[13px] text-ink-muted">
+                            Use these values in Grafana → Alerting → Contact points → Webhook.
+                            Prometheus alert rules fire through Grafana unified alerting.
+                          </p>
+                          <div className="space-y-2 rounded-lg bg-elevated p-3 font-mono text-xs text-ink">
+                            <div>
+                              <span className="text-ink-muted">URL:</span>{" "}
+                              <span>
+                                {(process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000").replace(
+                                  /\/$/,
+                                  "",
+                                )}
+                                /api/v1/webhooks/grafana
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-ink-muted">Header:</span>{" "}
+                              <span>Authorization: Bearer &lt;GRAFANA_WEBHOOK_SECRET&gt;</span>
+                            </div>
+                          </div>
+                          <div className="mt-3">
+                            <span className="badge-emerald">Webhook receiver ready</span>
+                          </div>
+                        </div>
                       )}
                     </div>
                   ) : active === "linear" && activeConnector ? (

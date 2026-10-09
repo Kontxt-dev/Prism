@@ -231,6 +231,9 @@ class Settings(BaseSettings):
     linear_oauth_scopes: str = "read"
     linear_webhook_secret: str | None = None
 
+    # Grafana unified alerting webhook (Prometheus alert rules via Grafana contact points)
+    grafana_webhook_secret: str | None = None
+
     agent_version: str = "1.0.0"
     agent_releases_path: str = "/data/agent-releases"
 
