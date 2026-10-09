@@ -88,14 +88,6 @@ def plan_retrieval(
         mode == "hybrid"
         and "graph" not in disabled
         and float(weights.get("graph", 0)) > 0
-        and qc
-        in {
-            QueryClass.FEATURE,
-            QueryClass.ARCHITECTURE,
-            QueryClass.GENERAL,
-            QueryClass.STACK_TRACE,
-            QueryClass.EVENT_TEMPORAL,
-        }
     )
     if run_graph:
         channels.append("graph")

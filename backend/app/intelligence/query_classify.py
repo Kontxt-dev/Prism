@@ -83,26 +83,34 @@ _CONFIG_TERMS = {
     "flag",
     "options",
 }
-_TEMPORAL_EVENT_TERMS = {
+# Strict log/incident cues — avoid stealing normal code questions
+# (e.g. "what error handling…", "fix the timeout…").
+_LOG_SOURCE_TERMS = {
     "log",
     "logs",
+    "logging",
     "elasticsearch",
     "kibana",
     "splunk",
+}
+_INCIDENT_EVENT_TERMS = {
+    "incident",
+    "spike",
+    "5xx",
+    "traceback",
+    "stacktrace",
+    "panic",
+    "outage",
     "error",
     "errors",
     "exception",
     "crash",
     "timeout",
-    "incident",
-    "spike",
     "failing",
     "failed",
     "failure",
-    "panic",
-    "traceback",
-    "stacktrace",
-    "5xx",
+}
+_TEMPORAL_TERMS = {
     "yesterday",
     "today",
     "recently",
@@ -110,25 +118,9 @@ _TEMPORAL_EVENT_TERMS = {
     "hours",
     "day",
     "days",
-}
-_EVENT_CUE_TERMS = {
-    "why",
-    "what",
-    "when",
-    "spike",
-    "failing",
-    "failed",
-    "crash",
-    "timeout",
-    "yesterday",
     "last",
     "recent",
-    "logs",
-    "log",
-    "elasticsearch",
-    "kibana",
-    "splunk",
-    "incident",
+    "past",
 }
 
 
@@ -174,7 +166,11 @@ def classify_query(query: str) -> QueryClassification:
             paths=tuple(paths),
         )
 
-    if words & _TEMPORAL_EVENT_TERMS and words & _EVENT_CUE_TERMS:
+    # EVENT_TEMPORAL only when the user clearly asks about logs/observability
+    # or a time-bounded failure — not every mention of "error" / "timeout".
+    if words & _LOG_SOURCE_TERMS or (
+        words & _INCIDENT_EVENT_TERMS and words & _TEMPORAL_TERMS
+    ):
         return QueryClassification(
             query_class=QueryClass.EVENT_TEMPORAL,
             confidence=0.9,

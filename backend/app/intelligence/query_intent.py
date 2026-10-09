@@ -443,7 +443,7 @@ async def plan_intent(
     """Plan intent with heuristics; optionally fill via cheap LLM when unsure."""
     if has_es_binding is not None:
         has_log_binding = has_log_binding or has_es_binding
-    if not getattr(settings, "intent_clarification_enabled", True):
+    if not getattr(settings, "intent_clarification_enabled", False):
         classification = classify_query(query)
         return QueryIntent(
             goal=IntentGoal.UNKNOWN,

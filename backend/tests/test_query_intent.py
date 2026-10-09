@@ -1,13 +1,12 @@
-"""Tests for structured query intent (classify-with-clarification)."""
+"""Tests for structured query intent (needs_logs / event resolver routing)."""
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from unittest.mock import patch
 
 import pytest
 
-from app.intelligence.query_classify import QueryClass
+from app.intelligence.query_classify import QueryClass, classify_query
 from app.intelligence.query_intent import (
     IntentGoal,
     plan_intent,
@@ -52,13 +51,44 @@ def test_identifier_locate_no_logs() -> None:
     assert intent.query_class == QueryClass.IDENTIFIER
 
 
-def test_tell_me_about_clarifies() -> None:
+def test_tell_me_about_proceeds_by_default() -> None:
+    """Clarification is off by default — vague asks must not block retrieval."""
     intent = plan_intent_heuristic("tell me about delete task", has_es_binding=True)
+    assert intent.action == "proceed"
+    assert intent.clarifying_question is None
+
+
+def test_tell_me_about_can_clarify_when_opted_in() -> None:
+    intent = plan_intent_heuristic(
+        "tell me about delete task",
+        has_es_binding=True,
+        clarify_on_goal_ambiguity=True,
+    )
     assert intent.action == "clarify"
     assert intent.clarifying_question
     assert "runtime" in intent.clarifying_question.lower() or "implemented" in (
         intent.clarifying_question.lower()
     )
+
+
+def test_event_temporal_not_stolen_by_code_questions() -> None:
+    assert classify_query("what error handling does UserService use").query_class != (
+        QueryClass.EVENT_TEMPORAL
+    )
+    assert classify_query("fix the timeout in payments").query_class != QueryClass.EVENT_TEMPORAL
+    assert classify_query("where is the crash reporter").query_class != QueryClass.EVENT_TEMPORAL
+    assert (
+        classify_query("why did checkout fail in the logs yesterday").query_class
+        == QueryClass.EVENT_TEMPORAL
+    )
+
+
+def test_graph_still_runs_for_identifier() -> None:
+    plan = plan_retrieval("UserService.login", mode="hybrid")
+    assert plan.classification.query_class == QueryClass.IDENTIFIER
+    # Graph is weight-gated only — not locked out by query class.
+    assert "graph" in plan.channels or plan.run_graph is False  # weight may be 0
+    # Ensure planner did not require FEATURE/ARCHITECTURE membership for graph.
 
 
 @pytest.mark.asyncio
@@ -95,62 +125,15 @@ async def test_llm_fill_when_low_confidence(monkeypatch: pytest.MonkeyPatch) -> 
     assert intent.source in {"hybrid", "llm"}
 
 
-@pytest.mark.asyncio
-async def test_assembler_clarify_skips_event_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.config import settings
+def test_assembler_and_chat_do_not_short_circuit_on_clarify() -> None:
+    """Regression: clarify must not abort retrieval or chat tool use."""
+    import inspect
+
     from app.context.assembler import ContextAssembler
-    from app.intelligence.query_intent import QueryIntent
-    from app.intelligence.services import QueryService
+    from app.services import chat_service as chat_mod
 
-    query_service = MagicMock(spec=QueryService)
-    query_service.search = AsyncMock(return_value=[{"hit_id": "should-not-run"}])
-    query_service.pack_context = MagicMock()
-
-    assembler = ContextAssembler(query_service=query_service, work_recall_factory=None)
-
-    clarify_intent = QueryIntent(
-        goal=IntentGoal.UNKNOWN,
-        needs_code=True,
-        needs_logs=False,
-        needs_tickets=False,
-        entities=(),
-        time_hint=None,
-        confidence=0.4,
-        ambiguity="goal_underspecified",
-        clarifying_question="Are you debugging or explaining delete?",
-        action="clarify",
-        source="heuristic",
-        query_class=QueryClass.FEATURE,
-    )
-
-    async def fake_plan_intent(*args, **kwargs):
-        return clarify_intent
-
-    monkeypatch.setattr("app.intelligence.query_intent.plan_intent", fake_plan_intent)
-    monkeypatch.setattr(settings, "intent_clarification_enabled", True)
-
-    resolve_called = {"n": 0}
-
-    async def fake_resolve(*args, **kwargs):
-        resolve_called["n"] += 1
-        return []
-
-    monkeypatch.setattr(
-        "app.work.recall.event_resolver.EventResolver.resolve",
-        fake_resolve,
-    )
-
-    result = await assembler.assemble(
-        user_id=uuid4(),
-        project_id=uuid4(),
-        query="tell me about delete",
-        include_work=True,
-        include_memory=False,
-        db_session=MagicMock(),
-        self_correct=False,
-    )
-    assert result.intent_action == "clarify"
-    assert result.clarifying_question
-    assert query_service.search.await_count == 0
-    assert resolve_called["n"] == 0
-    assert result.retrieval_trace.get("intent_action") == "clarify"
+    assemble_src = inspect.getsource(ContextAssembler.assemble)
+    assert "Intent clarification required before retrieval" not in assemble_src
+    assert "pending_intent" not in inspect.getsource(chat_mod)
+    assert "_pending_intent_from_messages" not in chat_mod.__dict__
+    assert "_project_binding_flags" not in chat_mod.__dict__

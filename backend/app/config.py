@@ -116,11 +116,11 @@ class Settings(BaseSettings):
     llm_gcp_location: str = "us-central1"
     llm_model: str = "gemini-2.5-flash"
 
-    # Intent gate (classify-with-clarification)
-    intent_clarification_enabled: bool = True
-    intent_llm_enabled: bool = True
+    # Intent gate (optional; off by default — do not block chat/retrieval)
+    intent_clarification_enabled: bool = False
+    intent_llm_enabled: bool = False
     intent_llm_confidence_threshold: float = 0.65
-    intent_clarify_on_goal_ambiguity: bool = True
+    intent_clarify_on_goal_ambiguity: bool = False
     llm_max_rpm: int = 60
     llm_max_concurrent: int = 6
     llm_retry_max: int = 3

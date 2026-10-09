@@ -347,42 +347,8 @@ class ContextAssembler:
             has_log_binding=has_log_binding,
             has_ticket_binding=has_ticket_binding,
         )
-
-        if (
-            settings.intent_clarification_enabled
-            and intent.action == "clarify"
-            and intent.clarifying_question
-        ):
-            elapsed_ms = int((time.perf_counter() - started) * 1000)
-            trace = {
-                "version": 2,
-                "query": query,
-                "query_class": intent.query_class.value,
-                "intent": intent.to_dict(),
-                "intent_action": "clarify",
-                "clarifying_question": intent.clarifying_question,
-                "run_event_resolver": False,
-                "timings_ms": {"total": elapsed_ms},
-            }
-            return AssembledContext(
-                query=query,
-                query_class=intent.query_class.value,
-                symbols=[],
-                pack={"symbols": [], "token_estimate": 0, "files": []},
-                warnings=["Intent clarification required before retrieval"],
-                confidence=0.0,
-                instructions=(
-                    "Ask the user the clarifying question below. Do not invent code evidence."
-                ),
-                answerability={
-                    "answerable": False,
-                    "reason": "intent_clarify",
-                    "uncovered_obligations": ["primary"],
-                },
-                retrieval_trace=trace,
-                intent_action="clarify",
-                clarifying_question=intent.clarifying_question,
-            )
+        # Never block retrieval on clarify — intent is advisory for needs_logs /
+        # query_class only. Clarification UX is disabled by default.
 
         plan = plan_retrieval(query, intent=intent)
         query_class = plan.classification.query_class.value
@@ -2446,15 +2412,6 @@ def _looks_like_work_query(query: str) -> bool:
         "runbook",
         "design doc",
         "doc page",
-        "log",
-        "logs",
-        "elasticsearch",
-        "kibana",
-        "exception",
-        "crash",
-        "timeout",
-        "traceback",
-        "stacktrace",
     )
     return any(n in q for n in needles)
 

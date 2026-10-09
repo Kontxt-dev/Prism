@@ -1124,46 +1124,6 @@ def _status(state: str, **extra: Any) -> dict[str, Any]:
     return {"type": "data-status", "data": {"state": state, **extra}, "transient": True}
 
 
-def _pending_intent_from_messages(messages: list[ChatMessage]) -> dict[str, Any] | None:
-    for msg in reversed(messages):
-        if msg.role != "assistant":
-            continue
-        ctx = msg.retrieved_context or {}
-        pending = ctx.get("pending_intent")
-        if isinstance(pending, dict) and pending.get("original_query"):
-            return pending
-        break
-    return None
-
-
-async def _project_binding_flags(db: Any, project_id: UUID) -> tuple[bool, bool]:
-    has_log = False
-    has_ticket = False
-    try:
-        from app.core.enums import WorkProvider
-        from app.repositories.work_repository import ProjectBindingRepository
-
-        bindings = await ProjectBindingRepository(db).get_for_project(project_id)
-        for binding in bindings:
-            if not getattr(binding, "is_active", True):
-                continue
-            provider = getattr(binding, "provider", "") or ""
-            if provider in {
-                WorkProvider.ELASTICSEARCH.value,
-                WorkProvider.SPLUNK.value,
-            }:
-                has_log = True
-            elif provider in {
-                WorkProvider.JIRA.value,
-                WorkProvider.NOTION.value,
-                WorkProvider.LINEAR.value,
-            }:
-                has_ticket = True
-    except Exception as exc:
-        logger.warning("chat.binding_probe_failed", error=str(exc))
-    return has_log, has_ticket
-
-
 class _TitleEmitter:
     def __init__(self, conversation: ChatConversation, task: "asyncio.Task[str] | None") -> None:
         self._conversation = conversation
@@ -2287,61 +2247,6 @@ class ChatService:
         yield {"type": "start", "messageId": message_id}
         await asyncio.sleep(0)
 
-        from app.intelligence.query_intent import plan_intent
-
-        pending = _pending_intent_from_messages(prior)
-        effective_query = user_text
-        if pending:
-            original = str(pending.get("original_query") or "").strip()
-            if original:
-                effective_query = f"{original}\nUser clarification: {user_text.strip()}"
-
-        has_log, has_ticket = await _project_binding_flags(self._db, project.id)
-        intent = await plan_intent(
-            effective_query,
-            has_log_binding=has_log,
-            has_ticket_binding=has_ticket,
-        )
-        search_query_default = effective_query
-
-        if (
-            settings.intent_clarification_enabled
-            and intent.action == "clarify"
-            and intent.clarifying_question
-        ):
-            cq = intent.clarifying_question
-            context_data: dict[str, Any] = {
-                "intent_action": "clarify",
-                "clarifying_question": cq,
-                "pending_intent": {
-                    "original_query": (pending or {}).get("original_query") or user_text,
-                    "clarifying_question": cq,
-                    "ambiguity": intent.ambiguity,
-                    "created_at": datetime.now(UTC).isoformat(),
-                },
-                "retrieval_trace": {"intent": intent.to_dict()},
-                "confidence": 0.0,
-                "symbols": [],
-            }
-            yield {"type": "start-step"}
-            yield {"type": "text-start", "id": message_id}
-            yield {"type": "text-delta", "id": message_id, "delta": cq}
-            yield {"type": "text-end", "id": message_id}
-            yield {"type": "finish-step"}
-            await asyncio.sleep(0)
-            title_part = await titles.resolve()
-            if title_part:
-                yield title_part
-                await asyncio.sleep(0)
-            await self._persist_assistant_turn(conversation, cq, context_data)
-            yield {"type": "data-context", "data": context_data}
-            yield {
-                "type": "message-metadata",
-                "messageMetadata": {"createdAt": datetime.now(UTC).isoformat()},
-            }
-            yield {"type": "finish"}
-            return
-
         gateway = get_llm_gateway()
         full_text_parts: list[str] = []
         context_data: dict[str, Any] = {}
@@ -2819,7 +2724,7 @@ class ChatService:
                                         }
                                         await asyncio.sleep(0)
                         elif call_name == "search_codebase":
-                            search_query = (args.get("query") or "").strip() or search_query_default
+                            search_query = (args.get("query") or "").strip() or user_text
                             search_query = _merge_user_constraints_into_query(user_text, search_query)
                             about_project_setup = args.get("about_project_setup")
                             if not isinstance(about_project_setup, bool):
@@ -2866,92 +2771,61 @@ class ChatService:
                                         include_memory=False,
                                         auto_read=True,
                                     )
+                                    round_context = assembled.to_retrieved_context()
+                                    round_context["project_name"] = project.name
+                                    context_block = format_context_block(round_context)
+                                    if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
+                                        context_block = (
+                                            context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
+                                            + "\n... (truncated)\n[/Prism context]"
+                                        )
+                                    tool_result = (
+                                        context_block
+                                        or "No relevant evidence found in the codebase."
+                                    )
                                     if (
-                                        assembled.intent_action == "clarify"
-                                        and assembled.clarifying_question
+                                        conversation.mode == "enhance"
+                                        and conversation.canvas_content
+                                        and "## Open Questions" in conversation.canvas_content
                                     ):
-                                        tool_result = (
-                                            "Intent is still ambiguous. Ask the user this clarifying "
-                                            "question instead of inventing an answer:\n"
-                                            f"{assembled.clarifying_question}"
+                                        tool_result += (
+                                            "\n\n[Reminder: the canvas has an '## Open Questions' "
+                                            "section. If the evidence above answers or narrows any "
+                                            "item listed there, you MUST call propose_canvas_edit "
+                                            "now — in this same round, before replying in chat — to "
+                                            "fold the answer into the canvas (replace or remove that "
+                                            "bullet). Do not leave a resolved question marked open.]"
                                         )
-                                        round_context = assembled.to_retrieved_context()
-                                        context_data = _merge_retrieved_context(
-                                            context_data, round_context
-                                        )
-                                        search_output = {
-                                            "query": search_query,
-                                            "intent_action": "clarify",
-                                            "clarifying_question": assembled.clarifying_question,
-                                        }
-                                        seen_search_queries[normalized_query] = {
-                                            "result": tool_result,
-                                            "output": search_output,
-                                            "round": tool_rounds,
-                                        }
-                                        yield {
-                                            "type": "tool-output-available",
-                                            "toolCallId": call_id,
-                                            "output": search_output,
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
-                                    else:
-                                        round_context = assembled.to_retrieved_context()
-                                        round_context["project_name"] = project.name
-                                        context_block = format_context_block(round_context)
-                                        if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
-                                            context_block = (
-                                                context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
-                                                + "\n... (truncated)\n[/Prism context]"
-                                            )
-                                        tool_result = (
-                                            context_block
-                                            or "No relevant evidence found in the codebase."
-                                        )
-                                        if (
-                                            conversation.mode == "enhance"
-                                            and conversation.canvas_content
-                                            and "## Open Questions" in conversation.canvas_content
-                                        ):
-                                            tool_result += (
-                                                "\n\n[Reminder: the canvas has an '## Open Questions' "
-                                                "section. If the evidence above answers or narrows any "
-                                                "item listed there, you MUST call propose_canvas_edit "
-                                                "now — in this same round, before replying in chat — to "
-                                                "fold the answer into the canvas (replace or remove that "
-                                                "bullet). Do not leave a resolved question marked open.]"
-                                            )
-                                        context_data = _merge_retrieved_context(
-                                            context_data, round_context
-                                        )
+                                    context_data = _merge_retrieved_context(
+                                        context_data, round_context
+                                    )
 
-                                        symbols = round_context.get("symbols") or []
-                                        files = list(
-                                            dict.fromkeys(
-                                                s.get("file_path")
-                                                for s in symbols
-                                                if s.get("file_path")
-                                            )
-                                        )[:5]
-                                        search_output = {
-                                            "query": search_query,
-                                            "confidence": round_context.get("confidence"),
-                                            "result_count": len(symbols),
-                                            "files": files,
-                                        }
-                                        seen_search_queries[normalized_query] = {
-                                            "result": tool_result,
-                                            "output": search_output,
-                                            "round": tool_rounds,
-                                        }
-                                        yield {
-                                            "type": "tool-output-available",
-                                            "toolCallId": call_id,
-                                            "output": search_output,
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
+                                    symbols = round_context.get("symbols") or []
+                                    files = list(
+                                        dict.fromkeys(
+                                            s.get("file_path")
+                                            for s in symbols
+                                            if s.get("file_path")
+                                        )
+                                    )[:5]
+                                    search_output = {
+                                        "query": search_query,
+                                        "confidence": round_context.get("confidence"),
+                                        "result_count": len(symbols),
+                                        "files": files,
+                                    }
+                                    seen_search_queries[normalized_query] = {
+                                        "result": tool_result,
+                                        "output": search_output,
+                                        "round": tool_rounds,
+                                    }
+                                    yield {
+                                        "type": "tool-output-available",
+                                        "toolCallId": call_id,
+                                        "output": search_output,
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
                                 except Exception as exc:
                                     logger.warning(
                                         "chat.context_retrieval_failed",
@@ -3606,78 +3480,47 @@ class ChatService:
                                         include_memory=False,
                                         auto_read=True,
                                     )
-                                    if (
-                                        assembled.intent_action == "clarify"
-                                        and assembled.clarifying_question
-                                    ):
-                                        tool_result = (
-                                            "Intent is still ambiguous. Ask the user this clarifying "
-                                            "question instead of inventing an answer:\n"
-                                            f"{assembled.clarifying_question}"
+                                    round_context = assembled.to_retrieved_context()
+                                    round_context["project_name"] = project.name
+                                    context_block = format_context_block(round_context)
+                                    if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
+                                        context_block = (
+                                            context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
+                                            + "\n... (truncated)\n[/Prism context]"
                                         )
-                                        round_context = assembled.to_retrieved_context()
-                                        context_data = _merge_retrieved_context(
-                                            context_data, round_context
+                                    tool_result = (
+                                        context_block
+                                        or "No relevant evidence found in the codebase."
+                                    )
+                                    context_data = _merge_retrieved_context(
+                                        context_data, round_context
+                                    )
+                                    symbols = round_context.get("symbols") or []
+                                    files = list(
+                                        dict.fromkeys(
+                                            s.get("file_path")
+                                            for s in symbols
+                                            if s.get("file_path")
                                         )
-                                        search_output = {
-                                            "query": search_query,
-                                            "intent_action": "clarify",
-                                            "clarifying_question": assembled.clarifying_question,
-                                        }
-                                        seen_search_queries[normalized_query] = {
-                                            "result": tool_result,
-                                            "output": search_output,
-                                            "round": tool_rounds,
-                                        }
-                                        yield {
-                                            "type": "tool-output-available",
-                                            "toolCallId": call_id,
-                                            "output": search_output,
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
-                                    else:
-                                        round_context = assembled.to_retrieved_context()
-                                        round_context["project_name"] = project.name
-                                        context_block = format_context_block(round_context)
-                                        if len(context_block) > _CHAT_CONTEXT_BLOCK_MAX_CHARS:
-                                            context_block = (
-                                                context_block[:_CHAT_CONTEXT_BLOCK_MAX_CHARS]
-                                                + "\n... (truncated)\n[/Prism context]"
-                                            )
-                                        tool_result = (
-                                            context_block
-                                            or "No relevant evidence found in the codebase."
-                                        )
-                                        context_data = _merge_retrieved_context(
-                                            context_data, round_context
-                                        )
-                                        symbols = round_context.get("symbols") or []
-                                        files = list(
-                                            dict.fromkeys(
-                                                s.get("file_path")
-                                                for s in symbols
-                                                if s.get("file_path")
-                                            )
-                                        )[:5]
-                                        search_output = {
-                                            "query": search_query,
-                                            "confidence": round_context.get("confidence"),
-                                            "result_count": len(symbols),
-                                            "files": files,
-                                        }
-                                        seen_search_queries[normalized_query] = {
-                                            "result": tool_result,
-                                            "output": search_output,
-                                            "round": tool_rounds,
-                                        }
-                                        yield {
-                                            "type": "tool-output-available",
-                                            "toolCallId": call_id,
-                                            "output": search_output,
-                                            "dynamic": True,
-                                        }
-                                        await asyncio.sleep(0)
+                                    )[:5]
+                                    search_output = {
+                                        "query": search_query,
+                                        "confidence": round_context.get("confidence"),
+                                        "result_count": len(symbols),
+                                        "files": files,
+                                    }
+                                    seen_search_queries[normalized_query] = {
+                                        "result": tool_result,
+                                        "output": search_output,
+                                        "round": tool_rounds,
+                                    }
+                                    yield {
+                                        "type": "tool-output-available",
+                                        "toolCallId": call_id,
+                                        "output": search_output,
+                                        "dynamic": True,
+                                    }
+                                    await asyncio.sleep(0)
                                     yield _status(
                                         "grounding",
                                         sources=len(context_data.get("symbols") or []),
