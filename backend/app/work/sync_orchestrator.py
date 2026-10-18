@@ -94,6 +94,13 @@ class SyncOrchestrator:
                 await self._record_timeline(saved, binding, item, was_new=was_new)
                 if item.entity_type in {"comment", "document", "log", "alert"}:
                     await self._index_entity(binding, saved)
+                if item.entity_type == "log":
+                    # Digests carry Top file / Stack in body — explicit linker
+                    # creates code_file mentions; ticket linker adds work edges.
+                    await LinkerOrchestrator(self._session).link_entity(saved)
+                    from app.work.linker.log_ticket import LogTicketLinker
+
+                    await LogTicketLinker(self._session).link_digest(saved)
             processed += 1
             if on_progress:
                 await on_progress(processed, total_items)
@@ -119,6 +126,10 @@ class SyncOrchestrator:
                 await self._record_status_history(binding, saved)
                 await self._index_entity(binding, saved)
                 await LinkerOrchestrator(self._session).link_entity(saved)
+                if item.entity_type == "work_item":
+                    from app.work.linker.log_ticket import LogTicketLinker
+
+                    await LogTicketLinker(self._session).link_ticket(saved)
                 await self._materialize_derived_entities(binding, saved)
             processed += 1
             if on_progress:

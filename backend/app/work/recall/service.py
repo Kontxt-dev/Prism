@@ -77,6 +77,10 @@ class WorkRecallService:
             work_context.get("related_docs") or [],
             user_id=viewer_jira_account_id or user_id,
         )
+        work_context["related_logs"] = self._permissions.filter_entities(
+            work_context.get("related_logs") or [],
+            user_id=viewer_jira_account_id or user_id,
+        )
 
         code_context = await self._expander.expand_code(entity)
         thin_context = await self._thin.reconstruct(
@@ -149,6 +153,19 @@ class WorkRecallService:
                     "url": d.external_url,
                 }
                 for d in work_context.get("related_docs") or []
+            ],
+            "related_logs": [
+                {
+                    "title": log.title,
+                    "provider": log.provider,
+                    "url": log.external_url,
+                    "service": (log.metadata_json or {}).get("service"),
+                    "top_file": (log.metadata_json or {}).get("top_file"),
+                    "exception_type": (log.metadata_json or {}).get("exception_type"),
+                    "level": (log.metadata_json or {}).get("level"),
+                    "count": (log.metadata_json or {}).get("count"),
+                }
+                for log in work_context.get("related_logs") or []
             ],
             "work_context": {
                 "title": entity.title,

@@ -122,7 +122,12 @@ def plan_retrieval(
     if qc == QueryClass.ARCHITECTURE:
         notes.append("Emphasize graph + repository map")
     if qc == QueryClass.EVENT_TEMPORAL or (intent is not None and intent.needs_logs):
-        notes.append("Route to Event Resolver for live log context")
+        notes.append(
+            "Route to Event Resolver for live/digest log cards; "
+            "seed code from stack top_file (two-hop)"
+        )
+    if qc == QueryClass.STACK_TRACE:
+        notes.append("Prefer path/stack seeding; demote raw log bodies in pack")
     if intent is not None and intent.action == "clarify":
         notes.append("Intent gate: clarifying question required")
     if allow_iterative:

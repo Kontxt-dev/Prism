@@ -12,6 +12,9 @@ _CHUNK_TEXT_CHAR_LIMIT = 1200
 # questions" sections). Only entries tagged kind="ticket" get the larger
 # budget; ordinary code evidence is completely unaffected.
 _TICKET_CHUNK_TEXT_CHAR_LIMIT = 4000
+# Log hits are represented as compact `log_events` cards on AssembledContext.
+# Keep packer stubs tiny so they do not crowd out seeded code evidence.
+_LOG_CHUNK_TEXT_CHAR_LIMIT = 120
 
 
 def _estimate_tokens(text: str | None) -> int:
@@ -99,11 +102,13 @@ def pack_evidence_context(
     path_counts: dict[str, int] = {}
 
     def _entry_from_hit(hit: dict[str, Any], *, cost: int) -> dict[str, Any]:
-        char_limit = (
-            _TICKET_CHUNK_TEXT_CHAR_LIMIT
-            if hit.get("kind") == "ticket"
-            else _CHUNK_TEXT_CHAR_LIMIT
-        )
+        kind = hit.get("kind")
+        if kind == "ticket":
+            char_limit = _TICKET_CHUNK_TEXT_CHAR_LIMIT
+        elif kind == "log":
+            char_limit = _LOG_CHUNK_TEXT_CHAR_LIMIT
+        else:
+            char_limit = _CHUNK_TEXT_CHAR_LIMIT
         return {
             "symbol_id": hit.get("symbol_id"),
             "qualified_name": hit.get("qualified_name"),
@@ -123,9 +128,34 @@ def pack_evidence_context(
             "tokens": cost,
         }
 
+    def _is_log_hit(hit: dict[str, Any]) -> bool:
+        if hit.get("kind") == "log":
+            return True
+        path = str(hit.get("file_path") or "")
+        return "elasticsearch-log" in path or "splunk-log" in path
+
     for hit in hits:
         key = _hit_key(hit)
         if key in seen_keys:
+            continue
+        # Incident text lives on AssembledContext.log_events — never spend
+        # primary pack slots on raw log bodies (seeded code should win).
+        if _is_log_hit(hit):
+            if len(related) < max_related and used + 24 <= budget:
+                slim = {
+                    "symbol_id": hit.get("symbol_id"),
+                    "qualified_name": hit.get("qualified_name"),
+                    "file_path": hit.get("file_path"),
+                    "start_line": hit.get("chunk_start_line") or hit.get("start_line"),
+                    "end_line": hit.get("chunk_end_line") or hit.get("end_line"),
+                    "evidence_id": hit.get("evidence_id"),
+                    "score": hit.get("score"),
+                    "kind": "log",
+                    "tokens": 24,
+                }
+                related.append(slim)
+                used += 24
+                seen_keys.add(key)
             continue
         text = _hit_text(hit)
         text_key = text[:240].strip().lower()

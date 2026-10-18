@@ -73,10 +73,13 @@ function statusBusyLabel(state: string | null): string {
 }
 
 function getTextFromParts(message: UIMessage): string {
-  return (message.parts ?? [])
+  const texts = (message.parts ?? [])
     .filter((p): p is { type: "text"; text: string } => (p as { type: string }).type === "text")
-    .map((p) => p.text)
-    .join("");
+    .map((p) => p.text);
+  // Prefer the last text part: after verify/repair the backend may restart the
+  // text stream with a corrected answer rather than appending to the draft.
+  if (texts.length > 1) return texts[texts.length - 1] ?? "";
+  return texts.join("");
 }
 
 interface CanvasEditHunk {

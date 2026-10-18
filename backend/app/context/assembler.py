@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import UUID
 
@@ -89,6 +89,7 @@ class AssembledContext:
     pack: dict[str, Any]
     memories: list[dict[str, Any]] = field(default_factory=list)
     work_items: list[dict[str, Any]] = field(default_factory=list)
+    log_events: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     confidence: float = 0.0
     instructions: str = _DEFAULT_INSTRUCTIONS
@@ -121,6 +122,9 @@ class AssembledContext:
             retrieval_strategy = "work_anchor_then_code"
             work_source = "explicit_key" if len(self.work_items) == 1 else "semantic_match"
             confidence_breakdown["anchor"] = 0.9 if work_source == "explicit_key" else 0.7
+        elif self.log_events:
+            retrieval_strategy = "logs_then_code"
+            work_source = "log_events"
 
         confidence = float(self.confidence or 0.0)
         warnings = list(self.warnings or [])
@@ -148,6 +152,7 @@ class AssembledContext:
             "pack": self.pack,
             "memories": self.memories,
             "work_items": self.work_items,
+            "log_events": self.log_events,
             "warnings": warnings,
             "confidence": confidence,
             "confidence_breakdown": confidence_breakdown,
@@ -264,6 +269,7 @@ class ContextAssembler:
         pinned_work_key: str | None = None,
         auto_read: bool = False,
         fast: bool = False,
+        event_query: str | None = None,
     ) -> AssembledContext:
         """``fast=True`` is for latency-bound callers (editor hooks with a hard
         few-second budget): no LLM calls on the request path -- the obligation
@@ -351,6 +357,23 @@ class ContextAssembler:
         # query_class only. Clarification UX is disabled by default.
 
         plan = plan_retrieval(query, intent=intent)
+        # Chat tools often pass a short subquery for code search while the
+        # original user message is the one that should drive live log lookup.
+        event_q = (event_query or "").strip() or query
+        run_event_resolver = plan.run_event_resolver
+        if (
+            has_log_binding
+            and event_query
+            and event_q.strip().lower() != (query or "").strip().lower()
+        ):
+            event_intent = await plan_intent(
+                event_q,
+                has_log_binding=has_log_binding,
+                has_ticket_binding=has_ticket_binding,
+            )
+            if event_intent.needs_logs:
+                run_event_resolver = True
+                intent = replace(intent, needs_logs=True)
         query_class = plan.classification.query_class.value
         concept_expanded = expand_query_concepts(query)
         search_query = query
@@ -364,12 +387,13 @@ class ContextAssembler:
         trace: dict[str, Any] = {
             "version": 2,
             "query": query,
+            "event_query": event_q if event_q != query else None,
             "search_query": search_query,
             "concept_expansion": (
                 concept_expanded if concept_expanded != (query or "").strip() else None
             ),
             "query_class": query_class,
-            "run_event_resolver": plan.run_event_resolver,
+            "run_event_resolver": run_event_resolver,
             "intent": intent.to_dict(),
             "intent_action": intent.action,
             "obligations": [
@@ -399,6 +423,7 @@ class ContextAssembler:
         }
 
         event_warnings: list[str] = []
+        log_events: list[dict[str, Any]] = []
 
         reserve = int(getattr(settings, "retrieval_obligation_reserve_slots", 6) or 6)
         obligation_hits: list[dict[str, Any]] = []
@@ -574,16 +599,16 @@ class ContextAssembler:
             # can only ever be grounded here, never by code search results.
             raw_hits = [ticket_hit] + raw_hits
 
-        if (
-            plan.run_event_resolver
-            and include_work
-            and db_session is not None
-        ):
+        # Log evidence is independent of include_work (tickets/memory). Extension
+        # auto_gate may skip work items for STACK_TRACE while still needing ES/Splunk.
+        if run_event_resolver and db_session is not None:
             try:
                 from app.work.recall.event_resolver import EventResolver
+                from app.work.recall.log_code_seed import seed_code_hits_from_logs
+                from app.work.recall.log_events import hits_to_log_events
 
                 resolved = await EventResolver(db_session).resolve(
-                    project_id, user_id=user_id, query=query
+                    project_id, user_id=user_id, query=event_q
                 )
                 # Backward compat: accept legacy list return during rollout.
                 if isinstance(resolved, list):
@@ -599,20 +624,180 @@ class ContextAssembler:
                 log_hits = list(resolved.get("hits") or [])
                 status = str(resolved.get("status") or "empty_search")
                 hit_count = int(resolved.get("hit_count") or len(log_hits))
+                er_source = {
+                    "memory": "memory",
+                    "stale_cache": "stale_cache",
+                    "ok": "live",
+                    "needs_clarify": "needs_clarify",
+                    "skipped_metrics_only": "skipped_metrics_only",
+                }.get(status, status)
                 er_trace = {
                     "status": status,
+                    "source": er_source,
                     "hit_count": hit_count,
                     "index_pattern": resolved.get("index_pattern"),
                     "time_gte": resolved.get("time_gte"),
                     "query_terms": resolved.get("query_terms"),
+                    "query_plan": resolved.get("query_plan"),
+                    "aggregations": resolved.get("aggregations") or [],
                     "error": resolved.get("error"),
                     "providers": resolved.get("providers") or [],
+                    "policy": (resolved.get("catalog") or {}).get("policy"),
                 }
                 trace["event_resolver"] = er_trace
-                if log_hits:
-                    raw_hits = log_hits + raw_hits
+                if status == "skipped_metrics_only":
+                    trace["event_resolver_hits"] = 0
+                    trace["event_resolver_source"] = "skipped_metrics_only"
+                elif log_hits:
+                    from app.work.observability.evidence import (
+                        build_runtime_evidence_section,
+                        choose_card_limit,
+                        freeze_log_event_card,
+                        slim_log_hits,
+                    )
+
+                    conclusions = list(resolved.get("incident_conclusions") or [])
+                    catalog_info = resolved.get("catalog") or {}
+                    card_limit = choose_card_limit(
+                        has_rich_memory=bool(conclusions)
+                        or status in {"stale_cache", "memory", "needs_clarify"}
+                        or bool(catalog_info.get("deferred_live"))
+                    )
+                    plan_dict = resolved.get("query_plan") or {}
+                    # Cards first (need full bodies), then strip fat from pack hits.
+                    raw_cards = hits_to_log_events(log_hits, limit=card_limit)
+                    log_events = [
+                        freeze_log_event_card(
+                            c,
+                            query_plan=plan_dict,
+                            query_used=resolved.get("query_terms"),
+                            index_pattern=resolved.get("index_pattern"),
+                            saved_search_id=(catalog_info or {}).get("saved_search_used"),
+                        )
+                        for c in raw_cards
+                    ]
+                    runtime_section = build_runtime_evidence_section(
+                        log_events,
+                        token_budget=max(400, int(plan.pack_token_budget * 0.15)),
+                        conclusions=conclusions,
+                    )
+                    qualities = [
+                        str(c.get("evidence_quality") or "")
+                        for c in (runtime_section.get("log_events") or log_events)
+                    ]
+                    weak_count = sum(1 for q in qualities if q == "weak")
+                    trace["runtime_evidence"] = {
+                        "token_estimate": runtime_section.get("token_estimate"),
+                        "token_budget": runtime_section.get("token_budget"),
+                        "card_count": len(runtime_section.get("log_events") or []),
+                        "conclusions": len(conclusions),
+                        "evidence_quality": {
+                            "strong": qualities.count("strong"),
+                            "moderate": qualities.count("moderate"),
+                            "weak": weak_count,
+                        },
+                        "weak_evidence": weak_count > 0
+                        and weak_count >= max(1, len(qualities) // 2),
+                    }
+                    trace["catalog"] = catalog_info
+                    log_events = list(runtime_section.get("log_events") or log_events)
+                    seed_hits, seed_trace = seed_code_hits_from_logs(
+                        project_id,
+                        log_hits,
+                        extra_path_hints=list(
+                            catalog_info.get("code_path_hints") or []
+                        ),
+                        service_map=catalog_info.get("service_map"),
+                    )
+                    trace["log_code_seed"] = seed_trace
+                    if trace["runtime_evidence"].get("weak_evidence"):
+                        event_warnings.append(
+                            "Log evidence is weak (little/no stack or route). "
+                            "Name a service or request_id, set binding default_service / "
+                            "default_paths, or improve structured logging."
+                        )
+                    if catalog_info.get("default_service_conflict"):
+                        conflict = catalog_info["default_service_conflict"]
+                        event_warnings.append(
+                            f"default_service “{conflict.get('configured')}” conflicted "
+                            f"with live aggs (“{conflict.get('observed')}”) — using observed."
+                        )
+                    elif catalog_info.get("narrowed_service"):
+                        event_warnings.append(
+                            f"Vague log ask narrowed to dominant service "
+                            f"“{catalog_info['narrowed_service']}” from aggregations."
+                        )
+                    elif (catalog_info.get("binding_defaults") or {}).get(
+                        "default_service"
+                    ):
+                        event_warnings.append(
+                            "Applied binding default_service for a vague log ask."
+                        )
+                    if catalog_info.get("now_freshness"):
+                        event_warnings.append(
+                            "Freshness cues detected — preferring live logs "
+                            "over digest memory."
+                        )
+                    if catalog_info.get("active_incident"):
+                        inc = catalog_info["active_incident"]
+                        svc = inc.get("service") or "unknown"
+                        event_warnings.append(
+                            f"Active alert for “{svc}” "
+                            f"({inc.get('title') or 'incident'}) — digests were "
+                            "warmed from the webhook."
+                        )
+                    if catalog_info.get("field_map_warnings"):
+                        event_warnings.append(
+                            "Log field map adjusted from catalog: "
+                            + "; ".join(catalog_info["field_map_warnings"][:3])
+                        )
+                    neighbors = list(
+                        resolved.get("obs_neighbors")
+                        or catalog_info.get("obs_neighbors")
+                        or []
+                    )
+                    if neighbors:
+                        trace["obs_neighbors"] = neighbors[:8]
+                        tickets = [
+                            n
+                            for n in neighbors
+                            if n.get("relation_type") == "relates_to"
+                            or n.get("entity_type") == "work_item"
+                        ]
+                        if tickets:
+                            event_warnings.append(
+                                f"Linked {len(tickets)} ticket(s) to log digests via graph."
+                            )
+                    corr = catalog_info.get("correlation") or {}
+                    if corr.get("present"):
+                        trace["correlation"] = corr
+                        runtime_section.setdefault("correlation_ids", corr.get("ids"))
+                    timeline = (
+                        resolved.get("trace_timeline")
+                        or catalog_info.get("trace_timeline")
+                    )
+                    if isinstance(timeline, dict) and timeline.get("present"):
+                        trace["trace_timeline"] = {
+                            "event_count": timeline.get("event_count"),
+                            "services": timeline.get("services"),
+                            "correlation_ids": timeline.get("correlation_ids"),
+                            "note": timeline.get("note"),
+                        }
+                        runtime_section["trace_timeline"] = timeline
+                        event_warnings.append(
+                            f"Built log timeline with {timeline.get('event_count', 0)} "
+                            "events from correlation ids (APM-lite, not a span tree)."
+                        )
+                    # Seeded code first; slim log stubs so packer never sees raw bodies.
+                    raw_hits = seed_hits + slim_log_hits(log_hits) + raw_hits
                     trace["event_resolver_hits"] = hit_count
-                    if status == "stale_cache" or any(h.get("stale_cache") for h in log_hits):
+                    if status == "needs_clarify":
+                        trace["event_resolver_source"] = "needs_clarify"
+                    elif status == "memory":
+                        trace["event_resolver_source"] = "memory"
+                    elif status == "stale_cache" or any(
+                        h.get("stale_cache") for h in log_hits
+                    ):
                         trace["event_resolver_source"] = "stale_cache"
                     else:
                         trace["event_resolver_source"] = "live"
@@ -655,6 +840,102 @@ class ContextAssembler:
                 event_warnings.append(
                     f"Application logs requested but unavailable (live_failed: {exc})."
                 )
+
+        # Grafana / metrics channel — live PromQL via bound datasource + alert webhooks.
+        if intent.needs_metrics and db_session is not None:
+            try:
+                from app.services.grafana_service import GrafanaService
+                from app.repositories.oauth_connection_repository import (
+                    OAuthConnectionRepository,
+                )
+
+                grafana = GrafanaService(OAuthConnectionRepository(db_session))
+                g_status = await grafana.status(user_id)
+                metrics_bundle = await grafana.query_metrics_for_project(
+                    db_session,
+                    user_id=user_id,
+                    project_id=project_id,
+                    query=query,
+                    limit=4,
+                )
+                alerts = list(metrics_bundle.get("alerts") or [])
+                live = list(metrics_bundle.get("live_metrics") or [])
+                live_ok = bool(live) and not metrics_bundle.get("live_error")
+                status = (
+                    "live_metrics"
+                    if live_ok
+                    else ("alerts_only" if alerts else ("not_connected" if not g_status.get("connected") else "empty"))
+                )
+                trace["metrics"] = {
+                    "status": status,
+                    "provider": "grafana",
+                    "connected": bool(g_status.get("connected")),
+                    "configured": bool(g_status.get("configured")),
+                    "mode": g_status.get("mode"),
+                    "datasource_uid": metrics_bundle.get("datasource_uid"),
+                    "dashboard_url": metrics_bundle.get("dashboard_url"),
+                    "alert_count": len(alerts),
+                    "alerts": alerts,
+                    "live_metrics": live,
+                    "live_error": metrics_bundle.get("live_error"),
+                    "note": (
+                        "Live Prometheus queries via Grafana datasource proxy when connected; "
+                        "alert webhooks provide firing/resolved incident context."
+                    ),
+                }
+                if not g_status.get("connected") and not alerts and not live:
+                    event_warnings.append(
+                        "Metrics requested but Grafana is not connected. "
+                        "Connect Grafana (URL + service account token), bind a Prometheus "
+                        "datasource, and/or send alert webhooks."
+                    )
+                elif metrics_bundle.get("live_error") and not alerts:
+                    event_warnings.append(
+                        f"Metrics requested but live query failed: {metrics_bundle.get('live_error')}. "
+                        "Check the Grafana token and bound Prometheus datasource."
+                    )
+                elif not live and not alerts:
+                    event_warnings.append(
+                        "Metrics requested (latency/CPU/SLO) but no live series or alerts "
+                        "were returned. Confirm PromQL metric names and alert contact points."
+                    )
+                if log_events or alerts or live:
+                    from app.work.observability.incident_join import build_incident_join
+
+                    join = build_incident_join(
+                        log_events=log_events,
+                        alerts=alerts,
+                        live_metrics=live,
+                        query_plan=(trace.get("event_resolver") or {}).get("query_plan")
+                        or {},
+                    )
+                    # Merge correlation ids discovered on the log path.
+                    er_corr = (trace.get("correlation") or {}).get("ids") or []
+                    if er_corr:
+                        merged_ids = list(
+                            dict.fromkeys(
+                                list(join.get("correlation_ids") or []) + list(er_corr)
+                            )
+                        )
+                        join["correlation_ids"] = merged_ids[:8]
+                        join["correlation"] = {
+                            "ids": merged_ids[:8],
+                            "present": bool(merged_ids),
+                        }
+                    trace["incident_join"] = join
+                    if join.get("joined"):
+                        event_warnings.append(
+                            "Joined logs with Grafana alerts/metrics "
+                            "(service / correlation / route overlap)."
+                        )
+                    if join.get("correlation", {}).get("present"):
+                        trace["correlation"] = join["correlation"]
+            except Exception as exc:
+                logger.warning("assembler.metrics_resolve_failed", error=str(exc))
+                trace["metrics"] = {
+                    "status": "error",
+                    "error": str(exc),
+                }
 
         if about_project_setup or prefer_scaffold:
             try:
@@ -1073,6 +1354,16 @@ class ContextAssembler:
         if work_items:
             pack = dict(pack)
             pack["work_items"] = work_items[:_MAX_WORK_ITEMS]
+        if log_events or trace.get("runtime_evidence"):
+            pack = dict(pack)
+            # Named Runtime evidence section (~15% of pack budget used at card build).
+            pack["runtime_evidence"] = {
+                "section": "runtime_evidence",
+                "log_events": log_events[:8],
+                "token_budget_share": 0.15,
+                **(trace.get("runtime_evidence") or {}),
+                "catalog": trace.get("catalog") or {},
+            }
 
         if scaffold_mode:
             instructions = _SCAFFOLD_INSTRUCTIONS
@@ -1149,6 +1440,9 @@ class ContextAssembler:
             elapsed_ms=elapsed_ms,
             memory_count=len(memories),
             work_count=len(work_items),
+            log_event_count=len(log_events),
+            event_resolver_status=(trace.get("event_resolver") or {}).get("status"),
+            event_resolver_source=trace.get("event_resolver_source"),
             expansion_terms=expansion_terms(query)[:6],
         )
 
@@ -1159,6 +1453,7 @@ class ContextAssembler:
             pack=pack,
             memories=memories[:_MAX_MEMORIES],
             work_items=work_items[:_MAX_WORK_ITEMS],
+            log_events=log_events[:8],
             warnings=list(dict.fromkeys(warnings)),
             confidence=confidence,
             instructions=instructions,

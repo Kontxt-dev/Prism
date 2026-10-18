@@ -4,11 +4,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class ConnectorStatus(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     provider: str
     configured: bool = False
     connected: bool = False
     login: str | None = None
     scopes: str | None = None
+    mode: str | None = None
+    webhook_configured: bool | None = None
+    instance_url: str | None = None
 
 
 class GitHubAuthorizeResponse(BaseModel):
@@ -102,3 +107,46 @@ class SplunkConnectResponse(BaseModel):
     connected: bool = True
     login: str | None = None
     instance_identity: str | None = None
+
+
+class GrafanaConnectRequest(BaseModel):
+    url: str | None = Field(default=None, max_length=512)
+    api_token: str | None = Field(default=None, max_length=4096)
+    verify_tls: bool = True
+    webhook_only: bool = False
+
+
+class GrafanaTestRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=512)
+    api_token: str = Field(..., min_length=1, max_length=4096)
+    verify_tls: bool = True
+
+
+class GrafanaTestResponse(BaseModel):
+    ok: bool = True
+    org_name: str | None = None
+    version: str | None = None
+
+
+class GrafanaDatasourceItem(BaseModel):
+    uid: str
+    name: str
+    type: str = ""
+    is_default: bool = False
+    url: str | None = None
+
+
+class GrafanaDashboardItem(BaseModel):
+    uid: str
+    title: str
+    url: str | None = None
+    folder_title: str | None = None
+    tags: list[str] = Field(default_factory=list)
+
+
+class GrafanaConnectResponse(BaseModel):
+    provider: str = "grafana"
+    connected: bool = True
+    login: str | None = None
+    instance_identity: str | None = None
+    mode: str | None = None

@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.schemas.gpt import GPTContextSymbol, GPTMemoryHit, GPTWorkItem
+from app.schemas.gpt import GPTContextSymbol, GPTLogEvent, GPTMemoryHit, GPTWorkItem
 
 
 class ExtensionClaimRequest(BaseModel):
@@ -57,6 +57,12 @@ class ExtensionContextRequest(BaseModel):
     external_conversation_id: str | None = Field(default=None, max_length=128)
 
 
+class ExtensionLogsRequest(BaseModel):
+    project_name: str = Field(..., min_length=1, max_length=255)
+    query: str = Field(..., min_length=1, max_length=1000)
+    limit: int = Field(default=12, ge=1, le=40)
+
+
 class ExtensionContextResponse(BaseModel):
     session_id: UUID
     project_id: UUID
@@ -65,6 +71,7 @@ class ExtensionContextResponse(BaseModel):
     symbols: list[GPTContextSymbol]
     memories: list[GPTMemoryHit] = Field(default_factory=list)
     work_items: list[GPTWorkItem] = Field(default_factory=list)
+    log_events: list[GPTLogEvent] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     confidence: float = 0.0
     query_class: str | None = None

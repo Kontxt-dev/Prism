@@ -22,8 +22,10 @@ from app.schemas.work import (
     ContextSnapshotResponse,
     CreateProjectBindingRequest,
     DevArtifactFeedbackRequest,
+    IncidentConclusionRequest,
     ProjectBindingResponse,
     RejectRelationRequest,
+    UpdateServiceMapRequest,
     WorkEntitySummary,
     WorkItemListResponse,
 )
@@ -88,15 +90,19 @@ async def create_project_binding(
         external_meta["notion_work_databases"] = body.notion_work_databases
     if body.provider == "elasticsearch":
         field_map = {**DEFAULT_FIELD_MAP, **(body.field_map or {})}
-        if body.min_level:
-            field_map["min_level"] = body.min_level
+        # Do not default min_level to error — many apps log soft failures as WARNING
+        # on a flat ``level`` field; forcing error-only hides the evidence chat needs.
+        min_level = body.min_level or field_map.get("min_level")
+        if min_level:
+            field_map["min_level"] = min_level
         external_meta.update(
             {
                 "field_map": field_map,
                 "kibana_url": body.kibana_url or body.site_url,
-                "min_level": body.min_level or field_map.get("min_level") or "error",
             }
         )
+        if min_level:
+            external_meta["min_level"] = min_level
     elif body.provider == "splunk":
         field_map = {**SPLUNK_DEFAULT_FIELD_MAP, **(body.field_map or {})}
         external_meta.update(
@@ -104,6 +110,27 @@ async def create_project_binding(
                 "field_map": field_map,
                 "sourcetype": body.sourcetype,
                 "splunk_web_url": body.site_url,
+            }
+        )
+    if body.service_map and body.provider in {"elasticsearch", "splunk"}:
+        external_meta["service_map"] = body.service_map
+    if body.provider in {"elasticsearch", "splunk"}:
+        if body.default_service:
+            external_meta["default_service"] = body.default_service
+        elif body.service_map and len(body.service_map) == 1:
+            external_meta["default_service"] = next(iter(body.service_map.keys()))
+        if body.default_time_gte:
+            external_meta["default_time_gte"] = body.default_time_gte
+    elif body.provider == "grafana":
+        external_meta.update(
+            {
+                "datasource_uid": body.external_resource_id,
+                "datasource_type": (body.external_meta or {}).get("datasource_type"),
+                "dashboard_uid": (body.external_meta or {}).get("dashboard_uid"),
+                "dashboard_url": body.site_url
+                or (body.external_meta or {}).get("dashboard_url"),
+                "default_promql": (body.external_meta or {}).get("default_promql"),
+                "site_url": body.site_url,
             }
         )
     binding = await binding_service.create_binding(
@@ -128,6 +155,81 @@ async def list_project_bindings(
 ) -> list[ProjectBindingResponse]:
     bindings = await binding_service.list_bindings(project_id, current_user.id)
     return [ProjectBindingResponse.model_validate(b) for b in bindings]
+
+
+@router.patch(
+    "/{project_id}/bindings/{binding_id}/service-map",
+    response_model=ProjectBindingResponse,
+)
+async def update_binding_service_map(
+    project_id: UUID,
+    binding_id: UUID,
+    body: UpdateServiceMapRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    binding_service: BindingService = Depends(_binding_service),
+    session: AsyncSession = Depends(get_db),
+) -> ProjectBindingResponse:
+    binding = await binding_service.update_service_map(
+        user_id=current_user.id,
+        project_id=project_id,
+        binding_id=binding_id,
+        service_map=body.service_map,
+    )
+    await session.commit()
+    return ProjectBindingResponse.model_validate(binding)
+
+
+@router.post(
+    "/{project_id}/incident-conclusions",
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_incident_conclusion(
+    project_id: UUID,
+    body: IncidentConclusionRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    current_user: User = Depends(get_current_user),
+    binding_service: BindingService = Depends(_binding_service),
+    session: AsyncSession = Depends(get_db),
+) -> dict:
+    from app.core.exceptions import NotFoundError, ValidationError
+    from app.work.observability.incident_memory import upsert_conclusion
+
+    bindings = await binding_service.list_bindings(project_id, current_user.id)
+    log_bindings = [
+        b
+        for b in bindings
+        if b.provider in {"elasticsearch", "splunk"} and b.is_active
+    ]
+    binding = None
+    if body.binding_id:
+        binding = next((b for b in log_bindings if b.id == body.binding_id), None)
+    elif log_bindings:
+        binding = log_bindings[0]
+    if binding is None:
+        raise NotFoundError("ProjectBinding", "elasticsearch/splunk")
+    saved = await upsert_conclusion(
+        session,
+        binding,
+        title=body.title,
+        body=body.body,
+        service=body.service,
+        error_signature=body.error_signature,
+        root_cause=body.root_cause,
+        ticket_key=body.ticket_key,
+        pr_url=body.pr_url,
+        confidence=body.confidence,
+        ttl_days=body.ttl_days,
+    )
+    if saved is None:
+        raise ValidationError("Failed to persist incident conclusion")
+    await session.commit()
+    return {
+        "id": str(saved.id),
+        "external_id": saved.external_id,
+        "title": saved.title,
+        "expires_at": (saved.metadata_json or {}).get("expires_at"),
+    }
 
 
 @router.post("/{project_id}/bindings/{binding_id}/sync", status_code=status.HTTP_202_ACCEPTED)
@@ -402,24 +504,30 @@ async def linear_webhook(
     return result
 
 
-async def process_grafana_webhook_bg(payload: dict) -> None:
+async def process_grafana_webhook_bg(
+    payload: dict, project_id: UUID | None = None
+) -> None:
     from app.db.session import async_session_factory
     from app.services.grafana_webhook import GrafanaWebhookHandler
 
     try:
         async with async_session_factory() as session:
             handler = GrafanaWebhookHandler(session)
-            await handler.handle_event(payload)
+            await handler.handle_event(payload, project_id=project_id)
             await session.commit()
     except Exception as exc:
         logger.exception("grafana.webhook.background_failed", error=str(exc))
 
 
 @webhooks_router.post("/grafana", status_code=status.HTTP_202_ACCEPTED)
+@webhooks_router.post(
+    "/grafana/projects/{project_id}", status_code=status.HTTP_202_ACCEPTED
+)
 async def grafana_webhook(
     request: Request,
     background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_db),
+    project_id: UUID | None = None,
 ) -> dict:
     from app.core.exceptions import ForbiddenError
     from app.services.grafana_webhook import GrafanaWebhookHandler
@@ -433,5 +541,78 @@ async def grafana_webhook(
 
     raw = await request.body()
     payload = json.loads(raw.decode("utf-8") or "{}")
-    background_tasks.add_task(process_grafana_webhook_bg, payload)
+    # Optional header override when using the shared URL.
+    header_pid = request.headers.get("X-Prism-Project-Id")
+    routed: UUID | None = project_id
+    if routed is None and header_pid:
+        try:
+            routed = UUID(header_pid.strip())
+        except ValueError:
+            routed = None
+    background_tasks.add_task(process_grafana_webhook_bg, payload, routed)
+    return {"status": "accepted", "project_id": str(routed) if routed else None}
+
+
+async def process_obs_alert_webhook_bg(
+    provider: str, payload: dict, project_id: UUID | None
+) -> None:
+    from app.db.session import async_session_factory
+    from app.services.obs_alert_webhook import ObsAlertWebhookHandler
+
+    try:
+        async with async_session_factory() as session:
+            handler = ObsAlertWebhookHandler(session, provider=provider)
+            await handler.handle_event(payload, project_id=project_id)
+            await session.commit()
+    except Exception as exc:
+        logger.exception("obs.webhook.background_failed", provider=provider, error=str(exc))
+
+
+@webhooks_router.post("/splunk", status_code=status.HTTP_202_ACCEPTED)
+@webhooks_router.post(
+    "/splunk/projects/{project_id}", status_code=status.HTTP_202_ACCEPTED
+)
+async def splunk_alert_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    project_id: UUID | None = None,
+) -> dict:
+    from app.core.exceptions import ForbiddenError
+    from app.services.obs_alert_webhook import verify_obs_webhook_signature
+
+    raw = await request.body()
+    if not verify_obs_webhook_signature(
+        "splunk", request.headers.get("Authorization"), raw_body=raw
+    ):
+        raise ForbiddenError("Invalid Splunk webhook authorization")
+    import json
+
+    payload = json.loads(raw.decode("utf-8") or "{}")
+    background_tasks.add_task(process_obs_alert_webhook_bg, "splunk", payload, project_id)
+    return {"status": "accepted"}
+
+
+@webhooks_router.post("/kibana", status_code=status.HTTP_202_ACCEPTED)
+@webhooks_router.post(
+    "/kibana/projects/{project_id}", status_code=status.HTTP_202_ACCEPTED
+)
+async def kibana_alert_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    project_id: UUID | None = None,
+) -> dict:
+    from app.core.exceptions import ForbiddenError
+    from app.services.obs_alert_webhook import verify_obs_webhook_signature
+
+    raw = await request.body()
+    if not verify_obs_webhook_signature(
+        "elasticsearch", request.headers.get("Authorization"), raw_body=raw
+    ):
+        raise ForbiddenError("Invalid Kibana webhook authorization")
+    import json
+
+    payload = json.loads(raw.decode("utf-8") or "{}")
+    background_tasks.add_task(
+        process_obs_alert_webhook_bg, "elasticsearch", payload, project_id
+    )
     return {"status": "accepted"}

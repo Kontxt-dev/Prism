@@ -116,7 +116,8 @@ class Settings(BaseSettings):
     llm_gcp_location: str = "us-central1"
     llm_model: str = "gemini-2.5-flash"
 
-    # Intent gate (optional; off by default — do not block chat/retrieval)
+    # Intent clarification is optional and off by default (do not block
+    # chat/retrieval). Heuristic needs_logs / debug routing still runs when off.
     intent_clarification_enabled: bool = False
     intent_llm_enabled: bool = False
     intent_llm_confidence_threshold: float = 0.65
@@ -233,6 +234,9 @@ class Settings(BaseSettings):
 
     # Grafana unified alerting webhook (Prometheus alert rules via Grafana contact points)
     grafana_webhook_secret: str | None = None
+    # Shared secrets for Splunk alert actions / Kibana or Watcher webhooks.
+    splunk_webhook_secret: str | None = None
+    kibana_webhook_secret: str | None = None
 
     agent_version: str = "1.0.0"
     agent_releases_path: str = "/data/agent-releases"

@@ -34,6 +34,7 @@ from app.schemas.extension import (
     ExtensionContextResponse,
     ExtensionDeviceDetailResponse,
     ExtensionDeviceResponse,
+    ExtensionLogsRequest,
     ExtensionRememberRequest,
     ExtensionTicketRequest,
 )
@@ -42,6 +43,7 @@ from app.services.project_service import ProjectService
 from app.schemas.gpt import (
     GPTCompleteSessionRequest,
     GPTContextSymbol,
+    GPTLogEvent,
     GPTMemoryHit,
     GPTProjectSummary,
     GPTSessionResponse,
@@ -157,6 +159,7 @@ async def get_extension_context(
         symbols=[GPTContextSymbol(**s) for s in result["symbols"]],
         memories=[GPTMemoryHit(**_memory_payload(m)) for m in result.get("memories") or []],
         work_items=[GPTWorkItem(**w) for w in result.get("work_items") or []],
+        log_events=[GPTLogEvent(**e) for e in result.get("log_events") or []],
         warnings=result.get("warnings") or [],
         confidence=float(result.get("confidence") or 0.0),
         query_class=result.get("query_class"),
@@ -307,6 +310,57 @@ async def get_code_references(
     return claude_code_tools.symbol_references(
         query_service.repository, ids, body.name, file_path=body.file_path, project_root_name=root
     )
+
+
+@router.post("/work/logs")
+async def get_work_logs(
+    body: ExtensionLogsRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Live ES/Splunk log evidence (digest cache fallback) for Claude Code MCP."""
+    from app.work.recall.event_resolver import EventResolver
+    from app.work.recall.log_events import format_log_events_markdown, hits_to_log_events
+
+    project = await gpt_service.resolve_project(
+        device.user_id, project_id=None, project_name=body.project_name
+    )
+    resolved = await EventResolver(db).resolve(
+        project.id, user_id=device.user_id, query=body.query
+    )
+    if isinstance(resolved, list):
+        resolved = {
+            "hits": resolved,
+            "status": "ok" if resolved else "empty_search",
+            "hit_count": len(resolved),
+            "error": None,
+        }
+    hits = list(resolved.get("hits") or [])
+    events = hits_to_log_events(hits, limit=body.limit)
+    resolve_status = str(resolved.get("status") or "empty_search")
+    return {
+        "project_name": project.name,
+        "query": body.query,
+        "status": resolve_status,
+        "source": (
+            "memory"
+            if resolve_status == "memory"
+            else (
+                "stale_cache"
+                if resolve_status == "stale_cache"
+                or any(h.get("stale_cache") for h in hits)
+                else ("live" if hits else resolve_status)
+            )
+        ),
+        "hit_count": len(events),
+        "index_pattern": resolved.get("index_pattern"),
+        "time_gte": resolved.get("time_gte"),
+        "error": resolved.get("error"),
+        "log_events": events,
+        "text": format_log_events_markdown(events, limit=body.limit),
+    }
 
 
 @router.post("/work/ticket")

@@ -11,6 +11,7 @@ import {
   createProjectBinding,
   disconnectElasticsearch,
   formatApiError,
+  listConnectors,
   listElasticsearchIndices,
   listProjects,
   testElasticsearch,
@@ -20,17 +21,40 @@ import {
 import { getStoredSession } from "@/lib/auth-storage";
 import { cn } from "@/lib/utils";
 
+function displayInstanceUrl(raw: string | null | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  try {
+    const u = new URL(raw);
+    if (u.hostname === "host.docker.internal") u.hostname = "localhost";
+    return u.toString().replace(/\/$/, "");
+  } catch {
+    return raw;
+  }
+}
+
+function workspaceHostFromUrl(raw: string, fallback = "elasticsearch"): string {
+  try {
+    return new URL(raw).host.slice(0, 128) || fallback;
+  } catch {
+    return (raw || fallback).slice(0, 128);
+  }
+}
+
 export default function ElasticsearchConnectionsPage() {
   const accessToken = getStoredSession()?.accessToken ?? null;
   const [url, setUrl] = useState("http://localhost:9200");
   const [apiKey, setApiKey] = useState("");
   const [verifyTls, setVerifyTls] = useState(true);
   const [kibanaUrl, setKibanaUrl] = useState("");
+  const [serviceName, setServiceName] = useState("");
+  const [serviceEnv, setServiceEnv] = useState("prod");
+  const [codePaths, setCodePaths] = useState("");
   const [indices, setIndices] = useState<ElasticsearchIndex[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<string>("");
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [clusterName, setClusterName] = useState<string | null>(null);
+  const [boundHost, setBoundHost] = useState("elasticsearch");
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,22 +65,31 @@ export default function ElasticsearchConnectionsPage() {
     setLoading(true);
     setError(null);
     try {
-      const [idx, proj] = await Promise.all([
+      const [idx, proj, connectors] = await Promise.all([
         listElasticsearchIndices(accessToken),
         listProjects(accessToken),
+        listConnectors(accessToken),
       ]);
       setIndices(idx);
       setProjects(proj);
       setConnected(true);
-      if (!selectedIndex && idx[0]) setSelectedIndex(idx[0].name);
-      if (!selectedProjectId && proj[0]) setSelectedProjectId(proj[0].id);
+      const status = connectors.find((c) => c.provider === "elasticsearch");
+      if (status?.login) setClusterName(status.login);
+      if (status?.instance_url) {
+        setUrl(displayInstanceUrl(status.instance_url, "http://localhost:9200"));
+        setBoundHost(workspaceHostFromUrl(status.instance_url));
+      }
+      // Functional defaults only — do not depend on selectedIndex or this
+      // reloads on every keystroke and snaps a cleared Index field back to idx[0].
+      setSelectedIndex((prev) => prev || idx[0]?.name || "");
+      setSelectedProjectId((prev) => prev || proj[0]?.id || "");
     } catch {
       setConnected(false);
       setIndices([]);
     } finally {
       setLoading(false);
     }
-  }, [accessToken, selectedIndex, selectedProjectId]);
+  }, [accessToken]);
 
   useEffect(() => {
     void loadConnected();
@@ -93,6 +126,8 @@ export default function ElasticsearchConnectionsPage() {
         verify_tls: verifyTls,
       });
       setClusterName(res.login ?? res.cluster_identity ?? null);
+      if (res.cluster_identity) setBoundHost(res.cluster_identity.slice(0, 128));
+      else setBoundHost(workspaceHostFromUrl(url));
       setApiKey("");
       setMessage("Connected. Choose an index pattern and bind it to a project.");
       await loadConnected();
@@ -126,22 +161,36 @@ export default function ElasticsearchConnectionsPage() {
     setError(null);
     setMessage(null);
     try {
-      const host = (() => {
-        try {
-          return new URL(url).host.slice(0, 128);
-        } catch {
-          return url.slice(0, 128);
-        }
-      })();
+      const host = boundHost || workspaceHostFromUrl(url);
+      const svc = serviceName.trim();
+      const paths = codePaths
+        .split(/[,;\n]/)
+        .map((p) => p.trim())
+        .filter(Boolean);
       await createProjectBinding(accessToken, selectedProjectId, {
         provider: "elasticsearch",
         external_workspace_id: host || "elasticsearch",
         external_resource_id: selectedIndex,
         site_url: kibanaUrl || undefined,
         kibana_url: kibanaUrl || undefined,
-        min_level: "error",
+        // Omit min_level — soft failures are often WARNING; EventResolver
+        // applies error-only filtering only for strong-incident asks.
+        service_map: svc
+          ? {
+              [svc]: {
+                index: selectedIndex,
+                env: serviceEnv.trim() || undefined,
+                ...(paths.length ? { default_paths: paths } : {}),
+              },
+            }
+          : undefined,
+        ...(svc ? { default_service: svc } : {}),
       });
-      setMessage(`Bound ${selectedIndex} to project. Digest sync queued.`);
+      setMessage(
+        `Bound index “${selectedIndex}” to project` +
+          (svc ? ` (service “${svc}” → index)` : "") +
+          ". Catalog + digest sync queued.",
+      );
     } catch (err) {
       setError(formatApiError(err, "Bind failed"));
     } finally {
@@ -161,7 +210,7 @@ export default function ElasticsearchConnectionsPage() {
 
       <PageHeader
         title="Elasticsearch"
-        description="Connect a cluster, pick an index pattern, and bind it to a Prism project for live log context."
+        description="Connect a cluster, pick an index pattern, and bind it to a Prism project for search, filters, and incident patterns."
       />
 
       {error && (
@@ -294,6 +343,36 @@ export default function ElasticsearchConnectionsPage() {
                 value={kibanaUrl}
                 onChange={(e) => setKibanaUrl(e.target.value)}
                 placeholder="https://kibana.example.com"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-ink-muted">Service name (optional — routes live queries)</span>
+              <input
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink"
+                value={serviceName}
+                onChange={(e) => setServiceName(e.target.value)}
+                placeholder="checkout"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-ink-muted">Environment (optional)</span>
+              <input
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink"
+                value={serviceEnv}
+                onChange={(e) => setServiceEnv(e.target.value)}
+                placeholder="prod"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-ink-muted">
+                Code paths (optional — stack-less seeding, comma-separated)
+              </span>
+              <input
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink font-mono"
+                value={codePaths}
+                onChange={(e) => setCodePaths(e.target.value)}
+                placeholder="services/checkout, app/payments"
+                disabled={!serviceName.trim()}
               />
             </label>
             <Button

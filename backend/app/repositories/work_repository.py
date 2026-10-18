@@ -34,12 +34,15 @@ class ProjectBindingRepository(BaseRepository[ProjectBinding]):
         super().__init__(session, ProjectBinding)
 
     async def get_for_project(
-        self, project_id: UUID, provider: str | None = None
+        self,
+        project_id: UUID,
+        provider: str | None = None,
+        *,
+        include_inactive: bool = False,
     ) -> list[ProjectBinding]:
-        stmt = select(ProjectBinding).where(
-            ProjectBinding.project_id == project_id,
-            ProjectBinding.is_active.is_(True),
-        )
+        stmt = select(ProjectBinding).where(ProjectBinding.project_id == project_id)
+        if not include_inactive:
+            stmt = stmt.where(ProjectBinding.is_active.is_(True))
         if provider:
             stmt = stmt.where(ProjectBinding.provider == provider)
         result = await self._session.execute(stmt)
@@ -100,6 +103,31 @@ class WorkEntityRepository(BaseRepository[WorkEntity]):
             WorkEntity.provider == provider,
             WorkEntity.external_id == external_id,
             WorkEntity.tombstoned_at.is_(None),
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_log_by_external_id(
+        self, project_id: UUID, external_id: str
+    ) -> WorkEntity | None:
+        """Look up a LOG entity by external_id without knowing the provider.
+
+        Avoids capped list_for_project scans that miss digests under load.
+        """
+        from app.core.enums import WorkEntityType
+
+        eid = (external_id or "").strip()
+        if not eid:
+            return None
+        stmt = (
+            select(WorkEntity)
+            .where(
+                WorkEntity.project_id == project_id,
+                WorkEntity.external_id == eid,
+                WorkEntity.entity_type == WorkEntityType.LOG.value,
+                WorkEntity.tombstoned_at.is_(None),
+            )
+            .limit(1)
         )
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()

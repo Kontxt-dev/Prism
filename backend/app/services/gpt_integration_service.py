@@ -163,6 +163,7 @@ class GPTIntegrationService:
             "symbols": assembled.symbols,
             "memories": assembled.memories,
             "work_items": assembled.work_items,
+            "log_events": assembled.log_events,
             "warnings": assembled.warnings,
             "confidence": assembled.confidence,
             "query_class": assembled.query_class,

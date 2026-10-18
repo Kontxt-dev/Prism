@@ -11,6 +11,7 @@ import {
   createProjectBinding,
   disconnectSplunk,
   formatApiError,
+  listConnectors,
   listProjects,
   listSplunkIndexes,
   testSplunk,
@@ -20,17 +21,41 @@ import {
 import { getStoredSession } from "@/lib/auth-storage";
 import { cn } from "@/lib/utils";
 
+function displayInstanceUrl(raw: string | null | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  try {
+    const u = new URL(raw);
+    if (u.hostname === "host.docker.internal") u.hostname = "localhost";
+    return u.toString().replace(/\/$/, "");
+  } catch {
+    return raw;
+  }
+}
+
+function workspaceHostFromUrl(raw: string, fallback = "splunk"): string {
+  try {
+    return new URL(raw).host.slice(0, 128) || fallback;
+  } catch {
+    return (raw || fallback).slice(0, 128);
+  }
+}
+
 export default function SplunkConnectionsPage() {
   const accessToken = getStoredSession()?.accessToken ?? null;
   const [url, setUrl] = useState("https://localhost:8089");
   const [token, setToken] = useState("");
-  const [verifyTls, setVerifyTls] = useState(true);
+  // Local Splunk management ports usually use self-signed certs.
+  const [verifyTls, setVerifyTls] = useState(false);
   const [sourcetype, setSourcetype] = useState("");
+  const [serviceName, setServiceName] = useState("");
+  const [serviceEnv, setServiceEnv] = useState("prod");
+  const [codePaths, setCodePaths] = useState("");
   const [indexes, setIndexes] = useState<SplunkIndex[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<string>("");
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [serverName, setServerName] = useState<string | null>(null);
+  const [boundHost, setBoundHost] = useState("splunk");
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,22 +66,31 @@ export default function SplunkConnectionsPage() {
     setLoading(true);
     setError(null);
     try {
-      const [idx, proj] = await Promise.all([
+      const [idx, proj, connectors] = await Promise.all([
         listSplunkIndexes(accessToken),
         listProjects(accessToken),
+        listConnectors(accessToken),
       ]);
       setIndexes(idx);
       setProjects(proj);
       setConnected(true);
-      if (!selectedIndex && idx[0]) setSelectedIndex(idx[0].name);
-      if (!selectedProjectId && proj[0]) setSelectedProjectId(proj[0].id);
+      const status = connectors.find((c) => c.provider === "splunk");
+      if (status?.login) setServerName(status.login);
+      if (status?.instance_url) {
+        setUrl(displayInstanceUrl(status.instance_url, "https://localhost:8089"));
+        setBoundHost(workspaceHostFromUrl(status.instance_url));
+      }
+      // Functional defaults only — do not depend on selectedIndex or this
+      // reloads on every keystroke and snaps a cleared Index field back to idx[0].
+      setSelectedIndex((prev) => prev || idx[0]?.name || "");
+      setSelectedProjectId((prev) => prev || proj[0]?.id || "");
     } catch {
       setConnected(false);
       setIndexes([]);
     } finally {
       setLoading(false);
     }
-  }, [accessToken, selectedIndex, selectedProjectId]);
+  }, [accessToken]);
 
   useEffect(() => {
     void loadConnected();
@@ -95,6 +129,8 @@ export default function SplunkConnectionsPage() {
         verify_tls: verifyTls,
       });
       setServerName(res.login ?? res.instance_identity ?? "Connected");
+      if (res.instance_identity) setBoundHost(res.instance_identity.slice(0, 128));
+      else setBoundHost(workspaceHostFromUrl(url));
       setConnected(true);
       setMessage("Connected.");
       await loadConnected();
@@ -128,20 +164,35 @@ export default function SplunkConnectionsPage() {
     setError(null);
     setMessage(null);
     try {
-      const host = (() => {
-        try {
-          return new URL(url).host.slice(0, 128);
-        } catch {
-          return url.slice(0, 128);
-        }
-      })();
+      const host = boundHost || workspaceHostFromUrl(url);
+      const svc = serviceName.trim();
+      const idx = selectedIndex.trim();
+      const paths = codePaths
+        .split(/[,;\n]/)
+        .map((p) => p.trim())
+        .filter(Boolean);
       await createProjectBinding(accessToken, selectedProjectId, {
         provider: "splunk",
         external_workspace_id: host || "splunk",
-        external_resource_id: selectedIndex,
+        external_resource_id: idx,
         sourcetype: sourcetype.trim() || undefined,
+        service_map: svc
+          ? {
+              [svc]: {
+                index: idx,
+                env: serviceEnv.trim() || undefined,
+                sourcetype: sourcetype.trim() || undefined,
+                ...(paths.length ? { default_paths: paths } : {}),
+              },
+            }
+          : undefined,
+        ...(svc ? { default_service: svc } : {}),
       });
-      setMessage(`Bound ${selectedIndex} to project. Digest sync queued.`);
+      setMessage(
+        `Bound index “${idx}” to project` +
+          (svc ? ` (service “${svc}” → index)` : "") +
+          ". Catalog + digest sync queued.",
+      );
     } catch (err) {
       setError(formatApiError(err, "Bind failed"));
     } finally {
@@ -161,7 +212,7 @@ export default function SplunkConnectionsPage() {
 
       <PageHeader
         title="Splunk"
-        description="Connect management REST with a token, pick an index, and bind it to a Prism project for live log context."
+        description="Connect management REST with a token, pick an index, and bind it for investigate/correlate questions in chat."
       />
 
       {error && (
@@ -295,6 +346,36 @@ export default function SplunkConnectionsPage() {
                 value={sourcetype}
                 onChange={(e) => setSourcetype(e.target.value)}
                 placeholder="fastapi:app"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-ink-muted">Service name (optional — routes live queries)</span>
+              <input
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink"
+                value={serviceName}
+                onChange={(e) => setServiceName(e.target.value)}
+                placeholder="checkout"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-ink-muted">Environment (optional)</span>
+              <input
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink"
+                value={serviceEnv}
+                onChange={(e) => setServiceEnv(e.target.value)}
+                placeholder="prod"
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-ink-muted">
+                Code paths (optional — stack-less seeding, comma-separated)
+              </span>
+              <input
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink font-mono"
+                value={codePaths}
+                onChange={(e) => setCodePaths(e.target.value)}
+                placeholder="services/checkout, app/payments"
+                disabled={!serviceName.trim()}
               />
             </label>
             <Button

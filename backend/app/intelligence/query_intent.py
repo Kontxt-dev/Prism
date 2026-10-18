@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -35,6 +35,7 @@ class QueryIntent:
     action: Literal["proceed", "clarify"]
     source: Literal["heuristic", "llm", "hybrid"]
     query_class: QueryClass
+    needs_metrics: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -42,6 +43,7 @@ class QueryIntent:
             "needs_code": self.needs_code,
             "needs_logs": self.needs_logs,
             "needs_tickets": self.needs_tickets,
+            "needs_metrics": self.needs_metrics,
             "entities": list(self.entities),
             "time_hint": self.time_hint,
             "confidence": self.confidence,
@@ -90,12 +92,40 @@ _COMPARE_CUES = {"compare", "difference", "vs", "versus", "between"}
 _CONFIG_CUES = {"config", "configuration", "env", "setting", "settings", "docker", "compose"}
 _LOG_TERMS = {"log", "logs", "elasticsearch", "kibana", "splunk", "trace", "tracing"}
 _TICKET_TERMS = {"jira", "ticket", "issue", "notion", "sprint", "epic", "story"}
+_METRIC_TERMS = {
+    "latency",
+    "p50",
+    "p95",
+    "p99",
+    "cpu",
+    "memory",
+    "throughput",
+    "saturation",
+    "slo",
+    "sla",
+    "dashboard",
+    "grafana",
+    "prometheus",
+    "rpm",
+    "rps",
+}
 _TIME_HINTS = (
     (re.compile(r"\b(last\s+hour|past\s+hour|1h)\b", re.I), "now-1h"),
     (re.compile(r"\byesterday\b", re.I), "now-1d/d"),
     (re.compile(r"\b(?:last|past)\s+(\d+)\s+hours?\b", re.I), None),  # special
     (re.compile(r"\b(?:last|past)\s+(\d+)\s+days?\b", re.I), None),
 )
+
+
+def _wants_metrics(query: str, words: set[str]) -> bool:
+    if words & _METRIC_TERMS:
+        return True
+    q = query or ""
+    if re.search(r"\b(latency|cpu usage|memory usage|error rate)\b", q, re.I) and re.search(
+        r"\b(increase|increased|rising|spike|spiking|degraded|higher)\b", q, re.I
+    ):
+        return True
+    return bool(re.search(r"\b(grafana|prometheus|dashboard)\b", q, re.I))
 
 
 def _words(query: str) -> set[str]:
@@ -111,6 +141,9 @@ def _time_hint(query: str) -> str | None:
     q = query or ""
     if re.search(r"\b(last\s+hour|past\s+hour|1h)\b", q, re.I):
         return "now-1h"
+    m = re.search(r"\b(?:last|past)\s+(\d+)\s+(?:minutes?|mins?|m)\b", q, re.I)
+    if m:
+        return f"now-{min(int(m.group(1)), 24 * 60)}m"
     m = re.search(r"\b(?:last|past)\s+(\d+)\s+hours?\b", q, re.I)
     if m:
         return f"now-{min(int(m.group(1)), 168)}h"
@@ -166,18 +199,40 @@ def plan_intent_heuristic(
     has_compare = bool(words & _COMPARE_CUES)
     has_config = bool(words & _CONFIG_CUES) or qc == QueryClass.CONFIG
     wants_logs_explicit = bool(words & _LOG_TERMS)
+    wants_metrics = _wants_metrics(query, words)
     wants_tickets = bool(words & _TICKET_TERMS) or has_ticket_binding and bool(
         re.search(r"\b[A-Z][A-Z0-9]+-\d+\b", query or "")
     )
     time_hint = _time_hint(query)
+    # Pure metrics questions should not fan out live log search.
+    metric_only = wants_metrics and not (
+        has_debug or wants_logs_explicit or failure_phrase
+    )
+    if metric_only:
+        return QueryIntent(
+            goal=IntentGoal.DEBUG,
+            needs_code=True,
+            needs_logs=False,
+            needs_tickets=False,
+            entities=entities,
+            time_hint=time_hint,
+            confidence=0.86,
+            ambiguity=None,
+            clarifying_question=None,
+            action="proceed",
+            source="heuristic",
+            query_class=qc,
+            needs_metrics=True,
+        )
 
     # High-precision detectors
     if qc == QueryClass.STACK_TRACE:
         return QueryIntent(
             goal=IntentGoal.DEBUG,
             needs_code=True,
-            needs_logs=has_log_binding or wants_logs_explicit,
+            needs_logs=(has_log_binding or wants_logs_explicit) and not metric_only,
             needs_tickets=bool(wants_tickets and has_ticket_binding),
+            needs_metrics=wants_metrics,
             entities=entities,
             time_hint=time_hint,
             confidence=0.95,
@@ -202,6 +257,7 @@ def plan_intent_heuristic(
             action="proceed",
             source="heuristic",
             query_class=qc if qc == QueryClass.EVENT_TEMPORAL else QueryClass.FEATURE,
+            needs_metrics=wants_metrics,
         )
 
     if qc == QueryClass.IDENTIFIER and len(re.findall(r"\S+", query or "")) <= 4:
@@ -235,6 +291,7 @@ def plan_intent_heuristic(
             action="proceed",
             source="heuristic",
             query_class=qc,
+            needs_metrics=wants_metrics,
         )
 
     if has_compare:
@@ -406,6 +463,7 @@ def _intent_from_llm_payload(
     if needs_logs and not has_log_binding and not bool(data.get("force_logs")):
         # Still allow needs_logs True so planner can try; binding absence is handled by resolver
         pass
+    needs_metrics = bool(data.get("needs_metrics", fallback.needs_metrics))
     needs_tickets = bool(data.get("needs_tickets", fallback.needs_tickets)) and (
         has_ticket_binding or bool(data.get("needs_tickets"))
     )
@@ -429,6 +487,7 @@ def _intent_from_llm_payload(
         action=action,
         source="hybrid" if fallback.source == "heuristic" else "llm",
         query_class=fallback.query_class,
+        needs_metrics=needs_metrics,
     )
 
 
@@ -440,32 +499,34 @@ async def plan_intent(
     has_ticket_binding: bool = False,
     use_llm: bool | None = None,
 ) -> QueryIntent:
-    """Plan intent with heuristics; optionally fill via cheap LLM when unsure."""
+    """Plan intent with heuristics; optionally fill via cheap LLM when unsure.
+
+    When ``intent_clarification_enabled`` is off (default), still run the full
+    heuristic so ``needs_logs`` / debug routing works — only the clarify *action*
+    is suppressed. Never fall back to a class-only stub that only fans out logs
+    for EVENT_TEMPORAL / STACK_TRACE.
+    """
     if has_es_binding is not None:
         has_log_binding = has_log_binding or has_es_binding
-    if not getattr(settings, "intent_clarification_enabled", False):
-        classification = classify_query(query)
-        return QueryIntent(
-            goal=IntentGoal.UNKNOWN,
-            needs_code=True,
-            needs_logs=classification.query_class
-            in {QueryClass.EVENT_TEMPORAL, QueryClass.STACK_TRACE},
-            needs_tickets=False,
-            entities=tuple(classification.identifiers[:8]),
-            time_hint=_time_hint(query),
-            confidence=classification.confidence,
-            ambiguity=None,
-            clarifying_question=None,
-            action="proceed",
-            source="heuristic",
-            query_class=classification.query_class,
-        )
 
+    clarification_on = bool(getattr(settings, "intent_clarification_enabled", False))
     heuristic = plan_intent_heuristic(
         query,
         has_log_binding=has_log_binding,
         has_ticket_binding=has_ticket_binding,
+        # When the gate is off, never emit clarify from heuristics either.
+        clarify_on_goal_ambiguity=False if not clarification_on else None,
     )
+    if not clarification_on:
+        if heuristic.action == "clarify":
+            return replace(
+                heuristic,
+                action="proceed",
+                clarifying_question=None,
+                ambiguity=None,
+            )
+        return heuristic
+
     threshold = float(getattr(settings, "intent_llm_confidence_threshold", 0.65) or 0.65)
     llm_enabled = (
         settings.intent_llm_enabled if use_llm is None else use_llm

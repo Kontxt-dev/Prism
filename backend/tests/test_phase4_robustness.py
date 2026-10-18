@@ -184,6 +184,38 @@ def test_context_packer_respects_budget():
     assert "coverage" in packed
 
 
+def test_context_packer_demotes_log_hits_from_primary():
+    hits = [
+        {
+            "kind": "log",
+            "hit_id": "log:1",
+            "qualified_name": "TimeoutError in checkout",
+            "file_path": "elasticsearch-log",
+            "chunk_text": "Message: " + ("boom " * 200),
+            "score": 0.99,
+        },
+        {
+            "symbol_id": "s1",
+            "qualified_name": "charge",
+            "file_path": "app/pay.py",
+            "start_line": 1,
+            "end_line": 10,
+            "chunk_text": "def charge():\n    return 1\n",
+            "score": 0.9,
+            "match_channels": ["log_stack_seed"],
+        },
+    ]
+    packed = pack_evidence_context(
+        query="checkout timeout",
+        hits=hits,
+        token_budget=2000,
+    )
+    primary_kinds = [p.get("kind") for p in packed["primary_evidence"]]
+    assert "log" not in primary_kinds
+    assert any(p.get("file_path") == "app/pay.py" for p in packed["primary_evidence"])
+    assert any(r.get("kind") == "log" for r in packed["related_evidence"])
+
+
 def test_integrity_reconciler_ok(tmp_path: Path):
     repo = _repo(tmp_path)
     pid = str(uuid4())

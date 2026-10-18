@@ -196,9 +196,38 @@ async def test_oneshot_builds_spl_with_earliest_and_terms() -> None:
 
 def test_to_splunk_earliest_mapping() -> None:
     assert to_splunk_earliest("now-1h") == "-1h"
+    assert to_splunk_earliest("now-15m") == "-15m"
     assert to_splunk_earliest("now-7d") == "-7d"
     assert to_splunk_earliest("now-1d/d") == "-1d@d"
     assert to_splunk_earliest("now-24h") == "-24h"
+
+
+@pytest.mark.asyncio
+async def test_fetch_error_sample_uses_dense_window() -> None:
+    service = SplunkService(MagicMock())
+    user_id = uuid4()
+    captured: dict = {}
+
+    async def fake_search(
+        uid, *, index, terms, earliest="-24h", sourcetype=None, size=40
+    ):
+        captured.update(
+            {
+                "uid": uid,
+                "index": index,
+                "terms": terms,
+                "earliest": earliest,
+                "size": size,
+            }
+        )
+        return []
+
+    service.search = fake_search  # type: ignore[method-assign]
+    await service.fetch_error_sample(user_id, index="main", size=100)
+    assert captured["earliest"] == "-7d"
+    assert "warn*" in captured["terms"] or "warning" in captured["terms"]
+    assert "404" in captured["terms"]
+    assert captured["size"] == 100
 
 
 def test_normalizer_and_signatures() -> None:
@@ -221,6 +250,29 @@ def test_normalizer_and_signatures() -> None:
     assert hit["kind"] == "log"
     assert hit["metadata"]["provider"] == "splunk"
 
+
+def test_splunk_extracts_traceback_from_raw() -> None:
+    normalizer = SplunkNormalizer()
+    entity = normalizer.normalize_result(
+        {
+            "_time": "2026-08-15T12:00:00Z",
+            "_raw": (
+                "create failed\n"
+                "Traceback (most recent call last):\n"
+                '  File "app/create.py", line 9, in create\n'
+                "    raise RuntimeError('boom')\n"
+                "RuntimeError: boom"
+            ),
+            "log_level": "error",
+            "sourcetype": "fastapi:app",
+        },
+        index="main",
+    )
+    assert "app/create.py" in (entity.metadata_json.get("stack_preview") or "")
+    assert entity.metadata_json.get("top_file") == "app/create.py"
+    hit = normalizer.to_assembler_hit(entity)
+    assert hit["metadata"].get("top_file") == "app/create.py"
+
     digests = digests_from_raw_results(
         [
             {
@@ -231,10 +283,14 @@ def test_normalizer_and_signatures() -> None:
             }
         ],
         index="main",
-        cap=50,
+        cap=100,
     )
     assert len(digests) == 1
     assert digests[0].external_id.startswith("splunk:sig:")
+    body = digests[0].body_raw or ""
+    assert "Error signature digest" in body
+    assert "Provider: splunk" in body
+    assert "TimeoutError" in body
 
 
 def test_splunk_errors_yesterday_intent() -> None:
@@ -268,7 +324,16 @@ async def test_event_resolver_splunk_only() -> None:
     resolver._bindings.get_for_project = AsyncMock(return_value=[binding])
 
     async def fake_search(
-        self, uid, *, index, terms, earliest="-24h", sourcetype=None, size=40
+        self,
+        uid,
+        *,
+        index,
+        terms,
+        earliest="-24h",
+        latest="now",
+        sourcetype=None,
+        field_filters=None,
+        size=40,
     ):
         assert index == "main"
         assert earliest == "-7d"

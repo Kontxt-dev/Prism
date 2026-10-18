@@ -11,6 +11,7 @@ import {
   createPairingCode,
   disconnectElasticsearch,
   disconnectGitHub,
+  disconnectGrafana,
   disconnectJira,
   disconnectLinear,
   disconnectNotion,
@@ -75,17 +76,17 @@ const SERVICE_META: Record<string, Omit<TileMeta, "id">> = {
   },
   elasticsearch: {
     label: "Elasticsearch",
-    blurb: "Query application logs for incident context; digests cache when the cluster is down.",
+    blurb: "Search and filter events — timeouts, errors, and patterns across your indexes (Kibana for charts).",
     logo: "/connectors/elasticsearch.svg",
   },
   splunk: {
     label: "Splunk",
-    blurb: "Search live Splunk indexes for incident context; digests cache when Splunk is down.",
+    blurb: "Investigate and correlate machine data — why a request failed at a point in time.",
     logo: "/connectors/splunk.svg",
   },
   grafana: {
     label: "Grafana",
-    blurb: "Ingest Grafana/Prometheus alert webhooks for incident context in chat.",
+    blurb: "Live Prometheus metrics via Grafana + project-scoped alert webhooks.",
     logo: "/connectors/grafana.svg",
   },
   linear: {
@@ -640,6 +641,20 @@ export default function ConnectionsPage() {
     }
   };
 
+  const disconnectGrafanaAccount = async () => {
+    if (!accessToken) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await disconnectGrafana(accessToken);
+      await load();
+    } catch (err) {
+      setError(formatApiError(err, "Disconnect failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const activeMeta =
     active === "agent"
       ? tiles.agentTile
@@ -1025,41 +1040,52 @@ export default function ConnectionsPage() {
                     </div>
                   ) : active === "grafana" && activeConnector ? (
                     <div className="space-y-4">
-                      {!activeConnector.configured ? (
-                        <p className="text-[13px] text-ink-muted">
-                          Set <code className="text-[12px]">GRAFANA_WEBHOOK_SECRET</code> on the
-                          API, then point a Grafana Alerting contact point (including Prometheus
-                          rules managed in Grafana) at the webhook URL below.
+                      {activeConnector.connected && !isAdmin ? (
+                        <p className="rounded-lg border border-line bg-elevated px-4 py-3 text-[13px] text-ink-soft">
+                          Connected by your team admin · Ready to use
                         </p>
                       ) : (
-                        <div>
-                          <p className="mb-2 text-[12px] font-medium text-ink">
-                            Webhook contact point
+                        <>
+                      {!activeConnector.connected && (
+                        <div className="space-y-3">
+                          <p className="text-[13px] text-ink-muted">
+                            Connect with a Grafana URL and service account token for live
+                            Prometheus queries, bind a datasource to a project, and point alert
+                            contact points at the project-scoped webhook.
                           </p>
-                          <p className="mb-3 text-[13px] text-ink-muted">
-                            Use these values in Grafana → Alerting → Contact points → Webhook.
-                            Prometheus alert rules fire through Grafana unified alerting.
-                          </p>
-                          <div className="space-y-2 rounded-lg bg-elevated p-3 font-mono text-xs text-ink">
-                            <div>
-                              <span className="text-ink-muted">URL:</span>{" "}
-                              <span>
-                                {(process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000").replace(
-                                  /\/$/,
-                                  "",
-                                )}
-                                /api/v1/webhooks/grafana
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-ink-muted">Header:</span>{" "}
-                              <span>Authorization: Bearer &lt;GRAFANA_WEBHOOK_SECRET&gt;</span>
-                            </div>
-                          </div>
-                          <div className="mt-3">
-                            <span className="badge-emerald">Webhook receiver ready</span>
-                          </div>
+                          <Link
+                            href="/app/connections/grafana"
+                            className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                          >
+                            Connect Grafana
+                          </Link>
                         </div>
+                      )}
+                      {activeConnector.connected && (
+                        <div className="flex flex-wrap gap-2">
+                          {activeConnector.login && (
+                            <span className="badge-muted">
+                              {activeConnector.login}
+                              {activeConnector.mode === "webhook" ? " · webhook" : ""}
+                            </span>
+                          )}
+                          <Link
+                            href="/app/connections/grafana"
+                            className="inline-flex h-9 items-center rounded-lg bg-brand px-4 text-[13px] font-medium text-white shadow-btn"
+                          >
+                            Manage Grafana
+                          </Link>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => void disconnectGrafanaAccount()}
+                            disabled={busy}
+                          >
+                            Disconnect
+                          </Button>
+                        </div>
+                      )}
+                        </>
                       )}
                     </div>
                   ) : active === "linear" && activeConnector ? (

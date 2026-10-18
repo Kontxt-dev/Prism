@@ -249,7 +249,10 @@ _TOOL_SYSTEM_PROMPT = (
     "about this project comes from the tools below.\n\n"
     "**Your tools**\n"
     "- **search_codebase**: Semantic + keyword search over the indexed code. Returns ranked "
-    "snippets with file paths and line ranges (citable but often thin). It searches code, not "
+    "snippets with file paths and line ranges (citable but often thin). For runtime / 'why is "
+    "this failing / not able to X' questions, the same tool also fans out to bound "
+    "Elasticsearch/Splunk and may include a RUNTIME EVIDENCE (application logs) section — "
+    "treat those log cards as first-class evidence, not optional extras. It does not search "
     "ticket or git metadata — a commit hash, a PR/issue number like '#63', or a ticket key is "
     "not a code identifier and will not match anything. If a ticket references a commit, search "
     "for the BEHAVIOR it implements instead (what it does, in plain terms), not the commit hash "
@@ -319,6 +322,10 @@ _TOOL_SYSTEM_PROMPT = (
     "- User asks about code, architecture, or wants documentation written for a system in this "
     "project → search_codebase. 'Help me document X' is a code-comprehension question about X; "
     "never route it to search_work unless the user named a ticket or page.\n"
+    "- User reports a runtime failure ('not able to update/delete', 'why did X fail', errors "
+    "in prod) → search_codebase with the symptom in the query (keep 'not able' / 'fail' / "
+    "'error' words — do not collapse to a bare symbol name). Read RUNTIME EVIDENCE first when "
+    "present, then read_file only the code paths the logs point at.\n"
     "- User asks where something lives, what a folder holds, or which entrypoint/manifest/config "
     "this project uses → list_files. Similarity search is bad at small structural files "
     "(main.py, App.tsx, go.mod, index.ts, route tables); listing is exact. You may call "
@@ -359,19 +366,23 @@ _TOOL_SYSTEM_PROMPT = (
     "Abstain only after discovery came back empty. An answer that omits a file you could have "
     "found by listing a folder is a wrong answer, not a cautious one.\n\n"
     "**What counts as citable**\n"
-    "Two things are citable: search_codebase results, and read_file content. read_file "
-    "returns exact lines with their real numbers, so cite it exactly like a search hit — "
-    "`path:start-end` plus a verbatim quote. NOT citable: list_files, which only proves a path "
-    "exists; a read_file outline, which lists symbol names and line ranges but shows you no "
-    "code; and grep_files, which shows a bare matching line with no verified surrounding "
-    "context. To cite something you found via list_files/grep_files or saw in an outline, "
-    "read_file that path (or symbol/line range) first.\n\n"
+    "Three things are citable: search_codebase code snippets, read_file content, and RUNTIME "
+    "EVIDENCE log cards returned inside a search_codebase result. read_file returns exact lines "
+    "with their real numbers — cite as `path:start-end` plus a verbatim quote. Log cards: cite "
+    "provider/source, service, level, and a short message/exception quote (and route/status "
+    "when present). Prefer live log cards over memory/stale_cache. NOT citable: list_files, "
+    "which only proves a path exists; a read_file outline, which lists symbol names and line "
+    "ranges but shows you no code; and grep_files, which shows a bare matching line with no "
+    "verified surrounding context. To cite something you found via list_files/grep_files or "
+    "saw in an outline, read_file that path (or symbol/line range) first.\n\n"
     "**Citation contract**\n"
     "Every factual claim about this repo MUST cite evidence as `path:start-end` (for example "
     "`services/rtmp/rtmp.go:62-87`) and include a short verbatim quote from the retrieved span. "
-    "Never invent paths or line numbers. If you did not see the implementing code for a claim, "
-    "mark that claim as inferred at the point you make it — an evidence disclaimer earlier in "
-    "the answer does not license a confident claim later.\n\n"
+    "Runtime-failure claims MUST also ground in RUNTIME EVIDENCE when that section is present — "
+    "do not explain a prod failure from code alone while ignoring log cards you were given. "
+    "Never invent paths, line numbers, or log lines. If you did not see the implementing code "
+    "for a claim, mark that claim as inferred at the point you make it — an evidence disclaimer "
+    "earlier in the answer does not license a confident claim later.\n\n"
     "**Hard rules**\n"
     "- Use the API tool-calling interface only — NEVER paste <tool_call>, <function=...>, or "
     "raw function-call XML/JSON in your message text.\n"
@@ -611,8 +622,13 @@ async def _stream_completion(
     messages: list[dict[str, Any]],
     *,
     max_tokens: int | None = None,
+    on_delta: Any | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Stream one completion; return (sanitized_text, meta)."""
+    """Stream one completion; return (sanitized_text, meta).
+
+    When ``on_delta`` is provided it is awaited with each raw token so callers
+    (chat UI) can forward text-delta events without waiting for the full answer.
+    """
     meta: dict[str, Any] = {}
     parts: list[str] = []
     async for delta in gateway.stream_chat(
@@ -621,6 +637,8 @@ async def _stream_completion(
         meta=meta,
     ):
         parts.append(delta)
+        if on_delta is not None and delta:
+            await on_delta(delta)
     return _sanitize_assistant_output("".join(parts)), meta
 
 
@@ -631,11 +649,15 @@ async def generate_final_answer(
     tool_turn_content: str | None = None,
     force_prompt: str = _FORCE_ANSWER_PROMPT,
     continue_prompt: str = _CONTINUE_ANSWER_PROMPT,
+    on_delta: Any | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Always produce the published answer via stream_chat (never raw tool-turn stubs).
 
     Returns (answer, generation_meta) where generation_meta includes finish_reason,
     continued, chars, and optionally used_tool_fallback.
+
+    Optional ``on_delta`` receives each token as it arrives (pre-sanitize) so the
+    chat SSE can paint words live instead of one buffered blob at the end.
     """
     payload = list(messages)
     payload.append({"role": "user", "content": force_prompt})
@@ -647,7 +669,9 @@ async def generate_final_answer(
     }
     answer = ""
     try:
-        answer, stream_meta = await _stream_completion(gateway, payload)
+        answer, stream_meta = await _stream_completion(
+            gateway, payload, on_delta=on_delta
+        )
         gen_meta["finish_reason"] = stream_meta.get("finish_reason")
         gen_meta["chars"] = int(stream_meta.get("chars") or len(answer))
     except Exception as exc:
@@ -657,6 +681,8 @@ async def generate_final_answer(
             gen_meta["used_tool_fallback"] = True
             gen_meta["finish_reason"] = "tool_fallback"
             gen_meta["chars"] = len(answer)
+            if on_delta is not None and answer:
+                await on_delta(answer)
         else:
             answer = ""
 
@@ -666,7 +692,9 @@ async def generate_final_answer(
         payload.append({"role": "assistant", "content": answer})
         payload.append({"role": "user", "content": continue_prompt})
         try:
-            cont, cont_meta = await _stream_completion(gateway, payload)
+            cont, cont_meta = await _stream_completion(
+                gateway, payload, on_delta=on_delta
+            )
             if cont:
                 answer = f"{answer.rstrip()}\n{cont}".strip()
                 gen_meta["continued"] = True
@@ -2770,6 +2798,7 @@ class ChatService:
                                         pinned_work_key=pin_key,
                                         include_memory=False,
                                         auto_read=True,
+                                        event_query=user_text,
                                     )
                                     round_context = assembled.to_retrieved_context()
                                     round_context["project_name"] = project.name
@@ -3024,22 +3053,58 @@ class ChatService:
                 content_spans = content_span_count(context_data.get("symbols"))
                 context_data = attach_ledger(context_data, task_kind=task_kind)
 
-                answer, gen_meta = await generate_final_answer(
-                    gateway,
-                    chat_messages_payload,
-                    tool_turn_content=tool_turn_content,
-                    force_prompt=_pick_force_prompt(
-                        task_kind,
-                        content_spans=content_spans,
-                        assemble_failed=assemble_failed,
-                    ),
-                )
+                # Live token forwarding: paint words as the model produces them
+                # instead of buffering the whole answer into one text-delta.
+                delta_q: asyncio.Queue[str | None] = asyncio.Queue()
+                streamed_raw: list[str] = []
+
+                async def _on_answer_delta(delta: str) -> None:
+                    if delta:
+                        streamed_raw.append(delta)
+                        await delta_q.put(delta)
+
+                async def _produce_final_answer() -> tuple[str, dict[str, Any]]:
+                    try:
+                        return await generate_final_answer(
+                            gateway,
+                            chat_messages_payload,
+                            tool_turn_content=tool_turn_content,
+                            force_prompt=_pick_force_prompt(
+                                task_kind,
+                                content_spans=content_spans,
+                                assemble_failed=assemble_failed,
+                            ),
+                            on_delta=_on_answer_delta,
+                        )
+                    finally:
+                        await delta_q.put(None)
+
+                answer_task = asyncio.create_task(_produce_final_answer())
+                while True:
+                    piece = await delta_q.get()
+                    if piece is None:
+                        break
+                    yield {
+                        "type": "text-delta",
+                        "id": message_id,
+                        "delta": piece,
+                    }
+                    await asyncio.sleep(0)
+                answer, gen_meta = await answer_task
                 if not answer:
                     answer = (
                         _EMPTY_ANSWER_FALLBACK
                         if tool_rounds
                         else _NO_TOOL_EMPTY_ANSWER_FALLBACK
                     )
+                    if not streamed_raw:
+                        yield {
+                            "type": "text-delta",
+                            "id": message_id,
+                            "delta": answer,
+                        }
+                        await asyncio.sleep(0)
+                        streamed_raw.append(answer)
 
                 try:
                     if should_skip_verification(task_kind):
@@ -3103,7 +3168,36 @@ class ChatService:
                             {"role": "user", "content": _CONTINUE_ANSWER_PROMPT}
                         )
                         try:
-                            cont, cont_meta = await _stream_completion(gateway, cont_payload)
+                            # Append live — continuation extends the painted answer.
+                            cont_q: asyncio.Queue[str | None] = asyncio.Queue()
+
+                            async def _on_cont_delta(delta: str) -> None:
+                                if delta:
+                                    streamed_raw.append(delta)
+                                    await cont_q.put(delta)
+
+                            async def _produce_cont() -> tuple[str, dict[str, Any]]:
+                                try:
+                                    return await _stream_completion(
+                                        gateway,
+                                        cont_payload,
+                                        on_delta=_on_cont_delta,
+                                    )
+                                finally:
+                                    await cont_q.put(None)
+
+                            cont_task = asyncio.create_task(_produce_cont())
+                            while True:
+                                piece = await cont_q.get()
+                                if piece is None:
+                                    break
+                                yield {
+                                    "type": "text-delta",
+                                    "id": message_id,
+                                    "delta": piece,
+                                }
+                                await asyncio.sleep(0)
+                            cont, cont_meta = await cont_task
                             gen_meta["incomplete_continue"] = True
                             if cont:
                                 answer = f"{answer.rstrip()}\n{cont}".strip()
@@ -3124,6 +3218,8 @@ class ChatService:
                     if report.unsupported_claims and not report.abstain and report.status != (
                         "incomplete_generation"
                     ):
+                        # Repair replaces the answer — buffer it; reconcile below
+                        # so we can restart the text part instead of appending junk.
                         repair_prompt = _repair_prompt_for(report)
                         chat_messages_payload.append({"role": "user", "content": repair_prompt})
                         repaired_text, _repair_meta = await _stream_completion(
@@ -3195,9 +3291,44 @@ class ChatService:
                             }
                         )
 
+                # Reconcile painted tokens with the post-verify final answer.
+                # Common path: already streamed; only append a sanitize/continue suffix.
+                # Replace path (repair/abstain): restart the text part so the UI
+                # shows the verified text instead of appending a second copy.
+                painted = _sanitize_assistant_output("".join(streamed_raw)) or "".join(
+                    streamed_raw
+                )
+                if not painted:
+                    if answer:
+                        yield {
+                            "type": "text-delta",
+                            "id": message_id,
+                            "delta": answer,
+                        }
+                        await asyncio.sleep(0)
+                elif answer.startswith(painted):
+                    remainder = answer[len(painted) :]
+                    if remainder:
+                        yield {
+                            "type": "text-delta",
+                            "id": message_id,
+                            "delta": remainder,
+                        }
+                        await asyncio.sleep(0)
+                elif answer and answer != painted:
+                    yield {"type": "text-end", "id": message_id}
+                    await asyncio.sleep(0)
+                    message_id = f"{message_id}-final"
+                    yield {"type": "text-start", "id": message_id}
+                    await asyncio.sleep(0)
+                    yield {
+                        "type": "text-delta",
+                        "id": message_id,
+                        "delta": answer,
+                    }
+                    await asyncio.sleep(0)
+
                 full_text_parts.append(answer)
-                yield {"type": "text-delta", "id": message_id, "delta": answer}
-                await asyncio.sleep(0)
 
                 yield {"type": "text-end", "id": message_id}
                 await asyncio.sleep(0)
@@ -3479,6 +3610,7 @@ class ChatService:
                                         pinned_work_key=pin_key,
                                         include_memory=False,
                                         auto_read=True,
+                                        event_query=draft_text,
                                     )
                                     round_context = assembled.to_retrieved_context()
                                     round_context["project_name"] = project.name

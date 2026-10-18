@@ -65,6 +65,53 @@ class BindingService:
             raise NotFoundError("Project", str(project_id))
         await require_project_access(user_id, project, self._session, min_role="admin")
 
+        meta = external_meta or {}
+        # Log connectors: one active binding per provider/project. Re-bind updates
+        # the index/sourcetype instead of ConflictError or stacking duplicates.
+        # Unique index is (project_id, provider, external_resource_id) even for
+        # inactive rows — retire extras' resource ids before reclaiming the index.
+        if provider in {
+            WorkProvider.ELASTICSEARCH.value,
+            WorkProvider.SPLUNK.value,
+            WorkProvider.GRAFANA.value,
+        }:
+            existing_for_provider = await self._bindings.get_for_project(
+                project_id, provider=provider, include_inactive=True
+            )
+            if existing_for_provider:
+                # Prefer the row already on this index (active or not), else newest.
+                keep = next(
+                    (
+                        b
+                        for b in existing_for_provider
+                        if b.external_resource_id == external_resource_id
+                    ),
+                    None,
+                )
+                if keep is None:
+                    active = [b for b in existing_for_provider if b.is_active]
+                    pool = active or existing_for_provider
+                    keep = max(pool, key=lambda b: b.updated_at or b.created_at)
+                for extra in existing_for_provider:
+                    if extra.id == keep.id:
+                        continue
+                    extra.is_active = False
+                    # Free the unique (project, provider, resource) slot.
+                    retired = f"retired:{extra.id}"
+                    extra.external_resource_id = retired[:128]
+                await self._session.flush()
+                keep.is_active = True
+                keep.external_workspace_id = external_workspace_id
+                keep.external_resource_id = external_resource_id
+                keep.external_meta_json = {
+                    **(keep.external_meta_json or {}),
+                    **meta,
+                }
+                keep.sync_status = SyncStatus.PENDING.value
+                keep.last_error = None
+                await self._session.flush()
+                return keep
+
         existing = await self._bindings.get_active_binding(
             project_id, provider, external_resource_id
         )
@@ -79,7 +126,7 @@ class BindingService:
             provider=provider,
             external_workspace_id=external_workspace_id,
             external_resource_id=external_resource_id,
-            external_meta_json=external_meta or {},
+            external_meta_json=meta,
             sync_status=SyncStatus.PENDING.value,
         )
         saved = await self._bindings.add(binding)
@@ -132,6 +179,8 @@ class BindingService:
                 await self._sync_elasticsearch_binding(binding, cold=cold)
             elif binding.provider == WorkProvider.SPLUNK.value:
                 await self._sync_splunk_binding(binding, cold=cold)
+            elif binding.provider == WorkProvider.GRAFANA.value:
+                await self._sync_grafana_binding(binding, cold=cold)
             else:
                 raise ValidationError(f"Unsupported provider: {binding.provider}")
 
@@ -260,25 +309,36 @@ class BindingService:
             field_map["min_level"] = meta["min_level"]
         kibana_url = meta.get("kibana_url") or meta.get("site_url")
 
+        from app.work.adapters.elasticsearch.service import SYNC_SAMPLE_SIZE
+        from app.work.adapters.elasticsearch.signatures import digests_from_raw_hits
+        from app.work.observability.live_policy import DIGEST_STORE_CAP
+
         hits = await self._elasticsearch.fetch_error_sample(
             binding.user_id,
             index_pattern=binding.external_resource_id,
             field_map=field_map,
-            size=40,
+            size=SYNC_SAMPLE_SIZE,
         )
-        from app.work.adapters.elasticsearch.signatures import digests_from_raw_hits
-
         digests = digests_from_raw_hits(
             hits,
             field_map=field_map,
             index_pattern=binding.external_resource_id,
             kibana_url=kibana_url,
-            cap=50,
+            cap=DIGEST_STORE_CAP,
         )
         orchestrator = SyncOrchestrator(self._session)
         await orchestrator.persist_normalized_entities(
             binding, digests, reconcile_tombstones=True
         )
+        from app.work.observability.catalog import refresh_observability_catalog
+
+        await refresh_observability_catalog(
+            self._session,
+            binding,
+            user_id=binding.user_id,
+            elasticsearch_service=self._elasticsearch,
+        )
+        await self._link_service_logs_to(binding, digests)
         binding.sync_cursor = datetime.now(UTC).isoformat()
         binding.sync_status = SyncStatus.READY.value
         binding.last_synced_at = datetime.now(UTC)
@@ -297,24 +357,178 @@ class BindingService:
         field_map = dict(meta.get("field_map") or {})
         sourcetype = meta.get("sourcetype")
 
+        from app.work.adapters.splunk.service import SYNC_SAMPLE_SIZE
+        from app.work.adapters.splunk.signatures import digests_from_raw_results
+        from app.work.observability.live_policy import DIGEST_STORE_CAP
+
         rows = await self._splunk.fetch_error_sample(
             binding.user_id,
             index=binding.external_resource_id,
             sourcetype=sourcetype,
-            size=40,
+            size=SYNC_SAMPLE_SIZE,
         )
-        from app.work.adapters.splunk.signatures import digests_from_raw_results
-
         digests = digests_from_raw_results(
             rows,
             index=binding.external_resource_id,
             field_map=field_map,
-            cap=50,
+            cap=DIGEST_STORE_CAP,
         )
         orchestrator = SyncOrchestrator(self._session)
         await orchestrator.persist_normalized_entities(
             binding, digests, reconcile_tombstones=True
         )
+        from app.work.observability.catalog import refresh_observability_catalog
+
+        await refresh_observability_catalog(
+            self._session,
+            binding,
+            user_id=binding.user_id,
+            splunk_service=self._splunk,
+        )
+        await self._link_service_logs_to(binding, digests)
+        binding.sync_cursor = datetime.now(UTC).isoformat()
+        binding.sync_status = SyncStatus.READY.value
+        binding.last_synced_at = datetime.now(UTC)
+        binding.last_error = None
+        await self._session.flush()
+
+    async def _link_service_logs_to(
+        self, binding: ProjectBinding, digests: list[Any]
+    ) -> None:
+        """Create logs_to edges from digest services to a catalog document stub."""
+        from app.core.enums import WorkEntityType, WorkRelationType
+        from app.repositories.work_repository import WorkEntityRepository, WorkRelationRepository
+        from app.work.observability.catalog_routing import get_service_map
+
+        smap = get_service_map(binding)
+        if not smap:
+            return
+        entities = WorkEntityRepository(self._session)
+        relations = WorkRelationRepository(self._session)
+        # Persist a lightweight index document as relation target.
+        index_doc = await entities.get_by_external_id(
+            binding.project_id,
+            binding.provider,
+            f"{binding.provider}:index:{binding.external_resource_id}"[:240],
+        )
+        if index_doc is None:
+            from app.work.adapters.base import NormalizedWorkEntity
+            from datetime import UTC as _UTC
+
+            stub = NormalizedWorkEntity(
+                entity_type=WorkEntityType.DOCUMENT.value,
+                provider=binding.provider,
+                external_id=f"{binding.provider}:index:{binding.external_resource_id}"[:240],
+                title=f"Index {binding.external_resource_id}",
+                body_raw=f"Observability index binding for {binding.external_resource_id}",
+                status="active",
+                metadata_json={
+                    "catalog_kind": "obs_index",
+                    "index": binding.external_resource_id,
+                },
+                source_updated_at=datetime.now(_UTC),
+            )
+            await SyncOrchestrator(self._session).persist_normalized_entities(
+                binding, [stub], reconcile_tombstones=False
+            )
+            index_doc = await entities.get_by_external_id(
+                binding.project_id,
+                binding.provider,
+                stub.external_id,
+            )
+        if index_doc is None:
+            return
+        map_keys = {str(k).lower() for k in smap}
+        for digest in digests[:40]:
+            meta = getattr(digest, "metadata_json", None) or {}
+            service = str(meta.get("service") or "")
+            if not service or service.lower() not in map_keys:
+                continue
+            saved = await entities.get_by_external_id(
+                binding.project_id, binding.provider, digest.external_id
+            )
+            if saved is None:
+                continue
+            await relations.upsert_relation(
+                project_id=binding.project_id,
+                from_entity_id=saved.id,
+                to_entity_id=index_doc.id,
+                relation_type=WorkRelationType.LOGS_TO.value,
+                confidence=0.85,
+                source="catalog",
+                evidence_json={"service": service, "index": binding.external_resource_id},
+            )
+
+    async def update_service_map(
+        self,
+        *,
+        user_id: UUID,
+        project_id: UUID,
+        binding_id: UUID,
+        service_map: dict[str, Any],
+    ) -> ProjectBinding:
+        from app.core.access import require_project_access
+
+        project = await self._projects.get_by_id(project_id)
+        if project is None:
+            raise NotFoundError("Project", str(project_id))
+        await require_project_access(user_id, project, self._session, min_role="admin")
+        bindings = await self._bindings.get_for_project(project_id)
+        binding = next((b for b in bindings if b.id == binding_id), None)
+        if binding is None:
+            raise NotFoundError("ProjectBinding", str(binding_id))
+        if binding.provider not in {
+            WorkProvider.ELASTICSEARCH.value,
+            WorkProvider.SPLUNK.value,
+        }:
+            raise ValidationError("service_map is only supported for Elasticsearch/Splunk")
+        cleaned: dict[str, Any] = {}
+        for key, val in (service_map or {}).items():
+            name = str(key).strip()[:80]
+            if not name or not isinstance(val, dict):
+                continue
+            cleaned[name] = {
+                "index": str(val.get("index") or binding.external_resource_id)[:128],
+                "env": str(val.get("env") or "")[:64] or None,
+                "sourcetype": str(val.get("sourcetype") or "")[:128] or None,
+            }
+        meta = dict(binding.external_meta_json or {})
+        meta["service_map"] = cleaned
+        binding.external_meta_json = meta
+        await self._session.flush()
+        return binding
+
+    async def _sync_grafana_binding(self, binding: ProjectBinding, *, cold: bool) -> None:
+        """Validate Grafana API + datasource binding; alerts arrive via webhook."""
+        _ = cold
+        from app.repositories.oauth_connection_repository import OAuthConnectionRepository
+        from app.services.grafana_service import GrafanaService
+
+        grafana = GrafanaService(OAuthConnectionRepository(self._session))
+        meta = dict(binding.external_meta_json or {})
+        ds_uid = binding.external_resource_id or meta.get("datasource_uid") or ""
+        # Webhook-only bindings (resource=alerts) skip live API validation.
+        if ds_uid in {"", "alerts"}:
+            binding.sync_cursor = datetime.now(UTC).isoformat()
+            binding.sync_status = SyncStatus.READY.value
+            binding.last_synced_at = datetime.now(UTC)
+            binding.last_error = None
+            await self._session.flush()
+            return
+        datasources = await grafana.list_datasources(binding.user_id)
+        match = next((d for d in datasources if d.get("uid") == ds_uid), None)
+        if match is None:
+            raise ValidationError(
+                f"Grafana datasource uid '{ds_uid}' not found for this connection"
+            )
+        meta = {
+            **meta,
+            "datasource_uid": ds_uid,
+            "datasource_name": match.get("name"),
+            "datasource_type": match.get("type"),
+        }
+        binding.external_meta_json = meta
+        binding.entity_count = len(datasources)
         binding.sync_cursor = datetime.now(UTC).isoformat()
         binding.sync_status = SyncStatus.READY.value
         binding.last_synced_at = datetime.now(UTC)

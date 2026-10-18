@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Query, status
 from fastapi.responses import RedirectResponse
 
 from app.api.dependencies import (
@@ -15,6 +15,7 @@ from app.api.intelligence_dependencies import (
     get_connector_service,
     get_elasticsearch_service,
     get_github_service,
+    get_grafana_service,
     get_jira_service,
     get_linear_service,
     get_notion_service,
@@ -34,6 +35,12 @@ from app.schemas.connectors import (
     GitHubAuthorizeResponse,
     GitHubConnectRequest,
     GitHubRepoItem,
+    GrafanaConnectRequest,
+    GrafanaConnectResponse,
+    GrafanaDashboardItem,
+    GrafanaDatasourceItem,
+    GrafanaTestRequest,
+    GrafanaTestResponse,
     LinkAgentRequest,
     SplunkConnectRequest,
     SplunkConnectResponse,
@@ -401,8 +408,10 @@ async def elasticsearch_disconnect(
     _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     elasticsearch_service: ElasticsearchService = Depends(get_elasticsearch_service),
+    session: AsyncSession = Depends(get_db),
 ) -> None:
     await elasticsearch_service.disconnect(current_user.id)
+    await session.commit()
 
 
 @router.post("/splunk/test", response_model=SplunkTestResponse)
@@ -468,5 +477,91 @@ async def splunk_disconnect(
     _admin=Depends(require_org_admin),
     current_user: User = Depends(get_current_user),
     splunk_service: SplunkService = Depends(get_splunk_service),
+    session: AsyncSession = Depends(get_db),
 ) -> None:
     await splunk_service.disconnect(current_user.id)
+    await session.commit()
+
+
+@router.post("/grafana/test", response_model=GrafanaTestResponse)
+async def grafana_test(
+    body: GrafanaTestRequest,
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    grafana_service=Depends(get_grafana_service),
+) -> GrafanaTestResponse:
+    _ = current_user
+    info = await grafana_service.ping(
+        url=body.url, api_token=body.api_token, verify_tls=body.verify_tls
+    )
+    return GrafanaTestResponse(
+        ok=True,
+        org_name=info.get("org_name"),
+        version=info.get("version"),
+    )
+
+
+@router.post(
+    "/grafana",
+    response_model=GrafanaConnectResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def grafana_connect(
+    body: GrafanaConnectRequest | None = Body(default=None),
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    grafana_service=Depends(get_grafana_service),
+    session: AsyncSession = Depends(get_db),
+) -> GrafanaConnectResponse:
+    payload = body or GrafanaConnectRequest(webhook_only=True)
+    conn = await grafana_service.connect(
+        current_user.id,
+        url=payload.url,
+        api_token=payload.api_token,
+        verify_tls=payload.verify_tls,
+        webhook_only=payload.webhook_only or not (payload.url and payload.api_token),
+    )
+    await session.commit()
+    st = await grafana_service.status(current_user.id)
+    return GrafanaConnectResponse(
+        connected=True,
+        login=conn.external_login or st.get("login"),
+        instance_identity=conn.provider_account_id,
+        mode=st.get("mode"),
+    )
+
+
+@router.get("/grafana/datasources", response_model=list[GrafanaDatasourceItem])
+async def grafana_list_datasources(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    grafana_service=Depends(get_grafana_service),
+) -> list[GrafanaDatasourceItem]:
+    rows = await grafana_service.list_datasources(current_user.id)
+    return [GrafanaDatasourceItem(**row) for row in rows]
+
+
+@router.get("/grafana/dashboards", response_model=list[GrafanaDashboardItem])
+async def grafana_list_dashboards(
+    _rate_limit: None = Depends(enforce_auth_read_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    grafana_service=Depends(get_grafana_service),
+) -> list[GrafanaDashboardItem]:
+    rows = await grafana_service.list_dashboards(current_user.id)
+    return [GrafanaDashboardItem(**row) for row in rows]
+
+
+@router.delete("/grafana", status_code=status.HTTP_204_NO_CONTENT)
+async def grafana_disconnect(
+    _rate_limit: None = Depends(enforce_auth_write_rate_limit),
+    _admin=Depends(require_org_admin),
+    current_user: User = Depends(get_current_user),
+    grafana_service=Depends(get_grafana_service),
+    session: AsyncSession = Depends(get_db),
+) -> None:
+    await grafana_service.disconnect(current_user.id)
+    await session.commit()

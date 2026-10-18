@@ -61,7 +61,13 @@ async def test_connect_encrypts_secret_and_does_not_expose_key() -> None:
     with patch.object(
         ElasticsearchService,
         "ping",
-        AsyncMock(return_value={"cluster_name": "prism-es", "version": "8.15.0"}),
+        AsyncMock(
+            return_value={
+                "cluster_name": "prism-es",
+                "version": "8.15.0",
+                "url": "http://localhost:9200",
+            }
+        ),
     ):
         conn = await service.connect(
             user_id=uuid4(),
@@ -180,6 +186,11 @@ def test_normalizer_ecs_and_custom_docs() -> None:
     assert "TimeoutError" in (ecs.title or "")
     assert "checkout" in (ecs.title or "")
     assert "app/pay.py" in (ecs.body_raw or "")
+    assert ecs.metadata_json.get("top_file") == "app/pay.py"
+    assert ecs.metadata_json.get("stack_preview")
+    hit = normalizer.to_assembler_hit(ecs)
+    assert hit["metadata"].get("stack_preview")
+    assert hit["metadata"].get("top_file") == "app/pay.py"
 
     custom = normalizer.normalize_hit(
         {
@@ -196,6 +207,74 @@ def test_normalizer_ecs_and_custom_docs() -> None:
     )
     assert "billing" in (custom.title or "")
     assert "boom" in (custom.body_raw or "")
+
+
+def test_normalizer_extracts_traceback_from_message() -> None:
+    """Many apps embed Traceback in message with no error.stack_trace field."""
+    normalizer = ElasticsearchNormalizer()
+    entity = normalizer.normalize_hit(
+        {
+            "_index": "logs",
+            "_id": "tb",
+            "_source": {
+                "@timestamp": "2026-08-15T12:00:00Z",
+                "level": "ERROR",
+                "service": {"name": "tasks"},
+                "message": (
+                    "delete failed\n"
+                    "Traceback (most recent call last):\n"
+                    '  File "app/routes/tasks.py", line 42, in delete_task\n'
+                    "    raise ValueError('missing')\n"
+                    "ValueError: missing"
+                ),
+            },
+        }
+    )
+    assert "app/routes/tasks.py" in (entity.metadata_json.get("stack_preview") or "")
+    assert entity.metadata_json.get("top_file") == "app/routes/tasks.py"
+    assert "Stack:" in (entity.body_raw or "")
+
+
+def test_digest_prefers_best_stack_in_cluster() -> None:
+    """Newest hit may lack a stack; keep a richer stack from the cluster."""
+    normalizer = ElasticsearchNormalizer()
+    older = normalizer.normalize_hit(
+        {
+            "_index": "logs",
+            "_id": "old",
+            "_source": {
+                "@timestamp": "2026-08-15T10:00:00Z",
+                "message": "TimeoutError on charge",
+                "log": {"level": "error"},
+                "service": {"name": "checkout"},
+                "error": {
+                    "type": "TimeoutError",
+                    "stack_trace": (
+                        'File "pay.py", line 1\n'
+                        'File "checkout/service.py", line 88, in charge'
+                    ),
+                },
+            },
+        }
+    )
+    newer = normalizer.normalize_hit(
+        {
+            "_index": "logs",
+            "_id": "new",
+            "_source": {
+                "@timestamp": "2026-08-15T12:00:00Z",
+                "message": "TimeoutError on charge",
+                "log": {"level": "error"},
+                "service": {"name": "checkout"},
+                "error": {"type": "TimeoutError"},
+            },
+        }
+    )
+    digests = cluster_hits_to_digests([newer, older], index_pattern="logs-*", cap=10)
+    assert len(digests) == 1
+    assert "pay.py" in (digests[0].metadata_json.get("stack_preview") or "")
+    assert digests[0].metadata_json.get("top_file") == "pay.py"
+    assert "Stack:" in (digests[0].body_raw or "")
 
 
 def test_signature_clustering_caps_digests() -> None:
@@ -220,10 +299,15 @@ def test_signature_clustering_caps_digests() -> None:
                 }
             )
         )
-    digests = cluster_hits_to_digests(entities, index_pattern="logs-*", cap=50)
+    digests = cluster_hits_to_digests(entities, index_pattern="logs-*", cap=100)
     assert len(digests) == 1
     assert digests[0].external_id.startswith("es:sig:")
     assert digests[0].metadata_json["count"] == 5
+    body = digests[0].body_raw or ""
+    assert "Error signature digest" in body
+    assert "Index: logs-*" in body
+    assert "TimeoutError" in body
+    assert digests[0].metadata_json.get("sample_messages")
 
 
 def test_event_temporal_classification_and_plan() -> None:
@@ -306,8 +390,28 @@ async def test_event_resolver_builds_capped_search_and_live_hits() -> None:
     assert hits[0]["kind"] == "log"
     assert hits[0]["source"] == "live"
     assert hits[0].get("stale_cache") is False
-    # Binding min_level=error still applies level filter
-    assert len(captured["query_dsl"]["query"]["bool"]["filter"]) >= 2
+    # Strong-incident ("500") still applies level filter; soft-debug does not.
+    # Filters may also include status_code terms — locate the level bool.should.
+    filters = captured["query_dsl"]["query"]["bool"]["filter"]
+    assert len(filters) >= 2
+    level_should = None
+    for clause in filters:
+        if (
+            isinstance(clause, dict)
+            and "bool" in clause
+            and any(
+                isinstance(s, dict) and "terms" in s and ("log.level" in s["terms"] or "level" in s["terms"])
+                for s in (clause["bool"].get("should") or [])
+            )
+        ):
+            level_should = clause["bool"]["should"]
+            break
+    assert level_should is not None
+    level_fields = {
+        next(iter(clause["terms"])) for clause in level_should if "terms" in clause
+    }
+    assert "log.level" in level_fields
+    assert "level" in level_fields
 
 
 @pytest.mark.asyncio
@@ -479,7 +583,7 @@ def test_digests_from_raw_hits_roundtrip() -> None:
             "_id": "b",
             "_source": {
                 "@timestamp": "2026-08-15T11:00:00Z",
-                "message": "null pointer again",
+                "message": "null pointer",
                 "log": {"level": "error"},
                 "service": {"name": "api"},
                 "error": {"type": "NullPointer", "stack_trace": 'File "main.py", line 3'},
@@ -489,6 +593,39 @@ def test_digests_from_raw_hits_roundtrip() -> None:
     digests = digests_from_raw_hits(hits, field_map=None, index_pattern="logs-*", cap=10)
     assert len(digests) == 1
     assert digests[0].metadata_json["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_fetch_error_sample_sorts_by_timestamp_and_doc() -> None:
+    """Tie-break with _doc — sorting on _id triggers ES fielddata 400s."""
+    service = ElasticsearchService(MagicMock())
+    user_id = uuid4()
+    captured: dict = {}
+
+    async def fake_search(uid, *, index_pattern, query_dsl, size=40):
+        captured["query_dsl"] = query_dsl
+        captured["size"] = size
+        assert uid == user_id
+        assert index_pattern == "task-api-logs"
+        return []
+
+    service.search = fake_search  # type: ignore[method-assign]
+    await service.fetch_error_sample(user_id, index_pattern="task-api-logs", size=10)
+    sort = captured["query_dsl"]["sort"]
+    assert sort == [{"@timestamp": "desc"}, {"_doc": "asc"}]
+    assert not any("_id" in (s if isinstance(s, dict) else {}) for s in sort)
+    # Dense sync cache: 7d lookback + warn/error levels (not error-only / 24h).
+    filters = captured["query_dsl"]["query"]["bool"]["filter"]
+    assert {"range": {"@timestamp": {"gte": "now-7d", "lte": "now"}}} in filters
+    should = captured["query_dsl"]["query"]["bool"]["should"]
+    level_terms = [
+        clause["terms"]
+        for clause in should
+        if isinstance(clause, dict) and "terms" in clause
+    ]
+    flat_levels = {lvl for terms in level_terms for levels in terms.values() for lvl in levels}
+    assert "WARNING" in flat_levels or "warning" in flat_levels
+    assert "error" in flat_levels or "ERROR" in flat_levels
 
 
 def test_validate_url_rejects_non_http() -> None:
@@ -510,6 +647,17 @@ def test_rewrite_localhost_in_docker(monkeypatch: pytest.MonkeyPatch) -> None:
         == "http://host.docker.internal:9200"
     )
     assert service.rewrite_url_for_runtime("https://es.cloud:9243") == "https://es.cloud:9243"
+
+
+def test_connect_error_message_includes_timeout_type() -> None:
+    from app.work.adapters.elasticsearch.service import _connect_error_message, _exc_detail
+
+    exc = httpx.ConnectTimeout("")
+    assert _exc_detail(exc) == "ConnectTimeout"
+    msg = _connect_error_message("http://host.docker.internal:9200", exc)
+    assert "ConnectTimeout" in msg
+    assert "timeout after 10s" in msg
+    assert "host.docker.internal" in msg
 
 
 def test_auth_headers_basic_and_empty() -> None:
@@ -576,9 +724,13 @@ def test_query_terms_and_recent_window() -> None:
 
 def test_level_filter_not_forced_by_default_field_map() -> None:
     q = "why did update task fail in the logs recently"
-    # fail alone without strong incident words → no level filter unless binding sets min_level
+    # Soft failure phrasing — no error-level filter (even if binding has min_level).
     assert _should_apply_level_filter(q, {}) is False
-    assert _should_apply_level_filter(q, {"min_level": "error"}) is True
+    assert _should_apply_level_filter(q, {"min_level": "error"}) is False
+    assert _should_apply_level_filter(
+        "I was not able to delete a task", {"min_level": "error"}
+    ) is False
+    # Strong incident cues still filter.
     assert _should_apply_level_filter("why exception in checkout", {}) is True
 
 
@@ -612,7 +764,7 @@ async def test_resolve_empty_search_status() -> None:
     resolver._bindings.get_for_project = AsyncMock(return_value=[binding])
 
     async def empty_search(*args, **kwargs):
-        return []
+        return [], []
 
     with patch.object(EventResolver, "_live_search_es", empty_search):
         result = await resolver.resolve(
@@ -654,7 +806,7 @@ async def test_resolve_live_failed_without_cache() -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolve_fail_query_skips_level_filter_without_binding_min_level() -> None:
+async def test_resolve_soft_fail_skips_level_filter_even_with_binding_min_level() -> None:
     session = MagicMock()
     project_id = uuid4()
     user_id = uuid4()
@@ -665,7 +817,8 @@ async def test_resolve_fail_query_skips_level_filter_without_binding_min_level()
         provider=WorkProvider.ELASTICSEARCH.value,
         external_workspace_id="es",
         external_resource_id="fastapi-todo-logs",
-        external_meta_json={},  # no min_level
+        # Legacy bindings often set min_level=error; soft-debug must still see WARNING.
+        external_meta_json={"field_map": {"min_level": "error"}, "min_level": "error"},
         sync_status="ready",
         is_active=True,
     )

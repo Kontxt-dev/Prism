@@ -5,7 +5,16 @@ export { getApiBaseUrl };
 export function formatApiError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.message;
   if (err instanceof TypeError) {
-    return `Cannot reach the API at ${getApiBaseUrl()}. Start the backend with: docker compose up backend`;
+    const detail = (err.message || "").trim();
+    // Browsers throw TypeError on network failures ("Failed to fetch"), but also
+    // for unrelated bugs. Keep the compose hint only when it looks like connectivity.
+    if (/failed to fetch|networkerror|load failed|fetch failed/i.test(detail)) {
+      return (
+        `Cannot reach the API at ${getApiBaseUrl()} (${detail}). ` +
+        `If docker compose is already up, hard-refresh and retry; otherwise start it with: docker compose up backend`
+      );
+    }
+    return detail ? `${fallback}: ${detail}` : fallback;
   }
   return fallback;
 }
@@ -600,6 +609,9 @@ export interface ConnectorStatus {
   connected: boolean;
   login?: string | null;
   scopes?: string | null;
+  mode?: string | null;
+  webhook_configured?: boolean | null;
+  instance_url?: string | null;
 }
 
 export interface ApiKeyIssueResponse {
@@ -989,6 +1001,85 @@ export async function disconnectSplunk(accessToken: string): Promise<void> {
   }
 }
 
+export interface GrafanaDatasource {
+  uid: string;
+  name: string;
+  type: string;
+  is_default?: boolean;
+  url?: string | null;
+}
+
+export interface GrafanaDashboard {
+  uid: string;
+  title: string;
+  url?: string | null;
+  folder_title?: string | null;
+  tags?: string[];
+}
+
+export interface GrafanaConnectResult {
+  provider?: string;
+  connected: boolean;
+  login?: string | null;
+  instance_identity?: string | null;
+  mode?: string | null;
+}
+
+export async function testGrafana(
+  accessToken: string,
+  payload: { url: string; api_token: string; verify_tls?: boolean },
+): Promise<{ ok: boolean; org_name?: string | null; version?: string | null }> {
+  const res = await fetch(apiUrl("/api/v1/connectors/grafana/test"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  return parseResponse(res);
+}
+
+export async function connectGrafana(
+  accessToken: string,
+  payload?: {
+    url?: string;
+    api_token?: string;
+    verify_tls?: boolean;
+    webhook_only?: boolean;
+  },
+): Promise<GrafanaConnectResult> {
+  const res = await fetch(apiUrl("/api/v1/connectors/grafana"), {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload ?? { webhook_only: true }),
+  });
+  return parseResponse<GrafanaConnectResult>(res);
+}
+
+export async function disconnectGrafana(accessToken: string): Promise<void> {
+  const res = await fetch(apiUrl("/api/v1/connectors/grafana"), {
+    method: "DELETE",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok && res.status !== 204) {
+    await parseResponse(res);
+  }
+}
+
+export async function listGrafanaDatasources(accessToken: string): Promise<GrafanaDatasource[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/grafana/datasources"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<GrafanaDatasource[]>(res);
+}
+
+export async function listGrafanaDashboards(accessToken: string): Promise<GrafanaDashboard[]> {
+  const res = await fetch(apiUrl("/api/v1/connectors/grafana/dashboards"), {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  return parseResponse<GrafanaDashboard[]>(res);
+}
+
 export async function listSplunkIndexes(accessToken: string): Promise<SplunkIndex[]> {
   const res = await fetch(apiUrl("/api/v1/connectors/splunk/indexes"), {
     headers: authHeaders(accessToken),
@@ -1023,6 +1114,24 @@ export async function createProjectBinding(
     kibana_url?: string;
     min_level?: string;
     sourcetype?: string;
+    /** service → { index, env?, sourcetype? } for log routing */
+    service_map?: Record<
+      string,
+      {
+        index?: string;
+        env?: string;
+        sourcetype?: string;
+        /** Repo path prefixes for stack-less code seeding */
+        default_paths?: string[];
+        paths?: string[];
+        code_paths?: string[];
+        /** HTTP route → repo path */
+        route_map?: Record<string, string>;
+      }
+    >;
+    /** Used when the user asks vaguely (no service named) */
+    default_service?: string;
+    default_time_gte?: string;
   },
 ): Promise<ProjectBinding> {
   const res = await fetch(apiUrl(`/api/v1/projects/${projectId}/bindings`), {
@@ -1030,6 +1139,23 @@ export async function createProjectBinding(
     headers: authHeaders(accessToken),
     body: JSON.stringify(payload),
   });
+  return parseResponse<ProjectBinding>(res);
+}
+
+export async function updateBindingServiceMap(
+  accessToken: string,
+  projectId: string,
+  bindingId: string,
+  serviceMap: Record<string, { index?: string; env?: string; sourcetype?: string }>,
+): Promise<ProjectBinding> {
+  const res = await fetch(
+    apiUrl(`/api/v1/projects/${projectId}/bindings/${bindingId}/service-map`),
+    {
+      method: "PATCH",
+      headers: authHeaders(accessToken),
+      body: JSON.stringify({ service_map: serviceMap }),
+    },
+  );
   return parseResponse<ProjectBinding>(res);
 }
 

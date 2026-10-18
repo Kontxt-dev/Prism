@@ -14,6 +14,7 @@ from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.linear.service import LinearService
 from app.work.adapters.notion.service import NotionService
+from app.services.grafana_service import GrafanaService
 from app.work.adapters.splunk.service import SplunkService
 
 logger = get_logger(__name__)
@@ -31,6 +32,7 @@ class ConnectorService:
         linear_service: LinearService | None = None,
         elasticsearch_service: ElasticsearchService | None = None,
         splunk_service: SplunkService | None = None,
+        grafana_service: GrafanaService | None = None,
     ) -> None:
         self._github = github_service
         self._jira = jira_service
@@ -38,6 +40,7 @@ class ConnectorService:
         self._linear = linear_service
         self._elasticsearch = elasticsearch_service
         self._splunk = splunk_service
+        self._grafana = grafana_service
         self._projects = project_repository
         self._extension_devices = extension_device_repository
 
@@ -104,24 +107,38 @@ class ConnectorService:
         if self._elasticsearch is None:
             return {"provider": "elasticsearch", "configured": False, "connected": False}
         conn = await self._elasticsearch.get_connection(user_id)
+        instance_url = None
+        if conn is not None:
+            try:
+                instance_url = self._elasticsearch._decode_credentials(conn).get("url")
+            except Exception:
+                instance_url = conn.provider_account_id
         return {
             "provider": "elasticsearch",
             "configured": self._elasticsearch.is_configured(),
             "connected": conn is not None,
             "login": conn.external_login if conn else None,
             "scopes": None,
+            "instance_url": instance_url,
         }
 
     async def splunk_status(self, user_id: UUID) -> dict:
         if self._splunk is None:
             return {"provider": "splunk", "configured": False, "connected": False}
         conn = await self._splunk.get_connection(user_id)
+        instance_url = None
+        if conn is not None:
+            try:
+                instance_url = self._splunk._decode_credentials(conn).get("url")
+            except Exception:
+                instance_url = conn.provider_account_id
         return {
             "provider": "splunk",
             "configured": self._splunk.is_configured(),
             "connected": conn is not None,
             "login": conn.external_login if conn else None,
             "scopes": None,
+            "instance_url": instance_url,
         }
 
     async def linear_status(self, user_id: UUID) -> dict:
@@ -137,14 +154,15 @@ class ConnectorService:
         }
 
     async def grafana_status(self, user_id: UUID) -> dict:
-        _ = user_id
-        configured = bool(settings.grafana_webhook_secret)
+        if self._grafana is not None:
+            return await self._grafana.status(user_id)
         return {
             "provider": "grafana",
-            "configured": configured,
-            "connected": configured,
-            "login": "webhook" if configured else None,
+            "configured": True,
+            "connected": False,
+            "login": None,
             "scopes": None,
+            "webhook_configured": bool(settings.grafana_webhook_secret),
         }
 
     async def list_connectors(self, user_id: UUID) -> list[dict]:

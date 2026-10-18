@@ -55,6 +55,30 @@ class CreateProjectBindingRequest(BaseModel):
     kibana_url: str | None = Field(default=None, max_length=512)
     min_level: str | None = Field(default=None, max_length=32)
     sourcetype: str | None = Field(default=None, max_length=128)
+    # service → { index, env, sourcetype } for observability routing
+    service_map: dict[str, Any] | None = None
+    # Applied when user asks vaguely (no service / wide window).
+    default_service: str | None = Field(default=None, max_length=128)
+    default_time_gte: str | None = Field(default=None, max_length=32)
+
+
+class UpdateServiceMapRequest(BaseModel):
+    """Map application services to log indexes / envs for live routing."""
+
+    service_map: dict[str, Any] = Field(default_factory=dict)
+
+
+class IncidentConclusionRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=500)
+    body: str = Field(..., min_length=1, max_length=4000)
+    service: str | None = Field(default=None, max_length=128)
+    error_signature: str | None = Field(default=None, max_length=240)
+    root_cause: str | None = Field(default=None, max_length=1000)
+    ticket_key: str | None = Field(default=None, max_length=64)
+    pr_url: str | None = Field(default=None, max_length=512)
+    confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+    ttl_days: int = Field(default=90, ge=1, le=365)
+    binding_id: UUID | None = None
 
 
 class NotionDatabaseItem(BaseModel):

@@ -85,6 +85,8 @@ class WorkRelationType(StrEnum):
     SPECIFIED_IN = "specified_in"
     DECIDED_IN = "decided_in"
     COMMENT_ON = "comment_on"
+    LOGS_TO = "logs_to"
+    MONITORED_BY = "monitored_by"
 
 
 class ContextRelationType(StrEnum):

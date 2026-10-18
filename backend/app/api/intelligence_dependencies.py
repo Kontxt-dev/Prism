@@ -99,6 +99,14 @@ def get_splunk_service(
     return SplunkService(oauth_repository)
 
 
+def get_grafana_service(
+    oauth_repository: OAuthConnectionRepository = Depends(get_oauth_connection_repository),
+):
+    from app.services.grafana_service import GrafanaService
+
+    return GrafanaService(oauth_repository)
+
+
 def get_connector_service(
     github_service: GitHubService = Depends(get_github_service),
     jira_service: JiraService = Depends(get_jira_service),
@@ -106,6 +114,7 @@ def get_connector_service(
     linear_service=Depends(get_linear_service),
     elasticsearch_service: ElasticsearchService = Depends(get_elasticsearch_service),
     splunk_service: SplunkService = Depends(get_splunk_service),
+    grafana_service=Depends(get_grafana_service),
     project_repository: ProjectRepository = Depends(get_project_repository),
     extension_device_repository: ExtensionDeviceRepository = Depends(get_extension_device_repository),
 ) -> ConnectorService:
@@ -116,6 +125,7 @@ def get_connector_service(
         linear_service=linear_service,
         elasticsearch_service=elasticsearch_service,
         splunk_service=splunk_service,
+        grafana_service=grafana_service,
         project_repository=project_repository,
         extension_device_repository=extension_device_repository,
     )

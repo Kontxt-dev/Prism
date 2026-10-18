@@ -32,6 +32,27 @@ def test_delete_task_debug_fans_out_logs() -> None:
     assert plan.run_event_resolver is True
 
 
+@pytest.mark.asyncio
+async def test_plan_intent_default_gate_off_still_fans_out_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: clarification-off must not stub needs_logs to class-only."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "intent_clarification_enabled", False)
+    monkeypatch.setattr(settings, "intent_llm_enabled", False)
+    q = (
+        "I recently tried to delete a task, can you check and let me know "
+        "why I was not able to delete a task."
+    )
+    intent = await plan_intent(q, has_log_binding=True)
+    assert intent.action == "proceed"
+    assert intent.needs_logs is True
+    assert intent.goal == IntentGoal.DEBUG
+    plan = plan_retrieval("delete task", intent=intent)
+    assert plan.run_event_resolver is True
+
+
 def test_explicit_logs_temporal_proceed() -> None:
     intent = plan_intent_heuristic(
         "why did checkout fail in the logs yesterday",

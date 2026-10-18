@@ -22,7 +22,10 @@ logger = get_logger(__name__)
 PROVIDER = "splunk"
 _SEARCH_TIMEOUT_SEC = 10.0
 _ADMIN_TIMEOUT_SEC = 10.0
-_MAX_SEARCH_SIZE = 40
+# Live EventResolver still requests ≤40; sync digests pull a denser sample.
+_MAX_SEARCH_SIZE = 100
+SYNC_SAMPLE_SIZE = 100
+SYNC_EARLIEST = "-7d"
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -66,10 +69,12 @@ def _connect_error_message(url: str, exc: Exception) -> str:
 
 
 def to_splunk_earliest(gte: str) -> str:
-    """Map ES-style gte (now-7d, now-1h, now-1d/d) to Splunk earliest."""
+    """Map ES-style gte (now-7d, now-1h, now-15m, now-1d/d) to Splunk earliest."""
     raw = (gte or "now-24h").strip()
     if raw in {"now-1h", "now-60m"}:
         return "-1h"
+    if raw.startswith("now-") and raw.endswith("m") and raw[4:-1].isdigit():
+        return f"-{raw[4:]}"
     if raw.startswith("now-") and raw.endswith("h") and raw[4:-1].isdigit():
         return f"-{raw[4:]}"
     if raw in {"now-1d/d", "now-1d"}:
@@ -299,7 +304,9 @@ class SplunkService:
         index: str,
         terms: str,
         earliest: str = "-24h",
+        latest: str = "now",
         sourcetype: str | None = None,
+        field_filters: dict[str, str] | None = None,
         size: int = _MAX_SEARCH_SIZE,
     ) -> list[dict[str, Any]]:
         creds = await self._require_creds(user_id)
@@ -313,8 +320,14 @@ class SplunkService:
         if sourcetype:
             st = re.sub(r'["\\]', "", sourcetype)[:120]
             parts.append(f"sourcetype=\"{st}\"")
+        for key, value in (field_filters or {}).items():
+            k = re.sub(r'[^A-Za-z0-9_./-]', "", str(key))[:80]
+            v = re.sub(r'["\\]', "", str(value))[:160]
+            if k and v:
+                parts.append(f"{k}=\"{v}\"")
         parts.append(f"({safe_terms})")
-        parts.append(f"earliest={earliest} latest=now")
+        safe_latest = re.sub(r'[^A-Za-z0-9:@_+-]', "", latest or "now")[:32] or "now"
+        parts.append(f"earliest={earliest} latest={safe_latest}")
         parts.append(f"| head {capped}")
         spl = " ".join(parts)
         base = self.rewrite_url_for_runtime(str(creds["url"]))
@@ -363,16 +376,121 @@ class SplunkService:
         *,
         index: str,
         sourcetype: str | None = None,
-        size: int = _MAX_SEARCH_SIZE,
+        size: int = SYNC_SAMPLE_SIZE,
+        earliest: str = SYNC_EARLIEST,
     ) -> list[dict[str, Any]]:
+        # Match ES sync sampling: errors + soft failures (warn / 404 / not found).
         return await self.search(
             user_id,
             index=index,
-            terms="error OR exception OR traceback OR fail*",
-            earliest="-24h",
+            terms=(
+                "error OR exception OR traceback OR fail* OR warn* OR warning "
+                'OR 404 OR "not found"'
+            ),
+            earliest=earliest or SYNC_EARLIEST,
             sourcetype=sourcetype,
             size=size,
         )
+
+    async def list_saved_searches(self, user_id: UUID) -> list[dict[str, Any]]:
+        creds = await self._require_creds(user_id)
+        base = self.rewrite_url_for_runtime(str(creds["url"]))
+        try:
+            async with httpx.AsyncClient(
+                timeout=_ADMIN_TIMEOUT_SEC, verify=bool(creds.get("verify_tls", True))
+            ) as client:
+                resp = await client.get(
+                    f"{base}/services/saved/searches",
+                    params={"output_mode": "json", "count": 40},
+                    headers=self._auth_headers(str(creds.get("token") or "")),
+                )
+                if resp.status_code >= 300:
+                    logger.warning("splunk.saved_searches_failed", status=resp.status_code)
+                    return []
+                data = resp.json()
+        except httpx.HTTPError as exc:
+            logger.warning("splunk.saved_searches_network_error", error=str(exc))
+            return []
+        entries = data.get("entry") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "")
+            content = entry.get("content") if isinstance(entry.get("content"), dict) else {}
+            search = str(content.get("search") or "")
+            if not name or not search:
+                continue
+            out.append(
+                {
+                    "id": name,
+                    "name": name,
+                    "title": name,
+                    "search": search[:4000],
+                    "description": content.get("description"),
+                    "owner": content.get("eai:acl.owner") or (entry.get("author")),
+                    "is_scheduled": bool(content.get("is_scheduled")),
+                    "alert_type": content.get("alert_type"),
+                    "external_url": f"{base}/app/search/search?s={name}",
+                }
+            )
+        return out
+
+    async def list_sourcetypes(self, user_id: UUID, *, index: str | None = None) -> list[str]:
+        _ = index
+        creds = await self._require_creds(user_id)
+        base = self.rewrite_url_for_runtime(str(creds["url"]))
+        try:
+            async with httpx.AsyncClient(
+                timeout=_ADMIN_TIMEOUT_SEC, verify=bool(creds.get("verify_tls", True))
+            ) as client:
+                resp = await client.get(
+                    f"{base}/services/saved/sourcetypes",
+                    params={"output_mode": "json", "count": 50},
+                    headers=self._auth_headers(str(creds.get("token") or "")),
+                )
+                if resp.status_code >= 300:
+                    # Fallback path name varies by Splunk version.
+                    resp = await client.get(
+                        f"{base}/services/data/sourcetypes",
+                        params={"output_mode": "json", "count": 50},
+                        headers=self._auth_headers(str(creds.get("token") or "")),
+                    )
+                if resp.status_code >= 300:
+                    return []
+                data = resp.json()
+        except httpx.HTTPError:
+            return []
+        entries = data.get("entry") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return []
+        names = [str(e.get("name")) for e in entries if isinstance(e, dict) and e.get("name")]
+        return names[:50]
+
+    async def list_index_fields(
+        self, user_id: UUID, *, index: str, limit: int = 80
+    ) -> list[str]:
+        """Sample field names via a bounded metadata search."""
+        rows = await self.search(
+            user_id,
+            index=index,
+            terms="*",
+            earliest="-15m",
+            size=min(5, limit),
+        )
+        keys: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            for key in row.keys():
+                if key.startswith("_") and key not in {"_raw", "_time"}:
+                    continue
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+        keys.sort()
+        return keys[: max(1, limit)]
 
     async def _require_creds(self, user_id: UUID) -> dict[str, Any]:
         conn = await self.get_connection(user_id)

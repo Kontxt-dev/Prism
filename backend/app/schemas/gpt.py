@@ -56,6 +56,30 @@ class GPTWorkItem(BaseModel):
     reason: str | None = None
 
 
+class GPTLogEvent(BaseModel):
+    """Compact application-log card from EventResolver (live or digest cache)."""
+
+    provider: str | None = None
+    source: str | None = None  # live | memory | stale_cache
+    title: str | None = None
+    level: str | None = None
+    service: str | None = None
+    top_file: str | None = None
+    message: str | None = None
+    stack_preview: str | None = None
+    external_url: str | None = None
+    timestamp: str | None = None
+    external_id: str | None = None
+    score: float | None = None
+    trace_id: str | None = None
+    request_id: str | None = None
+    status_code: str | None = None
+    route: str | None = None
+    exception_type: str | None = None
+    logger: str | None = None
+    evidence_quality: str | None = None  # strong | moderate | weak
+
+
 class GPTContextResponse(BaseModel):
     session_id: UUID
     project_id: UUID
@@ -64,6 +88,7 @@ class GPTContextResponse(BaseModel):
     symbols: list[GPTContextSymbol]
     memories: list[GPTMemoryHit] = Field(default_factory=list)
     work_items: list[GPTWorkItem] = Field(default_factory=list)
+    log_events: list[GPTLogEvent] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     confidence: float = 0.0
     query_class: str | None = None

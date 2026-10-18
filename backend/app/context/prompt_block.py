@@ -27,8 +27,9 @@ def format_context_block(data: dict[str, Any]) -> str:
     memories = data.get("memories") or []
     pack = data.get("pack") or {}
     definitions_raw = pack.get("definitions") or []
+    log_events = _log_events_from_context(data)
 
-    if not symbols and not memories and not definitions_raw:
+    if not symbols and not memories and not definitions_raw and not log_events:
         return ""
 
     instructions = data.get("instructions") or _DEFAULT_INSTRUCTIONS
@@ -49,6 +50,7 @@ def format_context_block(data: dict[str, Any]) -> str:
             data.get("project_name"),
             f"class={data['query_class']}" if data.get("query_class") else None,
             conf,
+            "logs" if log_events else None,
             "mode=scaffold" if scaffold_mode else (
                 "insufficient" if show_insufficient else None
             ),
@@ -158,8 +160,10 @@ def format_context_block(data: dict[str, Any]) -> str:
     else:
         sections.append(f"UNCOVERED ENTITIES:\n" + "\n".join(uncovered) if uncovered else None)
         sections.append(f"UNCOVERED OBLIGATIONS:\n" + "\n".join(uncovered_obl) if uncovered_obl else None)
+    runtime_section = _format_runtime_evidence_section(data, log_events)
     sections.extend(
         [
+            runtime_section,
             f"VERIFIED FACTS (Prism memory):\n" + "\n".join(fact_lines) if fact_lines else None,
             f"RELATED PRIOR QUERIES (not authoritative):\n" + "\n".join(prior_lines) if prior_lines else None,
             f"RELATED WORK:\n" + "\n".join(work_lines) if work_lines else None,
@@ -174,3 +178,47 @@ def format_context_block(data: dict[str, Any]) -> str:
         + "\n\n".join(sections)
         + "\n[/Prism context]\n\n"
     )
+
+
+def _log_events_from_context(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Prefer top-level log_events; fall back to pack.runtime_evidence cards."""
+    events = data.get("log_events")
+    if isinstance(events, list) and events:
+        return [e for e in events if isinstance(e, dict)]
+    pack = data.get("pack") or {}
+    runtime = pack.get("runtime_evidence") if isinstance(pack, dict) else None
+    if isinstance(runtime, dict):
+        nested = runtime.get("log_events")
+        if isinstance(nested, list) and nested:
+            return [e for e in nested if isinstance(e, dict)]
+    return []
+
+
+def _format_runtime_evidence_section(
+    data: dict[str, Any], log_events: list[dict[str, Any]]
+) -> str | None:
+    """Render log cards so chat/MCP see the same runtime evidence as GPT APIs."""
+    if not log_events:
+        return None
+    from app.work.recall.log_events import format_log_events_markdown
+
+    body = format_log_events_markdown(log_events, limit=8)
+    pack = data.get("pack") or {}
+    runtime = pack.get("runtime_evidence") if isinstance(pack, dict) else None
+    quality_note = None
+    if isinstance(runtime, dict):
+        eq = runtime.get("evidence_quality")
+        if isinstance(eq, dict) and (eq.get("weak") or 0) > 0:
+            quality_note = (
+                "Note: some log cards are weak (little/no stack or route); "
+                "prefer live cards and confirm against code."
+            )
+        elif runtime.get("weak_evidence"):
+            quality_note = (
+                "Note: log evidence is weak overall; confirm against code "
+                "before asserting a root cause."
+            )
+    parts = ["RUNTIME EVIDENCE (application logs):", body]
+    if quality_note:
+        parts.append(quality_note)
+    return "\n".join(parts)

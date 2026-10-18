@@ -9,6 +9,7 @@ definition instead of grepping and reading whole files:
     symbol(name, file_path?)       a definition's current body, read from disk
     references(name, file_path?)   callers, callees and covering tests
     ticket(key)                    a Jira/Notion ticket with requirements
+    logs(query)                    live ES/Splunk errors (digest cache fallback)
     search(query)                  semantic search when the name is unknown
     remember(text)                 save a durable fact to Prism memory
 
@@ -96,10 +97,29 @@ TOOLS = [
         "inputSchema": {"type": "object", "required": ["key"], "properties": {"key": {"type": "string"}}},
     },
     {
+        "name": "logs",
+        "description": (
+            "Fetch recent application errors/warnings from Elasticsearch or Splunk bound to this Prism project. "
+            "Use for failures, exceptions, 5xx, timeouts, or 'why does X fail' questions. Prefers live search; "
+            "falls back to Prism signature digests if the connector is unreachable."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Natural-language failure question or error terms (e.g. 'delete task failed').",
+                }
+            },
+        },
+    },
+    {
         "name": "search",
         "description": (
-            "Semantic search over the indexed code, tickets and memory for a natural-language question. Use when "
-            "you don't know the symbol name; prefer symbol/references when you do."
+            "Semantic search over the indexed code, tickets, application logs and memory for a natural-language "
+            "question. Use when you don't know the symbol name; prefer symbol/references when you do, and logs "
+            "when the question is about runtime failures."
         ),
         "inputSchema": {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}},
     },
@@ -288,6 +308,13 @@ class Server:
     def ticket(self, key: str) -> str:
         return self._post("/work/ticket", {"work_key": key.strip()}, timeout=30).get("text") or f"{key}: empty ticket"
 
+    def logs(self, query: str) -> str:
+        res = self._post("/work/logs", {"query": query[:1000], "limit": 12}, timeout=30)
+        text = (res.get("text") or "").strip()
+        if text:
+            return text
+        return "No application log evidence found."
+
     def search(self, query: str) -> str:
         res = self._post("/context", {"query": query[:1000], "limit": 8}, timeout=45)
         symbols = res.get("symbols") or []
@@ -298,6 +325,14 @@ class Server:
             out.append(f"- {s.get('file_path')}:{s.get('lines')} {s.get('qualified_name') or ''}{first}")
         for w in (res.get("work_items") or [])[:3]:
             out.append(f"- ticket [{w.get('key') or w.get('id')}] {w.get('title') or ''} ({w.get('status') or ''})")
+        for ev in (res.get("log_events") or [])[:3]:
+            src = ev.get("source") or "live"
+            provider = ev.get("provider") or "logs"
+            level = ev.get("level") or "?"
+            title = (ev.get("title") or "event").replace("\n", " ")[:120]
+            top = ev.get("top_file")
+            top_bit = f" @ {top}" if top else ""
+            out.append(f"- log [{provider}/{src}] {level}{top_bit} — {title}")
         return "\n".join(out) if len(out) > 1 else "No confident matches. Use Grep."
 
     def remember(self, text: str, file_path: str | None = None) -> str:
@@ -313,6 +348,7 @@ class Server:
             "symbol": lambda: self.symbol(str(args["name"]), args.get("file_path"), bool(args.get("include_body", True))),
             "references": lambda: self.references(str(args["name"]), args.get("file_path")),
             "ticket": lambda: self.ticket(str(args["key"])),
+            "logs": lambda: self.logs(str(args["query"])),
             "search": lambda: self.search(str(args["query"])),
             "remember": lambda: self.remember(str(args["text"]), args.get("file_path")),
         }
