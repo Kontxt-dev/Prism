@@ -1146,7 +1146,16 @@ export async function updateBindingServiceMap(
   accessToken: string,
   projectId: string,
   bindingId: string,
-  serviceMap: Record<string, { index?: string; env?: string; sourcetype?: string }>,
+  serviceMap: Record<
+    string,
+    {
+      index?: string;
+      env?: string;
+      sourcetype?: string;
+      default_paths?: string[];
+      route_map?: Record<string, string>;
+    }
+  >,
 ): Promise<ProjectBinding> {
   const res = await fetch(
     apiUrl(`/api/v1/projects/${projectId}/bindings/${bindingId}/service-map`),

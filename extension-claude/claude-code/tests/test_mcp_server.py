@@ -134,7 +134,7 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in responses], [1, 2, 3])  # the notification gets no reply
         self.assertEqual(responses[0]["result"]["protocolVersion"], "2025-03-26")
         names = {t["name"] for t in responses[1]["result"]["tools"]}
-        self.assertEqual(names, {"outline", "symbol", "references", "ticket", "search", "remember"})
+        self.assertEqual(names, {"outline", "symbol", "references", "ticket", "logs", "search", "remember"})
         self.assertEqual(responses[2]["error"]["code"], -32601)
 
     def test_unindexed_project_exposes_no_tools(self) -> None:

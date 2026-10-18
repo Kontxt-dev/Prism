@@ -13,6 +13,13 @@ _DEFAULT_INSTRUCTIONS = (
     "If evidence is thin, say so — do not invent modules."
 )
 
+_RUNTIME_LEAD_INSTRUCTIONS = (
+    "When RUNTIME EVIDENCE is present: answer in incident mode — lead with the "
+    "matching live/memory log cause (message, status, route, exception); open only "
+    "the code paths those cards point at; do not catalog every validation branch as "
+    "equal alternatives; never claim runtime logs are missing while this section exists."
+)
+
 _ANSWERABILITY_TIMEOUT_REASONS = frozenset(
     {
         "judge_timeout_degraded",
@@ -33,6 +40,8 @@ def format_context_block(data: dict[str, Any]) -> str:
         return ""
 
     instructions = data.get("instructions") or _DEFAULT_INSTRUCTIONS
+    if log_events:
+        instructions = f"{instructions} {_RUNTIME_LEAD_INSTRUCTIONS}"
     confidence = data.get("confidence")
     answerability = data.get("answerability") or {}
     scaffold_mode = data.get("mode") == "scaffold"
@@ -51,6 +60,7 @@ def format_context_block(data: dict[str, Any]) -> str:
             f"class={data['query_class']}" if data.get("query_class") else None,
             conf,
             "logs" if log_events else None,
+            "incident" if log_events else None,
             "mode=scaffold" if scaffold_mode else (
                 "insufficient" if show_insufficient else None
             ),
@@ -141,8 +151,11 @@ def format_context_block(data: dict[str, Any]) -> str:
     prior_lines = [m for m in memory_lines if "FACT:" not in m]
 
     evidence_label = "ANALOGOUS EXISTING FEATURES" if scaffold_mode else "PRIMARY EVIDENCE"
+    # Put RUNTIME EVIDENCE immediately after RULES so incident answers lead with logs.
+    runtime_section = _format_runtime_evidence_section(data, log_events)
     sections = [
         f"RULES: {instructions}",
+        runtime_section,
         f"{evidence_label}:\n" + "\n\n".join(evidence) if evidence else None,
         f"DEFINITIONS (followed):\n" + "\n\n".join(definitions) if definitions else None,
     ]
@@ -160,10 +173,8 @@ def format_context_block(data: dict[str, Any]) -> str:
     else:
         sections.append(f"UNCOVERED ENTITIES:\n" + "\n".join(uncovered) if uncovered else None)
         sections.append(f"UNCOVERED OBLIGATIONS:\n" + "\n".join(uncovered_obl) if uncovered_obl else None)
-    runtime_section = _format_runtime_evidence_section(data, log_events)
     sections.extend(
         [
-            runtime_section,
             f"VERIFIED FACTS (Prism memory):\n" + "\n".join(fact_lines) if fact_lines else None,
             f"RELATED PRIOR QUERIES (not authoritative):\n" + "\n".join(prior_lines) if prior_lines else None,
             f"RELATED WORK:\n" + "\n".join(work_lines) if work_lines else None,
@@ -218,7 +229,14 @@ def _format_runtime_evidence_section(
                 "Note: log evidence is weak overall; confirm against code "
                 "before asserting a root cause."
             )
-    parts = ["RUNTIME EVIDENCE (application logs):", body]
+    parts = [
+        "RUNTIME EVIDENCE (application logs):",
+        "Answer shape: lead with the matching live/memory card as the cause; "
+        "cite provider/source + message/exception; then cite only the code those "
+        "cards implicate. Do not list every raise/validation path as an equal "
+        "possibility, and do not say logs are unavailable.",
+        body,
+    ]
     if quality_note:
         parts.append(quality_note)
     return "\n".join(parts)

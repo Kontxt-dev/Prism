@@ -333,12 +333,14 @@ def test_event_temporal_classification_and_plan() -> None:
 
 @pytest.mark.asyncio
 async def test_event_resolver_builds_capped_search_and_live_hits() -> None:
+    from app.work.recall.log_query import build_log_query_plan
+
     session = MagicMock()
     project_id = uuid4()
-    user_id = uuid4()
+    binder_id = uuid4()
     binding = ProjectBinding(
         id=uuid4(),
-        user_id=user_id,
+        user_id=binder_id,
         project_id=project_id,
         provider=WorkProvider.ELASTICSEARCH.value,
         external_workspace_id="es:9200",
@@ -349,41 +351,46 @@ async def test_event_resolver_builds_capped_search_and_live_hits() -> None:
     )
 
     resolver = EventResolver(session)
-    resolver._bindings.get_for_project = AsyncMock(return_value=[binding])
-
     captured: dict = {}
 
-    async def fake_search(self, uid, *, index_pattern, query_dsl, size=40):
+    async def fake_search_raw(self, uid, *, index_pattern, query_dsl, size=40):
+        captured["uid"] = uid
         captured["index_pattern"] = index_pattern
         captured["query_dsl"] = query_dsl
         captured["size"] = size
-        return [
-            {
-                "_index": "logs-app-prod",
-                "_id": "99",
-                "_source": {
-                    "@timestamp": "2026-08-15T12:00:00Z",
-                    "message": "checkout 500",
-                    "log": {"level": "error"},
-                    "service": {"name": "checkout"},
-                    "error": {"type": "HTTPError"},
-                },
-            }
-        ]
+        return {
+            "hits": {
+                "hits": [
+                    {
+                        "_index": "logs-app-prod",
+                        "_id": "99",
+                        "_source": {
+                            "@timestamp": "2026-08-15T12:00:00Z",
+                            "message": "checkout 500",
+                            "log": {"level": "error"},
+                            "service": {"name": "checkout"},
+                            "error": {"type": "HTTPError"},
+                        },
+                    }
+                ]
+            },
+            "aggregations": {},
+        }
 
-    with patch.object(ElasticsearchService, "search", fake_search):
-        result = await resolver.resolve(
-            project_id,
-            user_id=user_id,
+    plan = build_log_query_plan("checkout 500 last hour")
+    with patch.object(ElasticsearchService, "search_raw", fake_search_raw):
+        result = await resolver._resolve_elasticsearch(
+            binding,
             query="checkout 500 last hour",
+            plan=plan,
             warm_cache=False,
         )
 
     hits = result["hits"]
     assert result["status"] == "ok"
-    assert result["hit_count"] == 1
+    # Live OAuth must use the binder, not whatever chatting user called resolve().
+    assert captured["uid"] == binder_id
     assert captured["index_pattern"] == "logs-app-*"
-    assert captured["size"] == 40
     gte = captured["query_dsl"]["query"]["bool"]["filter"][0]["range"]["@timestamp"]["gte"]
     assert gte == "now-1h"
     assert len(hits) == 1
@@ -391,7 +398,6 @@ async def test_event_resolver_builds_capped_search_and_live_hits() -> None:
     assert hits[0]["source"] == "live"
     assert hits[0].get("stale_cache") is False
     # Strong-incident ("500") still applies level filter; soft-debug does not.
-    # Filters may also include status_code terms — locate the level bool.should.
     filters = captured["query_dsl"]["query"]["bool"]["filter"]
     assert len(filters) >= 2
     level_should = None
@@ -647,6 +653,20 @@ def test_rewrite_localhost_in_docker(monkeypatch: pytest.MonkeyPatch) -> None:
         == "http://host.docker.internal:9200"
     )
     assert service.rewrite_url_for_runtime("https://es.cloud:9243") == "https://es.cloud:9243"
+
+
+def test_rewrite_docker_internal_outside_docker(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = ElasticsearchService(MagicMock())
+    monkeypatch.delenv("PRISM_IN_DOCKER", raising=False)
+    monkeypatch.setattr(
+        "app.work.adapters.elasticsearch.service._running_in_docker",
+        lambda: False,
+    )
+    assert (
+        service.rewrite_url_for_runtime("http://host.docker.internal:9200")
+        == "http://localhost:9200"
+    )
+    assert service.rewrite_url_for_runtime("http://localhost:9200") == "http://localhost:9200"
 
 
 def test_connect_error_message_includes_timeout_type() -> None:

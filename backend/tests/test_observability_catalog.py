@@ -42,6 +42,15 @@ def test_resolve_index_for_service() -> None:
     assert idx == "logs-checkout-prod"
     assert entry and entry["env"] == "prod"
     assert resolve_index_for_service(binding, ["unknown"])[0] is None
+    # Substring must not match (pay ↛ payment).
+    binding_pay = SimpleNamespace(
+        external_resource_id="logs-*",
+        external_meta_json={
+            "service_map": {"payment": {"index": "logs-payment", "env": "prod"}}
+        },
+    )
+    assert resolve_index_for_service(binding_pay, ["pay"])[0] is None
+    assert resolve_index_for_service(binding_pay, ["Payment"])[0] == "logs-payment"
 
 
 def test_find_matching_saved_search() -> None:

@@ -82,17 +82,20 @@ class GrafanaService:
 
     def rewrite_url_for_runtime(self, url: str) -> str:
         raw = self.validate_url(url)
-        if not _running_in_docker():
-            return raw
         parsed = urlparse(raw)
         host = (parsed.hostname or "").lower()
-        if host not in _LOCAL_HOSTS:
-            return raw
         port = parsed.port
-        netloc = f"host.docker.internal:{port}" if port else "host.docker.internal"
-        rewritten = urlunparse(parsed._replace(netloc=netloc))
-        logger.info("grafana.url_rewritten_for_docker", from_url=raw, to_url=rewritten)
-        return rewritten
+        if _running_in_docker():
+            if host not in _LOCAL_HOSTS:
+                return raw
+            netloc = f"host.docker.internal:{port}" if port else "host.docker.internal"
+            rewritten = urlunparse(parsed._replace(netloc=netloc))
+            logger.info("grafana.url_rewritten_for_docker", from_url=raw, to_url=rewritten)
+            return rewritten
+        if host == "host.docker.internal":
+            netloc = f"localhost:{port}" if port else "localhost"
+            return urlunparse(parsed._replace(netloc=netloc))
+        return raw
 
     def validate_url(self, url: str) -> str:
         raw = (url or "").strip().rstrip("/")
@@ -258,9 +261,9 @@ class GrafanaService:
             return await self._oauth.upsert_connection(connection)
 
         token = (api_token or "").strip()
-        base = self.rewrite_url_for_runtime(str(url or ""))
-        info = await self.ping(url=base, api_token=token, verify_tls=verify_tls)
-        store_url = str(info.get("url") or base)
+        # Persist the user-entered URL; rewrite only at request time for Docker.
+        store_url = self.validate_url(str(url or ""))
+        info = await self.ping(url=store_url, api_token=token, verify_tls=verify_tls)
         connection = OAuthConnection(
             user_id=user_id,
             provider=PROVIDER,
@@ -495,11 +498,13 @@ class GrafanaService:
 
         live: list[dict[str, Any]] = []
         live_error: str | None = None
+        # Use binder credentials when a project binding exists (same as log sync/live).
+        cred_user_id = binding.user_id if binding is not None else user_id
         try:
-            await self._require_creds(user_id)
+            await self._require_creds(cred_user_id)
             if not ds_uid:
                 # Auto-pick first prometheus datasource when unbound.
-                datasources = await self.list_datasources(user_id)
+                datasources = await self.list_datasources(cred_user_id)
                 prom = next(
                     (d for d in datasources if "prometheus" in str(d.get("type") or "").lower()),
                     datasources[0] if datasources else None,
@@ -510,7 +515,7 @@ class GrafanaService:
                 for label, expr in self._promql_for_query(query, custom_promql)[:limit]:
                     try:
                         raw = await self.query_prometheus(
-                            user_id,
+                            cred_user_id,
                             datasource_uid=ds_uid,
                             promql=expr,
                             range_seconds=int(meta.get("range_seconds") or 3600),

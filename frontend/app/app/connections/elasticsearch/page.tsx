@@ -65,25 +65,37 @@ export default function ElasticsearchConnectionsPage() {
     setLoading(true);
     setError(null);
     try {
-      const [idx, proj, connectors] = await Promise.all([
-        listElasticsearchIndices(accessToken),
-        listProjects(accessToken),
+      const [connectors, proj] = await Promise.all([
         listConnectors(accessToken),
+        listProjects(accessToken),
       ]);
-      setIndices(idx);
       setProjects(proj);
-      setConnected(true);
+      setSelectedProjectId((prev) => prev || proj[0]?.id || "");
       const status = connectors.find((c) => c.provider === "elasticsearch");
-      if (status?.login) setClusterName(status.login);
-      if (status?.instance_url) {
+      if (!status?.connected) {
+        setConnected(false);
+        setIndices([]);
+        setClusterName(null);
+        return;
+      }
+      setConnected(true);
+      if (status.login) setClusterName(status.login);
+      if (status.instance_url) {
         setUrl(displayInstanceUrl(status.instance_url, "http://localhost:9200"));
         setBoundHost(workspaceHostFromUrl(status.instance_url));
       }
-      // Functional defaults only — do not depend on selectedIndex or this
-      // reloads on every keystroke and snaps a cleared Index field back to idx[0].
-      setSelectedIndex((prev) => prev || idx[0]?.name || "");
-      setSelectedProjectId((prev) => prev || proj[0]?.id || "");
-    } catch {
+      try {
+        const idx = await listElasticsearchIndices(accessToken);
+        setIndices(idx);
+        // Functional defaults only — do not depend on selectedIndex or this
+        // reloads on every keystroke and snaps a cleared Index field back to idx[0].
+        setSelectedIndex((prev) => prev || idx[0]?.name || "");
+      } catch (err) {
+        setError(formatApiError(err, "Failed to load indices"));
+        setIndices([]);
+      }
+    } catch (err) {
+      setError(formatApiError(err, "Failed to load connection status"));
       setConnected(false);
       setIndices([]);
     } finally {

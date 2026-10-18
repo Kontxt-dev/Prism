@@ -105,14 +105,8 @@ class GrafanaWebhookHandler:
             if pid not in seen:
                 seen.add(pid)
                 ordered.append(pid)
-        if ordered:
-            return ordered
-
-        # Legacy fallback: first project in the workspace.
-        stmt = select(Project).limit(1)
-        res = await self._session.execute(stmt)
-        project = res.scalar_one_or_none()
-        return [project.id] if project else []
+        # No project scope and no active Grafana bindings — do not invent a project.
+        return ordered
 
     async def handle_event(
         self,

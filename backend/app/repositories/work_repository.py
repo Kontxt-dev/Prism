@@ -90,6 +90,19 @@ class ProjectBindingRepository(BaseRepository[ProjectBinding]):
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def deactivate_for_user_provider(self, user_id: UUID, provider: str) -> int:
+        """Retire bindings owned by this user for a connector disconnect."""
+        stmt = select(ProjectBinding).where(
+            ProjectBinding.user_id == user_id,
+            ProjectBinding.provider == provider,
+            ProjectBinding.is_active.is_(True),
+        )
+        result = await self._session.execute(stmt)
+        rows = list(result.scalars().all())
+        for row in rows:
+            row.is_active = False
+        return len(rows)
+
 
 class WorkEntityRepository(BaseRepository[WorkEntity]):
     def __init__(self, session: AsyncSession) -> None:

@@ -104,6 +104,7 @@ class SessionStartTests(_HookTestCase):
         self.assertEqual(api.call_args.args[1], "/api/v1/extension/work/ticket")
         self.assertEqual(api.call_args.kwargs["body"]["work_key"], "PAY-12")
         self.assertIn("mcp__prism__symbol", ctx)
+        self.assertIn("mcp__prism__logs", ctx)
         self.assertIn(f"relative to {self.repo.resolve()}", ctx)  # Read needs absolute paths
         self.assertIn("# PAY-12: Retry", ctx)
         self.assertEqual(hook.load_state("s1")["tickets"], ["PAY-12"])
@@ -136,6 +137,110 @@ class UserPromptTests(_HookTestCase):
             ctx = self.run_event("UserPromptSubmit", prompt="why does checkout double charge sometimes")
         self.assertEqual(api.call_args.kwargs["timeout"], hook.PROMPT_CONTEXT_TIMEOUT_SECONDS)
         self.assertIn("cart.py:1-9", ctx)
+
+    def test_runtime_log_events_lead_even_when_code_confidence_is_low(self) -> None:
+        response = {
+            "confidence": 0.2,
+            "symbols": [{"file_path": "main.py", "lines": "183-185", "qualified_name": "update_task"}],
+            "log_events": [
+                {
+                    "provider": "splunk",
+                    "source": "live",
+                    "level": "ERROR",
+                    "service": "task-api",
+                    "title": "KeyError change_log",
+                    "message": "KeyError: 'change_log'",
+                    "top_file": "main.py",
+                    "status_code": "500",
+                    "route": "/tasks/1",
+                }
+            ],
+        }
+        with mock.patch.object(hook, "api_request", return_value=response):
+            ctx = self.run_event(
+                "UserPromptSubmit",
+                prompt="I was trying to update a task with id 1. I am not able to update. Can you tell why?",
+            )
+        self.assertIsNotNone(ctx)
+        self.assertIn("RUNTIME EVIDENCE", ctx)
+        self.assertLess(ctx.index("RUNTIME EVIDENCE"), ctx.index("Relevant code"))
+        self.assertIn("KeyError: 'change_log'", ctx)
+        hook.MCP_SERVER_PATH.write_text("")
+        self.assertIn("mcp__prism__logs", hook.tools_note("shop", str(self.repo.resolve())) or "")
+
+    def test_logs_only_still_injects_when_symbols_empty(self) -> None:
+        response = {
+            "confidence": 0.1,
+            "symbols": [],
+            "log_events": [
+                {
+                    "provider": "elasticsearch",
+                    "source": "memory",
+                    "level": "error",
+                    "service": "api",
+                    "title": "timeout",
+                    "message": "payment timed out",
+                }
+            ],
+        }
+        with mock.patch.object(hook, "api_request", return_value=response):
+            ctx = self.run_event("UserPromptSubmit", prompt="why did the payment timeout just now")
+        self.assertIn("RUNTIME EVIDENCE", ctx)
+        self.assertIn("payment timed out", ctx)
+        self.assertIn("diagnosis-only", ctx)
+
+    def test_dedicated_logs_fetch_when_context_has_no_cards(self) -> None:
+        def api(_base, path, **kw):
+            if path.endswith("/work/logs"):
+                return {
+                    "log_events": [
+                        {
+                            "provider": "splunk",
+                            "source": "live",
+                            "level": "ERROR",
+                            "service": "task-api",
+                            "title": "KeyError",
+                            "message": "KeyError: 'change_log'",
+                            "top_file": "main.py",
+                        }
+                    ]
+                }
+            return {"confidence": 0.9, "symbols": [{"file_path": "main.py", "lines": "183-185"}]}
+
+        with mock.patch.object(hook, "api_request", side_effect=api) as mocked:
+            ctx = self.run_event(
+                "UserPromptSubmit",
+                prompt="I am not able to update a task with id 1. Can you tell why?",
+            )
+        self.assertIn("RUNTIME EVIDENCE", ctx)
+        self.assertIn("KeyError: 'change_log'", ctx)
+        self.assertIn("local server", ctx)  # diag note: don't reproduce
+        log_calls = [c for c in mocked.call_args_list if c.args[1].endswith("/work/logs")]
+        self.assertEqual(len(log_calls), 1)
+
+    def test_context_timeout_still_fetches_logs_for_runtime_ask(self) -> None:
+        def api(_base, path, **kw):
+            if path.endswith("/context"):
+                raise TimeoutError()
+            if path.endswith("/work/logs"):
+                return {
+                    "log_events": [
+                        {
+                            "provider": "elasticsearch",
+                            "source": "live",
+                            "level": "error",
+                            "service": "api",
+                            "title": "boom",
+                            "message": "null pointer",
+                        }
+                    ]
+                }
+            return {}
+
+        with mock.patch.object(hook, "api_request", side_effect=api):
+            ctx = self.run_event("UserPromptSubmit", prompt="why did update task fail in prod")
+        self.assertIn("RUNTIME EVIDENCE", ctx)
+        self.assertIn("null pointer", ctx)
 
     def test_slow_retrieval_injects_nothing(self) -> None:
         with mock.patch.object(hook, "api_request", side_effect=TimeoutError()):

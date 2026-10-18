@@ -98,24 +98,28 @@ class ElasticsearchService:
         await self._oauth.deactivate(user_id, PROVIDER)
 
     def rewrite_url_for_runtime(self, url: str) -> str:
-        """Map localhost → host.docker.internal when the API runs in Docker."""
+        """Map localhost ↔ host.docker.internal based on where the API runs."""
         raw = self.validate_url(url)
-        if not _running_in_docker():
-            return raw
         parsed = urlparse(raw)
         host = (parsed.hostname or "").lower()
-        if host not in _LOCAL_HOSTS:
-            return raw
-        # Preserve port; drop userinfo (credentials belong in the API key field).
         port = parsed.port
-        netloc = f"host.docker.internal:{port}" if port else "host.docker.internal"
-        rewritten = urlunparse(parsed._replace(netloc=netloc))
-        logger.info(
-            "elasticsearch.url_rewritten_for_docker",
-            from_url=raw,
-            to_url=rewritten,
-        )
-        return rewritten
+        if _running_in_docker():
+            if host not in _LOCAL_HOSTS:
+                return raw
+            # Preserve port; drop userinfo (credentials belong in the API key field).
+            netloc = f"host.docker.internal:{port}" if port else "host.docker.internal"
+            rewritten = urlunparse(parsed._replace(netloc=netloc))
+            logger.info(
+                "elasticsearch.url_rewritten_for_docker",
+                from_url=raw,
+                to_url=rewritten,
+            )
+            return rewritten
+        # Outside Docker: reverse previously persisted docker-internal URLs.
+        if host == "host.docker.internal":
+            netloc = f"localhost:{port}" if port else "localhost"
+            return urlunparse(parsed._replace(netloc=netloc))
+        return raw
 
     def validate_url(self, url: str) -> str:
         raw = (url or "").strip().rstrip("/")
@@ -280,10 +284,9 @@ class ElasticsearchService:
     ) -> OAuthConnection:
         # Empty key allowed for open clusters; non-empty recommended for secured ES.
         key = (api_key or "").strip()
-        base = self.rewrite_url_for_runtime(url)
-        info = await self.ping(url=base, api_key=key, verify_tls=verify_tls)
-        # Persist the runtime-reachable URL (possibly rewritten).
-        store_url = str(info.get("url") or base)
+        # Persist the user-entered URL; rewrite only at request time for Docker.
+        store_url = self.validate_url(url)
+        info = await self.ping(url=store_url, api_key=key, verify_tls=verify_tls)
         connection = OAuthConnection(
             user_id=user_id,
             provider=PROVIDER,

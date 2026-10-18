@@ -324,8 +324,10 @@ _TOOL_SYSTEM_PROMPT = (
     "never route it to search_work unless the user named a ticket or page.\n"
     "- User reports a runtime failure ('not able to update/delete', 'why did X fail', errors "
     "in prod) → search_codebase with the symptom in the query (keep 'not able' / 'fail' / "
-    "'error' words — do not collapse to a bare symbol name). Read RUNTIME EVIDENCE first when "
-    "present, then read_file only the code paths the logs point at.\n"
+    "'error' words — do not collapse to a bare symbol name like 'update_task function'). "
+    "If RUNTIME EVIDENCE cards are returned, switch to incident mode: lead with the matching "
+    "live/memory log cause, then read_file only the paths those cards point at — do not "
+    "answer as a static tour of every validation branch.\n"
     "- User asks where something lives, what a folder holds, or which entrypoint/manifest/config "
     "this project uses → list_files. Similarity search is bad at small structural files "
     "(main.py, App.tsx, go.mod, index.ts, route tables); listing is exact. You may call "
@@ -391,7 +393,11 @@ _TOOL_SYSTEM_PROMPT = (
     "- Do not claim code is 'associated' with a ticket unless tool evidence lists those files "
     "with non-trivial confidence. If code evidence is empty, say the links are unknown.\n"
     "- Prefer real API/service routes over demos, landing pages, and policy templates for "
-    "implementation questions (webhooks, endpoints, handlers)."
+    "implementation questions (webhooks, endpoints, handlers).\n"
+    "- When RUNTIME EVIDENCE has ≥1 live or memory card whose message/route/exception matches "
+    "the ask: open with that cause; treat other code paths as secondary context, not equal "
+    "candidates. Never close with 'without specific runtime logs' / 'cannot pinpoint' when "
+    "that section was present in the tool result."
 )
 
 

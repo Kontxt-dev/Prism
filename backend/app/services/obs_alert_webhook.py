@@ -8,13 +8,11 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.enums import WorkEntityType, WorkProvider
 from app.core.logging import get_logger
-from app.db.models.project import Project
 from app.db.models.project_binding import ProjectBinding
 from app.repositories.work_repository import ProjectBindingRepository
 from app.work.adapters.base import NormalizedWorkEntity
@@ -65,11 +63,8 @@ class ObsAlertWebhookHandler:
             if b.is_active and b.project_id not in seen:
                 seen.add(b.project_id)
                 ordered.append(b.project_id)
-        if ordered:
-            return ordered
-        res = await self._session.execute(select(Project).limit(1))
-        project = res.scalar_one_or_none()
-        return [project.id] if project else []
+        # No project scope and no active bindings — do not invent a project.
+        return ordered
 
     async def handle_event(
         self,

@@ -63,6 +63,7 @@ from app.services.connector_service import ConnectorService
 from app.services.github_service import GitHubService
 from app.services.project_service import ProjectService
 from app.tasks.github_tasks import schedule_github_index
+from app.repositories.work_repository import ProjectBindingRepository
 from app.work.adapters.elasticsearch.service import ElasticsearchService
 from app.work.adapters.jira.service import JiraService
 from app.work.adapters.notion.service import NotionService
@@ -411,6 +412,9 @@ async def elasticsearch_disconnect(
     session: AsyncSession = Depends(get_db),
 ) -> None:
     await elasticsearch_service.disconnect(current_user.id)
+    await ProjectBindingRepository(session).deactivate_for_user_provider(
+        current_user.id, "elasticsearch"
+    )
     await session.commit()
 
 
@@ -480,6 +484,9 @@ async def splunk_disconnect(
     session: AsyncSession = Depends(get_db),
 ) -> None:
     await splunk_service.disconnect(current_user.id)
+    await ProjectBindingRepository(session).deactivate_for_user_provider(
+        current_user.id, "splunk"
+    )
     await session.commit()
 
 
@@ -564,4 +571,7 @@ async def grafana_disconnect(
     session: AsyncSession = Depends(get_db),
 ) -> None:
     await grafana_service.disconnect(current_user.id)
+    await ProjectBindingRepository(session).deactivate_for_user_provider(
+        current_user.id, "grafana"
+    )
     await session.commit()

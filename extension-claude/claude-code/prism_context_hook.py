@@ -50,6 +50,9 @@ REQUEST_TIMEOUT_SECONDS = 30
 # that long on every prompt costs more than the context saves. Over budget ->
 # inject nothing (the backend cache still warms for the next identical query).
 PROMPT_CONTEXT_TIMEOUT_SECONDS = 4
+# Dedicated ES/Splunk fetch when /extension/context returns no log cards
+# (common under the 4s budget). Kept under the UserPromptSubmit hook timeout.
+PROMPT_LOGS_TIMEOUT_SECONDS = 3
 # Ticket lookups run the ticket's own code-target retrieval server-side.
 # SessionStart fires once, so it can afford longer than a prompt can.
 SESSION_TICKET_TIMEOUT_SECONDS = 12
@@ -58,6 +61,8 @@ PROMPT_TICKET_TIMEOUT_SECONDS = 6
 # fresh session, not just once. Trimmed after the owncast eval showed a
 # ~5% token/cost premium per call for the injected pack.
 MAX_CONTEXT_CHARS = 1200
+# Runtime packs need a little more room so log cards aren't truncated away.
+MAX_CONTEXT_CHARS_WITH_LOGS = 1600
 MAX_TICKET_CHARS = 2500
 MAX_COMPACT_SNAPSHOT_CHARS = 1500
 # How long the known-projects list is trusted before re-fetching -- long
@@ -80,6 +85,7 @@ SESSION_START_SOURCES = {"startup", "resume", "clear", "compact"}
 USER_PROMPT_LIMIT = 12
 MAX_SYMBOLS_SHOWN = 3
 MAX_SNIPPET_CHARS = 80
+MAX_LOG_EVENTS_SHOWN = 3
 
 # Fix 1: confidence gating. Below LOW, the match is noise -- injecting it
 # just gets re-verified by hand, which is the exact overhead this hook
@@ -105,6 +111,15 @@ BRANCH_TICKET_KEY_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]{1,9}-\d
 NOT_TICKET_PREFIXES = {"UTF", "ISO", "RFC", "SHA", "CVE", "HTTP", "TLS", "PEP", "GPT", "RELEASE", "HOTFIX", "V"}
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+
+# Natural-language cues that the ask is a runtime failure, not a code tour.
+RUNTIME_FAILURE_RE = re.compile(
+    r"(?i)\b("
+    r"not\s+able|unable|can'?t|cannot|"
+    r"fail(?:ed|ing|ure)?|error|exception|timeout|crash|5\d\d|"
+    r"why\s+.+\s+(update|delete|fail|work|break)"
+    r")\b"
+)
 
 
 def load_config() -> dict | None:
@@ -365,23 +380,71 @@ def tools_note(project_name: str, root: str) -> str | None:
         "mcp__prism__symbol for one function's body (instead of reading its file), "
         "mcp__prism__references for callers and covering tests (instead of grepping for the name), "
         "mcp__prism__outline for a large file's layout, then Read only that line range. "
-        "mcp__prism__ticket loads a ticket. Grep/Read are the fallback when a tool returns nothing. "
+        "mcp__prism__ticket loads a ticket. "
+        "mcp__prism__logs fetches live Elasticsearch/Splunk errors for runtime failures "
+        "('not able to X', 5xx, timeouts) — prefer it before Shell/DB probes when the ask is "
+        "why something failed; injected RUNTIME EVIDENCE is the same source. "
+        "For diagnosis-only why-questions, opening the implicated file is enough — "
+        "copying the app, starting a local server, or probing the DB to re-trigger the error "
+        "usually burns tokens without changing the answer. "
+        "Grep/Read are the fallback when a tool returns nothing. "
         # Prism paths are repo-relative and Read needs an absolute path; without
         # the root the model guessed one and half the reads failed (owncast A/B v2).
         f"Paths Prism returns are relative to {root}."
     )
 
 
+def _format_log_events(events: list[dict], *, limit: int = MAX_LOG_EVENTS_SHOWN) -> list[str]:
+    """Compact RUNTIME EVIDENCE lines for the prompt hook (stdlib only)."""
+    if not events:
+        return []
+    lines = [
+        "## RUNTIME EVIDENCE (application logs)",
+        "Live/memory cards below name the failure; lead with that cause, then open "
+        "only the file/path they point at. Prefer live over memory/stale_cache. "
+        "Do not catalog every code branch as equal alternatives, and do not claim "
+        "logs are missing while this section is present.",
+    ]
+    for i, ev in enumerate(events[:limit], start=1):
+        if not isinstance(ev, dict):
+            continue
+        src = ev.get("source") or "live"
+        provider = ev.get("provider") or "logs"
+        level = ev.get("level") or "?"
+        service = ev.get("service") or "?"
+        title = str(ev.get("title") or "event").replace("\n", " ")[:120]
+        lines.append(f"{i}. [{provider}/{src}] {level} {service} — {title}")
+        bits = []
+        if ev.get("status_code"):
+            bits.append(f"status={ev['status_code']}")
+        if ev.get("route"):
+            bits.append(f"route={ev['route']}")
+        if ev.get("exception_type"):
+            bits.append(f"exc={ev['exception_type']}")
+        if bits:
+            lines.append(f"   {' '.join(bits)}")
+        if ev.get("top_file"):
+            lines.append(f"   file: {ev['top_file']}")
+        if ev.get("message"):
+            lines.append(f"   msg: {str(ev['message']).replace(chr(10), ' ')[:160]}")
+    return lines
+
+
 def format_context(project_name: str, ctx: dict, symbols: list[dict], *, include_memories: bool) -> str:
     lines = [f"# Prism project context: {project_name}"]
+
+    # Logs first: runtime asks must not bury evidence under a code tour.
+    log_lines = _format_log_events(ctx.get("log_events") or [])
+    if log_lines:
+        lines.append("")
+        lines.extend(log_lines)
+
     if symbols:
         # Factual framing, not an instruction (see tools_note).
         lines.append(
-            "Code excerpts below are pulled just now from this repository's "
+            "\nCode excerpts below are pulled just now from this repository's "
             "current on-disk state, exact file:line spans."
         )
-
-    if symbols:
         lines.append("\n## Relevant code")
         for s in symbols[:MAX_SYMBOLS_SHOWN]:
             path = s.get("file_path") or "?"
@@ -410,7 +473,45 @@ def format_context(project_name: str, ctx: dict, symbols: list[dict], *, include
                 if text:
                     lines.append(f"- {text[:200]}")
 
-    return _cut_on_line("\n".join(lines), MAX_CONTEXT_CHARS)
+    limit = MAX_CONTEXT_CHARS_WITH_LOGS if log_lines else MAX_CONTEXT_CHARS
+    return _cut_on_line("\n".join(lines), limit)
+
+
+def wants_runtime_logs(prompt: str) -> bool:
+    return bool(RUNTIME_FAILURE_RE.search(prompt or ""))
+
+
+def runtime_diag_note() -> str:
+    """Factual note (not an imperative) so diagnosis asks skip local reproduction."""
+    return (
+        "Prism runtime diagnosis: for why / not-able failure questions, "
+        "mcp__prism__logs and any RUNTIME EVIDENCE section are the primary evidence. "
+        "Opening the implicated file (or mcp__prism__symbol) is enough to explain the crash. "
+        "Standing up a local server, copying the project, or probing the DB to re-trigger "
+        "the error is usually unnecessary for a diagnosis-only ask."
+    )
+
+
+def fetch_log_events(
+    config: dict, project_name: str, prompt: str, *, timeout: float = PROMPT_LOGS_TIMEOUT_SECONDS
+) -> list[dict]:
+    """Live ES/Splunk cards via the dedicated extension endpoint."""
+    try:
+        result = api_request(
+            config["api_base"],
+            "/api/v1/extension/work/logs",
+            method="POST",
+            body={
+                "project_name": project_name,
+                "query": (prompt or "")[:1000],
+                "limit": MAX_LOG_EVENTS_SHOWN,
+            },
+            token=config["device_token"],
+            timeout=timeout,
+        )
+    except REQUEST_ERRORS:
+        return []
+    return [e for e in (result.get("log_events") or []) if isinstance(e, dict)]
 
 
 def _cut_on_line(text: str, limit: int) -> str:
@@ -478,11 +579,15 @@ def handle_user_prompt(payload: dict, config: dict) -> int:
             _record_tickets(session_id, [key])
 
     if not is_follow_up(prompt):
+        if wants_runtime_logs(prompt):
+            # Outside the truncated context pack so it survives MAX_CONTEXT_CHARS.
+            parts.append(runtime_diag_note())
         parts.append(fetch_prompt_context(config, session_id, project_name, prompt))
     return emit("UserPromptSubmit", parts)
 
 
 def fetch_prompt_context(config: dict, session_id: str, project_name: str, prompt: str) -> str | None:
+    result: dict | None
     try:
         result = api_request(
             config["api_base"],
@@ -493,25 +598,60 @@ def fetch_prompt_context(config: dict, session_id: str, project_name: str, promp
             timeout=PROMPT_CONTEXT_TIMEOUT_SECONDS,
         )
     except REQUEST_ERRORS:
-        return None  # over budget or Prism down -- the turn proceeds without it
+        result = None  # over budget or Prism down -- may still fetch logs below
 
-    # Fix 1: confidence gate -- a weak match is closer to noise than signal.
-    confidence = float(result.get("confidence") or 0.0)
-    if confidence < CONFIDENCE_SKIP_BELOW:
-        return None
-    symbols = result.get("symbols") or []
+    log_events: list[dict] = []
+    symbols: list[dict] = []
     include_memories = True
-    if confidence < CONFIDENCE_MINIMAL_BELOW:
-        symbols = symbols[:1]
-        include_memories = False
+    work_items: list = []
+    memories: list = []
+    confidence = 0.0
+
+    if result is not None:
+        # Fix 1: confidence gate -- a weak code match is noise, but live/memory
+        # log cards still belong in the turn (runtime asks often score low on code).
+        confidence = float(result.get("confidence") or 0.0)
+        log_events = [e for e in (result.get("log_events") or []) if isinstance(e, dict)]
+        symbols = list(result.get("symbols") or [])
+        work_items = list(result.get("work_items") or [])
+        memories = list(result.get("memories") or [])
+        if confidence < CONFIDENCE_SKIP_BELOW and not log_events:
+            if not wants_runtime_logs(prompt):
+                return None
+            # Runtime ask: drop weak code; dedicated logs fetch may still save the turn.
+            symbols, work_items, memories = [], [], []
+            include_memories = False
+        elif confidence < CONFIDENCE_MINIMAL_BELOW and not log_events:
+            symbols = symbols[:1]
+            include_memories = False
+        elif confidence < CONFIDENCE_MINIMAL_BELOW:
+            # Keep code thin when confidence is low; logs already carry the ask.
+            symbols = symbols[:1]
+
+    # Context often times out before EventResolver finishes; pull logs directly.
+    if wants_runtime_logs(prompt) and not log_events:
+        log_events = fetch_log_events(config, project_name, prompt)
+
+    if result is None and not log_events:
+        return None
 
     # Fix 3: don't re-show a file already surfaced earlier this session.
-    if session_id:
+    if result is not None and session_id and symbols:
         symbols = filter_and_record_shown(session_id, symbols)
         record_prism_session_id(session_id, result.get("session_id"))
-    if not symbols and not (result.get("work_items") or (include_memories and result.get("memories"))):
+    elif result is not None and session_id:
+        record_prism_session_id(session_id, result.get("session_id"))
+    if not symbols and not log_events and not (
+        work_items or (include_memories and memories)
+    ):
         return None  # nothing new to say
-    return format_context(project_name, result, symbols, include_memories=include_memories)
+
+    ctx = {
+        "log_events": log_events,
+        "work_items": work_items,
+        "memories": memories if include_memories else [],
+    }
+    return format_context(project_name, ctx, symbols, include_memories=include_memories)
 
 
 # --- PreCompact ---------------------------------------------------------------

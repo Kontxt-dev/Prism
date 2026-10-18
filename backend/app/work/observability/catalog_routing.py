@@ -23,17 +23,19 @@ def resolve_index_for_service(
     smap = get_service_map(binding)
     if not smap or not services:
         return None, None
+    # Exact key only (case-insensitive). Substring matching mis-routes
+    # e.g. "pay" → "payment" / "api" → many services.
     for svc in services:
         key = str(svc).strip()
         entry = smap.get(key) or smap.get(key.lower())
         if isinstance(entry, dict) and entry.get("index"):
             return str(entry["index"]), entry
+        key_l = key.lower()
         for map_key, val in smap.items():
-            if not isinstance(val, dict):
+            if not isinstance(val, dict) or not val.get("index"):
                 continue
-            if key.lower() in str(map_key).lower() or str(map_key).lower() in key.lower():
-                if val.get("index"):
-                    return str(val["index"]), val
+            if str(map_key).lower() == key_l:
+                return str(val["index"]), val
     return None, None
 
 

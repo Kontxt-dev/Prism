@@ -66,25 +66,37 @@ export default function SplunkConnectionsPage() {
     setLoading(true);
     setError(null);
     try {
-      const [idx, proj, connectors] = await Promise.all([
-        listSplunkIndexes(accessToken),
-        listProjects(accessToken),
+      const [connectors, proj] = await Promise.all([
         listConnectors(accessToken),
+        listProjects(accessToken),
       ]);
-      setIndexes(idx);
       setProjects(proj);
-      setConnected(true);
+      setSelectedProjectId((prev) => prev || proj[0]?.id || "");
       const status = connectors.find((c) => c.provider === "splunk");
-      if (status?.login) setServerName(status.login);
-      if (status?.instance_url) {
+      if (!status?.connected) {
+        setConnected(false);
+        setIndexes([]);
+        setServerName(null);
+        return;
+      }
+      setConnected(true);
+      if (status.login) setServerName(status.login);
+      if (status.instance_url) {
         setUrl(displayInstanceUrl(status.instance_url, "https://localhost:8089"));
         setBoundHost(workspaceHostFromUrl(status.instance_url));
       }
-      // Functional defaults only — do not depend on selectedIndex or this
-      // reloads on every keystroke and snaps a cleared Index field back to idx[0].
-      setSelectedIndex((prev) => prev || idx[0]?.name || "");
-      setSelectedProjectId((prev) => prev || proj[0]?.id || "");
-    } catch {
+      try {
+        const idx = await listSplunkIndexes(accessToken);
+        setIndexes(idx);
+        // Functional defaults only — do not depend on selectedIndex or this
+        // reloads on every keystroke and snaps a cleared Index field back to idx[0].
+        setSelectedIndex((prev) => prev || idx[0]?.name || "");
+      } catch (err) {
+        setError(formatApiError(err, "Failed to load indexes"));
+        setIndexes([]);
+      }
+    } catch (err) {
+      setError(formatApiError(err, "Failed to load connection status"));
       setConnected(false);
       setIndexes([]);
     } finally {

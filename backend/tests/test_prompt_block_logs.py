@@ -40,8 +40,13 @@ def test_format_context_block_includes_runtime_log_events() -> None:
     assert "RUNTIME EVIDENCE" in block
     assert "title cannot be empty" in block
     assert "elasticsearch" in block
-    assert "logs" in block.split("[Prism context", 1)[1].split("]", 1)[0]
+    header = block.split("[Prism context", 1)[1].split("]", 1)[0]
+    assert "logs" in header
+    assert "incident" in header
     assert "update_task" in block
+    assert "lead with the matching live/memory" in block
+    # Logs must appear before primary code evidence so answers lead with the cause.
+    assert block.index("RUNTIME EVIDENCE") < block.index("PRIMARY EVIDENCE")
 
 
 def test_format_context_block_logs_only_still_renders() -> None:
@@ -64,6 +69,7 @@ def test_format_context_block_logs_only_still_renders() -> None:
     assert block
     assert "RUNTIME EVIDENCE" in block
     assert "payment timed out" in block
+    assert "do not catalog every validation branch" in block.lower() or "equal alternatives" in block
 
 
 def test_format_context_block_reads_pack_runtime_evidence() -> None:

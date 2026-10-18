@@ -182,6 +182,8 @@ class EventResolver:
         query: str,
         warm_cache: bool = True,
     ) -> dict[str, Any]:
+        # Chatting user is authorized upstream; live OAuth uses binding.user_id.
+        _ = user_id
         bindings = await self._active_log_bindings(project_id)
         plan = build_log_query_plan(query)
         user_named_service = bool(plan.services)
@@ -365,7 +367,6 @@ class EventResolver:
                 if provider == WorkProvider.ELASTICSEARCH.value:
                     result = await self._resolve_elasticsearch(
                         binding,
-                        user_id=user_id,
                         query=query,
                         plan=plan,
                         warm_cache=warm_cache,
@@ -373,7 +374,6 @@ class EventResolver:
                 else:
                     result = await self._resolve_splunk(
                         binding,
-                        user_id=user_id,
                         query=query,
                         plan=plan,
                         warm_cache=warm_cache,
@@ -482,7 +482,6 @@ class EventResolver:
                         if binding.provider == WorkProvider.ELASTICSEARCH.value:
                             nr = await self._resolve_elasticsearch(
                                 binding,
-                                user_id=user_id,
                                 query=query,
                                 plan=narrow,
                                 warm_cache=False,
@@ -490,7 +489,6 @@ class EventResolver:
                         else:
                             nr = await self._resolve_splunk(
                                 binding,
-                                user_id=user_id,
                                 query=query,
                                 plan=narrow,
                                 warm_cache=False,
@@ -635,7 +633,6 @@ class EventResolver:
         self,
         binding: Any,
         *,
-        user_id: UUID,
         query: str,
         plan: LogQueryPlan,
         warm_cache: bool,
@@ -690,9 +687,11 @@ class EventResolver:
             },
         }
 
+        # Live search uses the binder's OAuth (same as sync), not the chatting user.
+        cred_user_id = binding.user_id
         try:
             hits, aggs = await self._live_search_es(
-                user_id=user_id,
+                user_id=cred_user_id,
                 index_pattern=index_pattern,
                 field_map=field_map,
                 query=query,
@@ -737,7 +736,7 @@ class EventResolver:
                 )
                 try:
                     correlated, _ = await self._live_search_es(
-                        user_id=user_id,
+                        user_id=cred_user_id,
                         index_pattern=index_pattern,
                         field_map=field_map,
                         query=query,
@@ -798,7 +797,6 @@ class EventResolver:
         self,
         binding: Any,
         *,
-        user_id: UUID,
         query: str,
         plan: LogQueryPlan,
         warm_cache: bool,
@@ -883,9 +881,11 @@ class EventResolver:
         )
         validate_splunk_spl(preview_spl, require_earliest=True)
 
+        # Live search uses the binder's OAuth (same as sync), not the chatting user.
+        cred_user_id = binding.user_id
         try:
             rows = await self._splunk.search(
-                user_id,
+                cred_user_id,
                 index=index_name,
                 terms=terms,
                 earliest=earliest,
@@ -903,7 +903,7 @@ class EventResolver:
                             ids.append(str(val))
                 if ids:
                     corr_rows = await self._splunk.search(
-                        user_id,
+                        cred_user_id,
                         index=index_name,
                         terms=ids[0],
                         earliest=earliest,

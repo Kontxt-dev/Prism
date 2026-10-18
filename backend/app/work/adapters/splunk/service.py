@@ -106,17 +106,20 @@ class SplunkService:
 
     def rewrite_url_for_runtime(self, url: str) -> str:
         raw = self.validate_url(url)
-        if not _running_in_docker():
-            return raw
         parsed = urlparse(raw)
         host = (parsed.hostname or "").lower()
-        if host not in _LOCAL_HOSTS:
-            return raw
         port = parsed.port
-        netloc = f"host.docker.internal:{port}" if port else "host.docker.internal"
-        rewritten = urlunparse(parsed._replace(netloc=netloc))
-        logger.info("splunk.url_rewritten_for_docker", from_url=raw, to_url=rewritten)
-        return rewritten
+        if _running_in_docker():
+            if host not in _LOCAL_HOSTS:
+                return raw
+            netloc = f"host.docker.internal:{port}" if port else "host.docker.internal"
+            rewritten = urlunparse(parsed._replace(netloc=netloc))
+            logger.info("splunk.url_rewritten_for_docker", from_url=raw, to_url=rewritten)
+            return rewritten
+        if host == "host.docker.internal":
+            netloc = f"localhost:{port}" if port else "localhost"
+            return urlunparse(parsed._replace(netloc=netloc))
+        return raw
 
     def validate_url(self, url: str) -> str:
         raw = (url or "").strip().rstrip("/")
@@ -225,9 +228,9 @@ class SplunkService:
         verify_tls: bool = True,
     ) -> OAuthConnection:
         key = self._normalize_token(token)
-        base = self.rewrite_url_for_runtime(url)
-        info = await self.ping(url=base, token=key, verify_tls=verify_tls)
-        store_url = str(info.get("url") or base)
+        # Persist the user-entered URL; rewrite only at request time for Docker.
+        store_url = self.validate_url(url)
+        info = await self.ping(url=store_url, token=key, verify_tls=verify_tls)
         connection = OAuthConnection(
             user_id=user_id,
             provider=PROVIDER,

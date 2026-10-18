@@ -48,6 +48,15 @@ Prefer Prism's index over grep-then-read. It is faster and returns less noise:
 Fall back to Grep/Read when a tool returns nothing: unindexed file, dynamic
 dispatch, config, templates.
 
+**Runtime failures** ("not able to X", 5xx, timeouts, "why did this fail"): call
+`mcp__prism__logs(query)` first (or use RUNTIME EVIDENCE already injected). Lead
+with the live/memory log cause, then open only the file/path the card points at
+via `symbol`/Read. Shell/DB probes are fallback when logs are empty — not a
+substitute when cards are present. Do not answer as a catalog of every
+validation branch. For a diagnosis-only ask, do **not** copy the project, start
+a local server, or re-trigger the error — that burns tokens without changing the
+cause once logs or the crashing line are known.
+
 Before changing a function's behaviour or signature, get its references. Every
 caller is part of the change. Trace the real flow end to end first: a small
 diff in the wrong place is a second bug.

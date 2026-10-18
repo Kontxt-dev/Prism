@@ -487,11 +487,24 @@ class BindingService:
             name = str(key).strip()[:80]
             if not name or not isinstance(val, dict):
                 continue
-            cleaned[name] = {
+            entry: dict[str, Any] = {
                 "index": str(val.get("index") or binding.external_resource_id)[:128],
                 "env": str(val.get("env") or "")[:64] or None,
                 "sourcetype": str(val.get("sourcetype") or "")[:128] or None,
             }
+            paths = val.get("default_paths")
+            if isinstance(paths, list):
+                entry["default_paths"] = [
+                    str(p).strip()[:256] for p in paths if str(p).strip()
+                ][:20]
+            route_map = val.get("route_map")
+            if isinstance(route_map, dict):
+                entry["route_map"] = {
+                    str(k).strip()[:128]: str(v).strip()[:256]
+                    for k, v in list(route_map.items())[:40]
+                    if str(k).strip() and str(v).strip()
+                }
+            cleaned[name] = entry
         meta = dict(binding.external_meta_json or {})
         meta["service_map"] = cleaned
         binding.external_meta_json = meta
