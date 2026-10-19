@@ -322,6 +322,7 @@ class ContextAssembler:
 
         has_log_binding = False
         has_ticket_binding = False
+        has_metrics_binding = False
         if db_session is not None and include_work:
             try:
                 from app.core.enums import WorkProvider
@@ -343,6 +344,8 @@ class ContextAssembler:
                         WorkProvider.LINEAR.value,
                     }:
                         has_ticket_binding = True
+                    elif provider == WorkProvider.GRAFANA.value:
+                        has_metrics_binding = True
             except Exception as exc:
                 logger.warning("assembler.binding_probe_failed", error=str(exc))
 
@@ -352,28 +355,34 @@ class ContextAssembler:
             query,
             has_log_binding=has_log_binding,
             has_ticket_binding=has_ticket_binding,
+            has_metrics_binding=has_metrics_binding,
         )
         # Never block retrieval on clarify — intent is advisory for needs_logs /
         # query_class only. Clarification UX is disabled by default.
 
         plan = plan_retrieval(query, intent=intent)
         # Chat tools often pass a short subquery for code search while the
-        # original user message is the one that should drive live log lookup.
+        # original user message is the one that should drive live log/metrics lookup.
         event_q = (event_query or "").strip() or query
         run_event_resolver = plan.run_event_resolver
         if (
-            has_log_binding
-            and event_query
+            event_query
             and event_q.strip().lower() != (query or "").strip().lower()
         ):
             event_intent = await plan_intent(
                 event_q,
                 has_log_binding=has_log_binding,
                 has_ticket_binding=has_ticket_binding,
+                has_metrics_binding=has_metrics_binding,
             )
-            if event_intent.needs_logs:
+            if has_log_binding and event_intent.needs_logs:
                 run_event_resolver = True
                 intent = replace(intent, needs_logs=True)
+            if event_intent.needs_metrics:
+                intent = replace(intent, needs_metrics=True)
+        # Prefer the original user text for PromQL path/topic extraction when chat
+        # passed a short code subquery via `query`.
+        metrics_query = event_q if intent.needs_metrics else query
         query_class = plan.classification.query_class.value
         concept_expanded = expand_query_concepts(query)
         search_query = query
@@ -855,17 +864,34 @@ class ContextAssembler:
                     db_session,
                     user_id=user_id,
                     project_id=project_id,
-                    query=query,
-                    limit=4,
+                    query=metrics_query,
                 )
                 alerts = list(metrics_bundle.get("alerts") or [])
                 live = list(metrics_bundle.get("live_metrics") or [])
-                live_ok = bool(live) and not metrics_bundle.get("live_error")
-                status = (
-                    "live_metrics"
-                    if live_ok
-                    else ("alerts_only" if alerts else ("not_connected" if not g_status.get("connected") else "empty"))
+                dashboards = list(metrics_bundle.get("dashboards") or [])
+                matched_panels = list(metrics_bundle.get("matched_panels") or [])
+                panel_queries = list(metrics_bundle.get("panel_queries") or [])
+                datasource_health = list(metrics_bundle.get("datasource_health") or [])
+                datasources = list(metrics_bundle.get("datasources") or [])
+                has_digest = bool(
+                    dashboards
+                    or matched_panels
+                    or panel_queries
+                    or datasource_health
                 )
+                status_payload = {
+                    **metrics_bundle,
+                    "connected": bool(g_status.get("connected")),
+                    "live_metrics": live,
+                    "alerts": alerts,
+                    "dashboards": dashboards,
+                    "matched_panels": matched_panels,
+                    "panel_queries": panel_queries,
+                    "datasource_health": datasource_health,
+                }
+                status = GrafanaService.metrics_bundle_status(status_payload)
+                if status == "empty" and not g_status.get("connected"):
+                    status = "not_connected"
                 trace["metrics"] = {
                     "status": status,
                     "provider": "grafana",
@@ -878,26 +904,37 @@ class ContextAssembler:
                     "alerts": alerts,
                     "live_metrics": live,
                     "live_error": metrics_bundle.get("live_error"),
+                    "dashboards": dashboards,
+                    "matched_panels": matched_panels,
+                    "panel_queries": panel_queries,
+                    "datasource_health": datasource_health,
+                    "datasources": datasources,
+                    "catalog_note": metrics_bundle.get("catalog_note"),
+                    "inventory": bool(metrics_bundle.get("inventory")),
+                    "health_ask": bool(metrics_bundle.get("health_ask")),
                     "note": (
                         "Live Prometheus queries via Grafana datasource proxy when connected; "
+                        "datasource health via /api/datasources/uid/{uid}/health; "
+                        "synced dashboard digests (title/UID/panels) answer inventory asks; "
                         "alert webhooks provide firing/resolved incident context."
                     ),
                 }
-                if not g_status.get("connected") and not alerts and not live:
+                if not g_status.get("connected") and not alerts and not live and not has_digest:
                     event_warnings.append(
                         "Metrics requested but Grafana is not connected. "
                         "Connect Grafana (URL + service account token), bind a Prometheus "
                         "datasource, and/or send alert webhooks."
                     )
-                elif metrics_bundle.get("live_error") and not alerts:
+                elif metrics_bundle.get("live_error") and not alerts and not has_digest:
                     event_warnings.append(
                         f"Metrics requested but live query failed: {metrics_bundle.get('live_error')}. "
                         "Check the Grafana token and bound Prometheus datasource."
                     )
-                elif not live and not alerts:
+                elif not live and not alerts and not has_digest:
                     event_warnings.append(
-                        "Metrics requested (latency/CPU/SLO) but no live series or alerts "
-                        "were returned. Confirm PromQL metric names and alert contact points."
+                        "Metrics requested (latency/CPU/SLO) but no live series, alerts, or "
+                        "dashboard digests were returned. Confirm PromQL metric names, alert "
+                        "contact points, and that Grafana sync has digested dashboards."
                     )
                 if log_events or alerts or live:
                     from app.work.observability.incident_join import build_incident_join
@@ -1364,6 +1401,10 @@ class ContextAssembler:
                 **(trace.get("runtime_evidence") or {}),
                 "catalog": trace.get("catalog") or {},
             }
+        if trace.get("metrics"):
+            pack = dict(pack)
+            # Surfaced by format_context_block as LIVE METRICS for chat/MCP.
+            pack["metrics"] = trace["metrics"]
 
         if scaffold_mode:
             instructions = _SCAFFOLD_INSTRUCTIONS

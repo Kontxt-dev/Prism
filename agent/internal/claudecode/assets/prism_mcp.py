@@ -10,6 +10,7 @@ definition instead of grepping and reading whole files:
     references(name, file_path?)   callers, callees and covering tests
     ticket(key)                    a Jira/Notion ticket with requirements
     logs(query)                    live ES/Splunk errors (digest cache fallback)
+    metrics(query)                 live Grafana/Prometheus series + alert webhooks
     search(query)                  semantic search when the name is unknown
     remember(text)                 save a durable fact to Prism memory
 
@@ -115,11 +116,38 @@ TOOLS = [
         },
     },
     {
+        "name": "metrics",
+        "description": (
+            "Query live Grafana/Prometheus metrics (and recent Grafana alert webhooks) for this Prism project. "
+            "Use for latency, which route/handler is slowest, error rate, 5xx counts, SLOs, provisioned "
+            "dashboards (title/UID/panels), datasource health (/api/datasources/uid/.../health), or "
+            "'how many X' metric questions. Returns synced dashboard digests, panel PromQL, and "
+            "datasource health — prefer this over Bash/curl of Grafana/Prometheus or reading .env tokens. "
+            "Keep route/handler words in the query for live series."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Natural-language metrics question (e.g. 'which handler has highest p95 latency')."
+                    ),
+                },
+                "promql": {
+                    "type": "string",
+                    "description": "Optional exact PromQL to run first (e.g. from a known panel).",
+                },
+            },
+        },
+    },
+    {
         "name": "search",
         "description": (
-            "Semantic search over the indexed code, tickets, application logs and memory for a natural-language "
-            "question. Use when you don't know the symbol name; prefer symbol/references when you do, and logs "
-            "when the question is about runtime failures."
+            "Semantic search over the indexed code, tickets, application logs, metrics hints and memory for a "
+            "natural-language question. Use when you don't know the symbol name; prefer symbol/references when "
+            "you do, logs for runtime log failures, and metrics for Grafana/Prometheus questions."
         ),
         "inputSchema": {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}},
     },
@@ -146,8 +174,19 @@ class Server:
         self.config = config
         self._enabled: bool | None = None
 
+    def _refresh_config(self) -> dict | None:
+        """Re-read token/api_base each call — MCP process outlives re-pair/Enable."""
+        fresh = hook.load_config()
+        if fresh:
+            prev = (self.config or {}).get("device_token")
+            self.config = fresh
+            if fresh.get("device_token") != prev:
+                self._enabled = None  # re-check index with new auth
+        return self.config
+
     @property
     def enabled(self) -> bool:
+        self._refresh_config()
         if self._enabled is None:
             self._enabled = bool(self.config) and hook.is_project_indexed(self.project, self.config)
         return self._enabled
@@ -155,18 +194,26 @@ class Server:
     # --- backend ---------------------------------------------------------
 
     def _post(self, path: str, body: dict, timeout: float = 20) -> dict:
+        cfg = self._refresh_config()
+        if not cfg or not cfg.get("device_token"):
+            raise ToolError("Prism device token missing; re-pair Claude Code in Prism Agent")
         try:
             return hook.api_request(
-                self.config["api_base"],
+                cfg["api_base"],
                 f"/api/v1/extension{path}",
                 method="POST",
                 body={"project_name": self.project, **body},
-                token=self.config["device_token"],
+                token=cfg["device_token"],
                 timeout=timeout,
             )
         except hook.urllib.error.HTTPError as exc:
             if exc.code == 404:
                 raise ToolError("not found in Prism") from exc
+            if exc.code == 401:
+                raise ToolError(
+                    "Prism returned HTTP 401 (device token rejected). "
+                    "Re-Enable Claude Code in Prism Agent, then start a new session."
+                ) from exc
             raise ToolError(f"Prism returned HTTP {exc.code}") from exc
         except hook.REQUEST_ERRORS as exc:
             raise ToolError(f"Prism unreachable ({exc}); use Grep/Read instead") from exc
@@ -315,6 +362,16 @@ class Server:
             return text
         return "No application log evidence found."
 
+    def metrics(self, query: str, promql: str | None = None) -> str:
+        body: dict = {"query": query[:1000], "limit": 8}
+        if promql and str(promql).strip():
+            body["promql"] = str(promql).strip()[:4000]
+        res = self._post("/work/metrics", body, timeout=45)
+        text = (res.get("text") or "").strip()
+        if text:
+            return text
+        return "No live metrics or Grafana alerts found."
+
     def search(self, query: str) -> str:
         res = self._post("/context", {"query": query[:1000], "limit": 8}, timeout=45)
         symbols = res.get("symbols") or []
@@ -333,6 +390,40 @@ class Server:
             top = ev.get("top_file")
             top_bit = f" @ {top}" if top else ""
             out.append(f"- log [{provider}/{src}] {level}{top_bit} — {title}")
+        pack = res.get("pack") if isinstance(res.get("pack"), dict) else {}
+        metrics = pack.get("metrics") if isinstance(pack, dict) else None
+        if isinstance(metrics, dict):
+            for d in (metrics.get("dashboards") or [])[:4]:
+                if not isinstance(d, dict):
+                    continue
+                title = d.get("title") or "dashboard"
+                uid = d.get("uid")
+                out.append(f"- dashboard {title}" + (f" uid={uid}" if uid else ""))
+            for p in (metrics.get("panel_queries") or [])[:4]:
+                if isinstance(p, dict):
+                    out.append(
+                        f"- panel [{p.get('dashboard_title') or p.get('dashboard_uid') or '?'}] "
+                        f"{p.get('title') or 'panel'}"
+                    )
+            live = metrics.get("live_metrics") or []
+            for item in live[:3]:
+                if not isinstance(item, dict):
+                    continue
+                label = item.get("label") or "metric"
+                last = item.get("last")
+                err = item.get("error")
+                if err:
+                    out.append(f"- metric [{label}] error={err}")
+                else:
+                    out.append(f"- metric [{label}] last={last}")
+            for alert in (metrics.get("alerts") or [])[:2]:
+                if isinstance(alert, dict):
+                    out.append(
+                        f"- alert [{alert.get('status') or alert.get('state') or '?'}] "
+                        f"{alert.get('title') or 'alert'}"
+                    )
+            if metrics.get("live_error") and metrics.get("status") not in {"dashboard_digest"}:
+                out.append(f"- metrics note: {metrics.get('live_error')}")
         return "\n".join(out) if len(out) > 1 else "No confident matches. Use Grep."
 
     def remember(self, text: str, file_path: str | None = None) -> str:
@@ -349,6 +440,7 @@ class Server:
             "references": lambda: self.references(str(args["name"]), args.get("file_path")),
             "ticket": lambda: self.ticket(str(args["key"])),
             "logs": lambda: self.logs(str(args["query"])),
+            "metrics": lambda: self.metrics(str(args["query"]), args.get("promql")),
             "search": lambda: self.search(str(args["query"])),
             "remember": lambda: self.remember(str(args["text"]), args.get("file_path")),
         }

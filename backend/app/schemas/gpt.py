@@ -96,9 +96,19 @@ class GPTContextResponse(BaseModel):
     answerability: dict | None = None
     retrieval_trace: dict | None = None
     architecture_note: str | None = None
+    evidence_text: str | None = Field(
+        default=None,
+        description=(
+            "Pre-rendered Prism evidence block (code + RUNTIME EVIDENCE logs + "
+            "LIVE METRICS dashboards/series). Prefer answering from this text."
+        ),
+    )
     instructions: str = (
-        "Answer ONLY using the Prism evidence below. Cite file paths and line ranges. "
-        "If evidence is thin or missing, say so — do not invent modules or APIs."
+        "Answer ONLY using the Prism evidence below (especially evidence_text, "
+        "log_events, and pack.metrics / LIVE METRICS). Cite file paths and line "
+        "ranges; for metrics cite series labels or dashboard title/UID/panels. "
+        "If evidence is thin or missing, say so — do not invent modules, APIs, "
+        "or monitoring data."
     )
 
 

@@ -62,8 +62,8 @@ def _time_range_gte(query: str) -> str:
 
 
 def _query_terms(query: str) -> str:
-    """Backward-compatible wrapper — OR-joined terms from LogQueryPlan."""
-    return build_log_query_plan(query).terms_or()
+    """Backward-compatible wrapper — provider search string from LogQueryPlan."""
+    return build_log_query_plan(query).search_terms()
 
 
 def _should_apply_level_filter(query: str, field_map: dict[str, Any] | None = None) -> bool:
@@ -118,7 +118,7 @@ def _empty_status(
         "status": status,
         "index_pattern": index_pattern,
         "time_gte": p.time_gte,
-        "query_terms": p.terms_or(),
+        "query_terms": p.search_terms(),
         "query_plan": p.to_dict(),
         "aggregations": [],
         "error": error,
@@ -199,7 +199,7 @@ class EventResolver:
                 "status": "skipped_metrics_only",
                 "index_pattern": None,
                 "time_gte": plan.time_gte,
-                "query_terms": plan.terms_or(),
+                "query_terms": plan.search_terms(),
                 "query_plan": plan.to_dict(),
                 "aggregations": [],
                 "error": None,
@@ -252,7 +252,7 @@ class EventResolver:
                     project_id, provider=b.provider, source="memory"
                 )
             )
-        cached_all = rank_digest_hits(cached_all)
+        cached_all = rank_digest_hits(cached_all, plan)
         if vague and cached_all:
             plan = merge_plan_terms(plan, project_digest_terms(cached_all))
         defer_live = prefer_memory(
@@ -264,7 +264,7 @@ class EventResolver:
         )
 
         time_gte = plan.time_gte
-        terms = plan.terms_or()
+        terms = plan.search_terms()
         provider_traces: list[dict[str, Any]] = []
         merged: list[dict[str, Any]] = []
         aggregations: list[dict[str, Any]] = []
@@ -303,7 +303,7 @@ class EventResolver:
                 "status": "needs_clarify",
                 "index_pattern": bindings[0].external_resource_id if bindings else None,
                 "time_gte": plan.time_gte,
-                "query_terms": plan.terms_or(),
+                "query_terms": plan.search_terms(),
                 "query_plan": plan.to_dict(),
                 "aggregations": [],
                 "error": None,
@@ -336,7 +336,7 @@ class EventResolver:
                 "status": mem,
                 "index_pattern": bindings[0].external_resource_id if bindings else None,
                 "time_gte": plan.time_gte,
-                "query_terms": plan.terms_or(),
+                "query_terms": plan.search_terms(),
                 "query_plan": plan.to_dict(),
                 "aggregations": [],
                 "error": None,
@@ -386,7 +386,8 @@ class EventResolver:
                     error=str(exc),
                 )
                 cached = rank_digest_hits(
-                    await self._cache_hits(project_id, provider=provider)
+                    await self._cache_hits(project_id, provider=provider),
+                    plan,
                 )
                 if cached:
                     any_cache = True
@@ -508,7 +509,7 @@ class EventResolver:
                     merged = narrowed
                     plan = narrow
                     time_gte = plan.time_gte
-                    terms = plan.terms_or()
+                    terms = plan.search_terms()
                     catalog_trace["policy"] = "live_narrowed"
 
         # Discovery found nothing → same clarify exit shape as no-default vague.
@@ -534,7 +535,7 @@ class EventResolver:
                 "status": "needs_clarify",
                 "index_pattern": ", ".join(index_names) if index_names else None,
                 "time_gte": plan.time_gte,
-                "query_terms": plan.terms_or(),
+                "query_terms": plan.search_terms(),
                 "query_plan": plan.to_dict(),
                 "aggregations": aggregations[:20],
                 "error": None,
@@ -546,11 +547,14 @@ class EventResolver:
                 "clarifying_question": q,
             }
 
-        # Digests from cache: hottest first; live hits keep score sort.
+        # Digests from cache: hottest first; live hits by score — then HTTP-method boost.
+        from app.work.observability.error_digest import rank_hits_for_plan
+
         if any_cache and not any_live:
-            merged = rank_digest_hits(merged)
+            merged = rank_digest_hits(merged, plan)
         else:
             merged.sort(key=_hit_sort_key)
+            merged = rank_hits_for_plan(merged, plan)
         merged = merged[:_MAX_HITS]
         index_label = ", ".join(index_names) if index_names else None
 
@@ -855,12 +859,16 @@ class EventResolver:
         )
 
         earliest = to_splunk_earliest(plan.time_gte)
-        terms = plan.terms_or()
+        terms = plan.search_terms()
         if saved:
             saved = annotate_saved_search(saved)
             seed, skip_reason = term_seed_from_saved_search(saved)
             if seed:
-                terms = seed
+                if plan.http_methods:
+                    must = " OR ".join(m.upper() for m in plan.http_methods)
+                    terms = f"({must}) AND ({seed})"
+                else:
+                    terms = seed
             else:
                 catalog_info["saved_search_skipped"] = skip_reason
                 catalog_info["saved_search_used"] = None
@@ -1013,18 +1021,25 @@ class EventResolver:
         )
         gte = plan.time_gte
         # Prefer terms from saved search template when available.
-        terms = plan.terms_or()
+        terms = plan.search_terms()
         if saved_search and saved_search.get("search"):
             raw_saved = str(saved_search["search"])
+            seed = None
             # Kibana searchSourceJSON is not Query DSL — extract query string if present.
             if '"query"' in raw_saved and "query_string" not in raw_saved:
                 import re as _re
 
                 m = _re.search(r'"query"\s*:\s*"([^"]+)"', raw_saved)
                 if m:
-                    terms = m.group(1)
+                    seed = m.group(1)
             elif not raw_saved.strip().startswith("{"):
-                terms = raw_saved[:500]
+                seed = raw_saved[:500]
+            if seed:
+                if plan.http_methods:
+                    must = " OR ".join(m.upper() for m in plan.http_methods)
+                    terms = f"({must}) AND ({seed})"
+                else:
+                    terms = seed
         filters: list[dict[str, Any]] = [
             {"range": {ts_field: {"gte": gte, "lte": plan.time_lte or "now"}}},
         ]

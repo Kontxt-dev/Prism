@@ -2,8 +2,11 @@ openapi: 3.1.0
 info:
   title: Prism GPT Action
   description: >
-    Lets ChatGPT pull project-aware code context from Prism and sync back a
-    summary of what was answered.
+    Lets ChatGPT pull project-aware code, runtime-log, and Grafana/Prometheus
+    metrics context from Prism and sync back a summary of what was answered.
+    Prefer evidence_text (and pack.metrics / log_events) over inventing code or
+    monitoring data. For dashboard title/UID/panels or live latency/5xx asks,
+    ground the answer in LIVE METRICS inside evidence_text.
   version: "1.0.0"
 servers:
   # Cloudflare quick tunnel — free-tier URLs change every time the tunnel
@@ -36,10 +39,12 @@ paths:
       summary: Get relevant code context for a question about a project
       description: >
         Given a natural-language question and a project (by id or by name),
-        returns the most relevant indexed code symbols (functions, classes,
-        signatures, summaries) from that project. Also opens a session record
-        in Prism, returning a session_id that must be passed to
-        completeGptSession after answering the user.
+        returns the most relevant indexed code symbols plus RUNTIME EVIDENCE
+        (application logs) and LIVE METRICS (Grafana/Prometheus series, alerts,
+        synced dashboard title/UID/panels) when the question is runtime- or
+        metrics-shaped. Prefer the evidence_text field as the grounded answer
+        source. Also opens a session record in Prism, returning a session_id
+        that must be passed to completeGptSession after answering the user.
       requestBody:
         required: true
         content:
@@ -159,6 +164,25 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/GPTContextSymbol"
+        log_events:
+          type: array
+          description: Application log cards (RUNTIME EVIDENCE) when relevant.
+          items:
+            type: object
+            additionalProperties: true
+        pack:
+          type: object
+          nullable: true
+          description: >
+            Opaque evidence pack. When pack.metrics is present it holds Grafana
+            live series, alerts, and known dashboards (title/UID/panels).
+          additionalProperties: true
+        evidence_text:
+          type: string
+          nullable: true
+          description: >
+            Pre-rendered Prism evidence block. Answer from this first — it
+            already includes RULES, RUNTIME EVIDENCE, LIVE METRICS, and code.
         architecture_note:
           type: string
           nullable: true

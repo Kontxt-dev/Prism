@@ -13,10 +13,10 @@ What it installs (all via Prism Agent, see Setup):
 | `PreCompact` hook | Saves tickets, files changed and the last few user requests locally (for re-injection) and to Prism memory. |
 | `PostToolUse(Read)` hook | Relevance feedback: which injected files Claude actually opened. |
 | `Stop` hook | Per-turn token usage, **one count per API message** — Claude Code writes one transcript line per content block, each repeating the message's usage, so summing lines overcounted ~1.8x. |
-| `prism` MCP server (`prism_mcp.py`) | `outline`, `symbol`, `references`, `ticket`, `logs`, `search`, `remember`. The index says *where*; bodies are read from disk so they're never stale (a moved symbol is relocated by name and flagged). `logs` pulls live ES/Splunk (digest fallback). Tools list is empty outside indexed projects. |
+| `prism` MCP server (`prism_mcp.py`) | `outline`, `symbol`, `references`, `ticket`, `logs`, `metrics`, `search`, `remember`. The index says *where*; bodies are read from disk so they're never stale (a moved symbol is relocated by name and flagged). `logs` pulls live ES/Splunk (digest fallback). `metrics` queries live Grafana/Prometheus (catalog discovery + alert webhooks). Tools list is empty outside indexed projects. |
 | `prism-build` skill | How to make a change: ticket as spec → locate via the index → ponytail's solution ladder → smallest complete diff → run covering tests → report. |
 
-Backend endpoints (device-token auth, `/api/v1/extension/...`): `code/outline`, `code/symbols`, `code/references`, `work/ticket`, `remember`, plus the existing `context`, `projects`, `claude-code/usage`.
+Backend endpoints (device-token auth, `/api/v1/extension/...`): `code/outline`, `code/symbols`, `code/references`, `work/ticket`, `work/logs`, `work/metrics`, `remember`, plus the existing `context`, `projects`, `claude-code/usage`. Metrics-shaped prompts also inject LIVE METRICS (series + dashboard title/UID/panels) via UserPromptSubmit.
 
 **Sizing:** retrieval output is capped at 1200 chars, ~80 chars per snippet, cut on line boundaries; tickets at 2500 chars; the compaction snapshot at 1500.
 

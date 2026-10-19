@@ -47,6 +47,8 @@ Context already injected (a hook, an earlier turn, a file already open this sess
 
 If RUNTIME EVIDENCE or `mcp__prism__logs` returned a live/memory card that matches the ask, open with that cause. Do not spend tokens touring every code validation branch as equal alternatives, and do not claim logs are missing while those cards are present. Do not reproduce the failure with a local server, project copy, or DB probe on a diagnosis-only ask — state the cause and stop.
 
+If LIVE METRICS or `mcp__prism__metrics` returned series, alerts, or known dashboards/panels that match the ask, open with those facts. Do not Bash/Read grafana provisioning JSON while those cards list title/UID/panels.
+
 ### 4. Structure, don't narrate
 
 A numbered list or a table beats "First I'll... then I'll... after that...". Reserve prose for a single point that genuinely doesn't decompose.

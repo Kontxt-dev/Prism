@@ -34,7 +34,10 @@ from app.schemas.extension import (
     ExtensionContextResponse,
     ExtensionDeviceDetailResponse,
     ExtensionDeviceResponse,
+    ExtensionIntentRequest,
+    ExtensionIntentResponse,
     ExtensionLogsRequest,
+    ExtensionMetricsRequest,
     ExtensionRememberRequest,
     ExtensionTicketRequest,
 )
@@ -312,6 +315,69 @@ async def get_code_references(
     )
 
 
+@router.post("/intent", response_model=ExtensionIntentResponse)
+async def get_extension_intent(
+    body: ExtensionIntentRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+    db: AsyncSession = Depends(get_db),
+) -> ExtensionIntentResponse:
+    """Same intent planner chat/assembler use — Claude Code hooks must not fork regex."""
+    from app.core.enums import WorkProvider
+    from app.intelligence.query_intent import plan_intent_heuristic
+    from app.repositories.work_repository import ProjectBindingRepository
+
+    project = await gpt_service.resolve_project(
+        device.user_id, project_id=None, project_name=body.project_name
+    )
+    has_log_binding = False
+    has_ticket_binding = False
+    has_metrics_binding = False
+    try:
+        bindings = await ProjectBindingRepository(db).get_for_project(project.id)
+        for binding in bindings:
+            if not getattr(binding, "is_active", True):
+                continue
+            provider = getattr(binding, "provider", "") or ""
+            if provider in {
+                WorkProvider.ELASTICSEARCH.value,
+                WorkProvider.SPLUNK.value,
+            }:
+                has_log_binding = True
+            elif provider in {
+                WorkProvider.JIRA.value,
+                WorkProvider.NOTION.value,
+                WorkProvider.LINEAR.value,
+            }:
+                has_ticket_binding = True
+            elif provider == WorkProvider.GRAFANA.value:
+                has_metrics_binding = True
+    except Exception:
+        pass
+
+    intent = plan_intent_heuristic(
+        body.query,
+        has_log_binding=has_log_binding,
+        has_ticket_binding=has_ticket_binding,
+        has_metrics_binding=has_metrics_binding,
+    )
+    return ExtensionIntentResponse(
+        project_name=project.name,
+        query=body.query,
+        goal=intent.goal.value,
+        needs_code=intent.needs_code,
+        needs_logs=intent.needs_logs,
+        needs_metrics=intent.needs_metrics,
+        needs_tickets=intent.needs_tickets,
+        confidence=intent.confidence,
+        source=intent.source,
+        query_class=intent.query_class.value if intent.query_class else None,
+        has_log_binding=has_log_binding,
+        has_metrics_binding=has_metrics_binding,
+    )
+
+
 @router.post("/work/logs")
 async def get_work_logs(
     body: ExtensionLogsRequest,
@@ -360,6 +426,50 @@ async def get_work_logs(
         "error": resolved.get("error"),
         "log_events": events,
         "text": format_log_events_markdown(events, limit=body.limit),
+    }
+
+
+@router.post("/work/metrics")
+async def get_work_metrics(
+    body: ExtensionMetricsRequest,
+    _rate_limit: None = Depends(enforce_gpt_rate_limit),
+    device: ExtensionDevice = Depends(get_current_extension_device),
+    gpt_service: GPTIntegrationService = Depends(get_gpt_integration_service),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Live Grafana/Prometheus metrics (+ recent alert webhooks) for Claude Code MCP."""
+    from app.context.prompt_block import format_context_block
+    from app.repositories.oauth_connection_repository import OAuthConnectionRepository
+    from app.services.grafana_service import GrafanaService
+
+    project = await gpt_service.resolve_project(
+        device.user_id, project_id=None, project_name=body.project_name
+    )
+    grafana = GrafanaService(OAuthConnectionRepository(db))
+    bundle = await grafana.query_metrics_for_project(
+        db,
+        user_id=device.user_id,
+        project_id=project.id,
+        query=body.query,
+        limit=body.limit,
+        promql=(body.promql or None),
+    )
+    status = GrafanaService.metrics_bundle_status(bundle)
+    block = format_context_block(
+        {
+            "project_name": project.name,
+            "pack": {"metrics": {**bundle, "status": status}},
+            "retrieval_trace": {},
+            "symbols": [],
+            "warnings": [],
+        }
+    )
+    return {
+        "project_name": project.name,
+        "query": body.query,
+        "metrics": bundle,
+        "text": (block or "").strip()
+        or (bundle.get("live_error") or "No live metrics or Grafana alerts found."),
     }
 
 

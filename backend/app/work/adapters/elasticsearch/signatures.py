@@ -21,8 +21,13 @@ from app.work.adapters.log_stack import (
 DIGEST_CAP = 40
 
 
-def signature_hash(*, service: str, exception_type: str, fingerprint: str) -> str:
-    material = f"{service.strip().lower()}|{exception_type.strip()}|{fingerprint.strip()}"
+def signature_hash(
+    *, service: str, exception_type: str, fingerprint: str, ops: str = ""
+) -> str:
+    material = (
+        f"{service.strip().lower()}|{exception_type.strip()}|"
+        f"{fingerprint.strip()}|{ops.strip()}"
+    )
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
     return f"es:sig:{digest}"
 
@@ -34,6 +39,12 @@ def _message_fingerprint(message: str) -> str:
 
 
 def signature_key_from_entity(entity: NormalizedWorkEntity) -> str:
+    from app.work.observability.error_digest import (
+        enrich_entity_http_ops,
+        signature_ops_material,
+    )
+
+    enrich_entity_http_ops(entity)
     meta = entity.metadata_json or {}
     service = str(meta.get("service") or "unknown")
     exception = str(meta.get("exception_type") or "")
@@ -49,7 +60,12 @@ def signature_key_from_entity(entity: NormalizedWorkEntity) -> str:
         or str(meta.get("top_file") or "")
         or "unknown"
     )
-    return signature_hash(service=service, exception_type=exception or "Error", fingerprint=fingerprint)
+    return signature_hash(
+        service=service,
+        exception_type=exception or "Error",
+        fingerprint=fingerprint,
+        ops=signature_ops_material(meta),
+    )
 
 
 def _distinct_messages(group: list[NormalizedWorkEntity], *, limit: int = 3) -> list[str]:
@@ -110,7 +126,12 @@ def cluster_hits_to_digests(
         service = str(meta.get("service") or "unknown")
         exception = str(meta.get("exception_type") or "")
         level = str(meta.get("level") or newest.status or "unknown")
+        http_method = str(meta.get("http_method") or "") or None
+        route = str(meta.get("route") or "") or None
+        status_code = meta.get("status_code")
         title = newest.title or f"Error in {service}"
+        if http_method and route and http_method not in (title or ""):
+            title = f"{http_method} {route} — {title}"
         message = str(meta.get("message") or "")
         # Prefer the richest stack in the cluster, not only the newest hit.
         stack = best_stack_preview(group_sorted)
@@ -129,6 +150,12 @@ def cluster_hits_to_digests(
             f"Service: {service}",
             f"Level: {level}",
         ]
+        if http_method:
+            body_lines.append(f"HTTP method: {http_method}")
+        if route:
+            body_lines.append(f"Route: {route}")
+        if status_code:
+            body_lines.append(f"Status: {status_code}")
         if levels:
             body_lines.append(f"Levels: {levels}")
         if exception:
@@ -165,6 +192,9 @@ def cluster_hits_to_digests(
                     "index_pattern": index_pattern,
                     "top_file": top_file or None,
                     "stack_preview": stack[:STACK_PREVIEW_CHARS] if stack else None,
+                    "http_method": http_method,
+                    "route": route,
+                    "status_code": str(status_code) if status_code is not None else None,
                     "is_signature_digest": True,
                 },
                 source_updated_at=last_seen,
@@ -178,7 +208,9 @@ def cluster_hits_to_digests(
         ),
         reverse=True,
     )
-    return digests[:cap]
+    from app.work.observability.error_digest import select_digests_for_store
+
+    return select_digests_for_store(digests, cap=cap)
 
 
 def digests_from_raw_hits(

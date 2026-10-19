@@ -57,10 +57,39 @@ class ExtensionContextRequest(BaseModel):
     external_conversation_id: str | None = Field(default=None, max_length=128)
 
 
+class ExtensionIntentRequest(BaseModel):
+    """Fast routing signal for Claude Code hooks (same brain as chat/assembler)."""
+
+    project_name: str = Field(..., min_length=1, max_length=255)
+    query: str = Field(..., min_length=1, max_length=1000)
+
+
+class ExtensionIntentResponse(BaseModel):
+    project_name: str
+    query: str
+    goal: str
+    needs_code: bool
+    needs_logs: bool
+    needs_metrics: bool
+    needs_tickets: bool
+    confidence: float
+    source: str
+    query_class: str | None = None
+    has_log_binding: bool = False
+    has_metrics_binding: bool = False
+
+
 class ExtensionLogsRequest(BaseModel):
     project_name: str = Field(..., min_length=1, max_length=255)
     query: str = Field(..., min_length=1, max_length=1000)
     limit: int = Field(default=12, ge=1, le=40)
+
+
+class ExtensionMetricsRequest(BaseModel):
+    project_name: str = Field(..., min_length=1, max_length=255)
+    query: str = Field(..., min_length=1, max_length=1000)
+    limit: int = Field(default=8, ge=1, le=20)
+    promql: str | None = Field(default=None, max_length=4000)
 
 
 class ExtensionContextResponse(BaseModel):

@@ -50,6 +50,23 @@ async def get_context(
         limit=body.limit,
         external_conversation_id=body.external_conversation_id,
     )
+    from app.context.prompt_block import format_context_block
+
+    evidence_payload = {
+        "project_name": result["project"].name,
+        "query_class": result.get("query_class"),
+        "confidence": float(result.get("confidence") or 0.0),
+        "symbols": result.get("symbols") or [],
+        "memories": result.get("memories") or [],
+        "work_items": result.get("work_items") or [],
+        "log_events": result.get("log_events") or [],
+        "warnings": result.get("warnings") or [],
+        "pack": result.get("pack") or {},
+        "answerability": result.get("answerability"),
+        "retrieval_trace": result.get("retrieval_trace") or {},
+        "instructions": result.get("instructions"),
+    }
+    evidence_text = (format_context_block(evidence_payload) or "").strip() or None
     return GPTContextResponse(
         session_id=result["session"].id,
         project_id=result["project"].id,
@@ -65,6 +82,7 @@ async def get_context(
         pack=result.get("pack"),
         answerability=result.get("answerability"),
         retrieval_trace=result.get("retrieval_trace"),
+        evidence_text=evidence_text,
         instructions=result.get("instructions")
         or GPTContextResponse.model_fields["instructions"].default,
     )

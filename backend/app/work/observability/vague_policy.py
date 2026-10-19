@@ -270,8 +270,12 @@ def narrow_plan_to_service(plan: LogQueryPlan, service: str) -> LogQueryPlan:
     return replace(plan, services=[service], prefer_aggregations=True)
 
 
-def rank_digest_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Hottest digests first: count desc, then last_seen desc."""
+def rank_digest_hits(
+    hits: list[dict[str, Any]],
+    plan: "LogQueryPlan | None" = None,
+) -> list[dict[str, Any]]:
+    """Hottest digests first; when plan has HTTP methods, prefer matching ops."""
+    from app.work.observability.error_digest import rank_hits_for_plan
 
     def _key(hit: dict[str, Any]) -> tuple[int, str, float]:
         meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
@@ -289,7 +293,10 @@ def rank_digest_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
         score = float(hit.get("score") or 0)
         return (count, last, score)
 
-    return sorted(hits, key=_key, reverse=True)
+    ranked = sorted(hits, key=_key, reverse=True)
+    if plan is not None and getattr(plan, "http_methods", None):
+        return rank_hits_for_plan(ranked, plan)
+    return ranked
 
 
 def project_digest_terms(

@@ -101,6 +101,14 @@ class ElasticsearchNormalizer:
         status_code = _first(source, None, _STATUS_FALLBACKS)
         route = _first(source, None, _ROUTE_FALLBACKS)
         logger_name = _first(source, fmap.get("logger_field"), _LOGGER_FALLBACKS)
+        from app.work.observability.error_digest import extract_http_ops
+
+        ops = extract_http_ops(message=message, route=route or None, status_code=status_code or None)
+        if ops.get("route"):
+            route = ops["route"] or route
+        if ops.get("status_code") and not status_code:
+            status_code = ops["status_code"] or status_code
+        http_method = ops.get("http_method")
         occurred = _parse_ts(ts_raw) or datetime.now(UTC)
         frame = top_frame(stack)
 
@@ -145,6 +153,7 @@ class ElasticsearchNormalizer:
                 "request_id": trace_id or None,
                 "status_code": status_code or None,
                 "route": route or None,
+                "http_method": http_method,
                 "logger": logger_name or None,
                 "level": level,
                 "timestamp": ts_raw or occurred.isoformat(),

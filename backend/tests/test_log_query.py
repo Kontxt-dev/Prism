@@ -65,3 +65,49 @@ def test_debug_still_needs_logs() -> None:
     )
     assert intent.needs_logs is True
     assert intent.needs_metrics is False
+
+
+def test_error_rate_wants_metrics() -> None:
+    intent = plan_intent_heuristic("what is our error rate right now?")
+    assert intent.needs_metrics is True
+
+
+def test_debug_with_grafana_binding_soft_enables_metrics() -> None:
+    intent = plan_intent_heuristic(
+        "Why I am not able to update a task?",
+        has_es_binding=True,
+        has_metrics_binding=True,
+    )
+    assert intent.needs_logs is True
+    assert intent.needs_metrics is True
+
+
+def test_request_total_across_handlers_wants_metrics() -> None:
+    q = "What is the total count of all requests recorded so far across all handlers?"
+    intent = plan_intent_heuristic(q)
+    assert intent.needs_metrics is True
+    # Must not pull ES just because we mentioned "recorded".
+    assert intent.needs_logs is False
+
+
+def test_code_handler_count_does_not_want_metrics() -> None:
+    """Don't treat 'how many handlers in the router' as Prometheus."""
+    intent = plan_intent_heuristic(
+        "How many handlers does the router register in this codebase?"
+    )
+    assert intent.needs_metrics is False
+
+
+def test_http_requests_total_name_wants_metrics() -> None:
+    intent = plan_intent_heuristic("what is the current value of http_requests_total?")
+    assert intent.needs_metrics is True
+
+
+def test_which_handler_slowest_wants_metrics() -> None:
+    intent = plan_intent_heuristic(
+        "Which HTTP route/handler currently has the highest p95 latency?"
+    )
+    assert intent.needs_metrics is True
+    assert detect_wants_metrics(
+        "Which handler is the slowest right now?"
+    ) is True

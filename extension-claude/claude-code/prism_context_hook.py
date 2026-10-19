@@ -45,14 +45,16 @@ KNOWN_PROJECTS_CACHE_PATH = STATE_DIR / "_known_projects.json"
 MCP_SERVER_PATH = Path(__file__).resolve().with_name("prism_mcp.py")
 DEFAULT_API_BASE = "http://localhost:8000"
 REQUEST_TIMEOUT_SECONDS = 30
-# UserPromptSubmit blocks the user's turn until it returns, so retrieval gets
-# a hard budget: a cold /extension/context call measured ~24s, and waiting
-# that long on every prompt costs more than the context saves. Over budget ->
-# inject nothing (the backend cache still warms for the next identical query).
+# UserPromptSubmit blocks the user's turn until it returns.
+# Routing brain is POST /extension/intent (same plan_intent_heuristic as chat) —
+# never a local keyword regex. Intent is cheap; evidence packs are selective.
+PROMPT_INTENT_TIMEOUT_SECONDS = 2
+# Full /extension/context is cold ~20s — only for needs_code after intent.
 PROMPT_CONTEXT_TIMEOUT_SECONDS = 4
-# Dedicated ES/Splunk fetch when /extension/context returns no log cards
-# (common under the 4s budget). Kept under the UserPromptSubmit hook timeout.
-PROMPT_LOGS_TIMEOUT_SECONDS = 3
+# Dedicated ES/Splunk when intent.needs_logs.
+PROMPT_LOGS_TIMEOUT_SECONDS = 12
+# Dedicated Grafana/Prometheus when intent.needs_metrics.
+PROMPT_METRICS_TIMEOUT_SECONDS = 12
 # Ticket lookups run the ticket's own code-target retrieval server-side.
 # SessionStart fires once, so it can afford longer than a prompt can.
 SESSION_TICKET_TIMEOUT_SECONDS = 12
@@ -61,8 +63,9 @@ PROMPT_TICKET_TIMEOUT_SECONDS = 6
 # fresh session, not just once. Trimmed after the owncast eval showed a
 # ~5% token/cost premium per call for the injected pack.
 MAX_CONTEXT_CHARS = 1200
-# Runtime packs need a little more room so log cards aren't truncated away.
+# Runtime packs need a little more room so log/metrics cards aren't truncated away.
 MAX_CONTEXT_CHARS_WITH_LOGS = 1600
+MAX_CONTEXT_CHARS_WITH_METRICS = 1800
 MAX_TICKET_CHARS = 2500
 MAX_COMPACT_SNAPSHOT_CHARS = 1500
 # How long the known-projects list is trusted before re-fetching -- long
@@ -86,6 +89,8 @@ USER_PROMPT_LIMIT = 12
 MAX_SYMBOLS_SHOWN = 3
 MAX_SNIPPET_CHARS = 80
 MAX_LOG_EVENTS_SHOWN = 3
+MAX_DASHBOARDS_SHOWN = 6
+MAX_PANELS_SHOWN = 12
 
 # Fix 1: confidence gating. Below LOW, the match is noise -- injecting it
 # just gets re-verified by hand, which is the exact overhead this hook
@@ -112,32 +117,34 @@ NOT_TICKET_PREFIXES = {"UTF", "ISO", "RFC", "SHA", "CVE", "HTTP", "TLS", "PEP", 
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 
-# Natural-language cues that the ask is a runtime failure, not a code tour.
-RUNTIME_FAILURE_RE = re.compile(
-    r"(?i)\b("
-    r"not\s+able|unable|can'?t|cannot|"
-    r"fail(?:ed|ing|ure)?|error|exception|timeout|crash|5\d\d|"
-    r"why\s+.+\s+(update|delete|fail|work|break)"
-    r")\b"
-)
-
 
 def load_config() -> dict | None:
     # Kill switch for A/B runs (scripts/claude_code_ab.py): the baseline arm
     # gets the same machine, hooks file and MCP registration, with Prism inert.
     if os.environ.get("PRISM_CLAUDE_CODE_DISABLED") == "1":
         return None
-    api_base = os.environ.get("PRISM_API_BASE")
-    device_token = os.environ.get("PRISM_DEVICE_TOKEN")
-    if device_token:
-        return {"api_base": api_base or DEFAULT_API_BASE, "device_token": device_token}
+    # Prefer the on-disk token Agent writes on pair/Enable. Process env freezes
+    # for the life of a long-lived MCP server and was a source of intermittent
+    # 401 Invalid device token while hooks (re-read file each prompt) still worked.
+    file_cfg: dict | None = None
     if CONFIG_PATH.exists():
         try:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return None
+            data = {}
         if data.get("device_token"):
-            return {"api_base": data.get("api_base") or DEFAULT_API_BASE, "device_token": data["device_token"]}
+            file_cfg = {
+                "api_base": data.get("api_base") or DEFAULT_API_BASE,
+                "device_token": data["device_token"],
+            }
+    env_base = os.environ.get("PRISM_API_BASE")
+    env_token = os.environ.get("PRISM_DEVICE_TOKEN")
+    if file_cfg:
+        if env_base:
+            file_cfg = {**file_cfg, "api_base": env_base}
+        return file_cfg
+    if env_token:
+        return {"api_base": env_base or DEFAULT_API_BASE, "device_token": env_token}
     return None
 
 
@@ -384,6 +391,10 @@ def tools_note(project_name: str, root: str) -> str | None:
         "mcp__prism__logs fetches live Elasticsearch/Splunk errors for runtime failures "
         "('not able to X', 5xx, timeouts) — prefer it before Shell/DB probes when the ask is "
         "why something failed; injected RUNTIME EVIDENCE is the same source. "
+        "mcp__prism__metrics fetches live Grafana/Prometheus series, alerts, and synced "
+        "dashboard digests (title/UID/panels) — prefer it over Bash/Read of grafana/*.json "
+        "when the ask is metrics, latency, 5xx, SLOs, or which dashboard is provisioned; "
+        "injected LIVE METRICS is the same source. "
         "For diagnosis-only why-questions, opening the implicated file is enough — "
         "copying the app, starting a local server, or probing the DB to re-trigger the error "
         "usually burns tokens without changing the answer. "
@@ -430,14 +441,141 @@ def _format_log_events(events: list[dict], *, limit: int = MAX_LOG_EVENTS_SHOWN)
     return lines
 
 
+def _metrics_worth(metrics: dict | None) -> bool:
+    if not isinstance(metrics, dict) or not metrics:
+        return False
+    if metrics.get("live_metrics") or metrics.get("alerts"):
+        return True
+    if (
+        metrics.get("dashboards")
+        or metrics.get("matched_panels")
+        or metrics.get("panel_queries")
+        or metrics.get("datasource_health")
+    ):
+        return True
+    if metrics.get("live_error") or metrics.get("status") in {
+        "not_connected",
+        "empty",
+        "alerts_only",
+        "error",
+        "live_metrics",
+        "dashboard_digest",
+        "datasource_health",
+    }:
+        return True
+    return False
+
+
+def _format_metrics(metrics: dict | None) -> list[str]:
+    """Compact LIVE METRICS lines for the prompt hook (stdlib only)."""
+    if not _metrics_worth(metrics):
+        return []
+    assert isinstance(metrics, dict)
+    status = metrics.get("status") or "unknown"
+    lines = [
+        "## LIVE METRICS (Grafana / Prometheus)",
+        "Lead with these series/alerts/dashboards when the ask is metrics-shaped. "
+        "For title/UID/panels, use known dashboards + dashboard panels — do not "
+        "Bash/Read grafana/*.json while they are listed. Do not curl Prometheus or "
+        "Grafana via Shell (localhost:9090/:3000/:3001) — mcp__prism__metrics is "
+        "the same API. If series below are missing or last=None, call "
+        "mcp__prism__metrics once with the user's question. Do not claim monitoring "
+        "access is missing while this section is present.",
+        f"status={status}"
+        + (f" provider={metrics.get('provider')}" if metrics.get("provider") else "")
+        + (
+            f" datasource={metrics.get('datasource_uid')}"
+            if metrics.get("datasource_uid")
+            else ""
+        ),
+    ]
+    if metrics.get("catalog_note"):
+        lines.append(f"catalog: {metrics['catalog_note']}")
+    for h in (metrics.get("datasource_health") or [])[:6]:
+        if not isinstance(h, dict):
+            continue
+        ok = "ok" if h.get("ok") else "fail"
+        lines.append(
+            f"- health {h.get('uid') or '?'}: {ok} status={h.get('status') or '?'} "
+            f"http={h.get('http_status')} — {str(h.get('message') or '')[:120]}"
+        )
+        if h.get("endpoint"):
+            lines.append(f"  endpoint: {h['endpoint']}")
+    for d in (metrics.get("datasources") or [])[:6]:
+        if isinstance(d, dict):
+            lines.append(
+                f"- ds {d.get('name') or '?'} uid={d.get('uid') or '?'} "
+                f"type={d.get('type') or '?'}"
+            )
+    for d in (metrics.get("dashboards") or [])[:MAX_DASHBOARDS_SHOWN]:
+        if not isinstance(d, dict):
+            continue
+        title = d.get("title") or "dashboard"
+        uid = d.get("uid")
+        url = d.get("url")
+        bit = f"- dash {title}"
+        if uid:
+            bit += f" uid={uid}"
+        if url:
+            bit += f" ({url})"
+        lines.append(bit)
+    for p in (metrics.get("panel_queries") or [])[:MAX_PANELS_SHOWN]:
+        if not isinstance(p, dict):
+            continue
+        dash = p.get("dashboard_title") or p.get("dashboard_uid") or "?"
+        title = p.get("title") or "panel"
+        expr = str(p.get("expr") or "")[:100]
+        lines.append(f"- panel [{dash}] {title}: `{expr}`" if expr else f"- panel [{dash}] {title}")
+    live_items = [x for x in (metrics.get("live_metrics") or []) if isinstance(x, dict)]
+    for item in live_items[:4]:
+        label = item.get("label") or "metric"
+        if item.get("error"):
+            lines.append(f"- series {label}: error={item['error']}")
+            continue
+        lines.append(f"- series {label}: last={item.get('last')}")
+        for s in (item.get("series") or [])[:5]:
+            if not isinstance(s, dict):
+                continue
+            raw = s.get("metric") if isinstance(s.get("metric"), dict) else {}
+            route = (
+                raw.get("handler")
+                or raw.get("path")
+                or raw.get("route")
+                or raw.get("uri")
+                or raw.get("endpoint")
+            )
+            dim = route or (
+                ",".join(f"{k}={raw[k]}" for k in list(raw)[:3]) if raw else "series"
+            )
+            lines.append(f"    • {dim}: last={s.get('last')}")
+    if not live_items and status not in {"dashboard_digest"}:
+        lines.append(
+            "- series: none with finite values — call mcp__prism__metrics once; "
+            "do not Shell-curl localhost:9090"
+        )
+    for alert in (metrics.get("alerts") or [])[:3]:
+        if isinstance(alert, dict):
+            lines.append(
+                f"- alert [{alert.get('status') or alert.get('state') or '?'}] "
+                f"{alert.get('title') or alert.get('name') or 'alert'}"
+            )
+    if metrics.get("live_error") and status not in {"dashboard_digest"}:
+        lines.append(f"live_error: {metrics['live_error']}")
+    return lines
+
+
 def format_context(project_name: str, ctx: dict, symbols: list[dict], *, include_memories: bool) -> str:
     lines = [f"# Prism project context: {project_name}"]
 
-    # Logs first: runtime asks must not bury evidence under a code tour.
+    # Logs / metrics first: runtime asks must not bury evidence under a code tour.
     log_lines = _format_log_events(ctx.get("log_events") or [])
     if log_lines:
         lines.append("")
         lines.extend(log_lines)
+    metric_lines = _format_metrics(ctx.get("metrics") if isinstance(ctx.get("metrics"), dict) else None)
+    if metric_lines:
+        lines.append("")
+        lines.extend(metric_lines)
 
     if symbols:
         # Factual framing, not an instruction (see tools_note).
@@ -473,12 +611,13 @@ def format_context(project_name: str, ctx: dict, symbols: list[dict], *, include
                 if text:
                     lines.append(f"- {text[:200]}")
 
-    limit = MAX_CONTEXT_CHARS_WITH_LOGS if log_lines else MAX_CONTEXT_CHARS
+    if log_lines:
+        limit = MAX_CONTEXT_CHARS_WITH_LOGS
+    elif metric_lines:
+        limit = MAX_CONTEXT_CHARS_WITH_METRICS
+    else:
+        limit = MAX_CONTEXT_CHARS
     return _cut_on_line("\n".join(lines), limit)
-
-
-def wants_runtime_logs(prompt: str) -> bool:
-    return bool(RUNTIME_FAILURE_RE.search(prompt or ""))
 
 
 def runtime_diag_note() -> str:
@@ -490,6 +629,59 @@ def runtime_diag_note() -> str:
         "Standing up a local server, copying the project, or probing the DB to re-trigger "
         "the error is usually unnecessary for a diagnosis-only ask."
     )
+
+
+def metrics_diag_note() -> str:
+    """Factual note so metrics/dashboard asks skip git JSON and Shell curls."""
+    return (
+        "Prism metrics: for Grafana/Prometheus/dashboard questions, "
+        "mcp__prism__metrics and any LIVE METRICS section are the primary evidence. "
+        "Dashboard title/UID/panels come from synced digests — reading grafana/*.json "
+        "from the repo usually burns tokens without adding facts Prism already has. "
+        "Do not curl Prometheus/Grafana via Shell (localhost:9090/:3000/:3001) and "
+        "do not read GRAFANA_* tokens from .env — Prism already calls Grafana with the "
+        "paired token. Datasource health is in LIVE METRICS (datasource health lines). "
+        "If LIVE METRICS series are empty or last=None, call mcp__prism__metrics once "
+        "with the user's full question."
+    )
+
+
+def runtime_evidence_miss_note() -> str:
+    """When dedicated logs are empty — steer to MCP, not a Grep/Read tour."""
+    return (
+        "# Prism runtime evidence\n"
+        "Dedicated log fetch returned no cards for this query. "
+        "Next evidence step: mcp__prism__logs with the user's full question "
+        "(same source as RUNTIME EVIDENCE). That is cheaper than a broad "
+        "Grep/Read tour or Shell/DB probes on a diagnosis-only ask."
+    )
+
+
+def metrics_evidence_miss_note() -> str:
+    """When dedicated metrics are empty — steer to MCP, not grafana JSON / curl."""
+    return (
+        "# Prism metrics evidence\n"
+        "Dedicated metrics fetch returned no series/dashboards for this query. "
+        "Next evidence step: mcp__prism__metrics with the user's full question "
+        "(same source as LIVE METRICS). Prefer that over Bash/Read of "
+        "grafana/*.json or Shell-curl of localhost:9090/:3000/:3001."
+    )
+
+
+def fetch_intent(config: dict, project_name: str, prompt: str) -> dict | None:
+    """Backend plan_intent_heuristic — single routing brain for all Prism surfaces."""
+    try:
+        result = api_request(
+            config["api_base"],
+            "/api/v1/extension/intent",
+            method="POST",
+            body={"project_name": project_name, "query": (prompt or "")[:1000]},
+            token=config["device_token"],
+            timeout=PROMPT_INTENT_TIMEOUT_SECONDS,
+        )
+    except REQUEST_ERRORS:
+        return None
+    return result if isinstance(result, dict) else None
 
 
 def fetch_log_events(
@@ -512,6 +704,34 @@ def fetch_log_events(
     except REQUEST_ERRORS:
         return []
     return [e for e in (result.get("log_events") or []) if isinstance(e, dict)]
+
+
+def fetch_metrics(
+    config: dict, project_name: str, prompt: str, *, timeout: float = PROMPT_METRICS_TIMEOUT_SECONDS
+) -> dict | None:
+    """Live Grafana/Prometheus (+ dashboard digests) via the dedicated extension endpoint."""
+    try:
+        result = api_request(
+            config["api_base"],
+            "/api/v1/extension/work/metrics",
+            method="POST",
+            body={
+                "project_name": project_name,
+                "query": (prompt or "")[:1000],
+                "limit": 8,
+            },
+            token=config["device_token"],
+            timeout=timeout,
+        )
+    except REQUEST_ERRORS:
+        return None
+    metrics = result.get("metrics")
+    if isinstance(metrics, dict) and metrics:
+        return metrics
+    pack = result.get("pack")
+    if isinstance(pack, dict) and isinstance(pack.get("metrics"), dict):
+        return pack["metrics"]
+    return None
 
 
 def _cut_on_line(text: str, limit: int) -> str:
@@ -579,15 +799,82 @@ def handle_user_prompt(payload: dict, config: dict) -> int:
             _record_tickets(session_id, [key])
 
     if not is_follow_up(prompt):
-        if wants_runtime_logs(prompt):
-            # Outside the truncated context pack so it survives MAX_CONTEXT_CHARS.
+        intent = fetch_intent(config, project_name, prompt)
+        if intent and intent.get("needs_logs"):
             parts.append(runtime_diag_note())
-        parts.append(fetch_prompt_context(config, session_id, project_name, prompt))
+        if intent and intent.get("needs_metrics"):
+            parts.append(metrics_diag_note())
+        parts.append(
+            fetch_prompt_context(config, session_id, project_name, prompt, intent=intent)
+        )
     return emit("UserPromptSubmit", parts)
 
 
-def fetch_prompt_context(config: dict, session_id: str, project_name: str, prompt: str) -> str | None:
-    result: dict | None
+def fetch_prompt_context(
+    config: dict,
+    session_id: str,
+    project_name: str,
+    prompt: str,
+    *,
+    intent: dict | None = None,
+) -> str | None:
+    """Inject evidence for this prompt using backend intent (not local regex).
+
+    needs_logs / needs_metrics → dedicated packs only (no code-context tour).
+    Otherwise → short /context budget for code. Skills are optional; this inject
+    is the always-on grounding path.
+    """
+    if intent is None:
+        intent = fetch_intent(config, project_name, prompt)
+
+    needs_logs = bool(intent and intent.get("needs_logs"))
+    needs_metrics = bool(intent and intent.get("needs_metrics"))
+    needs_code = True if intent is None else bool(intent.get("needs_code", True))
+
+    log_events: list[dict] = []
+    metrics: dict | None = None
+
+    # --- Evidence packs from intent -----------------------------------------
+    if needs_logs:
+        log_events = fetch_log_events(
+            config, project_name, prompt, timeout=PROMPT_LOGS_TIMEOUT_SECONDS
+        )
+        if log_events:
+            ctx = {
+                "log_events": log_events,
+                "metrics": None,
+                "work_items": [],
+                "memories": [],
+            }
+            return format_context(project_name, ctx, [], include_memories=False)
+
+    if needs_metrics:
+        metrics = fetch_metrics(
+            config, project_name, prompt, timeout=PROMPT_METRICS_TIMEOUT_SECONDS
+        )
+        if _metrics_worth(metrics):
+            ctx = {
+                "log_events": [],
+                "metrics": metrics,
+                "work_items": [],
+                "memories": [],
+            }
+            return format_context(project_name, ctx, [], include_memories=False)
+
+    if needs_logs and not log_events:
+        return runtime_evidence_miss_note()
+    if needs_metrics and not _metrics_worth(metrics):
+        return metrics_evidence_miss_note()
+
+    if not needs_code:
+        return None
+
+    # --- Code asks: short /context budget -----------------------------------
+    symbols: list[dict] = []
+    include_memories = True
+    work_items: list = []
+    memories: list = []
+    result: dict | None = None
     try:
         result = api_request(
             config["api_base"],
@@ -598,56 +885,54 @@ def fetch_prompt_context(config: dict, session_id: str, project_name: str, promp
             timeout=PROMPT_CONTEXT_TIMEOUT_SECONDS,
         )
     except REQUEST_ERRORS:
-        result = None  # over budget or Prism down -- may still fetch logs below
-
-    log_events: list[dict] = []
-    symbols: list[dict] = []
-    include_memories = True
-    work_items: list = []
-    memories: list = []
-    confidence = 0.0
+        result = None
 
     if result is not None:
-        # Fix 1: confidence gate -- a weak code match is noise, but live/memory
-        # log cards still belong in the turn (runtime asks often score low on code).
         confidence = float(result.get("confidence") or 0.0)
-        log_events = [e for e in (result.get("log_events") or []) if isinstance(e, dict)]
+        pack_logs = [e for e in (result.get("log_events") or []) if isinstance(e, dict)]
+        if pack_logs:
+            log_events = pack_logs
+        pack = result.get("pack") if isinstance(result.get("pack"), dict) else {}
+        nested = pack.get("metrics") if isinstance(pack, dict) else None
+        if isinstance(nested, dict) and nested:
+            metrics = nested
+        else:
+            trace = (
+                result.get("retrieval_trace")
+                if isinstance(result.get("retrieval_trace"), dict)
+                else {}
+            )
+            nested_t = trace.get("metrics") if isinstance(trace, dict) else None
+            if isinstance(nested_t, dict) and nested_t:
+                metrics = nested_t
         symbols = list(result.get("symbols") or [])
         work_items = list(result.get("work_items") or [])
         memories = list(result.get("memories") or [])
-        if confidence < CONFIDENCE_SKIP_BELOW and not log_events:
-            if not wants_runtime_logs(prompt):
-                return None
-            # Runtime ask: drop weak code; dedicated logs fetch may still save the turn.
-            symbols, work_items, memories = [], [], []
-            include_memories = False
-        elif confidence < CONFIDENCE_MINIMAL_BELOW and not log_events:
+        has_runtime = bool(log_events) or _metrics_worth(metrics)
+        if confidence < CONFIDENCE_SKIP_BELOW and not has_runtime:
+            return None
+        if confidence < CONFIDENCE_MINIMAL_BELOW and not has_runtime:
             symbols = symbols[:1]
             include_memories = False
         elif confidence < CONFIDENCE_MINIMAL_BELOW:
-            # Keep code thin when confidence is low; logs already carry the ask.
             symbols = symbols[:1]
 
-    # Context often times out before EventResolver finishes; pull logs directly.
-    if wants_runtime_logs(prompt) and not log_events:
-        log_events = fetch_log_events(config, project_name, prompt)
-
-    if result is None and not log_events:
+    if result is None and not log_events and not _metrics_worth(metrics):
         return None
 
-    # Fix 3: don't re-show a file already surfaced earlier this session.
     if result is not None and session_id and symbols:
         symbols = filter_and_record_shown(session_id, symbols)
         record_prism_session_id(session_id, result.get("session_id"))
     elif result is not None and session_id:
         record_prism_session_id(session_id, result.get("session_id"))
-    if not symbols and not log_events and not (
+    if not symbols and not log_events and not _metrics_worth(metrics) and not (
         work_items or (include_memories and memories)
     ):
-        return None  # nothing new to say
+        return None
 
     ctx = {
         "log_events": log_events,
+        "metrics": metrics,
         "work_items": work_items,
         "memories": memories if include_memories else [],
     }

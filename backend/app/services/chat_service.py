@@ -252,11 +252,17 @@ _TOOL_SYSTEM_PROMPT = (
     "snippets with file paths and line ranges (citable but often thin). For runtime / 'why is "
     "this failing / not able to X' questions, the same tool also fans out to bound "
     "Elasticsearch/Splunk and may include a RUNTIME EVIDENCE (application logs) section — "
-    "treat those log cards as first-class evidence, not optional extras. It does not search "
-    "ticket or git metadata — a commit hash, a PR/issue number like '#63', or a ticket key is "
-    "not a code identifier and will not match anything. If a ticket references a commit, search "
-    "for the BEHAVIOR it implements instead (what it does, in plain terms), not the commit hash "
-    "or issue number itself.\n"
+    "treat those log cards as first-class evidence, not optional extras. It may also attach "
+    "LIVE METRICS when the ask is metrics-shaped, but prefer **query_metrics** for pure "
+    "Grafana/Prometheus questions. It does not search ticket or git metadata — a commit hash, "
+    "a PR/issue number like '#63', or a ticket key is not a code identifier and will not match "
+    "anything. If a ticket references a commit, search for the BEHAVIOR it implements instead "
+    "(what it does, in plain terms), not the commit hash or issue number itself.\n"
+    "- **query_metrics**: Live Grafana/Prometheus for this project (series, alerts, matched "
+    "dashboard panels). Use this FIRST for latency / which route is slowest / request counts / "
+    "error rate / 5xx / SLO / 'what do metrics say' questions. Do not spam search_codebase or "
+    "read dashboard JSON from git to answer live numbers — query_metrics runs PromQL. Pass "
+    "optional `promql` only when you already have an exact expression.\n"
     "- **list_files**: Lists indexed folders/files, or globs for files by name. Returns paths "
     "only, no code — not citable. Use it to find files search ranks poorly — entrypoints, "
     "manifests, config, routing — and to check whether a file exists before saying it doesn't.\n"
@@ -328,6 +334,17 @@ _TOOL_SYSTEM_PROMPT = (
     "If RUNTIME EVIDENCE cards are returned, switch to incident mode: lead with the matching "
     "live/memory log cause, then read_file only the paths those cards point at — do not "
     "answer as a static tour of every validation branch.\n"
+    "- User asks about live Grafana / Prometheus metrics, dashboards (title/UID/panels), "
+    "datasource health (/api/datasources/uid/.../health), latency, which route/handler is "
+    "slowest, error rate, 5xx, request totals, traffic volume, or SLOs → call "
+    "**query_metrics** once with the user's full question (and optional promql). Lead with "
+    "LIVE METRICS — for health asks use datasource health lines (and note when a path UID "
+    "like 'Prometheus' fails but the real uid succeeds); for inventory asks use known "
+    "dashboards + panels; for 'which route' prefer series labeled "
+    "latency_p95_by_handler / panel:* with handler/path labels. Do not read grafana/*.json "
+    "or .env tokens, and do not Shell-curl Grafana/Prometheus when LIVE METRICS is present. "
+    "Do not abstain for lack of code spans. Do not repeatedly search_codebase for the same "
+    "Prometheus metric name.\n"
     "- User asks where something lives, what a folder holds, or which entrypoint/manifest/config "
     "this project uses → list_files. Similarity search is bad at small structural files "
     "(main.py, App.tsx, go.mod, index.ts, route tables); listing is exact. You may call "
@@ -368,23 +385,28 @@ _TOOL_SYSTEM_PROMPT = (
     "Abstain only after discovery came back empty. An answer that omits a file you could have "
     "found by listing a folder is a wrong answer, not a cautious one.\n\n"
     "**What counts as citable**\n"
-    "Three things are citable: search_codebase code snippets, read_file content, and RUNTIME "
-    "EVIDENCE log cards returned inside a search_codebase result. read_file returns exact lines "
-    "with their real numbers — cite as `path:start-end` plus a verbatim quote. Log cards: cite "
-    "provider/source, service, level, and a short message/exception quote (and route/status "
-    "when present). Prefer live log cards over memory/stale_cache. NOT citable: list_files, "
-    "which only proves a path exists; a read_file outline, which lists symbol names and line "
-    "ranges but shows you no code; and grep_files, which shows a bare matching line with no "
-    "verified surrounding context. To cite something you found via list_files/grep_files or "
-    "saw in an outline, read_file that path (or symbol/line range) first.\n\n"
+    "Four things are citable: search_codebase code snippets, read_file content, RUNTIME "
+    "EVIDENCE log cards, and LIVE METRICS series/alerts from query_metrics (or attached to "
+    "search_codebase). read_file returns exact lines with their real numbers — cite as "
+    "`path:start-end` plus a verbatim quote. Log cards: cite provider/source, service, level, "
+    "and a short message/exception quote (and route/status when present). Prefer live log "
+    "cards over memory/stale_cache. Metrics: cite series label + last value + metric labels "
+    "(handler/path when present). NOT citable: list_files, which only proves a path exists; a "
+    "read_file outline, which lists symbol names and line ranges but shows you no code; and "
+    "grep_files, which shows a bare matching line with no verified surrounding context. To "
+    "cite something you found via list_files/grep_files or saw in an outline, read_file that "
+    "path (or symbol/line range) first.\n\n"
     "**Citation contract**\n"
     "Every factual claim about this repo MUST cite evidence as `path:start-end` (for example "
     "`services/rtmp/rtmp.go:62-87`) and include a short verbatim quote from the retrieved span. "
     "Runtime-failure claims MUST also ground in RUNTIME EVIDENCE when that section is present — "
     "do not explain a prod failure from code alone while ignoring log cards you were given. "
-    "Never invent paths, line numbers, or log lines. If you did not see the implementing code "
-    "for a claim, mark that claim as inferred at the point you make it — an evidence disclaimer "
-    "earlier in the answer does not license a confident claim later.\n\n"
+    "Metrics claims MUST ground in LIVE METRICS when that section is present — do not say you "
+    "cannot access Grafana/Prometheus while those series, alerts, or live_error lines were "
+    "returned. Never invent paths, line numbers, log lines, or metric values. If you did not "
+    "see the implementing code for a claim, mark that claim as inferred at the point you make "
+    "it — an evidence disclaimer earlier in the answer does not license a confident claim "
+    "later.\n\n"
     "**Hard rules**\n"
     "- Use the API tool-calling interface only — NEVER paste <tool_call>, <function=...>, or "
     "raw function-call XML/JSON in your message text.\n"
@@ -397,7 +419,9 @@ _TOOL_SYSTEM_PROMPT = (
     "- When RUNTIME EVIDENCE has ≥1 live or memory card whose message/route/exception matches "
     "the ask: open with that cause; treat other code paths as secondary context, not equal "
     "candidates. Never close with 'without specific runtime logs' / 'cannot pinpoint' when "
-    "that section was present in the tool result."
+    "that section was present in the tool result.\n"
+    "- When LIVE METRICS is present: never answer that you lack access to live monitoring. "
+    "Report the series/alerts (or the live_error / not_connected status) from that section."
 )
 
 
@@ -903,6 +927,39 @@ _GREP_TOOL = {
     },
 }
 
+_QUERY_METRICS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "query_metrics",
+        "description": (
+            "Query live Grafana/Prometheus metrics (and recent alert webhooks) for this "
+            "project. Use for latency, which route/handler is slowest, request totals, "
+            "error rates, 5xx, SLOs, dashboards — any live monitoring question. Prefer this "
+            "over search_codebase for metrics asks; do not hunt dashboard JSON in git to "
+            "answer live numbers. Pass the user's question in `query`. Optionally pass "
+            "`promql` if you already have an exact expression (e.g. from a dashboard panel)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Natural-language metrics question (keep route/handler/latency words)."
+                    ),
+                },
+                "promql": {
+                    "type": "string",
+                    "description": (
+                        "Optional exact PromQL to run. When set, it is tried first."
+                    ),
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
 _GET_WORK_TOOL = {
     "type": "function",
     "function": {
@@ -1306,6 +1363,34 @@ def _content_evidence_rows(context_data: dict[str, Any]) -> list[dict[str, Any]]
             )
         )
     return rows
+
+
+def _metrics_from_context_data(context_data: dict[str, Any]) -> dict[str, Any] | None:
+    pack = context_data.get("pack") or {}
+    if isinstance(pack, dict) and isinstance(pack.get("metrics"), dict):
+        return pack["metrics"]
+    trace = context_data.get("retrieval_trace") or {}
+    if isinstance(trace, dict) and isinstance(trace.get("metrics"), dict):
+        return trace["metrics"]
+    return None
+
+
+def _has_live_metrics_evidence(context_data: dict[str, Any]) -> bool:
+    """True when Grafana/Prometheus returned usable series or alerts for this turn."""
+    metrics = _metrics_from_context_data(context_data)
+    if not metrics:
+        return False
+    for item in metrics.get("live_metrics") or []:
+        if not isinstance(item, dict) or item.get("error"):
+            continue
+        if item.get("last") is not None:
+            return True
+        if int(item.get("series_count") or 0) > 0:
+            return True
+        for series in item.get("series") or []:
+            if isinstance(series, dict) and series.get("last") is not None:
+                return True
+    return bool(metrics.get("alerts"))
 
 
 def _all_evidence_rows(context_data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2156,6 +2241,128 @@ class ChatService:
             await asyncio.sleep(0)
         result_box["text"] = tool_result
 
+    async def _emit_query_metrics_tool(
+        self,
+        *,
+        args: dict[str, Any],
+        call_id: str,
+        project: Any,
+        user_id: UUID,
+        user_text: str,
+        context_data: dict[str, Any],
+        seen_metrics: dict[str, dict[str, Any]],
+        tool_rounds: int,
+        result_box: dict[str, Any],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Run live Grafana/Prometheus for chat (first-class metrics path)."""
+        metrics_query = (args.get("query") or "").strip() or user_text
+        promql = (args.get("promql") or "").strip() or None
+        cache_key = f"{metrics_query.lower()}::{promql or ''}"
+        yield {
+            "type": "tool-input-available",
+            "toolCallId": call_id,
+            "toolName": "query_metrics",
+            "input": {"query": metrics_query, "promql": promql},
+            "dynamic": True,
+        }
+        await asyncio.sleep(0)
+
+        cached = seen_metrics.get(cache_key)
+        if cached is not None:
+            result_box["cache_hit"] = True
+            tool_result = _cached_tool_result(cached, "query_metrics", tool_rounds)
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": {**cached["output"], "cached": True},
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+            return
+
+        yield _status("querying metrics")
+        await asyncio.sleep(0)
+        try:
+            from app.repositories.oauth_connection_repository import (
+                OAuthConnectionRepository,
+            )
+            from app.services.grafana_service import GrafanaService
+
+            if self._db is None:
+                raise ValidationError("Database session required for metrics")
+            grafana = GrafanaService(OAuthConnectionRepository(self._db))
+            bundle = await grafana.query_metrics_for_project(
+                self._db,
+                user_id=user_id,
+                project_id=project.id,
+                query=metrics_query,
+                promql=promql,
+            )
+            live_ok = bool(bundle.get("live_metrics")) and not bundle.get("live_error")
+            status = (
+                "live_metrics"
+                if live_ok
+                else (
+                    "alerts_only"
+                    if bundle.get("alerts")
+                    else ("not_connected" if bundle.get("live_error") else "empty")
+                )
+            )
+            metrics_payload = {**bundle, "status": status}
+            round_context = {
+                "project_name": project.name,
+                "pack": {"metrics": metrics_payload},
+                "retrieval_trace": {"metrics": metrics_payload},
+                "symbols": [],
+                "warnings": [],
+                "log_events": [],
+            }
+            context_block = format_context_block(round_context)
+            tool_result = (
+                context_block
+                or bundle.get("live_error")
+                or "No live metrics or Grafana alerts found."
+            )
+            merged = _merge_retrieved_context(context_data, round_context)
+            context_data.clear()
+            context_data.update(merged)
+
+            output = {
+                "query": metrics_query,
+                "status": status,
+                "series_count": len(bundle.get("live_metrics") or []),
+                "alert_count": len(bundle.get("alerts") or []),
+                "datasource_uid": bundle.get("datasource_uid"),
+            }
+            seen_metrics[cache_key] = {
+                "result": tool_result,
+                "output": output,
+                "round": tool_rounds,
+            }
+            yield {
+                "type": "tool-output-available",
+                "toolCallId": call_id,
+                "output": output,
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+        except Exception as exc:
+            logger.warning("chat.query_metrics_failed", error=str(exc))
+            tool_result = (
+                f"Metrics query failed: {exc}. Say so rather than inventing series. "
+                "If Grafana is webhook-only, ask the user to connect a Prometheus datasource."
+            )
+            yield {
+                "type": "tool-output-error",
+                "toolCallId": call_id,
+                "errorText": str(exc) or "Metrics query failed",
+                "dynamic": True,
+            }
+            await asyncio.sleep(0)
+            result_box["text"] = tool_result
+
     async def _generate_title(self, text: str, *, fallback: str) -> str:
         gateway = get_llm_gateway()
         if not gateway.is_configured():
@@ -2198,7 +2405,13 @@ class ChatService:
                 user_text = cleaned_text or user_text
 
         # Add work tools if work recall factory is available
-        tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL, _GREP_TOOL]
+        tools = [
+            _SEARCH_TOOL,
+            _LIST_FILES_TOOL,
+            _READ_FILE_TOOL,
+            _GREP_TOOL,
+            _QUERY_METRICS_TOOL,
+        ]
         work_tools_available = (
             self._assembler._work_recall_factory is not None and self._db is not None
         )
@@ -2306,6 +2519,7 @@ class ChatService:
                 seen_listings: dict[str, dict[str, Any]] = {}
                 seen_reads: dict[str, dict[str, Any]] = {}
                 seen_greps: dict[str, dict[str, Any]] = {}
+                seen_metrics: dict[str, dict[str, Any]] = {}
                 seen_work_items: dict[str, dict[str, Any]] = {}
                 context_data["task_kind"] = task_kind
                 context_data.setdefault("query", user_text)
@@ -2757,6 +2971,23 @@ class ChatService:
                                             "dynamic": True,
                                         }
                                         await asyncio.sleep(0)
+                        elif call_name == "query_metrics":
+                            metrics_box: dict[str, Any] = {"cache_hit": False, "text": ""}
+                            async for event in self._emit_query_metrics_tool(
+                                args=args,
+                                call_id=call_id,
+                                project=project,
+                                user_id=user_id,
+                                user_text=user_text,
+                                context_data=context_data,
+                                seen_metrics=seen_metrics,
+                                tool_rounds=tool_rounds,
+                                result_box=metrics_box,
+                            ):
+                                yield event
+                            if metrics_box.get("cache_hit"):
+                                round_cache_hits += 1
+                            tool_result = metrics_box.get("text") or ""
                         elif call_name == "search_codebase":
                             search_query = (args.get("query") or "").strip() or user_text
                             search_query = _merge_user_constraints_into_query(user_text, search_query)
@@ -3129,6 +3360,14 @@ class ChatService:
                     ):
                         context_data["task_kind"] = task_kind
                         raise _SkipVerification
+                    # Metrics-only answers are grounded in LIVE METRICS, not read_file spans.
+                    if (
+                        task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING}
+                        and not content_rows
+                        and _has_live_metrics_evidence(context_data)
+                    ):
+                        context_data["task_kind"] = task_kind
+                        raise _SkipVerification
                     if task_kind in {EXPLAIN, DEBUG, CHANGE_EXISTING} and not content_rows:
                         answer = (
                             "Insufficient evidence in the indexed codebase to answer "
@@ -3445,7 +3684,13 @@ class ChatService:
             await asyncio.sleep(0)
         else:
             try:
-                tools = [_SEARCH_TOOL, _LIST_FILES_TOOL, _READ_FILE_TOOL, _GREP_TOOL]
+                tools = [
+                    _SEARCH_TOOL,
+                    _LIST_FILES_TOOL,
+                    _READ_FILE_TOOL,
+                    _GREP_TOOL,
+                    _QUERY_METRICS_TOOL,
+                ]
                 work_tools_available = (
                     self._assembler._work_recall_factory is not None and self._db is not None
                 )
@@ -3485,6 +3730,7 @@ class ChatService:
                 seen_listings: dict[str, dict[str, Any]] = {}
                 seen_reads: dict[str, dict[str, Any]] = {}
                 seen_greps: dict[str, dict[str, Any]] = {}
+                seen_metrics: dict[str, dict[str, Any]] = {}
                 seen_work_items: dict[str, dict[str, Any]] = {}
                 did_prepack = False
                 assemble_failed = False
@@ -3568,6 +3814,23 @@ class ChatService:
                             tool_result = result_box.get("text") or ""
                             if result_box.get("cache_hit"):
                                 round_cache_hits += 1
+                        elif call_name == "query_metrics":
+                            metrics_box: dict[str, Any] = {"cache_hit": False, "text": ""}
+                            async for event in self._emit_query_metrics_tool(
+                                args=args,
+                                call_id=call_id,
+                                project=project,
+                                user_id=user_id,
+                                user_text=draft_text,
+                                context_data=context_data,
+                                seen_metrics=seen_metrics,
+                                tool_rounds=tool_rounds,
+                                result_box=metrics_box,
+                            ):
+                                yield event
+                            if metrics_box.get("cache_hit"):
+                                round_cache_hits += 1
+                            tool_result = metrics_box.get("text") or ""
                         elif call_name == "search_codebase":
                             search_query = (args.get("query") or "").strip() or draft_text
                             search_query = _merge_user_constraints_into_query(

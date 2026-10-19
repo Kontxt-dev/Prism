@@ -122,15 +122,25 @@ async def create_project_binding(
         if body.default_time_gte:
             external_meta["default_time_gte"] = body.default_time_gte
     elif body.provider == "grafana":
+        resource_id = (body.external_resource_id or "").strip()
+        # "alerts" / webhook bindings are not Prometheus datasource UIDs.
+        non_ds = resource_id.lower() in {"", "alerts", "webhook", "none"}
+        meta_in = body.external_meta or {}
+        ds_uid = None if non_ds else resource_id
+        if not ds_uid:
+            raw_meta_uid = str(meta_in.get("datasource_uid") or "").strip()
+            if raw_meta_uid and raw_meta_uid.lower() not in {"alerts", "webhook", "none"}:
+                ds_uid = raw_meta_uid
         external_meta.update(
             {
-                "datasource_uid": body.external_resource_id,
-                "datasource_type": (body.external_meta or {}).get("datasource_type"),
-                "dashboard_uid": (body.external_meta or {}).get("dashboard_uid"),
-                "dashboard_url": body.site_url
-                or (body.external_meta or {}).get("dashboard_url"),
-                "default_promql": (body.external_meta or {}).get("default_promql"),
+                "datasource_uid": ds_uid,
+                "datasource_type": meta_in.get("datasource_type"),
+                "dashboard_uid": meta_in.get("dashboard_uid"),
+                "dashboard_url": body.site_url or meta_in.get("dashboard_url"),
+                "default_promql": meta_in.get("default_promql"),
                 "site_url": body.site_url,
+                "mode": meta_in.get("mode")
+                or ("webhook" if non_ds else "api"),
             }
         )
     binding = await binding_service.create_binding(

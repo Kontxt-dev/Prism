@@ -84,6 +84,11 @@ _FAILURE_PHRASES = (
     r"\bnot working\b",
     r"\bwont work\b",
     r"\bwon'?t work\b",
+    # Outcome reports: "was not deleted", "wasn't updated", "failed to create"
+    r"\b(?:was\s+)?not\s+(?:deleted|updated|created|saved|removed|persisted)\b",
+    r"\bwasn'?t\s+(?:deleted|updated|created|saved|removed|persisted)\b",
+    r"\bfailed\s+to\s+(?:delete|update|create|save|remove)\b",
+    r"\b(?:delete|update|create|save)\s+failed\b",
 )
 _EXPLAIN_CUES = {"how", "explain", "works", "work", "flow", "overview", "understand"}
 _IMPLEMENT_CUES = {"implement", "add", "build", "create", "support", "change", "fix"}
@@ -99,6 +104,7 @@ _METRIC_TERMS = {
     "p99",
     "cpu",
     "memory",
+    "mem",
     "throughput",
     "saturation",
     "slo",
@@ -106,9 +112,47 @@ _METRIC_TERMS = {
     "dashboard",
     "grafana",
     "prometheus",
+    "promql",
     "rpm",
     "rps",
+    "qps",
+    "5xx",
+    "4xx",
+    "metrics",
+    "metric",
+    "otel",
+    "opentelemetry",
+    "apm",
+    "timeseries",
+    "histogram",
+    "counter",
+    "gauge",
 }
+_METRIC_PHRASE_RE = re.compile(
+    r"\b("
+    r"error\s*rate|request\s*rate|success\s*rate|"
+    r"how\s+many\s+(?:5\d\d|5xx|errors?)|"
+    r"number\s+of\s+(?:5\d\d|5xx|errors?)|"
+    r"live\s+metrics?|prom(?:etheus)?\s+metrics?"
+    r")\b",
+    re.I,
+)
+# Traffic / request-volume asks (must stay narrow — not "count the handlers in code").
+_TRAFFIC_COUNT_RE = re.compile(
+    r"\b("
+    r"(?:total\s+)?(?:count|number)\s+of\s+(?:all\s+)?(?:http\s+)?requests?"
+    r"|how\s+many\s+(?:http\s+)?requests?"
+    r"|requests?\s+(?:recorded|count|total|volume)"
+    r"|total\s+(?:request|http)\s+count"
+    r"|request\s+count"
+    r"|traffic\s+(?:count|volume|total)"
+    r")\b",
+    re.I,
+)
+_HTTP_METRIC_NAME_RE = re.compile(
+    r"\bhttp_[a-z0-9_]+(?:_total|_count|_sum|_bucket)?\b",
+    re.I,
+)
 _TIME_HINTS = (
     (re.compile(r"\b(last\s+hour|past\s+hour|1h)\b", re.I), "now-1h"),
     (re.compile(r"\byesterday\b", re.I), "now-1d/d"),
@@ -121,11 +165,54 @@ def _wants_metrics(query: str, words: set[str]) -> bool:
     if words & _METRIC_TERMS:
         return True
     q = query or ""
-    if re.search(r"\b(latency|cpu usage|memory usage|error rate)\b", q, re.I) and re.search(
-        r"\b(increase|increased|rising|spike|spiking|degraded|higher)\b", q, re.I
-    ):
+    if _METRIC_PHRASE_RE.search(q):
         return True
-    return bool(re.search(r"\b(grafana|prometheus|dashboard)\b", q, re.I))
+    if _TRAFFIC_COUNT_RE.search(q):
+        return True
+    # "total count of all requests … across all handlers"
+    if words & {"request", "requests"} and words & {
+        "count",
+        "total",
+        "recorded",
+        "volume",
+        "throughput",
+    }:
+        return True
+    # Handlers only when clearly about HTTP/traffic, not code "event handlers".
+    if words & {"handler", "handlers"} and words & {"request", "requests", "recorded", "traffic", "http"}:
+        if words & {"count", "total", "recorded", "volume", "how", "many", "across"}:
+            return True
+    if _HTTP_METRIC_NAME_RE.search(q):
+        return True
+    if re.search(r"\b(latency|cpu usage|memory usage|error rate|request rate)\b", q, re.I):
+        return True
+    if re.search(r"\b(grafana|prometheus|dashboard|promql)\b", q, re.I):
+        return True
+    # "which route/handler is slowest|highest latency"
+    if re.search(r"\b(slowest|highest|worst|hottest)\b", q, re.I) and words & {
+        "route",
+        "routes",
+        "handler",
+        "handlers",
+        "endpoint",
+        "endpoints",
+        "path",
+        "latency",
+        "p95",
+        "p99",
+        "duration",
+    }:
+        return True
+    if re.search(
+        r"\b(increase|increased|rising|spike|spiking|degraded|higher)\b", q, re.I
+    ) and words & {"latency", "cpu", "memory", "mem", "api", "load", "usage", "errors", "error"}:
+        return True
+    return False
+
+
+def wants_metrics_query(query: str) -> bool:
+    """Public helper — keep log_query / chat detectors in sync."""
+    return _wants_metrics(query or "", _words(query or ""))
 
 
 def _words(query: str) -> set[str]:
@@ -176,6 +263,7 @@ def plan_intent_heuristic(
     has_log_binding: bool = False,
     has_es_binding: bool | None = None,
     has_ticket_binding: bool = False,
+    has_metrics_binding: bool = False,
     clarify_on_goal_ambiguity: bool | None = None,
 ) -> QueryIntent:
     """Deterministic intent plan (no LLM)."""
@@ -200,6 +288,11 @@ def plan_intent_heuristic(
     has_config = bool(words & _CONFIG_CUES) or qc == QueryClass.CONFIG
     wants_logs_explicit = bool(words & _LOG_TERMS)
     wants_metrics = _wants_metrics(query, words)
+    # Soft bias when Grafana/Prometheus is bound: debug/error asks can pull metrics
+    # without requiring the user to name Grafana. Not a hard gate either way.
+    if has_metrics_binding and not wants_metrics and has_debug:
+        if failure_phrase or words & {"error", "errors", "timeout", "timeouts", "5xx", "latency"}:
+            wants_metrics = True
     wants_tickets = bool(words & _TICKET_TERMS) or has_ticket_binding and bool(
         re.search(r"\b[A-Z][A-Z0-9]+-\d+\b", query or "")
     )
@@ -266,6 +359,7 @@ def plan_intent_heuristic(
             needs_code=True,
             needs_logs=False,
             needs_tickets=False,
+            needs_metrics=wants_metrics,
             entities=entities,
             time_hint=None,
             confidence=0.9,
@@ -300,6 +394,7 @@ def plan_intent_heuristic(
             needs_code=True,
             needs_logs=False,
             needs_tickets=False,
+            needs_metrics=wants_metrics,
             entities=entities,
             time_hint=None,
             confidence=0.8,
@@ -316,6 +411,7 @@ def plan_intent_heuristic(
             needs_code=True,
             needs_logs=False,
             needs_tickets=False,
+            needs_metrics=wants_metrics,
             entities=entities,
             time_hint=None,
             confidence=0.8,
@@ -332,6 +428,7 @@ def plan_intent_heuristic(
             needs_code=True,
             needs_logs=False,
             needs_tickets=bool(wants_tickets and has_ticket_binding),
+            needs_metrics=wants_metrics,
             entities=entities,
             time_hint=None,
             confidence=0.82,
@@ -348,6 +445,7 @@ def plan_intent_heuristic(
             needs_code=True,
             needs_logs=False,
             needs_tickets=False,
+            needs_metrics=wants_metrics,
             entities=entities,
             time_hint=None,
             confidence=0.8,
@@ -382,6 +480,7 @@ def plan_intent_heuristic(
             needs_code=True,
             needs_logs=False,
             needs_tickets=False,
+            needs_metrics=wants_metrics,
             entities=entities,
             time_hint=None,
             confidence=0.45,
@@ -398,6 +497,7 @@ def plan_intent_heuristic(
             needs_code=True,
             needs_logs=False,
             needs_tickets=False,
+            needs_metrics=wants_metrics,
             entities=entities,
             time_hint=None,
             confidence=0.75,
@@ -416,6 +516,7 @@ def plan_intent_heuristic(
             needs_code=True,
             needs_logs=False,
             needs_tickets=False,
+            needs_metrics=wants_metrics,
             entities=entities,
             time_hint=time_hint,
             confidence=conf,
@@ -431,6 +532,7 @@ def plan_intent_heuristic(
         needs_code=True,
         needs_logs=False,
         needs_tickets=bool(wants_tickets and has_ticket_binding),
+        needs_metrics=wants_metrics,
         entities=entities,
         time_hint=time_hint,
         confidence=max(conf, 0.6),
@@ -497,6 +599,7 @@ async def plan_intent(
     has_log_binding: bool = False,
     has_es_binding: bool | None = None,
     has_ticket_binding: bool = False,
+    has_metrics_binding: bool = False,
     use_llm: bool | None = None,
 ) -> QueryIntent:
     """Plan intent with heuristics; optionally fill via cheap LLM when unsure.
@@ -514,6 +617,7 @@ async def plan_intent(
         query,
         has_log_binding=has_log_binding,
         has_ticket_binding=has_ticket_binding,
+        has_metrics_binding=has_metrics_binding,
         # When the gate is off, never emit clarify from heuristics either.
         clarify_on_goal_ambiguity=False if not clarification_on else None,
     )

@@ -125,6 +125,20 @@ class SessionStartTests(_HookTestCase):
 
 
 class UserPromptTests(_HookTestCase):
+    """Hook routing goes through /extension/intent — tests mock that, not local regex."""
+
+    @staticmethod
+    def _intent(*, logs=False, metrics=False, code=True):
+        return {
+            "goal": "debug" if (logs or metrics) else "explain",
+            "needs_logs": logs,
+            "needs_metrics": metrics,
+            "needs_code": code,
+            "needs_tickets": False,
+            "confidence": 0.9,
+            "source": "heuristic",
+        }
+
     def test_follow_ups_skip_retrieval(self) -> None:
         with mock.patch.object(hook, "api_request") as api:
             for prompt in ("yes", "continue.", "/compact", "ok go", "Thanks!"):
@@ -132,58 +146,229 @@ class UserPromptTests(_HookTestCase):
         api.assert_not_called()
 
     def test_retrieval_runs_on_a_short_budget(self) -> None:
-        response = {"confidence": 0.9, "symbols": [{"file_path": "cart.py", "lines": "1-9", "qualified_name": "checkout"}]}
-        with mock.patch.object(hook, "api_request", return_value=response) as api:
+        def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                return self._intent(code=True)
+            if path.endswith("/context"):
+                self.assertEqual(kw.get("timeout"), hook.PROMPT_CONTEXT_TIMEOUT_SECONDS)
+                return {
+                    "confidence": 0.9,
+                    "symbols": [{"file_path": "cart.py", "lines": "1-9", "qualified_name": "checkout"}],
+                }
+            raise AssertionError(path)
+
+        with mock.patch.object(hook, "api_request", side_effect=api):
             ctx = self.run_event("UserPromptSubmit", prompt="why does checkout double charge sometimes")
-        self.assertEqual(api.call_args.kwargs["timeout"], hook.PROMPT_CONTEXT_TIMEOUT_SECONDS)
         self.assertIn("cart.py:1-9", ctx)
 
-    def test_runtime_log_events_lead_even_when_code_confidence_is_low(self) -> None:
-        response = {
-            "confidence": 0.2,
-            "symbols": [{"file_path": "main.py", "lines": "183-185", "qualified_name": "update_task"}],
-            "log_events": [
-                {
-                    "provider": "splunk",
-                    "source": "live",
-                    "level": "ERROR",
-                    "service": "task-api",
-                    "title": "KeyError change_log",
-                    "message": "KeyError: 'change_log'",
-                    "top_file": "main.py",
-                    "status_code": "500",
-                    "route": "/tasks/1",
+    def test_was_not_deleted_uses_backend_intent_not_local_regex(self) -> None:
+        prompt = (
+            "Task was not deleted when I called DELETE method on /task/{task_id}. "
+            "Can you check?"
+        )
+
+        def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                return self._intent(logs=True)
+            if path.endswith("/work/logs"):
+                return {
+                    "log_events": [
+                        {
+                            "provider": "splunk",
+                            "source": "live",
+                            "level": "ERROR",
+                            "service": "task-api",
+                            "title": "delete NoneType",
+                            "message": "'NoneType' object is not subscriptable",
+                            "top_file": "main.py",
+                        }
+                    ]
                 }
-            ],
-        }
-        with mock.patch.object(hook, "api_request", return_value=response):
+            raise AssertionError(f"logs intent must not call {path}")
+
+        with mock.patch.object(hook, "api_request", side_effect=api):
+            ctx = self.run_event("UserPromptSubmit", prompt=prompt)
+        self.assertIn("RUNTIME EVIDENCE", ctx)
+        self.assertIn("NoneType", ctx)
+
+    def test_runtime_ask_hits_logs_first_not_slow_context(self) -> None:
+        def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                return self._intent(logs=True)
+            if path.endswith("/work/logs"):
+                self.assertEqual(kw.get("timeout"), hook.PROMPT_LOGS_TIMEOUT_SECONDS)
+                return {
+                    "log_events": [
+                        {
+                            "provider": "splunk",
+                            "source": "live",
+                            "level": "ERROR",
+                            "service": "task-api",
+                            "title": "KeyError change_log",
+                            "message": "KeyError: 'change_log'",
+                            "top_file": "main.py",
+                            "status_code": "500",
+                            "route": "/tasks/1",
+                        }
+                    ]
+                }
+            raise AssertionError(f"logs intent must not call {path}")
+
+        with mock.patch.object(hook, "api_request", side_effect=api):
             ctx = self.run_event(
                 "UserPromptSubmit",
                 prompt="I was trying to update a task with id 1. I am not able to update. Can you tell why?",
             )
         self.assertIsNotNone(ctx)
         self.assertIn("RUNTIME EVIDENCE", ctx)
-        self.assertLess(ctx.index("RUNTIME EVIDENCE"), ctx.index("Relevant code"))
         self.assertIn("KeyError: 'change_log'", ctx)
+        self.assertNotIn("Relevant code", ctx)
         hook.MCP_SERVER_PATH.write_text("")
         self.assertIn("mcp__prism__logs", hook.tools_note("shop", str(self.repo.resolve())) or "")
+        self.assertIn("mcp__prism__metrics", hook.tools_note("shop", str(self.repo.resolve())) or "")
+
+    def test_metrics_dashboard_inventory_injects_live_metrics(self) -> None:
+        def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                return self._intent(metrics=True, code=True)
+            if path.endswith("/work/metrics"):
+                return {
+                    "metrics": {
+                        "status": "dashboard_digest",
+                        "provider": "grafana",
+                        "dashboards": [
+                            {
+                                "uid": "fastapi-observability",
+                                "title": "FastAPI Observability Dashboard",
+                            }
+                        ],
+                        "panel_queries": [
+                            {
+                                "title": "Request Rate",
+                                "expr": "sum(rate(http_requests_total[1m]))",
+                                "dashboard_uid": "fastapi-observability",
+                                "dashboard_title": "FastAPI Observability Dashboard",
+                            }
+                        ],
+                        "live_metrics": [],
+                        "alerts": [],
+                    }
+                }
+            raise AssertionError(f"metrics intent must not call {path}")
+
+        with mock.patch.object(hook, "api_request", side_effect=api):
+            ctx = self.run_event(
+                "UserPromptSubmit",
+                prompt=(
+                    "Which dashboard is provisioned in Grafana, what is its title "
+                    "and UID, and what panels are included in it?"
+                ),
+            )
+        self.assertIsNotNone(ctx)
+        self.assertIn("LIVE METRICS", ctx)
+        self.assertIn("uid=fastapi-observability", ctx)
+        self.assertIn("Request Rate", ctx)
+        self.assertIn("grafana/*.json", ctx)
+
+    def test_datasource_health_injects_without_shell(self) -> None:
+        def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                return self._intent(metrics=True)
+            if path.endswith("/work/metrics"):
+                return {
+                    "metrics": {
+                        "status": "datasource_health",
+                        "provider": "grafana",
+                        "datasource_health": [
+                            {
+                                "uid": "Prometheus",
+                                "http_status": 500,
+                                "status": "error",
+                                "message": "Unable to load datasource metadata",
+                                "endpoint": "/api/datasources/uid/Prometheus/health",
+                                "ok": False,
+                            },
+                            {
+                                "uid": "PBFA97CFB590B2093",
+                                "http_status": 200,
+                                "status": "OK",
+                                "message": "Successfully queried the Prometheus API.",
+                                "endpoint": "/api/datasources/uid/PBFA97CFB590B2093/health",
+                                "ok": True,
+                            },
+                        ],
+                        "datasources": [
+                            {
+                                "name": "Prometheus",
+                                "uid": "PBFA97CFB590B2093",
+                                "type": "prometheus",
+                            }
+                        ],
+                        "live_metrics": [],
+                        "alerts": [],
+                    }
+                }
+            raise AssertionError(f"metrics intent must not call {path}")
+
+        with mock.patch.object(hook, "api_request", side_effect=api):
+            ctx = self.run_event(
+                "UserPromptSubmit",
+                prompt=(
+                    "Can you verify the health status of the Prometheus datasource "
+                    "in Grafana by querying /api/datasources/uid/Prometheus/health?"
+                ),
+            )
+        self.assertIn("LIVE METRICS", ctx)
+        self.assertIn("health Prometheus", ctx)
+        self.assertIn("PBFA97CFB590B2093", ctx)
+        self.assertIn(".env", ctx)
+
+    def test_dedicated_metrics_fetch_when_context_omits_pack(self) -> None:
+        def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                return self._intent(metrics=True)
+            if path.endswith("/work/metrics"):
+                return {
+                    "metrics": {
+                        "status": "dashboard_digest",
+                        "dashboards": [{"uid": "x", "title": "Obs"}],
+                        "panel_queries": [{"title": "p95", "expr": "histogram_quantile(0.95, x)"}],
+                        "live_metrics": [],
+                        "alerts": [],
+                    }
+                }
+            raise AssertionError(f"metrics intent must not call {path}")
+
+        with mock.patch.object(hook, "api_request", side_effect=api) as mocked:
+            ctx = self.run_event(
+                "UserPromptSubmit",
+                prompt="Which Grafana dashboard is provisioned and what is its UID?",
+            )
+        self.assertIn("LIVE METRICS", ctx)
+        self.assertIn("uid=x", ctx)
+        metric_calls = [c for c in mocked.call_args_list if c.args[1].endswith("/work/metrics")]
+        self.assertEqual(len(metric_calls), 1)
 
     def test_logs_only_still_injects_when_symbols_empty(self) -> None:
-        response = {
-            "confidence": 0.1,
-            "symbols": [],
-            "log_events": [
-                {
-                    "provider": "elasticsearch",
-                    "source": "memory",
-                    "level": "error",
-                    "service": "api",
-                    "title": "timeout",
-                    "message": "payment timed out",
+        def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                return self._intent(logs=True)
+            if path.endswith("/work/logs"):
+                return {
+                    "log_events": [
+                        {
+                            "provider": "elasticsearch",
+                            "source": "memory",
+                            "level": "error",
+                            "service": "api",
+                            "title": "timeout",
+                            "message": "payment timed out",
+                        }
+                    ]
                 }
-            ],
-        }
-        with mock.patch.object(hook, "api_request", return_value=response):
+            raise AssertionError(f"logs intent must not call {path}")
+
+        with mock.patch.object(hook, "api_request", side_effect=api):
             ctx = self.run_event("UserPromptSubmit", prompt="why did the payment timeout just now")
         self.assertIn("RUNTIME EVIDENCE", ctx)
         self.assertIn("payment timed out", ctx)
@@ -191,6 +376,8 @@ class UserPromptTests(_HookTestCase):
 
     def test_dedicated_logs_fetch_when_context_has_no_cards(self) -> None:
         def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                return self._intent(logs=True)
             if path.endswith("/work/logs"):
                 return {
                     "log_events": [
@@ -205,7 +392,7 @@ class UserPromptTests(_HookTestCase):
                         }
                     ]
                 }
-            return {"confidence": 0.9, "symbols": [{"file_path": "main.py", "lines": "183-185"}]}
+            raise AssertionError(f"logs intent must not call {path}")
 
         with mock.patch.object(hook, "api_request", side_effect=api) as mocked:
             ctx = self.run_event(
@@ -214,33 +401,27 @@ class UserPromptTests(_HookTestCase):
             )
         self.assertIn("RUNTIME EVIDENCE", ctx)
         self.assertIn("KeyError: 'change_log'", ctx)
-        self.assertIn("local server", ctx)  # diag note: don't reproduce
+        self.assertIn("local server", ctx)
         log_calls = [c for c in mocked.call_args_list if c.args[1].endswith("/work/logs")]
         self.assertEqual(len(log_calls), 1)
+        self.assertEqual(log_calls[0].kwargs.get("timeout"), hook.PROMPT_LOGS_TIMEOUT_SECONDS)
 
-    def test_context_timeout_still_fetches_logs_for_runtime_ask(self) -> None:
+    def test_runtime_ask_empty_logs_skips_code_context_tour(self) -> None:
+        """Empty dedicated logs must not burn tokens on a /context code tour."""
         def api(_base, path, **kw):
-            if path.endswith("/context"):
-                raise TimeoutError()
+            if path.endswith("/intent"):
+                return self._intent(logs=True)
             if path.endswith("/work/logs"):
-                return {
-                    "log_events": [
-                        {
-                            "provider": "elasticsearch",
-                            "source": "live",
-                            "level": "error",
-                            "service": "api",
-                            "title": "boom",
-                            "message": "null pointer",
-                        }
-                    ]
-                }
-            return {}
+                return {"log_events": []}
+            raise AssertionError(f"logs intent must not call {path}")
 
         with mock.patch.object(hook, "api_request", side_effect=api):
             ctx = self.run_event("UserPromptSubmit", prompt="why did update task fail in prod")
-        self.assertIn("RUNTIME EVIDENCE", ctx)
-        self.assertIn("null pointer", ctx)
+        self.assertIsNotNone(ctx)
+        self.assertIn("mcp__prism__logs", ctx)
+        self.assertIn("no cards", ctx)
+        self.assertNotIn("Relevant code", ctx)
+        self.assertNotIn("main.py", ctx)
 
     def test_slow_retrieval_injects_nothing(self) -> None:
         with mock.patch.object(hook, "api_request", side_effect=TimeoutError()):
@@ -248,7 +429,13 @@ class UserPromptTests(_HookTestCase):
 
     def test_ticket_in_prompt_is_fetched_once_per_session(self) -> None:
         def api(_base, path, **kw):
-            return {"text": "# OPS-3: Rotate keys"} if path.endswith("/work/ticket") else {"confidence": 0.0}
+            if path.endswith("/work/ticket"):
+                return {"text": "# OPS-3: Rotate keys"}
+            if path.endswith("/intent"):
+                return self._intent(code=True)
+            if path.endswith("/context"):
+                return {"confidence": 0.0}
+            return {}
 
         with mock.patch.object(hook, "api_request", side_effect=api) as mocked:
             first = self.run_event("UserPromptSubmit", prompt="OPS-3")

@@ -20,6 +20,16 @@ _RUNTIME_LEAD_INSTRUCTIONS = (
     "equal alternatives; never claim runtime logs are missing while this section exists."
 )
 
+_METRICS_LEAD_INSTRUCTIONS = (
+    "When LIVE METRICS is present: lead with those Grafana/Prometheus series, "
+    "alerts, and known dashboards (title + UID + panels). Cite label + last value "
+    "for live numbers; cite dashboard title/UID/panel titles for inventory asks. "
+    "Rates and windowed increases are not exact lifetime counters; handler-scoped "
+    "counts only when a path-filtered series is present. Never claim you lack live "
+    "monitoring access while this section exists. Do not read dashboard JSON from "
+    "git when this section already lists dashboards/panels."
+)
+
 _ANSWERABILITY_TIMEOUT_REASONS = frozenset(
     {
         "judge_timeout_degraded",
@@ -35,13 +45,23 @@ def format_context_block(data: dict[str, Any]) -> str:
     pack = data.get("pack") or {}
     definitions_raw = pack.get("definitions") or []
     log_events = _log_events_from_context(data)
+    metrics = _metrics_from_context(data)
+    has_metrics = _metrics_section_worth_rendering(metrics)
 
-    if not symbols and not memories and not definitions_raw and not log_events:
+    if (
+        not symbols
+        and not memories
+        and not definitions_raw
+        and not log_events
+        and not has_metrics
+    ):
         return ""
 
     instructions = data.get("instructions") or _DEFAULT_INSTRUCTIONS
     if log_events:
         instructions = f"{instructions} {_RUNTIME_LEAD_INSTRUCTIONS}"
+    if has_metrics:
+        instructions = f"{instructions} {_METRICS_LEAD_INSTRUCTIONS}"
     confidence = data.get("confidence")
     answerability = data.get("answerability") or {}
     scaffold_mode = data.get("mode") == "scaffold"
@@ -60,7 +80,8 @@ def format_context_block(data: dict[str, Any]) -> str:
             f"class={data['query_class']}" if data.get("query_class") else None,
             conf,
             "logs" if log_events else None,
-            "incident" if log_events else None,
+            "metrics" if has_metrics else None,
+            "incident" if log_events or has_metrics else None,
             "mode=scaffold" if scaffold_mode else (
                 "insufficient" if show_insufficient else None
             ),
@@ -151,11 +172,14 @@ def format_context_block(data: dict[str, Any]) -> str:
     prior_lines = [m for m in memory_lines if "FACT:" not in m]
 
     evidence_label = "ANALOGOUS EXISTING FEATURES" if scaffold_mode else "PRIMARY EVIDENCE"
-    # Put RUNTIME EVIDENCE immediately after RULES so incident answers lead with logs.
+    # Put RUNTIME EVIDENCE / LIVE METRICS immediately after RULES so incident
+    # answers lead with observability, not a static code tour.
     runtime_section = _format_runtime_evidence_section(data, log_events)
+    metrics_section = _format_metrics_section(metrics) if has_metrics else None
     sections = [
         f"RULES: {instructions}",
         runtime_section,
+        metrics_section,
         f"{evidence_label}:\n" + "\n\n".join(evidence) if evidence else None,
         f"DEFINITIONS (followed):\n" + "\n\n".join(definitions) if definitions else None,
     ]
@@ -239,4 +263,209 @@ def _format_runtime_evidence_section(
     ]
     if quality_note:
         parts.append(quality_note)
+    return "\n".join(parts)
+
+
+def _metrics_from_context(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Prefer pack.metrics; fall back to retrieval_trace.metrics."""
+    pack = data.get("pack") or {}
+    if isinstance(pack, dict):
+        nested = pack.get("metrics")
+        if isinstance(nested, dict) and nested:
+            return nested
+    trace = data.get("retrieval_trace") or {}
+    if isinstance(trace, dict):
+        nested = trace.get("metrics")
+        if isinstance(nested, dict) and nested:
+            return nested
+    return None
+
+
+def _metrics_section_worth_rendering(metrics: dict[str, Any] | None) -> bool:
+    if not metrics:
+        return False
+    if metrics.get("live_metrics") or metrics.get("alerts"):
+        return True
+    if (
+        metrics.get("dashboards")
+        or metrics.get("matched_panels")
+        or metrics.get("panel_queries")
+        or metrics.get("datasource_health")
+    ):
+        return True
+    # Surface connection/query failures so the model does not invent "no access".
+    if metrics.get("live_error") or metrics.get("status") in {
+        "not_connected",
+        "empty",
+        "alerts_only",
+        "error",
+        "live_metrics",
+        "dashboard_digest",
+        "datasource_health",
+    }:
+        return True
+    return bool(metrics.get("connected") is False or metrics.get("note"))
+
+
+def _format_metrics_section(metrics: dict[str, Any]) -> str:
+    """Render Grafana/Prometheus live series + alerts for chat/MCP."""
+    status = metrics.get("status") or "unknown"
+    parts = [
+        "LIVE METRICS (Grafana / Prometheus):",
+        "Answer shape: lead with these series/alerts when the user asked about "
+        "rates, latency, 5xx, or SLOs (cite handler/path label + last value). For "
+        "dashboard inventory (title/UID/panels), lead with known dashboards and "
+        "dashboard panels below — do not open grafana/*.json in git while they "
+        "are listed. Do not curl Prometheus/Grafana via Shell "
+        "(localhost:9090/:3000) — this section (or mcp__prism__metrics / "
+        "query_metrics) is the same API. Do not claim you lack live monitoring "
+        "access while this section exists.",
+        f"status={status}"
+        + (f" | provider={metrics['provider']}" if metrics.get("provider") else "")
+        + (
+            f" | datasource={metrics['datasource_uid']}"
+            if metrics.get("datasource_uid")
+            else ""
+        ),
+    ]
+    if metrics.get("dashboard_url"):
+        parts.append(f"dashboard: {metrics['dashboard_url']}")
+    if metrics.get("catalog_note"):
+        parts.append(f"catalog: {metrics['catalog_note']}")
+    if metrics.get("live_error") and status not in {
+        "dashboard_digest",
+        "datasource_health",
+    }:
+        parts.append(f"live_error: {metrics['live_error']}")
+    health_rows = metrics.get("datasource_health") or []
+    if health_rows:
+        parts.append("datasource health (from Grafana API; do not Shell-curl this):")
+        for h in health_rows[:6]:
+            if not isinstance(h, dict):
+                continue
+            uid = h.get("uid") or "?"
+            st = h.get("status") or "?"
+            code = h.get("http_status")
+            msg = str(h.get("message") or "")[:160]
+            ok = "ok" if h.get("ok") else "fail"
+            parts.append(
+                f"- {uid}: {ok} status={st}"
+                + (f" http={code}" if code is not None else "")
+                + (f" — {msg}" if msg else "")
+            )
+            if h.get("endpoint"):
+                parts.append(f"  endpoint: {h['endpoint']}")
+    ds_list = metrics.get("datasources") or []
+    if ds_list:
+        parts.append("datasources:")
+        for d in ds_list[:8]:
+            if not isinstance(d, dict):
+                continue
+            parts.append(
+                f"- {d.get('name') or '?'} uid={d.get('uid') or '?'} "
+                f"type={d.get('type') or '?'} url={d.get('url') or '?'}"
+            )
+    digests = metrics.get("dashboards") or []
+    if digests:
+        parts.append("known dashboards:")
+        for d in digests[:8]:
+            if not isinstance(d, dict):
+                continue
+            title = d.get("title") or "dashboard"
+            uid = d.get("uid")
+            url = d.get("url")
+            line = f"- {title}"
+            if uid:
+                line += f" uid={uid}"
+            if url:
+                line += f" ({url})"
+            parts.append(line)
+    panel_queries = metrics.get("panel_queries") or []
+    if panel_queries:
+        parts.append("dashboard panels:")
+        for p in panel_queries[:16]:
+            if not isinstance(p, dict):
+                continue
+            dash = p.get("dashboard_title") or p.get("dashboard_uid") or "?"
+            title = p.get("title") or "panel"
+            expr = str(p.get("expr") or "")[:140]
+            uid = p.get("dashboard_uid")
+            uid_s = f" uid={uid}" if uid else ""
+            parts.append(f"- [{dash}{uid_s}] {title}: `{expr}`" if expr else f"- [{dash}{uid_s}] {title}")
+    matched = metrics.get("matched_panels") or []
+    if matched:
+        parts.append("matched dashboard panels (exprs run when present in series above):")
+        for p in matched[:4]:
+            if not isinstance(p, dict):
+                continue
+            parts.append(
+                f"- {p.get('title') or 'panel'}: `{str(p.get('expr') or '')[:160]}`"
+            )
+
+    live = metrics.get("live_metrics") or []
+    if live:
+        parts.append("series (ranked by last; highest first):")
+        for item in live[:6]:
+            if not isinstance(item, dict):
+                parts.append(f"- {item}")
+                continue
+            label = item.get("label") or "metric"
+            if item.get("error"):
+                parts.append(f"- {label}: error={item['error']}")
+                continue
+            last = item.get("last")
+            series = item.get("series") or []
+            last_s = f"{last}" if last is not None else "n/a"
+            count = item.get("series_count")
+            count_s = f" (series={count})" if count is not None else ""
+            parts.append(f"- {label}: last={last_s}{count_s}")
+            for s in series[:6]:
+                if not isinstance(s, dict):
+                    continue
+                raw = s.get("metric") or {}
+                if not isinstance(raw, dict):
+                    raw = {}
+                route = (
+                    raw.get("handler")
+                    or raw.get("path")
+                    or raw.get("route")
+                    or raw.get("uri")
+                    or raw.get("endpoint")
+                )
+                dim = route or (
+                    ",".join(f"{k}={raw[k]}" for k in list(raw)[:3]) if raw else "series"
+                )
+                parts.append(f"    • {dim}: last={s.get('last')}")
+    elif metrics.get("live_error") or status in {"empty", "error"}:
+        parts.append(
+            "series: none with finite values. Call query_metrics / mcp__prism__metrics "
+            "once with the user's question — do not Shell-curl Prometheus."
+        )
+
+    alerts = metrics.get("alerts") or []
+    if alerts:
+        parts.append("alerts:")
+        for alert in alerts[:5]:
+            if isinstance(alert, dict):
+                title = (
+                    alert.get("title")
+                    or alert.get("name")
+                    or alert.get("key")
+                    or "alert"
+                )
+                state = alert.get("status") or alert.get("state") or ""
+                state_s = f" [{state}]" if state else ""
+                parts.append(f"- {title}{state_s}")
+            else:
+                parts.append(f"- {alert}")
+
+    parts.append(
+        "Caveat: rate/ratio probes are not lifetime totals. Windowed "
+        "`increase`/`sum` counts are approximate over the query range. "
+        "A per-handler exact count is only valid when a path-filtered series "
+        "is present above; otherwise say the global aggregate is what Prism "
+        "returned and that handler-scoped labels were not available."
+    )
+    if metrics.get("note"):
+        parts.append(f"note: {metrics['note']}")
     return "\n".join(parts)

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import SyncJobStatus, SyncStatus, WorkProvider
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.core.logging import get_logger
 from app.db.models.project_binding import ProjectBinding
 from app.repositories.project_repository import ProjectRepository
 from app.repositories.work_repository import ProjectBindingRepository, SyncJobRepository
@@ -20,6 +21,8 @@ from app.work.adapters.linear.service import LinearService
 from app.work.adapters.notion.service import NotionService
 from app.work.adapters.splunk.service import SplunkService
 from app.work.sync_orchestrator import SyncOrchestrator
+
+logger = get_logger(__name__)
 
 WORK_SYNC_QUEUE = "work:sync:queue"
 
@@ -512,16 +515,22 @@ class BindingService:
         return binding
 
     async def _sync_grafana_binding(self, binding: ProjectBinding, *, cold: bool) -> None:
-        """Validate Grafana API + datasource binding; alerts arrive via webhook."""
+        """Validate Grafana API + datasource; digest a small Prom vocab for chat grounding.
+
+        Alerts still arrive via webhook. We do not pull full dashboard JSON or rule trees.
+        """
         _ = cold
         from app.repositories.oauth_connection_repository import OAuthConnectionRepository
-        from app.services.grafana_service import GrafanaService
+        from app.services.grafana_service import (
+            GrafanaService,
+            _is_prometheus_ds_uid,
+        )
 
         grafana = GrafanaService(OAuthConnectionRepository(self._session))
         meta = dict(binding.external_meta_json or {})
-        ds_uid = binding.external_resource_id or meta.get("datasource_uid") or ""
-        # Webhook-only bindings (resource=alerts) skip live API validation.
-        if ds_uid in {"", "alerts"}:
+        ds_uid = GrafanaService._resolve_datasource_uid(binding, meta)
+        # Webhook-only bindings skip live API validation.
+        if not _is_prometheus_ds_uid(ds_uid):
             binding.sync_cursor = datetime.now(UTC).isoformat()
             binding.sync_status = SyncStatus.READY.value
             binding.last_synced_at = datetime.now(UTC)
@@ -540,6 +549,28 @@ class BindingService:
             "datasource_name": match.get("name"),
             "datasource_type": match.get("type"),
         }
+        # Best-effort digest: compact metric/label vocab + dashboard titles.
+        try:
+            snap = await grafana.snapshot_prom_context(
+                binding.user_id, datasource_uid=ds_uid
+            )
+            meta["prom_vocab"] = {
+                "metrics": snap.get("metrics") or [],
+                "labels": snap.get("labels") or [],
+                "metric_count_seen": snap.get("metric_count_seen"),
+                "label_count_seen": snap.get("label_count_seen"),
+                "synced_at": datetime.now(UTC).isoformat(),
+            }
+            if snap.get("dashboards"):
+                meta["dashboards"] = snap["dashboards"]
+            if snap.get("panel_queries"):
+                meta["panel_queries"] = snap["panel_queries"]
+        except Exception as exc:
+            logger.warning(
+                "grafana.sync.vocab_failed",
+                binding_id=str(binding.id),
+                error=str(exc),
+            )
         binding.external_meta_json = meta
         binding.entity_count = len(datasources)
         binding.sync_cursor = datetime.now(UTC).isoformat()

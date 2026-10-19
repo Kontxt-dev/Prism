@@ -32,6 +32,18 @@ def test_delete_task_debug_fans_out_logs() -> None:
     assert plan.run_event_resolver is True
 
 
+def test_was_not_deleted_outcome_report_fans_out_logs() -> None:
+    """Natural outcome phrasing — not only 'not able' — must request logs."""
+    intent = plan_intent_heuristic(
+        "Task was not deleted when I called DELETE method on /task/{task_id}. "
+        "Can you check?",
+        has_es_binding=True,
+    )
+    assert intent.goal == IntentGoal.DEBUG
+    assert intent.needs_logs is True
+    assert intent.action == "proceed"
+
+
 @pytest.mark.asyncio
 async def test_plan_intent_default_gate_off_still_fans_out_logs(
     monkeypatch: pytest.MonkeyPatch,

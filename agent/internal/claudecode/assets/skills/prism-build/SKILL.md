@@ -57,6 +57,16 @@ validation branch. For a diagnosis-only ask, do **not** copy the project, start
 a local server, or re-trigger the error — that burns tokens without changing the
 cause once logs or the crashing line are known.
 
+**Metrics / Grafana / dashboards** (latency, 5xx counts, SLOs, "which dashboard
+is provisioned", title/UID/panels, datasource health): call
+`mcp__prism__metrics(query)` first (or use LIVE METRICS already injected).
+Answer from series, alerts, datasource health lines, and known dashboards/panels
+— for "which route" use the ranked handler/path lines. Do **not** Bash/Read
+`grafana/*.json` or `.env` tokens, and do **not** `curl localhost:9090` /
+`:3001` while Prism metrics are available. If LIVE METRICS shows empty/
+`last=None` series, call `mcp__prism__metrics` once — never Shell-curl Grafana
+or Prometheus as a substitute.
+
 Before changing a function's behaviour or signature, get its references. Every
 caller is part of the change. Trace the real flow end to end first: a small
 diff in the wrong place is a second bug.

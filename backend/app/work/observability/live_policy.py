@@ -123,6 +123,12 @@ def prefer_memory(
         return False
     if digest_hits and not digests_are_fresh(digest_hits):
         return False
+    # Method-shaped asks: do not memory-first on digests that never mention DELETE/PUT.
+    if getattr(plan, "http_methods", None):
+        from app.work.observability.error_digest import digests_cover_plan
+
+        if digest_hits and not digests_cover_plan(digest_hits, plan):
+            return False
     if len(conclusions) >= 1 and len(digest_hits) >= 1:
         return True
     # Alert-warmed digests: soft memory-first when incident matches the ask.

@@ -60,13 +60,22 @@ _METRIC_CUES = frozenset(
         "dashboard",
         "grafana",
         "prometheus",
+        "promql",
         "rpm",
         "rps",
+        "qps",
+        "5xx",
+        "4xx",
+        "metrics",
+        "metric",
+        "otel",
+        "apm",
     }
 )
 _METRIC_PHRASE_RE = re.compile(
     r"\b(increased|increasing|rising|spiking|spike|degraded|degradation|"
-    r"higher than|slower than|hot)\b",
+    r"higher than|slower than|hot|error\s*rate|request\s*rate|"
+    r"how\s+many\s+(?:5\d\d|5xx|errors?))\b",
     re.I,
 )
 _QUERY_STOP = {
@@ -103,11 +112,32 @@ class LogQueryPlan:
     time_pin: str | None = None  # "HH:MM" when user said "at 14:32"
     wants_metrics: bool = False
     wants_logs: bool = True
+    # HTTP verbs from the ask (DELETE/PUT/…) — AND-required in provider search.
+    http_methods: list[str] = field(default_factory=list)
+    routes: list[str] = field(default_factory=list)
 
     def terms_or(self) -> str:
         if not self.terms:
             return "error OR exception OR timeout OR panic OR traceback OR 500"
         return " OR ".join(self.terms)
+
+    def search_terms(self) -> str:
+        """Provider query: require planned HTTP methods so PUT noise cannot OR-win."""
+        optional = self.terms_or()
+        methods = [m.upper() for m in self.http_methods if m]
+        if not methods:
+            return optional
+        must = " OR ".join(methods)
+        # Drop bare method tokens from the optional side (already required).
+        opt_parts = [
+            t
+            for t in (self.terms or [])
+            if t.upper() not in {m.upper() for m in methods}
+        ]
+        optional = " OR ".join(opt_parts) if opt_parts else optional
+        if optional and optional != must:
+            return f"({must}) AND ({optional})"
+        return must
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -148,6 +178,11 @@ def parse_time_gte(query: str) -> str:
 
 
 def detect_wants_metrics(query: str) -> bool:
+    # Single source of truth with query_intent (traffic counts, grafana cues, …).
+    from app.intelligence.query_intent import wants_metrics_query
+
+    if wants_metrics_query(query):
+        return True
     words = set(re.findall(r"[a-z_0-9]+", (query or "").lower()))
     if words & _METRIC_CUES:
         return True
@@ -155,15 +190,7 @@ def detect_wants_metrics(query: str) -> bool:
         "latency", "cpu", "memory", "mem", "api", "response", "load", "usage"
     }:
         return True
-    # "has X increased" with latency/cpu-ish nouns
-    if re.search(r"\b(latency|cpu|memory|error rate)\b", query or "", re.I) and _METRIC_PHRASE_RE.search(
-        query or ""
-    ):
-        return True
-    return bool(
-        re.search(r"\b(latency|cpu usage|memory usage|error rate)\b", query or "", re.I)
-        and re.search(r"\b(increase|increased|rising|spike|degraded)\b", query or "", re.I)
-    )
+    return False
 
 
 def build_log_query_plan(query: str) -> LogQueryPlan:
@@ -265,6 +292,17 @@ def build_log_query_plan(query: str) -> LogQueryPlan:
     if re.search(r"\b(error|errors|exception|crash|fatal|panic)\b", lowered):
         levels = ["error", "fatal", "critical"]
 
+    from app.work.observability.error_digest import http_methods_from_query
+
+    http_methods = http_methods_from_query(q)
+    routes: list[str] = []
+    for m in re.finditer(r"(?i)(/api/[A-Za-z0-9_{}/-]+)", q):
+        path = m.group(1).rstrip(".,;:)")
+        if path not in routes:
+            routes.append(path)
+        if len(routes) >= 4:
+            break
+
     return LogQueryPlan(
         time_gte=time_gte,
         time_lte="now",
@@ -278,6 +316,8 @@ def build_log_query_plan(query: str) -> LogQueryPlan:
         time_pin=time_pin,
         wants_metrics=wants_metrics,
         wants_logs=not metric_only,
+        http_methods=http_methods[:4],
+        routes=routes,
     )
 
 

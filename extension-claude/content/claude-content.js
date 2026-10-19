@@ -231,13 +231,97 @@ function readDraftText(box) {
   return stripInjectedContextBlock(raw);
 }
 
+function _metricsFromData(data) {
+  const pack = data.pack || {};
+  if (pack.metrics && typeof pack.metrics === "object") return pack.metrics;
+  const trace = data.retrieval_trace || {};
+  if (trace.metrics && typeof trace.metrics === "object") return trace.metrics;
+  return null;
+}
+
+function _formatRuntimeEvidence(logEvents) {
+  if (!logEvents?.length) return null;
+  const lines = logEvents.slice(0, 8).map((ev, i) => {
+    const src = ev.source || "live";
+    const provider = ev.provider || "logs";
+    const title = String(ev.title || "event").replace(/\n/g, " ").slice(0, 120);
+    let line = `${i + 1}. [${provider}/${src}] ${ev.level || "?"} ${ev.service || "?"} — ${title}`;
+    if (ev.message) line += `\n   msg: ${String(ev.message).replace(/\n/g, " ").slice(0, 160)}`;
+    if (ev.top_file) line += `\n   file: ${ev.top_file}`;
+    return line;
+  });
+  return (
+    "RUNTIME EVIDENCE (application logs):\n" +
+    "Answer shape: lead with the matching live/memory card as the cause.\n" +
+    lines.join("\n")
+  );
+}
+
+function _formatLiveMetrics(metrics) {
+  if (!metrics) return null;
+  const has =
+    (metrics.live_metrics && metrics.live_metrics.length) ||
+    (metrics.alerts && metrics.alerts.length) ||
+    (metrics.dashboards && metrics.dashboards.length) ||
+    (metrics.panel_queries && metrics.panel_queries.length) ||
+    (metrics.matched_panels && metrics.matched_panels.length) ||
+    metrics.live_error ||
+    metrics.status;
+  if (!has) return null;
+  const parts = [
+    "LIVE METRICS (Grafana / Prometheus):",
+    "Lead with series/alerts for live numbers; for dashboard inventory use title/UID/panels below.",
+    `status=${metrics.status || "unknown"}`,
+  ];
+  for (const d of (metrics.dashboards || []).slice(0, 8)) {
+    if (!d || typeof d !== "object") continue;
+    parts.push(
+      `- ${(d.title || "dashboard")}${d.uid ? " uid=" + d.uid : ""}${d.url ? " (" + d.url + ")" : ""}`
+    );
+  }
+  for (const p of (metrics.panel_queries || []).slice(0, 12)) {
+    if (!p || typeof p !== "object") continue;
+    const dash = p.dashboard_title || p.dashboard_uid || "?";
+    parts.push(`- [${dash}] ${p.title || "panel"}: \`${String(p.expr || "").slice(0, 120)}\``);
+  }
+  for (const item of (metrics.live_metrics || []).slice(0, 6)) {
+    if (!item || typeof item !== "object") continue;
+    if (item.error) parts.push(`- ${item.label || "metric"}: error=${item.error}`);
+    else parts.push(`- ${item.label || "metric"}: last=${item.last}`);
+  }
+  for (const a of (metrics.alerts || []).slice(0, 5)) {
+    if (a && typeof a === "object") {
+      parts.push(`- alert [${a.status || a.state || "?"}] ${a.title || a.name || "alert"}`);
+    }
+  }
+  return parts.join("\n");
+}
+
 function formatContextBlock(data) {
-  if (!data.symbols?.length && !data.memories?.length && !data.pack?.definitions?.length) {
+  const logEvents = data.log_events || data.pack?.runtime_evidence?.events || [];
+  const metrics = _metricsFromData(data);
+  const metricsBlock = _formatLiveMetrics(metrics);
+  const logsBlock = _formatRuntimeEvidence(logEvents);
+  if (
+    !data.symbols?.length &&
+    !data.memories?.length &&
+    !data.pack?.definitions?.length &&
+    !logsBlock &&
+    !metricsBlock
+  ) {
     return "";
   }
-  const instructions =
+  let instructions =
     data.instructions ||
     "Answer ONLY using the Prism evidence below. Cite file paths and line ranges. If evidence is thin, say so — do not invent modules.";
+  if (logsBlock) {
+    instructions +=
+      " When RUNTIME EVIDENCE is present: lead with the matching log cause; never claim logs are missing.";
+  }
+  if (metricsBlock) {
+    instructions +=
+      " When LIVE METRICS is present: lead with series/alerts/dashboards (title/UID/panels); never claim monitoring access is missing.";
+  }
   const conf =
     typeof data.confidence === "number"
       ? `confidence=${data.confidence.toFixed(2)}`
@@ -247,6 +331,9 @@ function formatContextBlock(data) {
     data.project_name,
     data.query_class ? `class=${data.query_class}` : null,
     conf,
+    logsBlock ? "logs" : null,
+    metricsBlock ? "metrics" : null,
+    logsBlock || metricsBlock ? "incident" : null,
     scaffoldMode
       ? "mode=scaffold"
       : data.answerability && data.answerability.answerable === false
@@ -315,6 +402,8 @@ function formatContextBlock(data) {
   const evidenceLabel = scaffoldMode ? "ANALOGOUS EXISTING FEATURES" : "PRIMARY EVIDENCE";
   const sections = [
     `RULES: ${instructions}`,
+    logsBlock,
+    metricsBlock,
     evidence.length ? `${evidenceLabel}:\n${evidence.join("\n\n")}` : null,
     definitions.length ? `DEFINITIONS (followed):\n${definitions.join("\n\n")}` : null,
     ...(scaffoldMode
