@@ -221,10 +221,13 @@ def digests_from_raw_hits(
     kibana_url: str | None = None,
     cap: int = DIGEST_CAP,
 ) -> list[NormalizedWorkEntity]:
+    from app.work.recall.log_events import is_persistable_log_entity
+
     normalizer = ElasticsearchNormalizer()
     entities = [
         normalizer.normalize_hit(hit, field_map=field_map, kibana_url=kibana_url)
         for hit in hits
         if isinstance(hit, dict)
     ]
+    entities = [e for e in entities if is_persistable_log_entity(e)]
     return cluster_hits_to_digests(entities, index_pattern=index_pattern, cap=cap)

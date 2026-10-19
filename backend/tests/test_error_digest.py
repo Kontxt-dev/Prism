@@ -105,6 +105,30 @@ def test_rank_hits_prefers_delete_over_put_noise() -> None:
     assert ranked[0]["metadata"]["http_method"] == "DELETE"
 
 
+def test_prefer_memory_skipped_when_digests_are_hollow() -> None:
+    plan = build_log_query_plan("why are there errors")
+    hollow = [
+        {
+            "kind": "log",
+            "file_path": "elasticsearch-log-cache",
+            "qualified_name": "log event",
+            "source": "memory",
+            "chunk_text": "Level: ERROR\nService: unknown\nSample 1: log event",
+            "metadata": {
+                "level": "ERROR",
+                "service": "unknown",
+                "message": "log event",
+                "last_seen": datetime.now(UTC).isoformat(),
+                "count": 5,
+            },
+        }
+    ] * 3
+    assert (
+        prefer_memory(plan, conclusions=[], digest_hits=hollow, query="why are there errors")
+        is False
+    )
+
+
 def test_prefer_memory_skipped_when_digests_miss_method() -> None:
     plan = build_log_query_plan("Task was not deleted on DELETE /api/tasks/1")
     put_only = [

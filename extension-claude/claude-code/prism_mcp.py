@@ -182,7 +182,11 @@ class Server:
             self.config = fresh
             if fresh.get("device_token") != prev:
                 self._enabled = None  # re-check index with new auth
-        return self.config
+            return self.config
+        # File/env missing after re-pair wipe — do not keep a stale token.
+        self.config = None
+        self._enabled = False
+        return None
 
     @property
     def enabled(self) -> bool:

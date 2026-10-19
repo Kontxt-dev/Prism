@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Claude Code reads user-scope MCP servers from the top-level "mcpServers"
@@ -130,11 +132,16 @@ func registerMCPServer(python, scriptPath string) error {
 	}
 	// alwaysLoad: without it Claude Code defers the tools behind ToolSearch,
 	// and in the owncast A/B the model never loaded them (0 prism calls).
+	// PRISM_MCP_GENERATION bumps on every Enable so ~/.claude.json changes and
+	// Claude Code is more likely to respawn the long-lived MCP child (stale
+	// env/module was a source of intermittent 401 after re-pair).
 	entry, err := rawJSON(map[string]any{
-		"type":       "stdio",
-		"command":    python,
-		"args":       []string{scriptPath},
-		"env":        map[string]string{},
+		"type":    "stdio",
+		"command": python,
+		"args":    []string{scriptPath},
+		"env": map[string]string{
+			"PRISM_MCP_GENERATION": strconv.FormatInt(time.Now().Unix(), 10),
+		},
 		"alwaysLoad": true,
 	})
 	if err != nil {

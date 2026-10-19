@@ -372,7 +372,7 @@ class UserPromptTests(_HookTestCase):
             ctx = self.run_event("UserPromptSubmit", prompt="why did the payment timeout just now")
         self.assertIn("RUNTIME EVIDENCE", ctx)
         self.assertIn("payment timed out", ctx)
-        self.assertIn("diagnosis-only", ctx)
+        self.assertIn("answer from those cards first", ctx)
 
     def test_dedicated_logs_fetch_when_context_has_no_cards(self) -> None:
         def api(_base, path, **kw):
@@ -422,6 +422,73 @@ class UserPromptTests(_HookTestCase):
         self.assertIn("no cards", ctx)
         self.assertNotIn("Relevant code", ctx)
         self.assertNotIn("main.py", ctx)
+
+    def test_hollow_log_cards_yield_miss_note_not_context(self) -> None:
+        """Placeholder stale_cache cards must not count as RUNTIME EVIDENCE."""
+        def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                return self._intent(logs=True)
+            if path.endswith("/work/logs"):
+                return {
+                    "log_events": [
+                        {
+                            "provider": "elasticsearch",
+                            "source": "stale_cache",
+                            "level": "ERROR",
+                            "service": "unknown",
+                            "title": "log event",
+                            "message": "log event",
+                        }
+                    ]
+                }
+            raise AssertionError(f"hollow logs must not call {path}")
+
+        with mock.patch.object(hook, "api_request", side_effect=api):
+            ctx = self.run_event(
+                "UserPromptSubmit",
+                prompt="Task was not deleted when I called DELETE on /api/tasks/1",
+            )
+        self.assertIsNotNone(ctx)
+        self.assertIn("mcp__prism__logs", ctx)
+        self.assertIn("no cards", ctx)
+        self.assertNotIn("Relevant code", ctx)
+        # Miss note (not a card dump) — diag blurb may still mention RUNTIME EVIDENCE.
+        self.assertNotIn("[elasticsearch/stale_cache]", ctx)
+        self.assertNotIn("— log event", ctx)
+
+    def test_intent_timeout_runtime_ask_uses_logs_not_context(self) -> None:
+        """When /intent fails, runtime-looking prompts still hit /work/logs first."""
+        def api(_base, path, **kw):
+            if path.endswith("/intent"):
+                raise TimeoutError("intent down")
+            if path.endswith("/work/logs"):
+                return {
+                    "log_events": [
+                        {
+                            "provider": "splunk",
+                            "source": "live",
+                            "level": "ERROR",
+                            "service": "task-api",
+                            "title": "DELETE /api/tasks/1 ValueError",
+                            "message": "DELETE /api/tasks/1 -> 500 ValueError",
+                            "route": "/api/tasks/1",
+                            "status_code": "500",
+                            "http_method": "DELETE",
+                            "exception_type": "ValueError",
+                        }
+                    ]
+                }
+            raise AssertionError(f"runtime fail-closed must not call {path}")
+
+        with mock.patch.object(hook, "api_request", side_effect=api):
+            ctx = self.run_event(
+                "UserPromptSubmit",
+                prompt="Task was not deleted when I called DELETE on /api/tasks/{task_id}",
+            )
+        self.assertIsNotNone(ctx)
+        self.assertIn("RUNTIME EVIDENCE", ctx)
+        self.assertIn("ValueError", ctx)
+        self.assertNotIn("Relevant code", ctx)
 
     def test_slow_retrieval_injects_nothing(self) -> None:
         with mock.patch.object(hook, "api_request", side_effect=TimeoutError()):

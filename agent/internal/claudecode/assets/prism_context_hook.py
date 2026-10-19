@@ -405,17 +405,43 @@ def tools_note(project_name: str, root: str) -> str | None:
     )
 
 
+def _repo_path_from_log_frame(path: str | None) -> str | None:
+    """Strip container WORKDIR prefixes so frames map to the local repo."""
+    raw = (path or "").replace("\\", "/").strip()
+    if not raw:
+        return None
+    for prefix in (
+        "/app/",
+        "/usr/src/app/",
+        "/usr/src/",
+        "/code/",
+        "/var/task/",
+        "/opt/app/",
+        "/home/app/",
+        "/src/",
+    ):
+        if raw.startswith(prefix):
+            rest = raw[len(prefix) :].lstrip("/")
+            return rest or None
+    if raw.startswith("/") and "." in raw.rsplit("/", 1)[-1]:
+        return raw.rsplit("/", 1)[-1]
+    return raw.lstrip("./") or None
+
+
 def _format_log_events(events: list[dict], *, limit: int = MAX_LOG_EVENTS_SHOWN) -> list[str]:
     """Compact RUNTIME EVIDENCE lines for the prompt hook (stdlib only)."""
     if not events:
         return []
     lines = [
         "## RUNTIME EVIDENCE (application logs)",
-        "Live/memory cards below name the failure; lead with that cause, then open "
-        "only the file/path they point at. Prefer live over memory/stale_cache. "
-        "Do not catalog every code branch as equal alternatives, and do not claim "
-        "logs are missing while this section is present.",
+        "These cards ARE the failure evidence — use them. First sentence of your "
+        "answer must state the exception/status/route from card 1. Then open only "
+        "the repo-relative file: line below (mcp__prism__symbol or Read) — do not "
+        "Bash-grep the tree, do not start a venv/server, and do not re-trigger the "
+        "error to 'confirm' logs that are already here. Prefer live over "
+        "memory/stale_cache. Paths like /app/foo.py mean foo.py in this repo.",
     ]
+    next_files: list[str] = []
     for i, ev in enumerate(events[:limit], start=1):
         if not isinstance(ev, dict):
             continue
@@ -426,6 +452,8 @@ def _format_log_events(events: list[dict], *, limit: int = MAX_LOG_EVENTS_SHOWN)
         title = str(ev.get("title") or "event").replace("\n", " ")[:120]
         lines.append(f"{i}. [{provider}/{src}] {level} {service} — {title}")
         bits = []
+        if ev.get("http_method"):
+            bits.append(f"method={ev['http_method']}")
         if ev.get("status_code"):
             bits.append(f"status={ev['status_code']}")
         if ev.get("route"):
@@ -434,10 +462,25 @@ def _format_log_events(events: list[dict], *, limit: int = MAX_LOG_EVENTS_SHOWN)
             bits.append(f"exc={ev['exception_type']}")
         if bits:
             lines.append(f"   {' '.join(bits)}")
-        if ev.get("top_file"):
-            lines.append(f"   file: {ev['top_file']}")
+        top = _repo_path_from_log_frame(
+            str(ev["top_file"]) if ev.get("top_file") else None
+        )
+        if top:
+            lines.append(f"   file: {top}")
+            if top not in next_files:
+                next_files.append(top)
         if ev.get("message"):
-            lines.append(f"   msg: {str(ev['message']).replace(chr(10), ' ')[:160]}")
+            lines.append(f"   msg: {str(ev['message']).replace(chr(10), ' ')[:200]}")
+        stack = ev.get("stack_preview")
+        if stack:
+            stack_one = str(stack).replace("\n", " | ")[:220]
+            lines.append(f"   stack: {stack_one}")
+    if next_files:
+        f0 = next_files[0]
+        lines.append(
+            f"Next tool (after stating the log cause): mcp__prism__outline on "
+            f"{f0} or mcp__prism__symbol for the handler in that file — not Shell."
+        )
     return lines
 
 
@@ -463,6 +506,90 @@ def _metrics_worth(metrics: dict | None) -> bool:
         "datasource_health",
     }:
         return True
+    return False
+
+
+# Mirror of backend is_usable_log_event (hook is stdlib-only, no app import).
+_PLACEHOLDER_LOG_TEXT = frozenset(
+    {
+        "log event",
+        "splunk event",
+        "event",
+        "untitled event",
+        "error event",
+        "unknown",
+    }
+)
+
+
+def is_usable_log_event(card: dict | None) -> bool:
+    """Drop hollow placeholder cards so they do not count as evidence success."""
+    if not isinstance(card, dict):
+        return False
+    title = str(card.get("title") or "").strip().lower()
+    message = str(card.get("message") or "").strip()
+    message_l = message.lower()
+    has_signal = bool(
+        card.get("route")
+        or card.get("exception_type")
+        or card.get("stack_preview")
+        or card.get("top_file")
+        or card.get("status_code")
+        or card.get("trace_id")
+        or card.get("request_id")
+        or card.get("http_method")
+    )
+    placeholder = title in _PLACEHOLDER_LOG_TEXT or message_l in _PLACEHOLDER_LOG_TEXT
+    if placeholder and not has_signal:
+        return False
+    if has_signal:
+        return True
+    if len(message) >= 8 and message_l not in _PLACEHOLDER_LOG_TEXT:
+        return True
+    if title and title not in _PLACEHOLDER_LOG_TEXT and len(title) >= 4:
+        return True
+    return False
+
+
+def _log_events_worth(events: list | None) -> list[dict]:
+    """Filter to usable cards (like _metrics_worth — empty means not worth injecting)."""
+    if not events:
+        return []
+    return [e for e in events if is_usable_log_event(e)]
+
+
+def _prompt_suggests_runtime(prompt: str) -> bool:
+    """Cheap fail-closed cue when /intent is down — not the primary router."""
+    q = (prompt or "").lower()
+    cues = (
+        "error",
+        "exception",
+        "stack",
+        "traceback",
+        "log",
+        "failed",
+        "failure",
+        "not deleted",
+        "not updated",
+        "not able",
+        "unable to",
+        "500",
+        "502",
+        "503",
+        "timeout",
+        "splunk",
+        "elasticsearch",
+        " delete ",
+        "delete /",
+        "put /",
+        "post /",
+    )
+    if any(c in q for c in cues):
+        return True
+    # HTTP verbs as whole-ish tokens
+    for verb in ("delete", "put", "post", "patch"):
+        if re.search(rf"\b{verb}\b", q):
+            return True
     return False
 
 
@@ -621,13 +748,13 @@ def format_context(project_name: str, ctx: dict, symbols: list[dict], *, include
 
 
 def runtime_diag_note() -> str:
-    """Factual note (not an imperative) so diagnosis asks skip local reproduction."""
+    """Steer diagnosis asks to injected cards — not local reproduction."""
     return (
-        "Prism runtime diagnosis: for why / not-able failure questions, "
-        "mcp__prism__logs and any RUNTIME EVIDENCE section are the primary evidence. "
-        "Opening the implicated file (or mcp__prism__symbol) is enough to explain the crash. "
-        "Standing up a local server, copying the project, or probing the DB to re-trigger "
-        "the error is usually unnecessary for a diagnosis-only ask."
+        "Prism runtime diagnosis: when RUNTIME EVIDENCE cards are present, answer "
+        "from those cards first (exception + route + status). "
+        "mcp__prism__symbol / outline on the card's file is enough to explain the crash. "
+        "Do not stand up a local server, create a venv, or re-call the API to reproduce "
+        "a failure already named in the cards."
     )
 
 
@@ -687,7 +814,7 @@ def fetch_intent(config: dict, project_name: str, prompt: str) -> dict | None:
 def fetch_log_events(
     config: dict, project_name: str, prompt: str, *, timeout: float = PROMPT_LOGS_TIMEOUT_SECONDS
 ) -> list[dict]:
-    """Live ES/Splunk cards via the dedicated extension endpoint."""
+    """Live ES/Splunk cards via the dedicated extension endpoint (usable only)."""
     try:
         result = api_request(
             config["api_base"],
@@ -703,7 +830,9 @@ def fetch_log_events(
         )
     except REQUEST_ERRORS:
         return []
-    return [e for e in (result.get("log_events") or []) if isinstance(e, dict)]
+    return _log_events_worth(
+        [e for e in (result.get("log_events") or []) if isinstance(e, dict)]
+    )
 
 
 def fetch_metrics(
@@ -821,25 +950,31 @@ def fetch_prompt_context(
     """Inject evidence for this prompt using backend intent (not local regex).
 
     needs_logs / needs_metrics → dedicated packs only (no code-context tour).
+    Hollow log cards are treated as empty (miss note), never as success.
+    When intent is down: try /work/logs first for runtime-looking prompts.
     Otherwise → short /context budget for code. Skills are optional; this inject
     is the always-on grounding path.
     """
+    intent_missing = intent is None
     if intent is None:
         intent = fetch_intent(config, project_name, prompt)
+        intent_missing = intent is None
 
     needs_logs = bool(intent and intent.get("needs_logs"))
     needs_metrics = bool(intent and intent.get("needs_metrics"))
     needs_code = True if intent is None else bool(intent.get("needs_code", True))
+    # Fail-closed: never skip dedicated logs when intent timed out on a runtime ask.
+    attempt_logs = needs_logs or (intent_missing and _prompt_suggests_runtime(prompt))
 
     log_events: list[dict] = []
     metrics: dict | None = None
 
     # --- Evidence packs from intent -----------------------------------------
-    if needs_logs:
+    if attempt_logs:
         log_events = fetch_log_events(
             config, project_name, prompt, timeout=PROMPT_LOGS_TIMEOUT_SECONDS
         )
-        if log_events:
+        if _log_events_worth(log_events):
             ctx = {
                 "log_events": log_events,
                 "metrics": None,
@@ -847,6 +982,9 @@ def fetch_prompt_context(
                 "memories": [],
             }
             return format_context(project_name, ctx, [], include_memories=False)
+        # Hollow or empty: miss note — do not fall through to /context.
+        if needs_logs or (intent_missing and _prompt_suggests_runtime(prompt)):
+            return runtime_evidence_miss_note()
 
     if needs_metrics:
         metrics = fetch_metrics(
@@ -861,8 +999,6 @@ def fetch_prompt_context(
             }
             return format_context(project_name, ctx, [], include_memories=False)
 
-    if needs_logs and not log_events:
-        return runtime_evidence_miss_note()
     if needs_metrics and not _metrics_worth(metrics):
         return metrics_evidence_miss_note()
 
@@ -889,7 +1025,9 @@ def fetch_prompt_context(
 
     if result is not None:
         confidence = float(result.get("confidence") or 0.0)
-        pack_logs = [e for e in (result.get("log_events") or []) if isinstance(e, dict)]
+        pack_logs = _log_events_worth(
+            [e for e in (result.get("log_events") or []) if isinstance(e, dict)]
+        )
         if pack_logs:
             log_events = pack_logs
         pack = result.get("pack") if isinstance(result.get("pack"), dict) else {}

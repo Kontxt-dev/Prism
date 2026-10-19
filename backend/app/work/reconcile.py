@@ -18,7 +18,7 @@ logger = get_logger(__name__)
 RECONCILE_INTERVAL_SEC = 3600
 
 
-async def reconcile_stale_bindings_once(stale_minutes: int = 30) -> int:
+async def reconcile_stale_bindings_once(stale_minutes: int = 10) -> int:
     cutoff = datetime.now(UTC) - timedelta(minutes=stale_minutes)
     enqueued = 0
     async with async_session_factory() as session:

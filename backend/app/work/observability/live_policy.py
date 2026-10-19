@@ -117,10 +117,17 @@ def prefer_memory(
     active_incident: dict[str, Any] | None = None,
 ) -> bool:
     """True when digests + conclusions are enough — skip live fan-out."""
+    from app.work.recall.log_events import is_hollow_placeholder_hit
+
     if prefer_live(plan):
         return False
     if wants_now_freshness(query):
         return False
+    # Hollow ``log event`` placeholders must never satisfy memory-first (≥3 rule).
+    usable = [h for h in digest_hits if not is_hollow_placeholder_hit(h)]
+    if digest_hits and not usable:
+        return False
+    digest_hits = usable
     if digest_hits and not digests_are_fresh(digest_hits):
         return False
     # Method-shaped asks: do not memory-first on digests that never mention DELETE/PUT.

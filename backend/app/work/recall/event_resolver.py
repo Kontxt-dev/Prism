@@ -253,6 +253,11 @@ class EventResolver:
                 )
             )
         cached_all = rank_digest_hits(cached_all, plan)
+        from app.work.recall.log_events import is_hollow_placeholder_hit
+
+        # Drop hollow ``log event`` cache rows before memory-first / clarify so
+        # ≥3 placeholders cannot skip Splunk/ES live.
+        cached_all = [h for h in cached_all if not is_hollow_placeholder_hit(h)]
         if vague and cached_all:
             plan = merge_plan_terms(plan, project_digest_terms(cached_all))
         defer_live = prefer_memory(
@@ -548,15 +553,55 @@ class EventResolver:
             }
 
         # Digests from cache: hottest first; live hits by score — then HTTP-method boost.
-        from app.work.observability.error_digest import rank_hits_for_plan
+        from app.work.observability.error_digest import (
+            digests_cover_plan,
+            rank_hits_for_plan,
+        )
+        from app.work.recall.log_events import is_usable_log_hit
 
         if any_cache and not any_live:
             merged = rank_digest_hits(merged, plan)
         else:
             merged.sort(key=_hit_sort_key)
             merged = rank_hits_for_plan(merged, plan)
+        # Quality gate: hollow stale_cache placeholders never occupy the budget.
+        merged = [h for h in merged if is_usable_log_hit(h)]
+        # Method-shaped asks: drop stale rows that do not cover the planned verb.
+        if getattr(plan, "http_methods", None):
+            kept: list[dict[str, Any]] = []
+            for h in merged:
+                src = str(h.get("source") or "")
+                stale = bool(h.get("stale_cache")) or src == "stale_cache"
+                if stale and not digests_cover_plan([h], plan):
+                    continue
+                kept.append(h)
+            merged = kept
+        # Prefer live/memory over stale when both present after quality filter.
+        if any(str(h.get("source") or "") in {"live", "memory"} for h in merged):
+            live_mem = [
+                h
+                for h in merged
+                if str(h.get("source") or "") in {"live", "memory"}
+                and not h.get("stale_cache")
+            ]
+            if live_mem:
+                stale_only = [
+                    h
+                    for h in merged
+                    if h.get("stale_cache") or str(h.get("source") or "") == "stale_cache"
+                ]
+                # Keep non-covering gap-fill from stale only when live lacks method cover.
+                if getattr(plan, "http_methods", None) and not digests_cover_plan(
+                    live_mem, plan
+                ):
+                    merged = live_mem + [
+                        h for h in stale_only if digests_cover_plan([h], plan)
+                    ]
+                else:
+                    merged = live_mem
         merged = merged[:_MAX_HITS]
         index_label = ", ".join(index_names) if index_names else None
+        catalog_trace["usable_hit_count"] = len(merged)
 
         if merged:
             from app.work.observability.graph_neighbors import load_obs_neighbors

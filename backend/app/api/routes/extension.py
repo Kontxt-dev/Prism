@@ -406,6 +406,9 @@ async def get_work_logs(
     hits = list(resolved.get("hits") or [])
     events = hits_to_log_events(hits, limit=body.limit)
     resolve_status = str(resolved.get("status") or "empty_search")
+    if not events and resolve_status in {"ok", "stale_cache", "memory"}:
+        resolve_status = "empty_search"
+    catalog = resolved.get("catalog") if isinstance(resolved.get("catalog"), dict) else {}
     return {
         "project_name": project.name,
         "query": body.query,
@@ -417,15 +420,18 @@ async def get_work_logs(
                 "stale_cache"
                 if resolve_status == "stale_cache"
                 or any(h.get("stale_cache") for h in hits)
-                else ("live" if hits else resolve_status)
+                else ("live" if events else resolve_status)
             )
         ),
         "hit_count": len(events),
+        "usable_hit_count": len(events),
+        "raw_hit_count": len(hits),
         "index_pattern": resolved.get("index_pattern"),
         "time_gte": resolved.get("time_gte"),
         "error": resolved.get("error"),
         "log_events": events,
         "text": format_log_events_markdown(events, limit=body.limit),
+        "catalog_usable_hit_count": catalog.get("usable_hit_count"),
     }
 
 

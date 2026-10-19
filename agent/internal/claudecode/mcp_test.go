@@ -61,6 +61,10 @@ func TestEnableRegistersMCPAndPreservesClaudeState(t *testing.T) {
 	if prism["alwaysLoad"] != true {
 		t.Error("prism server must set alwaysLoad, or Claude Code defers its tools behind ToolSearch")
 	}
+	env, _ := prism["env"].(map[string]any)
+	if env == nil || env["PRISM_MCP_GENERATION"] == nil || env["PRISM_MCP_GENERATION"] == "" {
+		t.Errorf("prism server must bump PRISM_MCP_GENERATION on Enable so Claude respawns MCP; env=%v", env)
+	}
 	args := prism["args"].([]any)
 	if len(args) != 1 || !strings.HasSuffix(args[0].(string), mcpMarker) {
 		t.Errorf("prism server args = %v, want the prism_mcp.py path", args)

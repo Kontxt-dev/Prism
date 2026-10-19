@@ -107,8 +107,12 @@ class SplunkNormalizer:
         doc_id = str(row.get("_cd") or row.get("_serial") or row.get("id") or hash(message) & 0xFFFFFFFF)
         frame = top_frame(stack)
 
-        title_core = exception or (message.split("\n", 1)[0][:160] if message else "splunk event")
-        title = f"{title_core} in {service}" if service != "unknown" else title_core
+        # Never invent the placeholder "splunk event" — hollow rows stay untitled.
+        title_core = exception or (message.split("\n", 1)[0][:160] if message else "")
+        if title_core and service != "unknown":
+            title = f"{title_core} in {service}"
+        else:
+            title = title_core or ""
 
         body_parts = [
             f"Time: {ts_raw or occurred.isoformat()}",

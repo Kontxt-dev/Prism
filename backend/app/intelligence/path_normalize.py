@@ -63,3 +63,35 @@ def preferred_repo_relative_path(
     """Best single normalized path (first candidate)."""
     cands = normalize_repo_relative_path(path, project_root_name=project_root_name)
     return cands[0] if cands else (path or "").replace("\\", "/").lstrip("./")
+
+
+# Absolute paths from containerized app logs (uvicorn in Docker, Lambda, etc.).
+_LOG_CONTAINER_PREFIXES = (
+    "/app/",
+    "/usr/src/app/",
+    "/usr/src/",
+    "/code/",
+    "/var/task/",
+    "/opt/app/",
+    "/home/app/",
+    "/src/",
+)
+
+
+def repo_path_from_log_frame(path: str | None) -> str | None:
+    """Map a stack ``top_file`` from logs to a repo-relative path for MCP/Read.
+
+    ``/app/main.py`` (Docker WORKDIR) → ``main.py`` so Claude Code does not treat
+    the frame as a different copy of the tree and skip the local file.
+    """
+    raw = (path or "").replace("\\", "/").strip()
+    if not raw:
+        return None
+    for prefix in _LOG_CONTAINER_PREFIXES:
+        if raw.startswith(prefix):
+            rest = raw[len(prefix) :].lstrip("/")
+            return rest or None
+    if raw.startswith("/") and "." in PurePosixPath(raw).name:
+        # Unknown absolute → basename (better than a host path Claude cannot Read).
+        return PurePosixPath(raw).name
+    return raw.lstrip("./") or None

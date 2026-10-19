@@ -215,10 +215,13 @@ def digests_from_raw_results(
     field_map: dict[str, Any] | None = None,
     cap: int = DIGEST_CAP,
 ) -> list[NormalizedWorkEntity]:
+    from app.work.recall.log_events import is_persistable_log_entity
+
     normalizer = SplunkNormalizer()
     entities = [
         normalizer.normalize_result(row, index=index, field_map=field_map)
         for row in rows
         if isinstance(row, dict)
     ]
+    entities = [e for e in entities if is_persistable_log_entity(e)]
     return cluster_hits_to_digests(entities, index_pattern=index, cap=cap)

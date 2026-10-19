@@ -112,8 +112,13 @@ class ElasticsearchNormalizer:
         occurred = _parse_ts(ts_raw) or datetime.now(UTC)
         frame = top_frame(stack)
 
-        title_core = exception or (message.split("\n", 1)[0][:160] if message else "log event")
-        title = f"{title_core} in {service}" if service != "unknown" else title_core
+        # Never invent the placeholder "log event" — hollow docs stay untitled
+        # and are filtered by is_persistable_log_entity / is_usable_log_event.
+        title_core = exception or (message.split("\n", 1)[0][:160] if message else "")
+        if title_core and service != "unknown":
+            title = f"{title_core} in {service}"
+        else:
+            title = title_core or ""
 
         body_parts = [
             f"Time: {ts_raw or occurred.isoformat()}",

@@ -614,7 +614,11 @@ class ContextAssembler:
             try:
                 from app.work.recall.event_resolver import EventResolver
                 from app.work.recall.log_code_seed import seed_code_hits_from_logs
-                from app.work.recall.log_events import hits_to_log_events
+                from app.work.recall.log_events import (
+                    hits_to_log_events,
+                    is_usable_log_event,
+                    is_usable_log_hit,
+                )
 
                 resolved = await EventResolver(db_session).resolve(
                     project_id, user_id=user_id, query=event_q
@@ -674,7 +678,13 @@ class ContextAssembler:
                     )
                     plan_dict = resolved.get("query_plan") or {}
                     # Cards first (need full bodies), then strip fat from pack hits.
-                    raw_cards = hits_to_log_events(log_hits, limit=card_limit)
+                    # hits_to_log_events drops hollow placeholders; empty → no poison.
+                    usable_hits = [h for h in log_hits if is_usable_log_hit(h)]
+                    raw_cards = [
+                        c
+                        for c in hits_to_log_events(usable_hits, limit=card_limit)
+                        if is_usable_log_event(c)
+                    ]
                     log_events = [
                         freeze_log_event_card(
                             c,
@@ -685,6 +695,7 @@ class ContextAssembler:
                         )
                         for c in raw_cards
                     ]
+                    log_events = [c for c in log_events if is_usable_log_event(c)]
                     runtime_section = build_runtime_evidence_section(
                         log_events,
                         token_budget=max(400, int(plan.pack_token_budget * 0.15)),
@@ -712,7 +723,7 @@ class ContextAssembler:
                     log_events = list(runtime_section.get("log_events") or log_events)
                     seed_hits, seed_trace = seed_code_hits_from_logs(
                         project_id,
-                        log_hits,
+                        usable_hits,
                         extra_path_hints=list(
                             catalog_info.get("code_path_hints") or []
                         ),

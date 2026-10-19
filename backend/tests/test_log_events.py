@@ -7,7 +7,37 @@ from app.work.recall.log_events import (
     format_log_events_markdown,
     hit_to_log_event,
     hits_to_log_events,
+    is_persistable_log_entity,
+    is_usable_log_event,
+    is_usable_log_hit,
 )
+
+
+def test_repo_path_from_log_frame_strips_docker_workdir() -> None:
+    from app.intelligence.path_normalize import repo_path_from_log_frame
+
+    assert repo_path_from_log_frame("/app/main.py") == "main.py"
+    assert repo_path_from_log_frame("/usr/src/app/api/tasks.py") == "api/tasks.py"
+    assert repo_path_from_log_frame("main.py") == "main.py"
+
+
+def test_hit_to_log_event_normalizes_container_top_file() -> None:
+    hit = {
+        "kind": "log",
+        "file_path": "elasticsearch-log",
+        "qualified_name": "NoneType on DELETE",
+        "chunk_text": "Message: boom\nStack:\nFile \"/app/main.py\", line 200",
+        "source": "memory",
+        "metadata": {
+            "provider": "elasticsearch",
+            "top_file": "/app/main.py",
+            "route": "/api/tasks/1",
+            "status_code": "500",
+            "stack_preview": 'File "/app/main.py", line 200, in delete_task',
+        },
+    }
+    card = hit_to_log_event(hit)
+    assert card["top_file"] == "main.py"
 
 
 def test_hit_to_log_event_maps_assembler_hit() -> None:
@@ -35,6 +65,102 @@ def test_hit_to_log_event_maps_assembler_hit() -> None:
     assert card["top_file"] == "pay.py"
     assert card["stack_preview"]
     assert "payment" in (card["message"] or "")
+
+
+def test_is_usable_log_event_rejects_hollow_placeholder() -> None:
+    assert not is_usable_log_event(
+        {
+            "title": "log event",
+            "message": "log event",
+            "level": "ERROR",
+            "service": "unknown",
+            "source": "stale_cache",
+        }
+    )
+    assert is_usable_log_event(
+        {
+            "title": "KeyError change_log",
+            "message": "KeyError: 'change_log'",
+            "route": "/api/tasks/1",
+            "status_code": "500",
+            "http_method": "DELETE",
+        }
+    )
+
+
+def test_hits_to_log_events_drops_hollow_stale_cache() -> None:
+    hits = [
+        {
+            "kind": "log",
+            "file_path": "elasticsearch-log-cache",
+            "qualified_name": "log event",
+            "source": "stale_cache",
+            "stale_cache": True,
+            "chunk_text": "Level: ERROR\nService: unknown\nSample 1: log event",
+            "metadata": {
+                "provider": "elasticsearch",
+                "level": "ERROR",
+                "service": "unknown",
+            },
+        },
+        {
+            "kind": "log",
+            "file_path": "splunk-log",
+            "qualified_name": "DELETE /api/tasks/{id} — ValueError",
+            "source": "live",
+            "chunk_text": (
+                "Message: DELETE /api/tasks/1 -> 500 ValueError\n"
+                "Route: /api/tasks/1\nStatus: 500"
+            ),
+            "metadata": {
+                "provider": "splunk",
+                "level": "ERROR",
+                "service": "task-api",
+                "http_method": "DELETE",
+                "route": "/api/tasks/1",
+                "status_code": "500",
+                "exception_type": "ValueError",
+            },
+        },
+    ]
+    events = hits_to_log_events(hits, limit=5)
+    assert len(events) == 1
+    assert events[0]["provider"] == "splunk"
+    assert events[0]["http_method"] == "DELETE" or events[0]["route"] == "/api/tasks/1"
+    assert not is_usable_log_hit(hits[0])
+    assert is_usable_log_hit(hits[1])
+
+
+def test_persistable_entity_skips_hollow_title() -> None:
+    from app.work.adapters.base import NormalizedWorkEntity
+
+    hollow = NormalizedWorkEntity(
+        entity_type="log",
+        provider="elasticsearch",
+        external_id="es:hollow",
+        title="log event",
+        body_raw="Level: ERROR\nService: unknown",
+        status="error",
+        external_url=None,
+        metadata_json={"level": "ERROR", "service": "unknown", "message": None},
+    )
+    rich = NormalizedWorkEntity(
+        entity_type="log",
+        provider="splunk",
+        external_id="splunk:del",
+        title="DELETE /api/tasks/1 — boom",
+        body_raw="Message: boom",
+        status="error",
+        external_url=None,
+        metadata_json={
+            "http_method": "DELETE",
+            "route": "/api/tasks/1",
+            "message": "boom on delete",
+            "exception_type": "ValueError",
+        },
+    )
+    assert not is_persistable_log_entity(hollow)
+    assert is_persistable_log_entity(rich)
 
 
 def test_hits_to_log_events_filters_non_logs() -> None:

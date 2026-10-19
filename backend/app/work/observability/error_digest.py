@@ -131,8 +131,11 @@ def select_digests_for_store(
 
     Sorted input is typically count-desc; round-robin by http_method so a
     high-volume PUT cluster cannot erase every DELETE signature from cold/warm
-    store.
+    store. Hollow placeholder digests (no message/route/exception) are dropped.
     """
+    from app.work.recall.log_events import is_persistable_log_entity
+
+    digests = [d for d in digests if is_persistable_log_entity(d)]
     if cap <= 0 or len(digests) <= cap:
         return list(digests)
 
